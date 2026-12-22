@@ -1,6 +1,10 @@
-# Dragonfly · 蜻蜓
+<p align="center">
+  <img src="docs/logo.png" width="128" height="128" alt="Dragonfly（蜻蜓）App Icon" />
+</p>
 
-一款高性能、无广告、跨六端（**macOS / Windows / Linux / iOS / Android & Android TV / HarmonyOS Next**）的原生影视与 IPTV 直播客户端，兼容主流 TVBox / CatVod 订阅配置。
+<h1 align="center">Dragonfly · 蜻蜓</h1>
+
+<p align="center">一款高性能、无广告、跨六端（<strong>macOS / Windows / Linux / iOS / Android & Android TV / HarmonyOS Next</strong>）的原生影视与 IPTV 直播客户端，兼容主流 TVBox / CatVod 订阅配置。</p>
 
 ## 核心架构
 

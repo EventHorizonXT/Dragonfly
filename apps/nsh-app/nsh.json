@@ -5,7 +5,7 @@
   "build": 261222,
   "rust": ".",
   "root": "App",
-  "icon": "assets/icon.svg",
+  "icon": "assets/icon.png",
   "theme": "theme.json",
   "appearance": "dark"
 }
