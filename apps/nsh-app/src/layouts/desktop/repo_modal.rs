@@ -1,208 +1,509 @@
-//! Concentric `R = 24` Atelier Liquid Glass repository configuration modal dialog
-//! (`p = 16` -> inner inputs/buttons `r = 8`, Kubai 004).
+//! Concentric `R = 24` Atelier Liquid Glass repository configuration dialog (spec §2.9),
+//! including inline toggle to the optional LAN QR Push view (reusing `ensure_lan_push_server()`
+//! and `qr_code_view` without opening the TV modal).
 
 use nsh_base::{button, dialog, input, theme};
 use nsh_core::prelude::*;
 
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, qr_code_view};
+use crate::components::media_art::safe_url_summary;
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Motion, Radius, app_button, apply_liquid_glass,
-    inner_radius, middle_truncate,
+    inner_radius,
 };
 use crate::state::AppStore;
 
 pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
     when(store.repo_modal_open, move || {
         let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let win_w = store.desktop_window_width.get();
+        let modal_w = (win_w - 32.0).clamp(280.0, 560.0);
         let modal_r = Radius::MODAL; // 24
         let pad = 16.0;
         let inner_r = inner_radius(modal_r, pad); // 8
 
-        let body = dialog()
-            .on_cancel(move || store.repo_modal_open.set(false))
-            .p(px(pad))
-            .w(px(560.0))
-            .rounded(px(modal_r))
-            .gap_4()
-            .child(
-                view()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        text("订阅仓库配置")
+        let body =
+            dialog()
+                .on_cancel(move || {
+                    store.app_push_modal_open.set(false);
+                    store.app_push_consent_given.set(false);
+                    store.app_push_error.set(None);
+                    store.repo_modal_error.set(None);
+                    store.repo_modal_open.set(false);
+                })
+                .p(px(pad))
+                .w(px(modal_w))
+                .max_h(px(620.0))
+                .rounded(px(modal_r))
+                .gap(px(14.0))
+                .child(
+                    view()
+                        .h(px(40.0))
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            text(move || {
+                                if store.app_push_modal_open.get() {
+                                    "局域网扫码推送"
+                                } else {
+                                    "订阅仓库配置"
+                                }
+                            })
                             .text_size(px(18.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            button()
+                                .test_id(if store.app_push_modal_open.get() {
+                                    "desktop-push-close"
+                                } else {
+                                    "btn-close-repo-modal"
+                                })
+                                .accessibility_label("关闭")
+                                .w(px(36.0))
+                                .h(px(36.0))
+                                .rounded(px(inner_r))
+                                .items_center()
+                                .justify_center()
+                                .bg(move || theme().secondary)
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    if store.app_push_modal_open.get_untracked() {
+                                        store.app_push_modal_open.set(false);
+                                        store.app_push_consent_given.set(false);
+                                        store.app_push_error.set(None);
+                                    } else {
+                                        store.repo_modal_error.set(None);
+                                        store.repo_modal_open.set(false);
+                                    }
+                                })
+                                .child(app_icon(AppIcon::Close, 16.0, IconColors::fg(is_dark))),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if store.app_push_modal_open.get() {
+                        return lan_push_body(store, inner_r, is_dark).into_element();
+                    }
+
+                    scroll()
+                    .max_h(px(460.0))
+                    .child(
+                        view()
+                            .gap(px(14.0))
+                            .child(
+                                text("支持单仓 JSON（自动容错注释/尾随逗号）、图片隐写及多仓聚合。")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-repo-url")
+                                    .h(px(44.0))
+                                    .value(store.repo_input_url)
+                                    .on_change(move |v: &str| {
+                                        store.repo_modal_error.set(None);
+                                        store.repo_input_url.set(v.to_string())
+                                    })
+                                    .on_submit(move |v: &str| {
+                                        store.import_repo_url(v.to_string(), None);
+                                    })
+                                    .placeholder("https://example.com/tvbox/config.json")
+                                    .px_3()
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(dynamic(move || {
+                                let err = store.repo_modal_error.get()?;
+                                Some(
+                                    view()
+                                        .test_id("desktop-repo-inline-error")
+                                        .p_3()
+                                        .rounded(px(inner_r))
+                                        .bg(move || theme().destructive.opacity(0.14))
+                                        .border_1()
+                                        .border_color(move || theme().destructive.opacity(0.55))
+                                        .child(
+                                            text(err)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().destructive),
+                                        ),
+                                )
+                            }))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(app_button(
+                                        "btn-import-repo",
+                                        ButtonVariant::Primary,
+                                        "导入订阅",
+                                        move || {
+                                            let url = store.repo_input_url.get_untracked();
+                                            store.import_repo_url(url, None);
+                                        },
+                                    ))
+                                    .child(app_button(
+                                        "btn-load-demo-repo",
+                                        ButtonVariant::Secondary,
+                                        "载入测试订阅",
+                                        move || store.load_demo_subscription(),
+                                    ))
+                                    .child(
+                                        button()
+                                            .h(px(36.0))
+                                            .px_3()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().secondary)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .cursor_pointer()
+                                            .on_press(move || store.open_app_push_modal())
+                                            .child(app_icon(
+                                                AppIcon::Shared(TvIcon::PushQr),
+                                                15.0,
+                                                IconColors::fg(is_dark),
+                                            ))
+                                            .child(
+                                                text("局域网扫码推送")
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        theme().secondary_foreground
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(dynamic(move || {
+                                let entries = store.multi_repo_entries.get();
+                                if entries.is_empty() {
+                                    return None;
+                                }
+                                Some(
+                                    view()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text("选择多仓子线路")
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .children(entries.into_iter().enumerate().map(
+                                            move |(idx, entry)| {
+                                                let tid = format!("sub-repo-{idx}");
+                                                let safe_url = safe_url_summary(&entry.url, 40);
+                                                let name = entry.name.clone();
+                                                button()
+                                                    .test_id(&tid)
+                                                    .min_h(px(48.0))
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(inner_r))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .on_press(move || {
+                                                        store.select_sub_repo(entry.clone())
+                                                    })
+                                                    .child(
+                                                        view()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                text(name)
+                                                                    .text_sm()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(move || {
+                                                                        theme().foreground
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                text(safe_url)
+                                                                    .text_xs()
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                            ),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            }))
+                            .child(dynamic(move || {
+                                let saved = store.repos.get();
+                                if saved.is_empty() {
+                                    return None;
+                                }
+                                Some(
+                                    view()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text("已保存的仓库（点击切换）")
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .children(saved.into_iter().map(move |repo| {
+                                            let repo_id = repo.id.clone();
+                                            let tid = format!("repo-switch-{repo_id}");
+                                            let is_active = repo.is_active;
+                                            let safe_url = safe_url_summary(&repo.url, 38);
+                                            button()
+                                                .test_id(&tid)
+                                                .min_h(px(48.0))
+                                                .px_3()
+                                                .py_2()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .rounded(px(inner_r))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if is_active {
+                                                        theme().primary.opacity(0.45)
+                                                    } else {
+                                                        theme().border
+                                                    }
+                                                })
+                                                .bg(move || {
+                                                    if is_active {
+                                                        theme().accent
+                                                    } else {
+                                                        theme().muted
+                                                    }
+                                                })
+                                                .cursor_pointer()
+                                                .transition_colors()
+                                                .duration(Motion::DUR_FAST)
+                                                .on_press(move || {
+                                                    store.switch_saved_repo(repo_id.clone())
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            text(repo.name)
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .number_of_lines(1)
+                                                                .text_color(move || {
+                                                                    if is_active {
+                                                                        theme().accent_foreground
+                                                                    } else {
+                                                                        theme().foreground
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            text(safe_url)
+                                                                .text_xs()
+                                                                .number_of_lines(1)
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(is_active.then(|| {
+                                                    app_icon(
+                                                        AppIcon::Shared(TvIcon::Check),
+                                                        16.0,
+                                                        IconColors::primary(is_dark),
+                                                    )
+                                                }))
+                                        })),
+                                )
+                            })),
                     )
-                    .child(app_button(
-                        "btn-close-repo-modal",
-                        ButtonVariant::Secondary,
-                        "关闭",
-                        move || store.repo_modal_open.set(false),
-                    )),
+                    .into_element()
+                }));
+
+        apply_liquid_glass(body, GlassKind::Modal, cfg)
+    })
+}
+
+fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoElement {
+    let consented = store.app_push_consent_given.get();
+    let url_opt = store.tv_lan_push_url.get();
+    let err_opt = store.app_push_error.get();
+
+    if !consented && url_opt.is_none() {
+        return view()
+            .gap(px(14.0))
+            .child(
+                text("开启后将在本机临时启动局域网接收服务，同一网络下的设备可推送订阅链接、搜索词或直播地址。仅在可信局域网使用。")
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().foreground),
             )
             .child(
                 view()
-                    .gap_3()
-                    .child(
-                        text("支持单仓 JSON（自动容错注释/尾随逗号）、图片隐写（** + Base64）及多仓 urls 聚合")
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(app_button(
+                        "desktop-push-confirm-start",
+                        ButtonVariant::Primary,
+                        "开启局域网扫码推送（演示）",
+                        move || store.confirm_start_app_push(),
+                    ))
+                    .child(app_button(
+                        "desktop-push-cancel-consent",
+                        ButtonVariant::Secondary,
+                        "返回手动输入",
+                        move || {
+                            store.app_push_modal_open.set(false);
+                            store.app_push_error.set(None);
+                        },
+                    )),
+            )
+            .into_element();
+    }
+
+    let loopback_note = url_opt
+        .as_deref()
+        .is_some_and(|u| u.contains("127.0.0.1") || u.contains("localhost"));
+
+    view()
+        .gap(px(14.0))
+        .child(
+            text("仅在可信局域网开启。同一网络中的设备可发送订阅、搜索词或直播地址；收到搜索或直播指令后将自动关闭此面板。")
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(err_opt.clone().map(|err| {
+            view()
+                .p_3()
+                .rounded(px(inner_r))
+                .bg(move || theme().destructive.opacity(0.14))
+                .border_1()
+                .border_color(move || theme().destructive.opacity(0.55))
+                .child(
+                    text(err)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().destructive),
+                )
+        }))
+        .child(loopback_note.then(|| {
+            text("提示：当前仅检测到回环地址（127.0.0.1），其他设备无法访问；请连接同一 Wi-Fi 后重试。")
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(20.0))
+                .child(match url_opt.clone() {
+                    Some(url) => view()
+                        .test_id("desktop-push-qr")
+                        .child(qr_code_view(&url, 208.0))
+                        .into_element(),
+                    None => view()
+                        .test_id("desktop-push-qr")
+                        .w(px(208.0))
+                        .h(px(208.0))
+                        .rounded(px(14.0))
+                        .bg(move || theme().muted)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(if err_opt.is_some() {
+                                "接收服务未就绪"
+                            } else {
+                                "正在启动接收服务..."
+                            })
                             .text_xs()
                             .text_color(move || theme().muted_foreground),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-repo-url")
-                            .value(store.repo_input_url)
-                            .on_change(move |v: &str| store.repo_input_url.set(v.to_string()))
-                            .on_submit(move |v: &str| {
-                                store.import_repo_url(v.to_string(), None);
-                            })
-                            .placeholder("https://example.com/tvbox/config.json")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(inner_r))
-                            .border_curve(BorderCurve::Continuous)
-                            .bg(move || theme().muted)
-                            .border_1()
-                            .border_color(move || theme().input)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .child(app_button(
-                                "btn-import-repo",
-                                ButtonVariant::Primary,
-                                "导入订阅",
-                                move || {
-                                    let url = store.repo_input_url.get_untracked();
-                                    store.import_repo_url(url, None);
-                                },
-                            ))
-                            .child(app_button(
-                                "btn-load-demo-repo",
-                                ButtonVariant::Secondary,
-                                "载入测试订阅",
-                                move || store.load_demo_subscription(),
-                            )),
-                    ),
-            )
-            .child(dynamic(move || {
-                let entries = store.multi_repo_entries.get();
-                if entries.is_empty() {
-                    return None;
-                }
-                Some(
+                        )
+                        .into_element(),
+                })
+                .child(
                     view()
-                        .gap_2()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .gap(px(10.0))
                         .child(
-                            text("选择多仓子线路")
+                            text("浏览器打开以下地址推送：")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(url_opt.clone().unwrap_or_else(|| "等待服务就绪...".to_string()))
+                                .test_id("desktop-push-url")
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums()
+                                .number_of_lines(2)
                                 .text_color(move || theme().foreground),
                         )
-                        .children(entries.into_iter().enumerate().map(move |(idx, entry)| {
-                            let label =
-                                format!("{} ({})", entry.name, middle_truncate(&entry.url, 42));
-                            let tid = format!("sub-repo-{idx}");
+                        .child(url_opt.map(|copy_url| {
                             button()
-                                .test_id(&tid)
+                                .self_start()
+                                .h(px(36.0))
                                 .px_3()
-                                .py_2()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
                                 .rounded(px(inner_r))
-                                .border_curve(BorderCurve::Continuous)
                                 .bg(move || theme().secondary)
                                 .border_1()
                                 .border_color(move || theme().border)
                                 .cursor_pointer()
-                                .transition_colors()
-                                .duration(Motion::DUR_FAST)
-                                .ease_bezier(
-                                    Motion::EASE_OUT_STRONG.0,
-                                    Motion::EASE_OUT_STRONG.1,
-                                    Motion::EASE_OUT_STRONG.2,
-                                    Motion::EASE_OUT_STRONG.3,
-                                )
-                                .hover(|s| s.bg(move || theme().accent))
-                                .on_press(move || store.select_sub_repo(entry.clone()))
-                                .child(
-                                    text(label)
-                                        .text_xs()
-                                        .text_color(move || theme().secondary_foreground),
-                                )
-                        })),
-                )
-            }))
-            .child(dynamic(move || {
-                let saved = store.repos.get();
-                if saved.is_empty() {
-                    return None;
-                }
-                Some(
-                    view()
-                        .gap_2()
-                        .child(
-                            text("已保存的仓库（点击切换）")
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .children(saved.into_iter().map(move |repo| {
-                            let repo_id = repo.id.clone();
-                            let tid = format!("repo-switch-{repo_id}");
-                            let badge = if repo.is_active { " [当前]" } else { "" };
-                            let label = format!("{}{badge}", repo.name);
-                            let is_active = repo.is_active;
-                            button()
-                                .test_id(&tid)
-                                .px_3()
-                                .py_2()
-                                .rounded(px(inner_r))
-                                .border_curve(BorderCurve::Continuous)
-                                .border_1()
-                                .border_color(move || {
-                                    if is_active {
-                                        theme().primary.opacity(0.4)
-                                    } else {
-                                        theme().border
-                                    }
+                                .on_press(move || {
+                                    let text_to_copy = copy_url.clone();
+                                    spawn(async move {
+                                        let _ = set_clipboard_text(text_to_copy).await;
+                                    });
+                                    store.show_toast("已复制局域网推送地址");
                                 })
-                                .bg(move || {
-                                    if is_active {
-                                        theme().accent
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .cursor_pointer()
-                                .transition_colors()
-                                .duration(Motion::DUR_FAST)
-                                .ease_bezier(
-                                    Motion::EASE_OUT_STRONG.0,
-                                    Motion::EASE_OUT_STRONG.1,
-                                    Motion::EASE_OUT_STRONG.2,
-                                    Motion::EASE_OUT_STRONG.3,
-                                )
-                                .hover(|s| s.border_color(move || theme().primary.opacity(0.5)))
-                                .on_press(move || store.switch_saved_repo(repo_id.clone()))
+                                .child(app_icon(AppIcon::Copy, 14.0, IconColors::fg(is_dark)))
                                 .child(
-                                    text(label)
+                                    text("复制地址")
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_active {
-                                                theme().accent_foreground
-                                            } else {
-                                                theme().foreground
-                                            }
-                                        }),
+                                        .text_color(move || theme().secondary_foreground),
                                 )
-                        })),
-                )
-            }));
-
-        apply_liquid_glass(body, GlassKind::Modal, cfg)
-    })
+                        }))
+                        .child(
+                            button()
+                                .self_start()
+                                .h(px(36.0))
+                                .px_3()
+                                .rounded(px(inner_r))
+                                .bg(move || theme().accent)
+                                .on_press(move || {
+                                    store.app_push_modal_open.set(false);
+                                    store.app_push_consent_given.set(false);
+                                    store.app_push_error.set(None);
+                                })
+                                .child(
+                                    text("停止并返回")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().accent_foreground),
+                                ),
+                        ),
+                ),
+        )
+        .into_element()
 }

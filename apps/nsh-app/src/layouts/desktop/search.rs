@@ -1,103 +1,379 @@
-//! Desktop aggregate search results screen with tabular count badge,
-//! skeleton poster cards while querying, and unified EmptyState (Kubai 017 + 022).
+//! Desktop Aggregate Search screen (spec §2.3):
+//! always-mounted `search-status-label`, recent & hot search chips, site filter pills,
+//! responsive 2:3 `media_poster_card` grid with friendly Chinese site badges.
 
-use nsh_base::theme;
+use std::collections::BTreeSet;
+
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::components::poster_card;
-use crate::design::{EmptySize, Radius, empty_state, skeleton_poster_grid};
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_card};
+use crate::design::Radius;
+use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
+
+const HOT_KEYWORDS: [&str; 4] = ["三体", "流浪地球2", "沙丘2", "繁花"];
 
 pub fn search_view(store: AppStore) -> impl IntoElement {
     scroll().flex_1().child(
         view()
-            .p_5()
-            .gap_4()
-            .child(
+            .px(px(24.0))
+            .pb(px(24.0))
+            .items_center()
+            .child(dynamic(move || {
+                let content_w = desktop_content_width(store);
+                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let gap_x = 16.0;
+                let cols = ((content_w + gap_x) / 176.0).floor().clamp(2.0, 8.0) as usize;
+                let card_w = ((content_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
+
                 view()
-                    .gap_2()
+                    .w(px(content_w))
+                    .gap(px(16.0))
+                    // Header + count badge + always-mounted search status row
                     .child(
                         view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
+                            .gap(px(6.0))
                             .child(
-                                text(move || {
-                                    let q = store.search_query.get();
-                                    if q.is_empty() {
-                                        "聚合搜索".to_string()
-                                    } else {
-                                        format!("聚合搜索：「{q}」")
-                                    }
-                                })
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().foreground),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        text(move || {
+                                            let q = store.search_query.get();
+                                            if q.is_empty() {
+                                                "聚合搜索".to_string()
+                                            } else {
+                                                format!("聚合搜索：「{q}」")
+                                            }
+                                        })
+                                        .text_size(px(26.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                    )
+                                    .child(dynamic(move || {
+                                        let all_items = store.search_results.get();
+                                        let filter = store.search_site_filter.get();
+                                        let visible = all_items
+                                            .iter()
+                                            .filter(|i| {
+                                                filter.as_deref().is_none_or(|f| i.site_key == f)
+                                            })
+                                            .count();
+                                        if visible == 0 && !store.searching.get() {
+                                            return None;
+                                        }
+                                        Some(
+                                            view()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded(px(Radius::PILL))
+                                                .bg(move || theme().accent)
+                                                .border_1()
+                                                .border_color(move || theme().primary.opacity(0.32))
+                                                .child(
+                                                    text(format!("{visible} 条结果"))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .tabular_nums()
+                                                        .text_color(move || {
+                                                            theme().accent_foreground
+                                                        }),
+                                                ),
+                                        )
+                                    })),
                             )
-                            .child(dynamic(move || {
-                                let count = store.search_results.with(Vec::len);
-                                if count == 0 && !store.searching.get() {
-                                    return None;
-                                }
-                                Some(
+                            .child(
+                                text(move || store.search_status.get())
+                                    .test_id("search-status-label")
+                                    .text_sm()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    // Site filter bar when >= 2 distinct sites returned
+                    .child(dynamic(move || {
+                        let items = store.search_results.get();
+                        let unique_keys: Vec<String> = items
+                            .iter()
+                            .map(|i| i.site_key.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if unique_keys.len() < 2 {
+                            return None;
+                        }
+                        let active_filter = store.search_site_filter.get();
+                        let sites = store.sites.get();
+                        let all_active = active_filter.is_none();
+                        Some(
+                            scroll().horizontal().child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(filter_chip("全部站点", all_active, move || {
+                                        store.search_site_filter.set(None);
+                                    }))
+                                    .children(unique_keys.into_iter().map(move |key| {
+                                        let label = friendly_site(&sites, &key);
+                                        let selected =
+                                            active_filter.as_deref() == Some(key.as_str());
+                                        filter_chip(label, selected, move || {
+                                            store.search_site_filter.set(Some(key.clone()));
+                                        })
+                                    })),
+                            ),
+                        )
+                    }))
+                    // Results or Recent + Hot suggestions
+                    .child(dynamic(move || {
+                        let items = store.search_results.get();
+                        if items.is_empty() {
+                            if store.searching.get() {
+                                return view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(gap_x))
+                                    .children((0..cols.max(5)).map(|_| {
+                                        view()
+                                            .w(px(card_w))
+                                            .gap(px(8.0))
+                                            .animate_pulse()
+                                            .child(
+                                                view()
+                                                    .w(px(card_w))
+                                                    .h(px((card_w * 1.5).round()))
+                                                    .rounded(px(Radius::CARD))
+                                                    .bg(move || theme().muted),
+                                            )
+                                            .child(
+                                                view()
+                                                    .h(px(14.0))
+                                                    .w(px(card_w * 0.7))
+                                                    .rounded(px(4.0))
+                                                    .bg(move || theme().muted),
+                                            )
+                                    }))
+                                    .into_element();
+                            }
+
+                            let recent = store.app_recent_searches.get();
+                            let hot_filtered: Vec<&'static str> = HOT_KEYWORDS
+                                .into_iter()
+                                .filter(|k| !recent.iter().any(|r| r == k))
+                                .collect();
+                            let q = store.search_query.get();
+
+                            return view()
+                                .gap(px(24.0))
+                                .pt_2()
+                                .child((!q.is_empty()).then(|| {
                                     view()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded(px(Radius::PILL))
-                                        .bg(move || theme().accent)
+                                        .p_5()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_4()
+                                        .rounded(px(Radius::CARD))
+                                        .bg(move || theme().card)
                                         .border_1()
-                                        .border_color(move || theme().primary.opacity(0.32))
+                                        .border_color(move || theme().border)
+                                        .child(icon_empty_box(
+                                            AppIcon::Shared(TvIcon::Search),
+                                            is_dark,
+                                            48.0,
+                                        ))
                                         .child(
-                                            text(format!("{count} 条结果"))
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .tabular_nums()
-                                                .text_color(move || theme().accent_foreground),
-                                        ),
+                                            view()
+                                                .gap_1()
+                                                .child(
+                                                    text(format!("未找到与「{q}」匹配的影片"))
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    text("可尝试更换关键词，或点击下方热门推荐快速检索。")
+                                                        .text_xs()
+                                                        .text_color(move || theme().muted_foreground),
+                                                ),
+                                        )
+                                }))
+                                .child((!recent.is_empty()).then(|| {
+                                    view()
+                                        .gap(px(12.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    text("最近搜索")
+                                                        .text_size(px(18.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("desktop-search-clear-recent")
+                                                        .on_press(move || {
+                                                            store.clear_app_recent_searches();
+                                                        })
+                                                        .child(
+                                                            text("清空最近")
+                                                                .text_xs()
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(view().flex_row().flex_wrap().gap_2().children(
+                                            recent.into_iter().enumerate().map(move |(i, kw)| {
+                                                let tid = format!("desktop-search-recent-{i}");
+                                                keyword_chip(&tid, kw.clone(), move || {
+                                                    store.run_aggregate_search(kw.clone());
+                                                })
+                                            }),
+                                        ))
+                                }))
+                                .child((!hot_filtered.is_empty()).then(|| {
+                                    view()
+                                        .gap(px(12.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(app_icon(
+                                                    AppIcon::Shared(TvIcon::Sparkles),
+                                                    18.0,
+                                                    IconColors::primary(is_dark),
+                                                ))
+                                                .child(
+                                                    text("热门推荐")
+                                                        .text_size(px(18.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(view().flex_row().flex_wrap().gap_2().children(
+                                            hot_filtered.into_iter().enumerate().map(
+                                                move |(i, kw)| {
+                                                    let tid = format!("desktop-search-hot-{i}");
+                                                    keyword_chip(&tid, kw, move || {
+                                                        store.run_aggregate_search(kw.to_string());
+                                                    })
+                                                },
+                                            ),
+                                        ))
+                                }))
+                                .into_element();
+                        }
+
+                        let filter = store.search_site_filter.get();
+                        let reduce_tx = store.reduce_transparency.get();
+                        let sites = store.sites.get();
+                        let filtered_items: Vec<_> = items
+                            .into_iter()
+                            .filter(|i| filter.as_deref().is_none_or(|f| i.site_key == f))
+                            .collect();
+
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(gap_x))
+                            .children(filtered_items.into_iter().map(move |vod| {
+                                let tid = format!("search-card-{}-{}", vod.site_key, vod.vod_id);
+                                media_poster_card(
+                                    vod,
+                                    &sites,
+                                    tid,
+                                    card_w,
+                                    Radius::CARD,
+                                    true,
+                                    reduce_tx,
+                                    true,
+                                    move |site_key, vod_id| {
+                                        store.open_detail(site_key, vod_id);
+                                    },
                                 )
-                            })),
-                    )
-                    .child(
-                        text(move || store.search_status.get())
-                            .test_id("search-status-label")
-                            .text_sm()
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            )
-            .child(dynamic(move || {
-                let items = store.search_results.get();
-                if items.is_empty() {
-                    if store.searching.get() {
-                        return skeleton_poster_grid(6).into_element();
-                    }
-                    let q = store.search_query.get();
-                    let title = if q.is_empty() {
-                        "输入片名并发起多源聚合搜索".to_string()
-                    } else {
-                        format!("未找到与「{q}」匹配的影片")
-                    };
-                    return empty_state(
-                        EmptySize::Page,
-                        "搜",
-                        title,
-                        Some("系统将并发请求全部已启用的站点，单站点超时会自动熔断。"),
-                        None,
-                        None,
-                    )
-                    .into_element();
-                }
-                let reduce_tx = store.reduce_transparency.get();
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_4()
-                    .children(items.into_iter().map(move |vod| {
-                        let tid = format!("search-card-{}-{}", vod.site_key, vod.vod_id);
-                        poster_card(vod, tid, true, reduce_tx, move |site_key, vod_id| {
-                            store.open_detail(site_key, vod_id);
-                        })
+                            }))
+                            .into_element()
                     }))
                     .into_element()
             })),
     )
+}
+
+fn keyword_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
+    tid: &str,
+    label: L,
+    on_press: F,
+) -> impl IntoElement + use<L, F> {
+    button()
+        .test_id(tid)
+        .h(px(32.0))
+        .px_3()
+        .rounded(px(Radius::PILL))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(move || theme().accent)
+                .border_color(move || theme().primary.opacity(0.45))
+        })
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+}
+
+fn filter_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
+    label: L,
+    selected: bool,
+    on_press: F,
+) -> impl IntoElement + use<L, F> {
+    button()
+        .h(px(32.0))
+        .px_3()
+        .rounded(px(Radius::PILL))
+        .bg(move || {
+            if selected {
+                theme().primary
+            } else {
+                theme().card
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if selected {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }

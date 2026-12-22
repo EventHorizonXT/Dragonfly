@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "chrono",
  "core-config",
@@ -800,7 +800,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-live"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "chrono",
  "core-model",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "core-model"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "serde",
  "serde_json",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "core-player"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "chrono",
  "core-model",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "core-spider"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "aes",
  "async-trait",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "omnibox-nsh"
-version = "26.12.22"
+version = "26.12.23"
 dependencies = [
  "chrono",
  "core-config",

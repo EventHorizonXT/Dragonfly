@@ -107,6 +107,17 @@ pub fn segmented_control(
     active_value: impl Fn() -> String + Clone + 'static,
     on_select: impl Fn(String) + Clone + 'static,
 ) -> impl IntoElement {
+    segmented_control_enabled(options, active_value, on_select, false)
+}
+
+/// Segmented control variant that supports genuine `disabled` state (e.g. glass intensity when
+/// `reduce_transparency` is active) while preserving readable contrast on surrounding labels.
+pub fn segmented_control_enabled(
+    options: Vec<(String, String, String)>, // (value, label, test_id)
+    active_value: impl Fn() -> String + Clone + 'static,
+    on_select: impl Fn(String) + Clone + 'static,
+    disabled: bool,
+) -> impl IntoElement {
     let track_r = Radius::CONTROL;
     let pad = 4.0;
     let thumb_r = inner_radius(track_r, pad);
@@ -131,11 +142,13 @@ pub fn segmented_control(
             let val_click = val;
             button()
                 .test_id(&tid)
+                .disabled(disabled)
                 .px_3()
                 .py(px(6.0))
                 .rounded(px(thumb_r))
                 .border_curve(BorderCurve::Continuous)
                 .cursor_pointer()
+                .opacity(if disabled { 0.55 } else { 1.0 })
                 .transition_colors()
                 .duration(Motion::DUR_FAST)
                 .ease_bezier(
@@ -151,7 +164,11 @@ pub fn segmented_control(
                         AdaptiveColor::TRANSPARENT
                     }
                 })
-                .on_press(move || select_fn(val_click.clone()))
+                .on_press(move || {
+                    if !disabled {
+                        select_fn(val_click.clone());
+                    }
+                })
                 .child(
                     text(label)
                         .text_xs()

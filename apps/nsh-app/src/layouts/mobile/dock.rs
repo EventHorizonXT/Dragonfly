@@ -1,45 +1,63 @@
-//! Floating interactive Liquid Glass bottom 4-tab dock (`R=28`, `h=56`, `44×44pt` touch targets).
-//! Hidden automatically during landscape fullscreen playback.
+//! Floating Pocket Liquid Glass bottom 4-tab dock (`R=32`, `h=64`, spec §3.1).
+//! Uses crisp 24px vector SVG icons (`Vod`, `Search`, `Live`, `Person`) + labels.
+//! Hidden automatically on Detail, Player, landscape Live, modals, and soft keyboard.
 
 use nsh_base::{button, theme};
 use nsh_core::GlassEffect;
 use nsh_core::prelude::*;
 
-use crate::design::{GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass};
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::design::{GlassConfig, GlassKind, Motion, apply_liquid_glass};
+use crate::layouts::mobile::is_mobile_dock_visible;
 use crate::router::Route;
 use crate::state::AppStore;
 
 pub fn mobile_dock(store: AppStore) -> impl IntoElement {
     when(
-        move || {
-            let is_landscape_media = store.mobile_landscape.get()
-                && matches!(store.route.get(), Route::Player | Route::Live);
-            !is_landscape_media
-                && !matches!(store.route.get(), Route::Player | Route::Detail { .. })
-        },
+        move || is_mobile_dock_visible(store),
         move || {
             view()
+                .test_id("mobile-dock")
                 .absolute()
-                .bottom(px(12.0))
-                .left(px(14.0))
-                .right(px(14.0))
+                .bottom(move || px(safe_area().bottom.0 + 12.0))
+                .left(px(24.0))
+                .right(px(24.0))
                 .z_index(50)
+                .items_center()
                 .child(dynamic(move || {
                     let cfg = GlassConfig::from_store(store);
+                    let is_dark = cfg.is_dark;
                     let tabs = [
-                        ("mobile-tab-discover", "发", "发现", Route::Discover),
-                        ("mobile-tab-search", "搜", "搜索", Route::Search),
-                        ("mobile-tab-live", "直", "直播", Route::Live),
-                        ("mobile-tab-mine", "我", "我的", Route::Settings),
+                        (
+                            "mobile-tab-discover",
+                            AppIcon::Shared(TvIcon::Vod),
+                            "发现",
+                            Route::Discover,
+                        ),
+                        (
+                            "mobile-tab-search",
+                            AppIcon::Shared(TvIcon::Search),
+                            "搜索",
+                            Route::Search,
+                        ),
+                        (
+                            "mobile-tab-live",
+                            AppIcon::Shared(TvIcon::Live),
+                            "直播",
+                            Route::Live,
+                        ),
+                        ("mobile-tab-mine", AppIcon::Person, "我的", Route::Settings),
                     ];
                     let dock = view()
-                        .h(px(56.0))
-                        .px(px(6.0))
+                        .w_full()
+                        .max_w(px(440.0))
+                        .h(px(64.0))
+                        .p(px(8.0))
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .rounded(px(28.0))
-                        .children(tabs.into_iter().map(move |(tid, glyph, label, target)| {
+                        .rounded(px(32.0))
+                        .children(tabs.into_iter().map(move |(tid, icon, label, target)| {
                             let nav_key = target.nav_key();
                             let is_mine_tab = matches!(target, Route::Settings);
                             let is_active = move || {
@@ -56,9 +74,11 @@ pub fn mobile_dock(store: AppStore) -> impl IntoElement {
                             let click_route = target;
                             button()
                                 .test_id(tid)
+                                .accessibility_label(label)
+                                .selected(is_active())
                                 .flex_1()
-                                .h(px(44.0))
-                                .rounded(px(Radius::PILL))
+                                .h(px(48.0))
+                                .rounded(px(24.0))
                                 .items_center()
                                 .justify_center()
                                 .bg(move || {
@@ -89,21 +109,20 @@ pub fn mobile_dock(store: AppStore) -> impl IntoElement {
                                     view()
                                         .items_center()
                                         .justify_center()
-                                        .child(
-                                            text(glyph)
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(move || {
-                                                    if is_active() {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().muted_foreground
-                                                    }
-                                                }),
-                                        )
+                                        .gap(px(2.0))
+                                        .child(dynamic(move || {
+                                            let active = is_active();
+                                            let color = if active {
+                                                IconColors::accent_fg(is_dark)
+                                            } else {
+                                                IconColors::muted(is_dark)
+                                            };
+                                            app_icon(icon, 22.0, color)
+                                        }))
                                         .child(
                                             text(label)
                                                 .text_xs()
+                                                .line_height(px(14.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || {
                                                     if is_active() {

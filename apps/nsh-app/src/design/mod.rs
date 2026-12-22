@@ -9,7 +9,7 @@ pub use platform::{FormFactor, resolve_form_factor};
 pub use primitives::{
     ButtonVariant, EmptySize, StatusBadgeKind, app_button, app_button_content, empty_state,
     floating_toast, floating_toast_bottom, middle_truncate, segmented_control,
-    skeleton_poster_grid, skeleton_rows, status_badge, toggle_switch,
+    segmented_control_enabled, skeleton_poster_grid, skeleton_rows, status_badge, toggle_switch,
 };
 pub use surface::{
     GlassKind, apply_flat_tv_surface, apply_liquid_glass, apply_native_sidebar_backdrop,

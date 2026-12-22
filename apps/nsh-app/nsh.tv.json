@@ -1,8 +1,8 @@
 {
   "name": "Dragonfly TV",
   "id": "dev.dragonfly.tv",
-  "version": "26.12.22",
-  "build": 261222,
+  "version": "26.12.23",
+  "build": 261223,
   "rust": ".",
   "root": "App",
   "icon": "assets/icon.png",

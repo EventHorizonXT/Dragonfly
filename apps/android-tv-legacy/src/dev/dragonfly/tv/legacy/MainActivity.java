@@ -695,7 +695,7 @@ public class MainActivity extends Activity {
         box.addView(row, rlp);
 
         box.addView(makeSectionTitle("当前运行环境"));
-        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.22 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
+        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
         box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
         box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
 

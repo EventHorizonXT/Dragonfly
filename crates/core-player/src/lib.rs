@@ -132,6 +132,27 @@ mod tests {
         assert_eq!(stored_after.play_flag, "极速M3U8");
         assert_eq!(stored_after.position_ms, 360_000);
 
+        // Paused source switch must preserve Paused and playback rate!
+        ctrl.set_rate(1.5).unwrap();
+        ctrl.pause().await.unwrap();
+        assert_eq!(ctrl.state(), PlayerState::Paused);
+        let paused_resumed = ctrl
+            .switch_source(
+                "蓝光直连".into(),
+                0,
+                "第01集".into(),
+                sample_stream("https://cdn.example.com/santi/01-hd.m3u8", false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused_resumed, 360_000);
+        assert_eq!(ctrl.state(), PlayerState::Paused);
+        assert!((ctrl.rate() - 1.5).abs() < f32::EPSILON);
+        assert_eq!(
+            ctrl.toggle_play_pause().await.unwrap(),
+            PlayerState::Playing
+        );
+
         // Entering outro window triggers SkipToNextEpisode
         let (_, outro_action) = ctrl.on_progress_tick(2_590_000, 2_700_000).await.unwrap();
         assert_eq!(outro_action, ProgressAction::SkipToNextEpisode);

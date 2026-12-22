@@ -185,7 +185,8 @@ impl<B: PlayerBackend> PlayerController<B> {
         Ok(())
     }
 
-    /// Switches playback source for the SAME title/episode while preserving `position_ms`.
+    /// Switches playback source for the SAME title/episode while preserving `position_ms`,
+    /// paused state, and playback rate. Restores the prior stream if loading the new source fails.
     pub async fn switch_source(
         &mut self,
         new_play_flag: String,
@@ -194,7 +195,29 @@ impl<B: PlayerBackend> PlayerController<B> {
         new_stream: PlayableStream,
     ) -> Result<u64, AppError> {
         let resume_pos = self.position_ms;
-        self.backend.load(&new_stream, resume_pos)?;
+        let was_paused = matches!(self.backend.state(), PlayerState::Paused);
+        let prev_rate = self.rate;
+        let prev_stream = self.current_stream.clone();
+
+        if let Err(err) = self.backend.load(&new_stream, resume_pos) {
+            if let Some(old) = prev_stream {
+                let _ = self.backend.load(&old, resume_pos);
+                if (prev_rate - 1.0).abs() > f32::EPSILON {
+                    let _ = self.backend.set_rate(prev_rate);
+                }
+                if was_paused {
+                    let _ = self.backend.pause();
+                }
+            }
+            return Err(err);
+        }
+
+        if (prev_rate - 1.0).abs() > f32::EPSILON {
+            let _ = self.backend.set_rate(prev_rate);
+        }
+        if was_paused {
+            let _ = self.backend.pause();
+        }
         if let Some(session) = self.session.as_mut() {
             session.play_flag = new_play_flag;
             session.episode_index = new_episode_index;
@@ -203,8 +226,26 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.current_stream = Some(new_stream);
         self.reconnect_attempts = 0;
         self.flush_progress_to_storage().await?;
-        info!(target: "core_player", resume_pos, "Switched source with seamless progress resume");
+        info!(
+            target: "core_player",
+            resume_pos,
+            was_paused,
+            prev_rate,
+            "Switched source with seamless progress, pause, and rate resume"
+        );
         Ok(resume_pos)
+    }
+
+    /// Pauses active playback and flushes VOD progress to storage when exiting a player view.
+    pub async fn pause_and_flush(&mut self) -> Result<(), AppError> {
+        if matches!(
+            self.backend.state(),
+            PlayerState::Playing | PlayerState::Buffering
+        ) {
+            self.backend.pause()?;
+        }
+        self.flush_progress_to_storage().await?;
+        Ok(())
     }
 
     pub fn play(&mut self) -> Result<(), AppError> {

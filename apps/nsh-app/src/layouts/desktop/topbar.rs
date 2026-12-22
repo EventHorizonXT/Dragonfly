@@ -1,28 +1,20 @@
-//! Floating Atelier Liquid Glass desktop top bar:
-//! global search pill (`⌘K`), local file/M3U picker, repo trigger,
-//! and horizontally scrollable site switcher chip strip with engine type tags.
+//! Single-row floating Atelier Liquid Glass desktop Command Bar (`h=56`, `R=20`, spec §2.1):
+//! sidebar toggle (`btn-toggle-sidebar` with vector icon & accessible label) ->
+//! friendly site selector dropdown (`desktop-site-picker` -> `desktop-site-option-{key}`) ->
+//! elastic search bar (`input-global-search` + `⌘K`) -> Search CTA -> open local file -> repo trigger.
 
-use core_model::SiteType;
 use nsh_base::{button, input, theme};
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
-use crate::design::{
-    ButtonVariant, GlassConfig, GlassKind, Motion, Radius, app_button, apply_liquid_glass,
-    inner_radius,
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::{
+    friendly_site, is_supported_site_type, site_type_label, site_type_short,
 };
+use crate::design::{GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, inner_radius};
+use crate::layouts::desktop::is_sidebar_collapsed;
+use crate::router::Route;
 use crate::state::AppStore;
-
-fn site_type_tag(site_type: SiteType) -> &'static str {
-    match site_type {
-        SiteType::Json => "JSON",
-        SiteType::Xml => "XML",
-        SiteType::Js => "JS",
-        SiteType::WebDav => "DAV",
-        SiteType::NetDisk => "盘",
-        _ => "源",
-    }
-}
 
 pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
     let open_local_picker = move || {
@@ -46,197 +38,486 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
         });
     };
 
-    view().px_4().pt_3().pb_2().child(dynamic(move || {
-        let cfg = GlassConfig::from_store(store);
-        let chrome_r = Radius::CARD;
-        let pad = 12.0;
-        let inner_r = inner_radius(chrome_r, 4.0);
+    let pad_x = if store.desktop_window_width.get_untracked() < 760.0 {
+        12.0
+    } else {
+        24.0
+    };
+    view()
+        .px(px(pad_x))
+        .pt(px(12.0))
+        .pb(px(10.0))
+        .child(dynamic(move || {
+            let cfg = GlassConfig::from_store(store);
+            let is_dark = cfg.is_dark;
+            let collapsed = is_sidebar_collapsed(store);
+            let win_w = store.desktop_window_width.get();
+            let narrow = win_w < 760.0;
+            let compact = win_w < 980.0;
+            let chrome_r = Radius::DOCK; // 20
+            let pad = 8.0;
+            let inner_r = inner_radius(chrome_r, pad); // 12
 
-        let bar = view()
-            .p(px(pad))
-            .gap_3()
-            .rounded(px(chrome_r))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        // Global search input shell with subtle `⌘K` badge
-                        view()
-                            .flex_1()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_1()
+            let bar = view()
+                .h(px(56.0))
+                .px(px(pad))
+                .flex_row()
+                .items_center()
+                .gap(px(if narrow { 6.0 } else { 8.0 }))
+                .rounded(px(chrome_r))
+                // 1. Sidebar collapse/expand button (single source of truth for auto-collapse label!)
+                .child(
+                    button()
+                        .test_id("btn-toggle-sidebar")
+                        .accessibility_label(if narrow {
+                            if store.desktop_sidebar_drawer_open.get() {
+                                "收起侧栏"
+                            } else {
+                                "展开侧栏"
+                            }
+                        } else if collapsed {
+                            "展开侧栏"
+                        } else {
+                            "收起侧栏"
+                        })
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .flex_shrink_0()
+                        .rounded(px(inner_r))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(AdaptiveColor::TRANSPARENT)
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+                        .on_press(move || {
+                            if store.desktop_window_width.get_untracked() < 760.0 {
+                                store.desktop_sidebar_drawer_open.update(|v| *v = !*v);
+                            } else {
+                                store.sidebar_collapsed.update(|c| *c = !*c);
+                            }
+                        })
+                        .child(app_icon(
+                            if narrow {
+                                AppIcon::Shared(TvIcon::Menu)
+                            } else if collapsed {
+                                AppIcon::SidebarExpand
+                            } else {
+                                AppIcon::SidebarCollapse
+                            },
+                            18.0,
+                            IconColors::fg(is_dark),
+                        )),
+                )
+                // 2. Friendly Site Picker Dropdown trigger
+                .child(when(
+                    move || !narrow,
+                    move || {
+                        dynamic(move || {
+                            let sites = store.sites.get();
+                            let active_key = store.active_site_key.get();
+                            if sites.is_empty() {
+                                return button()
+                                    .test_id("desktop-site-picker")
+                                    .accessibility_label("配置站点")
+                                    .h(px(40.0))
+                                    .px_3()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
-                                    .px_3()
                                     .gap_2()
                                     .rounded(px(inner_r))
                                     .border_curve(BorderCurve::Continuous)
-                                    .bg(move || theme().muted.opacity(0.85))
+                                    .bg(move || theme().secondary)
                                     .border_1()
-                                    .border_color(move || theme().input)
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.repo_modal_open.set(true))
                                     .child(
-                                        input()
-                                            .test_id("input-global-search")
-                                            .flex_1()
-                                            .value(store.search_query)
-                                            .on_change(move |val: &str| {
-                                                store.search_query.set(val.to_string())
-                                            })
-                                            .on_submit(move |val: &str| {
-                                                store.run_aggregate_search(val.to_string());
-                                            })
-                                            .placeholder("全局聚合搜索影片（Enter 搜索）...")
-                                            .py_2()
+                                        text("配置站点")
                                             .text_sm()
-                                            .text_color(move || theme().foreground),
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().secondary_foreground),
                                     )
-                                    .child(
-                                        view()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(move || theme().card)
-                                            .border_1()
-                                            .border_color(move || theme().border)
-                                            .child(
-                                                text("⌘K")
-                                                    .text_xs()
-                                                    .text_color(move || theme().muted_foreground),
-                                            ),
-                                    ),
-                            )
-                            .child(app_button(
-                                "btn-global-search",
-                                ButtonVariant::Primary,
-                                "搜索",
-                                move || {
-                                    let kw = store.search_query.get_untracked();
-                                    store.run_aggregate_search(kw);
-                                },
-                            )),
-                    )
-                    .child(app_button(
-                        "btn-open-local-file",
-                        ButtonVariant::Secondary,
-                        "本地文件/M3U",
-                        open_local_picker,
-                    ))
-                    .child(app_button(
-                        "btn-topbar-repo",
-                        ButtonVariant::Secondary,
-                        move || {
-                            store
-                                .active_repo
-                                .with(|r| r.as_ref().map(|repo| format!("仓库：{}", repo.name)))
-                                .unwrap_or_else(|| "未配置订阅仓".to_string())
-                        },
-                        move || store.repo_modal_open.set(true),
-                    )),
-            )
-            .child(
-                // Horizontally scrollable site switcher strip with engine type tag
-                dynamic(move || {
-                    let sites = store.sites.get();
-                    if sites.is_empty() {
-                        return None;
-                    }
-                    let active_key = store.active_site_key.get();
-                    Some(
-                        scroll().horizontal().child(
-                            view()
+                                    .into_element();
+                            }
+                            let label = active_key
+                                .as_deref()
+                                .map(|k| friendly_site(&sites, k))
+                                .unwrap_or_else(|| "选择站点".to_string());
+                            let proto = active_key
+                                .as_deref()
+                                .and_then(|k| sites.iter().find(|s| s.key == k))
+                                .map(|s| site_type_short(s.site_type))
+                                .unwrap_or("");
+                            button()
+                                .test_id("desktop-site-picker")
+                                .accessibility_label(format!("切换站点：{label}"))
+                                .h(px(40.0))
+                                .max_w(px(210.0))
+                                .px_3()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(6.0))
+                                .rounded(px(inner_r))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || theme().secondary)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(move || theme().accent))
+                                .on_press(move || {
+                                    store.desktop_site_picker_open.update(|v| *v = !*v)
+                                })
                                 .child(
-                                    text("当前源")
+                                    text(label)
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(move || theme().secondary_foreground),
+                                )
+                                .child((!compact && !proto.is_empty()).then(|| {
+                                    text(proto)
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground)
+                                }))
+                                .child(app_icon(
+                                    AppIcon::ChevronDown,
+                                    14.0,
+                                    IconColors::muted(is_dark),
+                                ))
+                                .into_element()
+                        })
+                    },
+                ))
+                // 3. Elastic global search input with Search icon, darker light-mode placeholder, & `⌘K` keycap
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(100.0))
+                        .max_w(px(520.0))
+                        .h(px(40.0))
+                        .px_3()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(inner_r))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || {
+                            if cfg.reduce_transparency {
+                                theme().muted
+                            } else {
+                                theme().muted.opacity(0.85)
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .child(app_icon(
+                            AppIcon::Shared(TvIcon::Search),
+                            16.0,
+                            IconColors::muted(is_dark),
+                        ))
+                        .child({
+                            let input_ref = element_ref();
+                            store.desktop_search_input_ref.set(Some(input_ref));
+                            input()
+                                .element_ref(&input_ref)
+                                .test_id("input-global-search")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .value(store.search_input_draft)
+                                .on_change(move |val: &str| {
+                                    store.search_input_draft.set(val.to_string())
+                                })
+                                .on_submit(move |val: &str| {
+                                    store.desktop_site_picker_open.set(false);
+                                    store.run_aggregate_search(val.to_string());
+                                })
+                                .placeholder("搜索影片、剧集或跨源换片...")
+                                .placeholder_color(move || {
+                                    if is_dark {
+                                        rgb(0x9b9ca6).to_hsla()
+                                    } else {
+                                        rgb(0x52525e).to_hsla()
+                                    }
+                                })
+                                .py(px(6.0))
+                                .text_sm()
+                                .text_color(move || theme().foreground)
+                        })
+                        .child((!compact).then(|| {
+                            view()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .flex_shrink_0()
+                                .child(
+                                    text("⌘K")
                                         .text_xs()
                                         .text_color(move || theme().muted_foreground),
                                 )
-                                .children(
-                                    sites
-                                        .into_iter()
-                                        .filter(|s| {
-                                            matches!(
-                                                s.site_type,
-                                                SiteType::Json
-                                                    | SiteType::Xml
-                                                    | SiteType::Js
-                                                    | SiteType::WebDav
-                                                    | SiteType::NetDisk
-                                            )
-                                        })
-                                        .map(move |site| {
-                                            let key = site.key.clone();
-                                            let name = site.name.clone();
-                                            let tag = site_type_tag(site.site_type);
-                                            let is_active =
-                                                active_key.as_deref() == Some(key.as_str());
-                                            let tid = format!("site-chip-{key}");
-                                            button()
-                                                .test_id(&tid)
-                                                .px_3()
-                                                .py(px(5.0))
-                                                .gap(px(6.0))
-                                                .flex_row()
-                                                .items_center()
-                                                .rounded(px(Radius::PILL))
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if is_active {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().border
-                                                    }
-                                                })
-                                                .bg(move || {
-                                                    if is_active {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().secondary
-                                                    }
-                                                })
-                                                .cursor_pointer()
-                                                .transition_colors()
-                                                .duration(Motion::DUR_FAST)
-                                                .ease_bezier(
-                                                    Motion::EASE_OUT_STRONG.0,
-                                                    Motion::EASE_OUT_STRONG.1,
-                                                    Motion::EASE_OUT_STRONG.2,
-                                                    Motion::EASE_OUT_STRONG.3,
-                                                )
-                                                .on_press(move || store.select_site(key.clone()))
-                                                .child(
-                                                    text(name)
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || {
-                                                            if is_active {
-                                                                theme().primary_foreground
-                                                            } else {
-                                                                theme().secondary_foreground
-                                                            }
-                                                        }),
-                                                )
-                                                .child(text(tag).text_xs().text_color(move || {
-                                                    if is_active {
-                                                        theme().primary_foreground.opacity(0.78)
-                                                    } else {
-                                                        theme().muted_foreground
-                                                    }
-                                                }))
-                                        }),
+                        })),
+                )
+                // 4. Primary Search button
+                .child(
+                    button()
+                        .test_id("btn-global-search")
+                        .accessibility_label("聚合搜索")
+                        .h(px(40.0))
+                        .px_4()
+                        .flex_shrink_0()
+                        .rounded(px(inner_r))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || {
+                            if is_dark {
+                                theme().primary
+                            } else {
+                                theme().accent_foreground
+                            }
+                        })
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .active(|s| s.opacity(0.82))
+                        .on_press(move || {
+                            store.desktop_site_picker_open.set(false);
+                            let kw = store.search_input_draft.get_untracked();
+                            store.run_aggregate_search(kw);
+                        })
+                        .child(
+                            text("搜索")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if is_dark {
+                                        theme().primary_foreground
+                                    } else {
+                                        AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                    }
+                                }),
+                        ),
+                )
+                // Spacer pushing utility buttons to the right edge
+                .child(view().flex_1().min_w(px(0.0)))
+                // 5. Open local media / M3U file button (hidden on very narrow widths)
+                .child(when(
+                    move || !narrow,
+                    move || {
+                        button()
+                            .test_id("btn-open-local-file")
+                            .accessibility_label("打开本地视频或直播源")
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .flex_shrink_0()
+                            .rounded(px(inner_r))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(move || theme().accent))
+                            .on_press(open_local_picker)
+                            .child(app_icon(
+                                AppIcon::Shared(TvIcon::Folder),
+                                18.0,
+                                IconColors::fg(is_dark),
+                            ))
+                    },
+                ))
+                // 6. Repository modal trigger button
+                .child(when(
+                    move || !narrow,
+                    move || {
+                        button()
+                            .test_id("btn-topbar-repo")
+                            .accessibility_label("管理订阅仓库")
+                            .h(px(40.0))
+                            .px_3()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(inner_r))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(move || theme().accent))
+                            .on_press(move || {
+                                store.app_push_modal_open.set(false);
+                                store.repo_modal_open.set(true);
+                            })
+                            .child(app_icon(
+                                AppIcon::Shared(TvIcon::Sliders),
+                                16.0,
+                                IconColors::fg(is_dark),
+                            ))
+                            .child((!compact).then(|| {
+                                text(move || {
+                                    store
+                                        .active_repo
+                                        .with(|r| r.as_ref().map(|repo| repo.name.clone()))
+                                        .unwrap_or_else(|| "配置源".to_string())
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .number_of_lines(1)
+                                .text_color(move || theme().secondary_foreground)
+                            }))
+                    },
+                ));
+
+            apply_liquid_glass(bar, GlassKind::Chrome, cfg)
+        }))
+}
+
+/// Anchored Liquid Glass site switcher dropdown listing friendly Chinese names & protocol tags.
+pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
+    view()
+        .absolute()
+        .inset_0()
+        .z_index(50)
+        .on_press(move || store.desktop_site_picker_open.set(false))
+        .child(dynamic(move || {
+            let cfg = GlassConfig::from_store(store);
+            let is_dark = cfg.is_dark;
+            let sites = store.sites.get();
+            let active_key = store.active_site_key.get();
+            let win_w = store.desktop_window_width.get();
+            let popover_w = (win_w - 32.0).clamp(240.0, 336.0);
+            let desired_left: f32 = if win_w < 760.0 {
+                16.0
+            } else if is_sidebar_collapsed(store) {
+                140.0
+            } else {
+                292.0
+            };
+            let left_offset = desired_left.min((win_w - popover_w - 16.0).max(16.0));
+
+            let panel = view()
+                .absolute()
+                .top(px(80.0))
+                .left(px(left_offset))
+                .w(px(popover_w))
+                .max_h(px(400.0))
+                .p(px(12.0))
+                .gap(px(6.0))
+                .rounded(px(Radius::DOCK))
+                .on_press(|| {})
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .px_2()
+                        .pb_1()
+                        .child(
+                            text("切换影片站点")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            button()
+                                .h(px(28.0))
+                                .px_2()
+                                .rounded(px(Radius::BADGE))
+                                .on_press(move || {
+                                    store.desktop_site_picker_open.set(false);
+                                    store.repo_modal_open.set(true);
+                                })
+                                .child(
+                                    text("管理订阅")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().accent_foreground),
                                 ),
                         ),
-                    )
-                }),
-            );
+                )
+                .child(scroll().max_h(px(320.0)).child(view().gap_1().children(
+                    sites.clone().into_iter().map(move |site| {
+                        let key = site.key.clone();
+                        let display = friendly_site(&sites, &key);
+                        let proto = site_type_label(site.site_type);
+                        let supported = is_supported_site_type(site.site_type);
+                        let selected = active_key.as_deref() == Some(key.as_str());
+                        let tid = format!("desktop-site-option-{key}");
 
-        apply_liquid_glass(bar, GlassKind::Chrome, cfg)
-    }))
+                        button()
+                            .test_id(&tid)
+                            .disabled(!supported)
+                            .h(px(48.0))
+                            .px_3()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(Radius::CONTROL))
+                            .border_curve(BorderCurve::Continuous)
+                            .bg(move || {
+                                if selected {
+                                    theme().accent
+                                } else {
+                                    AdaptiveColor::TRANSPARENT
+                                }
+                            })
+                            .opacity(if supported { 1.0 } else { 0.45 })
+                            .cursor_pointer()
+                            .transition_colors()
+                            .duration(Motion::DUR_FAST)
+                            .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+                            .on_press(move || {
+                                store.desktop_site_picker_open.set(false);
+                                store.select_site(key.clone());
+                                if store.route.get_untracked() != Route::Discover {
+                                    store.navigate_root(Route::Discover);
+                                }
+                            })
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(display)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || {
+                                                if selected {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        text(if supported {
+                                            proto.to_string()
+                                        } else {
+                                            format!("{proto} · 暂不支持")
+                                        })
+                                        .text_xs()
+                                        .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(selected.then(|| {
+                                app_icon(
+                                    AppIcon::Shared(TvIcon::Check),
+                                    16.0,
+                                    IconColors::primary(is_dark),
+                                )
+                            }))
+                    }),
+                )));
+
+            apply_liquid_glass(panel, GlassKind::Modal, cfg)
+        }))
 }

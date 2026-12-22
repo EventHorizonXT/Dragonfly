@@ -41,7 +41,7 @@ test("Desktop MVP full flow: import -> switch source -> browse -> aggregate sear
   await app.waitFor("id:detail-title");
   expect(app.texts()).toContain("导演：杨磊");
   await app.press("id:btn-toggle-favorite");
-  await app.waitFor("★ 已收藏");
+  await app.waitFor("text:已收藏");
   await app.press("id:episode-btn-0");
 
   // 6. Verify playback, seek +30s, seamless source switch with resume, pause, and SQLite history persistence
@@ -90,9 +90,9 @@ test("Desktop shortcuts, collapsible sidebar, and layout override", async () => 
 
   // Collapse and expand sidebar
   await app.press("id:btn-toggle-sidebar");
-  await app.waitFor("»");
+  await app.waitFor("label:展开侧栏");
   await app.press("id:btn-toggle-sidebar");
-  await app.waitFor("«");
+  await app.waitFor("label:收起侧栏");
 
   // Load demo subscription and enter player
   await app.press("id:btn-empty-load-demo");
@@ -300,4 +300,275 @@ test("Mobile Pocket Liquid Glass flow: auto iOS detection -> 4-tab dock -> portr
   await app.waitFor("id:mobile-history-1002");
   await app.press("id:btn-layout-desktop");
   await app.waitFor("id:desktop-root");
+});
+
+test("Desktop & Mobile parity: friendly site names, stripped HTML synopsis, 20-ep ranges, reverse sort, ep-21 source switch, and live backup lines", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("流浪地球2");
+  // No raw internal site keys leaked in visible texts
+  const homeTexts = app.texts().join(" ");
+  expect(homeTexts).not.toContain("cms_json_hd");
+  expect(homeTexts).not.toContain("cms_xml_classic");
+  expect(homeTexts).not.toContain("catvod_js_demo");
+  expect(homeTexts).toContain("极速蓝光资源");
+
+  // Open 三体 Detail: stripped HTML synopsis, 20-ep ranges, reverse sort, play ep 21
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:desktop-detail-synopsis");
+  const detailTexts = app.texts().join(" ");
+  expect(detailTexts).toContain("2007年");
+  expect(detailTexts).not.toContain("<p>");
+  expect(detailTexts).not.toContain("</p>");
+
+  // Reverse sort -> range 24-5, then back to forward -> 21-24 -> pick index 20 (第21集)
+  await app.press("id:desktop-detail-sort");
+  await app.waitFor("24-5");
+  await app.press("id:desktop-detail-sort");
+  await app.waitFor("21-24");
+  await app.press("id:desktop-detail-range-1");
+  await app.waitFor("id:episode-btn-20");
+  await app.press("id:episode-btn-20");
+  await app.waitFor("id:player-video-stage");
+  await app.press("id:btn-player-seek-forward");
+  await app.waitFor("进度 00:30 / 45:00 · 状态 Playing");
+  // Non-first-episode source switch preserves episode 21 (HD21) & 00:30!
+  await app.press("id:player-switch-source-极速M3U8");
+  await app.waitFor("已切换至「极速M3U8」并续播 00:30");
+  expect(app.texts().join(" ")).toContain("HD21");
+
+  // Return to Discover and confirm Continue Watching row is visible
+  await app.press("id:nav-discover");
+  await app.waitFor("id:desktop-continue-row");
+  await app.waitFor("id:desktop-continue-cms_json_hd-1002");
+
+  // Live IPTV: verify EPG next, backup line 1/2 -> 2/2, CCTV-5 1/1
+  await app.press("id:nav-live");
+  await app.waitFor("id:desktop-live-line-status");
+  await app.waitFor("线路 1/2");
+  expect(app.texts().join(" ")).toContain("天气预报");
+  await app.press("id:desktop-live-line-1");
+  await app.waitFor("线路 2/2");
+  await app.press("id:live-channel-1");
+  await app.waitFor("线路 1/1");
+});
+
+test("Stage 3 regressions: paused ep-21 source switch, nested detail back, search draft separation, ep-20 next range sync", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("三体");
+
+  // 1. Paused ep-21 source switch keeps Paused and single Play resumes to Playing
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:desktop-detail-range-1");
+  await app.press("id:desktop-detail-range-1");
+  await app.press("id:episode-btn-20");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+  await app.press("id:btn-player-toggle");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 Paused");
+  await app.press("id:player-switch-source-极速M3U8");
+  await app.waitFor("已切换至「极速M3U8」并续播 00:00");
+  expect(app.texts().join(" ")).toContain("状态 Paused");
+  await app.press("id:btn-player-toggle");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+
+  // 2. Return to detail, verify ep-20 -> Next -> Back shows ep-20 in range 21-24
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:detail-title");
+  await app.press("id:desktop-detail-range-0");
+  await app.waitFor("id:episode-btn-19");
+  await app.press("id:episode-btn-19");
+  await app.waitFor("id:player-video-stage");
+  await app.press("id:desktop-player-next");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("HD21")));
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:episode-btn-20");
+
+  // 3. Nested Detail: 三体 -> 换源搜片 -> edit draft without submit -> open 星际穿越 -> Back -> Back restores 三体
+  await app.press("id:desktop-detail-change-source");
+  await app.waitFor("聚合搜索：「三体」");
+  await app.type("id:input-global-search", "未提交草稿");
+  expect(app.texts().join(" ")).toContain("聚合搜索：「三体」");
+  expect(app.texts().join(" ")).not.toContain("聚合搜索：「未提交草稿」");
+
+  await app.press("id:btn-global-search");
+  await app.waitFor("聚合搜索：「三体未提交草稿」");
+  await app.press("id:nav-discover");
+  await app.press("id:site-chip-cms_xml_classic");
+  await app.waitFor("星际穿越");
+  await app.press("id:vod-card-2001");
+  await app.waitFor("id:detail-title");
+  expect(app.texts().join(" ")).toContain("星际穿越");
+  await app.press("id:desktop-detail-change-source");
+  await app.waitFor("id:search-status-label");
+  await app.press("id:nav-discover");
+  await app.press("id:site-chip-cms_json_hd");
+  await app.waitFor("三体");
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:detail-title");
+  expect(app.texts().join(" ")).toContain("三体");
+  await app.press("id:desktop-detail-change-source");
+  await app.waitFor("id:search-card-cms_json_hd-1002");
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:detail-title");
+  expect(app.texts().join(" ")).toContain("三体");
+});
+
+test("Stage 3 clock timers: 3.6s Toast auto-dismiss and 4s Desktop/Mobile HUD auto-hide", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+    clock: {},
+  });
+
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("三体");
+  await app.waitFor("id:status-banner");
+  // Toast stays visible before 3.6s and disappears after
+  await app.wait(2000);
+  expect(app.shows("id:status-banner")).toBe(true);
+  await app.wait(2000);
+  expect(app.shows("id:status-banner")).toBe(false);
+
+  // Desktop Player HUD auto-hides after 4s while playing
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:episode-btn-0");
+  await app.press("id:episode-btn-0");
+  await app.waitFor("id:desktop-player-hud-host");
+  await app.wait(4500);
+  expect(app.shows("id:desktop-player-hud-host")).toBe(false);
+  // Tap stage reveals HUD again
+  await app.press("id:desktop-player-stage-hit");
+  await app.waitFor("id:desktop-player-hud-host");
+
+  // Switch to Mobile shell and verify HUD auto-hide in portrait & landscape
+  await app.press("id:btn-player-back");
+  await app.press("id:nav-settings");
+  await app.press("id:btn-layout-mobile");
+  await app.waitFor("id:mobile-root");
+  await app.press("id:mobile-tab-discover");
+  await app.waitFor("id:mobile-vod-1002");
+  await app.press("id:mobile-vod-1002");
+  await app.waitFor("id:mobile-episode-0");
+  await app.press("id:mobile-episode-0");
+  await app.waitFor("id:mobile-player-hud");
+  await app.wait(4500);
+  expect(app.shows("id:mobile-player-hud")).toBe(false);
+  // Reveal via real finger tap on gesture layer and check landscape auto-hide too
+  await app.touch([
+    {
+      id: 1,
+      actions: [
+        { type: "down", target: "id:mobile-player-stage-hit" },
+        { type: "up" },
+      ],
+    },
+  ]);
+  await app.waitFor("id:mobile-player-hud");
+  await app.press("id:mobile-btn-landscape");
+  await app.waitFor("id:mobile-player-landscape");
+  await app.wait(4500);
+  expect(app.shows("id:mobile-player-hud")).toBe(false);
+});
+
+test("Stage 3 Mobile: cast toast clears landscape toggle (390x844 & 844x390), stage drag seek, live drawer groups & probe, narrow Desktop & reduced transparency", async () => {
+  // 1. Mobile 390x844: Discover tab selected state + Cast -> Landscape -> mobile-ls-toggle clickable without toast overlap
+  const mApp = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+  });
+  await mApp.waitFor("id:mobile-tab-discover");
+  expect(mApp.accessibility("id:mobile-tab-discover")?.selected).toBe(true);
+  await mApp.press("id:mobile-btn-load-demo");
+  await mApp.waitFor("三体");
+  await mApp.press("id:mobile-tab-search");
+  await mApp.type("id:mobile-input-search", "三体");
+  await mApp.press("id:mobile-btn-search");
+  await mApp.waitFor("id:mobile-search-card-cms_json_hd-1002");
+  await mApp.press("id:mobile-search-card-cms_json_hd-1002");
+  await mApp.waitFor("id:mobile-episode-0");
+  await mApp.press("id:mobile-episode-0");
+  await mApp.waitFor("id:mobile-player-portrait");
+  // Horizontal drag on stage seeks forward
+  await mApp.drag("id:mobile-player-stage-hit", { x: 90, y: 0 }, { hold: 20 });
+  await mApp.waitUntil(() => mApp.texts().some((t) => !t.startsWith("00:00") && t.includes(":")));
+  await mApp.press("id:mobile-btn-cast");
+  await mApp.waitFor("id:status-banner");
+  await mApp.press("id:mobile-btn-landscape");
+  await mApp.waitFor("id:mobile-ls-toggle");
+  await mApp.press("id:mobile-ls-toggle");
+  await mApp.waitFor("id:mobile-player-hud");
+  await mApp.press("id:mobile-btn-exit-landscape");
+  await mApp.waitFor("id:mobile-player-portrait");
+  await mApp.press("id:mobile-player-back");
+  await mApp.press("id:mobile-detail-back");
+
+  // 2. Mobile Mine: reduce_transparency disables glass intensity buttons
+  await mApp.press("id:mobile-tab-mine");
+  await mApp.press("id:toggle-reduce-transparency");
+  await mApp.waitFor("减弱透明度已开启，浓度设置已保留（暂不可调）。");
+  expect(mApp.enabled("id:btn-glass-light")).toBe(false);
+
+  // 3. Landscape 844x390: live drawer group selector & probe button
+  const lApp = await open(".", {
+    width: 844,
+    height: 390,
+    platform: "ios",
+  });
+  await lApp.press("id:mobile-btn-load-demo");
+  await lApp.waitFor("三体");
+  await lApp.press("id:mobile-tab-live");
+  await lApp.waitFor("id:mobile-live-landscape");
+  await lApp.press("id:mobile-live-landscape");
+  await lApp.press("id:mobile-btn-live-drawer");
+  await lApp.waitFor("id:mobile-drawer-group-1");
+  await lApp.press("id:mobile-drawer-group-1");
+  await lApp.waitFor("卫视频道");
+  await lApp.press("id:mobile-drawer-ch-0");
+  await lApp.waitFor("id:mobile-live-drawer");
+  await lApp.press("id:mobile-close-live-drawer");
+
+  // 4. Desktop 1024x720: auto-collapsed sidebar announces 展开侧栏 & reduced transparency disables glass
+  const d1024 = await open(".", {
+    width: 1024,
+    height: 720,
+    platform: "macos",
+  });
+  await d1024.waitFor("label:展开侧栏");
+  await d1024.press("id:nav-settings");
+  await d1024.press("id:toggle-reduce-transparency");
+  await d1024.waitFor("减弱透明度已开启，浓度设置已保留（暂不可调）。");
+  expect(d1024.enabled("id:btn-glass-rich")).toBe(false);
+
+  // 5. Narrow 390x844 Desktop: overlay drawer nav + layout buttons fit inside 390px width
+  const d390 = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "macos",
+  });
+  await d390.press("id:btn-toggle-sidebar");
+  await d390.press("id:nav-settings");
+  await d390.waitFor("id:btn-layout-mobile");
+  for (const id of [
+    "id:btn-layout-auto",
+    "id:btn-layout-desktop",
+    "id:btn-layout-tv",
+    "id:btn-layout-mobile",
+  ]) {
+    const box = d390.layout(id);
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(391);
+  }
 });

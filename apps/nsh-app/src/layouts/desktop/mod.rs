@@ -1,6 +1,7 @@
-//! Desktop shell layout: ambient cinema glow + collapsible Liquid Glass sidebar
-//! + floating glass top bar + floating top-center toast + routed content + repo modal
-//! + desktop keyboard shortcuts (`Space`, `←/→`, `↑/↓`, `F`, `Esc`, `Cmd/Ctrl+K`).
+//! Desktop "Atelier Liquid Glass" shell layout (spec §2):
+//! ambient cinema glow + collapsible Liquid Glass sidebar + single-row floating Command Bar
+//! + routed content + bottom-right Toast (clear of Topbar search!) + repo/LAN push modal
+//! + desktop keyboard shortcuts (`Cmd/Ctrl+K`, `Space`, `←/→`, `↑/↓`, `F`, `Esc`).
 
 pub mod detail;
 pub mod discover;
@@ -15,17 +16,28 @@ pub mod topbar;
 
 use std::path::PathBuf;
 
-use nsh_base::theme;
+use core_player::PlayerState;
+use nsh_base::{button, theme};
+use nsh_core::LiveRegion;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
-use crate::design::{cinema_backdrop_layer, floating_toast};
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::design::{
+    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer, inner_radius,
+};
 use crate::router::Route;
 use crate::state::AppStore;
 
 /// Renders the Atelier Liquid Glass desktop shell (macOS / Windows / Linux).
 pub fn desktop_shell(store: AppStore) -> impl IntoElement {
     bind_desktop_shortcuts(store);
+
+    let is_fullscreen_player = move || {
+        store.player_fullscreen.get()
+            && matches!(store.route.get(), Route::Player | Route::Live)
+            && !store.player_mini_mode.get()
+    };
 
     view()
         .test_id("desktop-root")
@@ -35,7 +47,16 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            if w > 100.0 {
+                store.desktop_window_width.set(w);
+            }
+        })
         .on_file_drop(move |ev: &FileDropEvent| {
+            if store.repo_modal_open.get_untracked() {
+                return;
+            }
             if let Some(uri) = ev.uris.first() {
                 let path = uri
                     .strip_prefix("file://")
@@ -45,31 +66,306 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
             }
         })
         // Ambient multi-stop glow so Liquid Glass refracts warm/cool theater depth
-        .child(cinema_backdrop_layer())
-        .child(sidebar::desktop_sidebar(store))
+        .child(when(
+            move || !store.reduce_transparency.get() && !is_fullscreen_player(),
+            cinema_backdrop_layer,
+        ))
+        // Collapsible left navigation sidebar (hidden in fullscreen player or narrow overlay mode)
+        .child(when(
+            move || !is_fullscreen_player() && store.desktop_window_width.get() >= 760.0,
+            move || sidebar::desktop_sidebar(store),
+        ))
         .child(
             view()
                 .relative()
                 .flex_1()
-                .child(topbar::desktop_topbar(store))
-                .child(
-                    view()
-                        .flex_1()
-                        .child(dynamic(move || match store.route.get() {
-                            Route::Discover => discover::discover_view(store).into_element(),
-                            Route::Search => search::search_view(store).into_element(),
-                            Route::Detail { .. } => detail::detail_view(store).into_element(),
-                            Route::Player => player::player_view(store).into_element(),
-                            Route::Live => live::live_view(store).into_element(),
-                            Route::History => library::history_view(store).into_element(),
-                            Route::Favorites => library::favorites_view(store).into_element(),
-                            Route::Settings => settings::settings_view(store).into_element(),
-                        })),
-                ),
+                .min_w(px(0.0))
+                .child(when(
+                    move || !is_fullscreen_player(),
+                    move || topbar::desktop_topbar(store),
+                ))
+                .child(view().flex_1().min_w(px(0.0)).child(dynamic(
+                    move || match store.route.get() {
+                        Route::Discover => discover::discover_view(store).into_element(),
+                        Route::Search => search::search_view(store).into_element(),
+                        Route::Detail { .. } => detail::detail_view(store).into_element(),
+                        Route::Player => player::player_view(store).into_element(),
+                        Route::Live => live::live_view(store).into_element(),
+                        Route::History => library::history_view(store).into_element(),
+                        Route::Favorites => library::favorites_view(store).into_element(),
+                        Route::Settings => settings::settings_view(store).into_element(),
+                    },
+                ))),
         )
-        // Floating top-center Liquid Glass toast (zero layout shift)
-        .child(floating_toast(store))
+        // Floating bottom-right mini player pill when mini mode is active outside Player route
+        .child(when(
+            move || store.player_mini_mode.get() && store.route.get() != Route::Player,
+            move || mini_player_pip(store),
+        ))
+        // Floating bottom-right Liquid Glass toast (completely clear of Topbar search input!)
+        .child(desktop_toast(store))
+        // Narrow-viewport overlay sidebar drawer (< 760px takes 0 layout width)
+        .child(when(
+            move || {
+                !is_fullscreen_player()
+                    && store.desktop_window_width.get() < 760.0
+                    && store.desktop_sidebar_drawer_open.get()
+            },
+            move || {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(55)
+                    .flex_row()
+                    .bg(rgba(0x00000066))
+                    .on_press(move || store.desktop_sidebar_drawer_open.set(false))
+                    .child(
+                        view()
+                            .on_press(|| {})
+                            .child(sidebar::desktop_sidebar_drawer(store)),
+                    )
+            },
+        ))
+        // Site picker popover scrim & dropdown anchored under command bar
+        .child(when(store.desktop_site_picker_open, move || {
+            topbar::site_picker_popover(store)
+        }))
         .child(repo_modal::repo_config_modal(store))
+        .child(library::confirm_clear_history_dialog(store))
+        .child(library::confirm_delete_item_dialog(store))
+}
+
+/// Computes the single source of truth for whether the desktop sidebar is collapsed.
+pub fn is_sidebar_collapsed(store: AppStore) -> bool {
+    let win_w = store.desktop_window_width.get();
+    store.sidebar_collapsed.get() || win_w < 1100.0
+}
+
+/// Computes the usable centered content width `C = min(1536, W - sidebar - 48)` (spec §2.1).
+pub fn desktop_content_width(store: AppStore) -> f32 {
+    let win_w = store.desktop_window_width.get().max(280.0);
+    let collapsed = is_sidebar_collapsed(store);
+    let sidebar_w = if win_w < 760.0 {
+        0.0
+    } else if collapsed {
+        68.0
+    } else {
+        220.0
+    };
+    let h_pad = if win_w < 760.0 { 24.0 } else { 48.0 };
+    (win_w - sidebar_w - h_pad).clamp(240.0, 1536.0)
+}
+
+/// Bottom-right Toast host (spec §2.1): right=24, bottom=24, max_w=400, clears right drawer, mini player, and HUD.
+fn desktop_toast(store: AppStore) -> impl IntoElement {
+    view()
+        .absolute()
+        .right(move || {
+            let route = store.route.get();
+            if route == Route::Live
+                && store.live_sidebar_open.get()
+                && !store.player_fullscreen.get()
+                && store.desktop_window_width.get() >= 912.0
+            {
+                px(368.0)
+            } else if route == Route::Player && store.desktop_player_inspector_open.get() {
+                px(360.0)
+            } else {
+                px(24.0)
+            }
+        })
+        .bottom(move || {
+            if store.player_mini_mode.get() && store.route.get() != Route::Player {
+                px(220.0)
+            } else if store.route.get() == Route::Player && store.desktop_player_hud_visible.get() {
+                px(180.0)
+            } else {
+                px(24.0)
+            }
+        })
+        .z_index(60)
+        .pointer_events(PointerEvents::BoxNone)
+        .child(dynamic(move || {
+            if store.repo_modal_open.get() {
+                return None;
+            }
+            let msg = store.status_banner.get()?;
+            let cfg = GlassConfig::from_store(store);
+            let is_dark = cfg.is_dark;
+            let outer_r = Radius::CARD;
+            let inner_r = inner_radius(outer_r, 6.0);
+            let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
+            let toast_el = view()
+                .test_id("status-banner")
+                .accessibility_live_region(move || LiveRegion::Polite)
+                .min_h(px(48.0))
+                .max_w(px(
+                    (store.desktop_window_width.get() - 32.0).clamp(220.0, 400.0)
+                ))
+                .px_3()
+                .py_2()
+                .gap_3()
+                .flex_row()
+                .items_center()
+                .rounded(px(outer_r))
+                .pointer_events(PointerEvents::BoxNone)
+                .on_mouse_enter(move |_: &MouseEvent| store.set_toast_paused(true))
+                .on_mouse_leave(move |_: &MouseEvent| store.set_toast_paused(false))
+                .child(app_icon(
+                    if is_err {
+                        AppIcon::Alert
+                    } else {
+                        AppIcon::Shared(TvIcon::Check)
+                    },
+                    18.0,
+                    if is_err {
+                        IconColors::warning(is_dark)
+                    } else {
+                        IconColors::success(is_dark)
+                    },
+                ))
+                .child(
+                    text(msg)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(px(20.0))
+                        .number_of_lines(2)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    button()
+                        .test_id("btn-dismiss-toast")
+                        .accessibility_label("关闭提示")
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(inner_r))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || theme().secondary))
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || store.dismiss_status_banner())
+                        .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
+                );
+            Some(apply_liquid_glass(toast_el, GlassKind::Toast, cfg))
+        }))
+}
+
+/// Compact floating mini player card rendered bottom-right when mini mode is active on non-player routes.
+fn mini_player_pip(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let card = view()
+            .test_id("desktop-mini-player")
+            .absolute()
+            .right(px(24.0))
+            .bottom(px(24.0))
+            .w(px(320.0))
+            .h(px(180.0))
+            .z_index(45)
+            .p_3()
+            .justify_between()
+            .rounded(px(Radius::CARD))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        text(move || store.player_title.get())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .number_of_lines(1)
+                            .flex_1()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        button()
+                            .accessibility_label("关闭小窗")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(Radius::BADGE))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || store.stop_mini_player())
+                            .child(app_icon(AppIcon::Close, 14.0, IconColors::muted(is_dark))),
+                    ),
+            )
+            .child(
+                text(move || store.player_subtitle.get())
+                    .text_xs()
+                    .number_of_lines(1)
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        button()
+                            .accessibility_label("播放或暂停")
+                            .h(px(32.0))
+                            .px_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().primary)
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .on_press(move || store.toggle_play_pause())
+                            .child(dynamic(move || {
+                                let playing =
+                                    matches!(store.player_state.get(), PlayerState::Playing);
+                                app_icon(
+                                    AppIcon::Shared(if playing {
+                                        TvIcon::Pause
+                                    } else {
+                                        TvIcon::Play
+                                    }),
+                                    14.0,
+                                    IconColors::primary_fg(is_dark),
+                                )
+                            }))
+                            .child(
+                                text(move || match store.player_state.get() {
+                                    PlayerState::Playing => "暂停",
+                                    _ => "播放",
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().primary_foreground),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .h(px(32.0))
+                            .px_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .cursor_pointer()
+                            .transition_colors()
+                            .duration(Motion::DUR_FAST)
+                            .on_press(move || {
+                                store.player_mini_mode.set(false);
+                                store.navigate(Route::Player);
+                            })
+                            .child(
+                                text("恢复窗口")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().secondary_foreground),
+                            ),
+                    ),
+            );
+        apply_liquid_glass(card, GlassKind::Hud, cfg)
+    })
 }
 
 fn bind_desktop_shortcuts(store: AppStore) {
@@ -82,7 +378,7 @@ fn bind_desktop_shortcuts(store: AppStore) {
         over_focused: OverFocused::Never,
     };
 
-    // Cmd+K (macOS) / Ctrl+K (Windows/Linux): jump directly to aggregate search
+    // Cmd+K (macOS) / Ctrl+K (Windows/Linux): jump directly to aggregate search and focus input
     on_key_with(
         "mod+k",
         KeyOptions {
@@ -90,7 +386,13 @@ fn bind_desktop_shortcuts(store: AppStore) {
             ..not_editing
         },
         move |_| {
-            store.navigate_root(Route::Search);
+            if !store.repo_modal_open.get_untracked() {
+                store.desktop_site_picker_open.set(false);
+                store.navigate_root(Route::Search);
+                if let Some(el) = store.desktop_search_input_ref.get_untracked() {
+                    el.focus();
+                }
+            }
         },
     );
 
@@ -98,32 +400,49 @@ fn bind_desktop_shortcuts(store: AppStore) {
     on_key_with("space", not_editing, move |_| {
         if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
             store.toggle_play_pause();
+            store.flash_desktop_player_hud(true);
         }
     });
 
-    // Left / Right: seek -10s / +10s during VOD playback
+    // Left / Right: seek -10s / +10s during VOD playback, or switch backup line in Live
     on_key_with("left", not_editing, move |_| {
-        if matches!(store.route.get_untracked(), Route::Player) {
-            store.seek_relative(-10_000);
+        match store.route.get_untracked() {
+            Route::Player => {
+                store.seek_relative(-10_000);
+                store.flash_desktop_player_hud(true);
+            }
+            Route::Live => store.step_live_line(-1),
+            _ => {}
         }
     });
     on_key_with("right", not_editing, move |_| {
-        if matches!(store.route.get_untracked(), Route::Player) {
-            store.seek_relative(10_000);
+        match store.route.get_untracked() {
+            Route::Player => {
+                store.seek_relative(10_000);
+                store.flash_desktop_player_hud(true);
+            }
+            Route::Live => store.step_live_line(1),
+            _ => {}
         }
     });
 
     // Up / Down: adjust volume in Player, or switch channel in Live
     on_key_with("up", not_editing, move |_| {
         match store.route.get_untracked() {
-            Route::Player => store.adjust_volume(10),
+            Route::Player => {
+                store.adjust_volume(10);
+                store.flash_desktop_player_hud(true);
+            }
             Route::Live => store.step_live_channel(-1),
             _ => {}
         }
     });
     on_key_with("down", not_editing, move |_| {
         match store.route.get_untracked() {
-            Route::Player => store.adjust_volume(-10),
+            Route::Player => {
+                store.adjust_volume(-10);
+                store.flash_desktop_player_hud(true);
+            }
             Route::Live => store.step_live_channel(1),
             _ => {}
         }
@@ -132,16 +451,36 @@ fn bind_desktop_shortcuts(store: AppStore) {
     // F: toggle fullscreen mode
     on_key_with("f", not_editing, move |_| {
         if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
-            store.player_fullscreen.update(|v| *v = !*v);
+            let next = !store.player_fullscreen.get_untracked();
+            store.player_fullscreen.set(next);
+            store.flash_desktop_player_hud(true);
         }
     });
 
-    // Escape: close modal, exit fullscreen, or navigate back
+    // Escape: close top-most modal/popover/drawer -> exit fullscreen/mini -> navigate back
     on_key_with("escape", not_editing, move |_| {
-        if store.repo_modal_open.get_untracked() {
+        if store.confirm_clear_history_open.get_untracked() {
+            store.confirm_clear_history_open.set(false);
+        } else if store.confirm_delete_history.with(Option::is_some)
+            || store.confirm_remove_favorite.with(Option::is_some)
+        {
+            store.confirm_delete_history.set(None);
+            store.confirm_remove_favorite.set(None);
+        } else if store.repo_modal_open.get_untracked() {
+            store.app_push_modal_open.set(false);
             store.repo_modal_open.set(false);
+        } else if store.desktop_sidebar_drawer_open.get_untracked() {
+            store.desktop_sidebar_drawer_open.set(false);
+        } else if store.desktop_site_picker_open.get_untracked() {
+            store.desktop_site_picker_open.set(false);
+        } else if store.desktop_player_inspector_open.get_untracked()
+            && store.route.get_untracked() == Route::Player
+        {
+            store.desktop_player_inspector_open.set(false);
         } else if store.player_fullscreen.get_untracked() {
             store.player_fullscreen.set(false);
+        } else if store.player_mini_mode.get_untracked() {
+            store.stop_mini_player();
         } else {
             store.go_back();
         }

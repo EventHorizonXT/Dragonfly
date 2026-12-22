@@ -73,7 +73,7 @@ public final class ImageLoader {
             conn = (HttpURLConnection) u.openConnection();
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(7000);
-            conn.setRequestProperty("User-Agent", "DragonflyTV/26.12.22 (Android)");
+            conn.setRequestProperty("User-Agent", "DragonflyTV/26.12.23 (Android)");
             if (conn.getResponseCode() >= 400) {
                 return null;
             }

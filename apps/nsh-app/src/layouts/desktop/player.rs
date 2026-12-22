@@ -1,187 +1,502 @@
-//! Desktop cinema playback view backed by `core-player` (`libmpv` / headless)
-//! with deep theater vignette stage and floating Atelier Liquid Glass HUD.
+//! Desktop Cinema VOD Player view (spec §2.5):
+//! clean pure-black 16:9 stage with zero permanent URL / hwdec / shortcut clutter on canvas,
+//! floating bottom Liquid Glass HUD (`player_overlay`), fullscreen & mini modes,
+//! and optional collapsible right Inspector drawer housing `player-backend-badge` & safe stream summary.
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use crate::components::episode_pill::episode_pill_sized;
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::{friendly_line_name, media_art_frame, safe_url_summary};
 use crate::components::player_overlay;
-use crate::design::{ButtonVariant, Radius, app_button, middle_truncate};
+use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
+use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
 
 pub fn player_view(store: AppStore) -> impl IntoElement {
-    scroll().flex_1().child(
+    dynamic(move || {
+        let is_fullscreen = store.player_fullscreen.get();
+        let inspector_open = store.desktop_player_inspector_open.get();
+        let is_dark = store.appearance_mode.with(|m| m != "light");
+
+        if is_fullscreen {
+            return view()
+                .relative()
+                .flex_1()
+                .bg(rgb(0x000000))
+                .child(
+                    view()
+                        .test_id("desktop-player-stage-hit")
+                        .relative()
+                        .flex_1()
+                        .bg(rgb(0x000000))
+                        .cursor_pointer()
+                        .on_press(move || {
+                            let visible = !store.desktop_player_hud_visible.get_untracked();
+                            store.desktop_player_hud_visible.set(visible);
+                            if visible {
+                                store.flash_desktop_player_hud(true);
+                            }
+                        })
+                        .child(
+                            view()
+                                .test_id("player-video-stage")
+                                .absolute()
+                                .inset_0()
+                                .pointer_events(PointerEvents::None),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(16.0))
+                                .left(px(20.0))
+                                .right(px(20.0))
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            button()
+                                                .test_id("btn-player-back")
+                                                .accessibility_label("退出全屏")
+                                                .h(px(36.0))
+                                                .px_3()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .rounded(px(Radius::CONTROL))
+                                                .bg(rgba(0x101116cc))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff26))
+                                                .on_press(move || {
+                                                    store.player_fullscreen.set(false)
+                                                })
+                                                .child(app_icon(
+                                                    AppIcon::ExitFullscreen,
+                                                    16.0,
+                                                    "#FFFFFF",
+                                                ))
+                                                .child(
+                                                    text("退出全屏")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(white()),
+                                                ),
+                                        )
+                                        .child(
+                                            text(move || store.player_title.get())
+                                                .test_id("player-title")
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(white()),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(rgba(0x101116cc))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff26))
+                                        .child(
+                                            text("全屏")
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xf4c76b)),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(when(store.desktop_player_hud_visible, move || {
+                    view()
+                        .absolute()
+                        .left(px(24.0))
+                        .right(px(24.0))
+                        .bottom(px(20.0))
+                        .items_center()
+                        .child(
+                            view()
+                                .w_full()
+                                .max_w(px(920.0))
+                                .child(player_overlay(store)),
+                        )
+                }))
+                .into_element();
+        }
+
+        let content_w = desktop_content_width(store);
+        let stage_w = if inspector_open && content_w > 780.0 {
+            content_w - 336.0
+        } else {
+            content_w
+        };
+        let stage_h = (stage_w * 9.0 / 16.0).clamp(320.0, 560.0);
+
         view()
-            .p_5()
-            .gap_4()
+            .flex_1()
+            .flex_row()
+            .px(px(24.0))
+            .pb(px(20.0))
+            .gap(px(16.0))
+            .justify_center()
+            .child(
+                scroll().flex_1().child(
+                    view()
+                        .w(px(stage_w))
+                        .gap(px(12.0))
+                        // Top bar (h=48): back, title, subtitle, window state, inspector toggle
+                        .child(
+                            view()
+                                .h(px(48.0))
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(
+                                            button()
+                                                .test_id("btn-player-back")
+                                                .h(px(36.0))
+                                                .px_3()
+                                                .flex_shrink_0()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .rounded(px(Radius::CONTROL))
+                                                .bg(move || theme().card)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .cursor_pointer()
+                                                .on_press(move || store.go_back())
+                                                .child(app_icon(
+                                                    AppIcon::Shared(TvIcon::Back),
+                                                    16.0,
+                                                    IconColors::fg(is_dark),
+                                                ))
+                                                .child(
+                                                    text("返回详情")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .gap(px(2.0))
+                                                .child(
+                                                    text(move || store.player_title.get())
+                                                        .test_id("player-title")
+                                                        .text_base()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .number_of_lines(1)
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    text(move || store.player_subtitle.get())
+                                                        .test_id("player-subtitle")
+                                                        .text_xs()
+                                                        .number_of_lines(1)
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .px_3()
+                                                .py(px(4.0))
+                                                .rounded(px(Radius::BADGE))
+                                                .bg(move || theme().card)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .child(
+                                                    text(move || {
+                                                        if store.player_mini_mode.get() {
+                                                            "小窗"
+                                                        } else if store.player_always_on_top.get() {
+                                                            "置顶窗口"
+                                                        } else {
+                                                            "标准窗口"
+                                                        }
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().accent_foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .accessibility_label("展开或收起检查器")
+                                                .h(px(36.0))
+                                                .px_3()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .rounded(px(Radius::CONTROL))
+                                                .bg(move || {
+                                                    if inspector_open {
+                                                        theme().accent
+                                                    } else {
+                                                        theme().card
+                                                    }
+                                                })
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    store
+                                                        .desktop_player_inspector_open
+                                                        .update(|v| *v = !*v)
+                                                })
+                                                .child(app_icon(
+                                                    AppIcon::Playlist,
+                                                    16.0,
+                                                    IconColors::fg(is_dark),
+                                                ))
+                                                .child(
+                                                    text("选集与参数")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || theme().foreground),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        // Clean 16:9 black cinema stage with subtle widescreen poster backdrop
+                        .child(
+                            view()
+                                .test_id("desktop-player-stage-hit")
+                                .relative()
+                                .w(px(stage_w))
+                                .h(px(stage_h))
+                                .rounded(px(Radius::CARD))
+                                .border_curve(BorderCurve::Continuous)
+                                .overflow_hidden()
+                                .bg(rgb(0x000000))
+                                .border_1()
+                                .border_color(rgba(0xffffff1a))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let visible = !store.desktop_player_hud_visible.get_untracked();
+                                    store.desktop_player_hud_visible.set(visible);
+                                    if visible {
+                                        store.flash_desktop_player_hud(true);
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .test_id("player-video-stage")
+                                        .absolute()
+                                        .inset_0()
+                                        .pointer_events(PointerEvents::None),
+                                )
+                                .child(view().absolute().inset_0().opacity(0.42).child(
+                                    media_art_frame(
+                                        &store.player_title.get(),
+                                        None,
+                                        stage_w,
+                                        stage_h,
+                                        Radius::CARD,
+                                        false,
+                                    ),
+                                ))
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg_linear_to_b()
+                                        .gradient_from(rgba(0x00000066))
+                                        .gradient_to(rgba(0x000000dd)),
+                                )
+                                // Floating HUD anchored at bottom of stage
+                                .child(when(store.desktop_player_hud_visible, move || {
+                                    view()
+                                        .test_id("desktop-player-hud-host")
+                                        .absolute()
+                                        .left(px(16.0))
+                                        .right(px(16.0))
+                                        .bottom(px(16.0))
+                                        .items_center()
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .max_w(px((stage_w - 32.0).min(920.0)))
+                                                .child(player_overlay(store)),
+                                        )
+                                })),
+                        ),
+                ),
+            )
+            // Optional collapsible right Inspector drawer (spec §2.5)
+            .child(when(
+                move || inspector_open,
+                move || player_inspector(store),
+            ))
+            .into_element()
+    })
+}
+
+fn player_inspector(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let detail = store.current_detail.get();
+        let active_flag = store.selected_play_flag.get();
+        let active_ep = store.active_episode_index.get();
+
+        let panel = view()
+            .w(px(320.0))
+            .flex_shrink_0()
+            .p(px(16.0))
+            .gap(px(14.0))
+            .rounded(px(Radius::DOCK))
             .child(
                 view()
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .gap_3()
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(app_button(
-                                "btn-player-back",
-                                ButtonVariant::Secondary,
-                                "← 返回详情",
-                                move || store.go_back(),
-                            ))
-                            .child(
-                                view()
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(move || store.player_title.get())
-                                            .test_id("player-title")
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .number_of_lines(1)
-                                            .text_color(move || theme().foreground),
-                                    )
-                                    .child(
-                                        text(move || store.player_subtitle.get())
-                                            .test_id("player-subtitle")
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground),
-                                    ),
-                            ),
+                        text("剧集与播放参数")
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().foreground),
                     )
                     .child(
-                        view()
-                            .px_3()
-                            .py(px(6.0))
+                        button()
+                            .accessibility_label("关闭检查器")
+                            .w(px(28.0))
+                            .h(px(28.0))
                             .rounded(px(Radius::BADGE))
-                            .border_curve(BorderCurve::Continuous)
-                            .bg(move || theme().card)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .child(
-                                text(move || {
-                                    format!(
-                                        "引擎：{} · hwdec=auto-safe · {:.2}x",
-                                        store.player_backend_name.get(),
-                                        store.player_rate.get()
-                                    )
-                                })
-                                .test_id("player-backend-badge")
-                                .text_xs()
-                                .tabular_nums()
-                                .text_color(move || theme().secondary_foreground),
-                            ),
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || store.desktop_player_inspector_open.set(false))
+                            .child(app_icon(AppIcon::Close, 14.0, IconColors::muted(is_dark))),
                     ),
             )
             .child(
-                // Deep cinema viewport stage with subtle atmospheric vignette
                 view()
-                    .test_id("player-video-stage")
-                    .h(move || {
-                        if store.player_mini_mode.get() {
-                            px(220.0)
-                        } else if store.player_fullscreen.get() {
-                            px(480.0)
-                        } else {
-                            px(360.0)
-                        }
-                    })
-                    .rounded(px(Radius::DOCK))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg_linear_to_b()
-                    .gradient_from(AdaptiveColor::rgb(0x0d0e14, 0x0d0e14))
-                    .gradient_to(AdaptiveColor::rgb(0x050507, 0x050507))
+                    .p_3()
+                    .gap(px(6.0))
+                    .rounded(px(Radius::CONTROL))
+                    .bg(move || theme().muted)
                     .border_1()
-                    .border_color(AdaptiveColor::new(rgba(0x14141833), rgba(0xffffff1a)))
-                    .p_5()
-                    .justify_between()
+                    .border_color(move || theme().border)
                     .child(
-                        view()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                view()
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(Radius::BADGE))
-                                    .bg(AdaptiveColor::new(rgba(0xffffff14), rgba(0xffffff12)))
-                                    .child(
-                                        text(move || {
-                                            if store.player_always_on_top.get() {
-                                                "置顶模式已开启"
-                                            } else {
-                                                "桌面原生播放视图"
-                                            }
-                                        })
-                                        .text_xs()
-                                        .text_color(AdaptiveColor::rgb(0xc7c9d4, 0xc7c9d4)),
-                                    ),
+                        text(move || {
+                            format!(
+                                "后端引擎：{} · {:.2}×",
+                                store.player_backend_name.get(),
+                                store.player_rate.get()
                             )
-                            .child(
-                                view()
-                                    .px_2()
-                                    .py(px(3.0))
-                                    .rounded(px(Radius::BADGE))
-                                    .bg(AdaptiveColor::new(rgba(0xffffff14), rgba(0xffffff12)))
-                                    .child(
-                                        text(move || {
-                                            if store.player_fullscreen.get() {
-                                                "全屏"
-                                            } else if store.player_mini_mode.get() {
-                                                "小窗"
-                                            } else {
-                                                "标准窗口"
-                                            }
-                                        })
-                                        .text_xs()
-                                        .text_color(AdaptiveColor::rgb(0xf4c76b, 0xf4c76b)),
-                                    ),
-                            ),
+                        })
+                        .test_id("player-backend-badge")
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(move || theme().foreground),
                     )
                     .child(
-                        view()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .w(px(56.0))
-                                    .h(px(56.0))
-                                    .rounded(px(Radius::PILL))
-                                    .bg(AdaptiveColor::new(rgba(0xe5a93c28), rgba(0xe5a93c28)))
-                                    .border_1()
-                                    .border_color(AdaptiveColor::new(
-                                        rgba(0xe5a93c66),
-                                        rgba(0xe5a93c66),
-                                    ))
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        text("▶")
-                                            .text_size(px(20.0))
-                                            .text_color(AdaptiveColor::rgb(0xe5a93c, 0xe5a93c)),
-                                    ),
-                            )
-                            .child(
-                                text(move || format!("▶ {}", store.player_title.get()))
-                                    .text_size(px(22.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(white()),
-                            )
-                            .child(
-                                text(move || middle_truncate(&store.player_stream_url.get(), 68))
-                                    .test_id("player-stream-url")
-                                    .text_xs()
-                                    .text_color(AdaptiveColor::rgb(0x9a9baa, 0x9a9baa)),
-                            ),
-                    )
-                    .child(
-                        text("快捷键：Space 播放/暂停 · ←/→ 快退/快进 · ↑/↓ 音量 · F 全屏 · Esc 返回")
+                        text(move || safe_url_summary(&store.player_stream_url.get(), 42))
+                            .test_id("player-stream-url")
                             .text_xs()
-                            .text_color(AdaptiveColor::rgb(0x6e7080, 0x6e7080)),
+                            .number_of_lines(2)
+                            .text_color(move || theme().muted_foreground),
                     ),
             )
-            .child(player_overlay(store)),
-    )
+            .child(detail.map(|det| {
+                let active_src = det
+                    .play_sources
+                    .iter()
+                    .find(|s| s.flag == active_flag)
+                    .or_else(|| det.play_sources.first())
+                    .cloned();
+                scroll().flex_1().child(
+                    view()
+                        .gap(px(12.0))
+                        .child(
+                            view().flex_row().flex_wrap().gap(px(6.0)).children(
+                                det.play_sources
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(move |(i, src)| {
+                                        let flag = src.flag;
+                                        let label = friendly_line_name(&flag, i);
+                                        let selected = flag == active_flag;
+                                        let click_flag = flag.clone();
+                                        button()
+                                            .px_3()
+                                            .py(px(5.0))
+                                            .rounded(px(Radius::BADGE))
+                                            .bg(move || {
+                                                if selected {
+                                                    theme().primary
+                                                } else {
+                                                    theme().card
+                                                }
+                                            })
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .on_press(move || {
+                                                store.switch_player_source_preserve_episode(
+                                                    click_flag.clone(),
+                                                );
+                                            })
+                                            .child(
+                                                text(label)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        if selected {
+                                                            theme().primary_foreground
+                                                        } else {
+                                                            theme().card_foreground
+                                                        }
+                                                    }),
+                                            )
+                                    }),
+                            ),
+                        )
+                        .child(active_src.map(|src| {
+                            let flag_eps = src.flag;
+                            view().flex_row().flex_wrap().gap(px(8.0)).children(
+                                src.episodes.into_iter().enumerate().map(move |(idx, ep)| {
+                                    let f = flag_eps.clone();
+                                    episode_pill_sized(
+                                        ep,
+                                        idx,
+                                        format!("inspector-ep-{idx}"),
+                                        idx == active_ep,
+                                        Some(88.0),
+                                        is_dark,
+                                        move |ep_idx, ep_obj| {
+                                            store.play_episode(f.clone(), ep_idx, ep_obj);
+                                        },
+                                    )
+                                }),
+                            )
+                        })),
+                )
+            }));
+
+        apply_liquid_glass(panel, GlassKind::Sidebar, cfg)
+    })
 }

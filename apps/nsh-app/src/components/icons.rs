@@ -1,5 +1,6 @@
 //! Crisp vector SVG icon kit, bundled Dragonfly brand logo, and real scannable QR code renderer.
-//! Replaces placeholder characters with genuine 24x24 vector iconography across TV (and shared) views.
+//! Keeps all existing `TvIcon` APIs backwards-compatible for TV Leanback views and adds
+//! `AppIcon` (23 additional 24x24 rounded-stroke icons) for Desktop & Mobile Liquid Glass UIs.
 
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -141,6 +142,113 @@ impl TvIcon {
     }
 }
 
+/// Extended icon adapter for Desktop & Mobile Liquid Glass interfaces (spec §1.3).
+/// Delegates existing 31 icons to `TvIcon` and provides 23 new rounded-stroke 24×24 SVG icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppIcon {
+    Shared(TvIcon),
+    Person,
+    SidebarCollapse,
+    SidebarExpand,
+    ChevronDown,
+    Close,
+    More,
+    ExitFullscreen,
+    MiniPlayer,
+    PictureInPicture,
+    Cast,
+    Pin,
+    Brightness,
+    VolumeMuted,
+    Speed,
+    Playlist,
+    Plus,
+    Minus,
+    Grid2,
+    Grid3,
+    Info,
+    Alert,
+    Export,
+    Copy,
+}
+
+impl AppIcon {
+    fn body(self, color: &str) -> String {
+        match self {
+            Self::Shared(tv) => tv.body(color),
+            Self::Person => format!(
+                r#"<circle cx="12" cy="8" r="4" stroke="{color}" stroke-width="2" fill="none"/><path d="M4 20c0-3.6 3.6-6 8-6s8 2.4 8 6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::SidebarCollapse => format!(
+                r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><path d="M9 4v16M16 9l-3 3 3 3" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::SidebarExpand => format!(
+                r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><path d="M9 4v16M13 9l3 3-3 3" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::ChevronDown => format!(
+                r#"<path d="M6 9l6 6 6-6" stroke="{color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::Close => format!(
+                r#"<path d="M6 6l12 12M18 6L6 18" stroke="{color}" stroke-width="2.2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::More => format!(
+                r#"<circle cx="5" cy="12" r="1.8" fill="{color}"/><circle cx="12" cy="12" r="1.8" fill="{color}"/><circle cx="19" cy="12" r="1.8" fill="{color}"/>"#
+            ),
+            Self::ExitFullscreen => format!(
+                r#"<path d="M4 9h4V5M20 9h-4V5M4 15h4v4M20 15h-4v4" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::MiniPlayer => format!(
+                r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><rect x="11" y="12" width="7" height="5" rx="1" fill="{color}"/>"#
+            ),
+            Self::PictureInPicture => format!(
+                r#"<rect x="2.5" y="4.5" width="19" height="15" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><rect x="11.5" y="11" width="7.5" height="5.5" rx="1.2" stroke="{color}" stroke-width="1.8" fill="{color}" fill-opacity="0.25"/>"#
+            ),
+            Self::Cast => format!(
+                r#"<path d="M3 10V6.5A2.5 2.5 0 0 1 5.5 4h13A2.5 2.5 0 0 1 21 6.5v11a2.5 2.5 0 0 1-2.5 2.5H13" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M3 19.5a1 1 0 0 1 1-1M3 15.5a5 5 0 0 1 5 5M3 11.5a9 9 0 0 1 9 9" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><circle cx="3.5" cy="19.5" r="1.2" fill="{color}"/>"#
+            ),
+            Self::Pin => format!(
+                r#"<path d="M12 17v5M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6z" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::Brightness => format!(
+                r#"<circle cx="12" cy="12" r="4" stroke="{color}" stroke-width="2" fill="none"/><path d="M12 2.5v2M12 19.5v2M4.5 12h-2M21.5 12h-2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::VolumeMuted => format!(
+                r#"<polygon points="11,5 6,9 2,9 2,15 6,15 11,19" stroke="{color}" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M16 9l5 6M21 9l-5 6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::Speed => format!(
+                r#"<path d="M4.6 17a9 9 0 1 1 14.8 0" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M12 13l4-4" stroke="{color}" stroke-width="2.2" stroke-linecap="round" fill="none"/><circle cx="12" cy="14" r="1.8" fill="{color}"/>"#
+            ),
+            Self::Playlist => format!(
+                r#"<path d="M4 6h16M4 11h12M4 16h9" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><polygon points="16,13.5 21,16.5 16,19.5" fill="{color}"/>"#
+            ),
+            Self::Plus => format!(
+                r#"<path d="M12 5v14M5 12h14" stroke="{color}" stroke-width="2.2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::Minus => format!(
+                r#"<path d="M5 12h14" stroke="{color}" stroke-width="2.2" stroke-linecap="round" fill="none"/>"#
+            ),
+            Self::Grid2 => format!(
+                r#"<rect x="3" y="4" width="8" height="16" rx="2" stroke="{color}" stroke-width="2" fill="none"/><rect x="13" y="4" width="8" height="16" rx="2" stroke="{color}" stroke-width="2" fill="none"/>"#
+            ),
+            Self::Grid3 => format!(
+                r#"<rect x="3" y="4" width="4.5" height="16" rx="1.2" stroke="{color}" stroke-width="1.8" fill="none"/><rect x="9.75" y="4" width="4.5" height="16" rx="1.2" stroke="{color}" stroke-width="1.8" fill="none"/><rect x="16.5" y="4" width="4.5" height="16" rx="1.2" stroke="{color}" stroke-width="1.8" fill="none"/>"#
+            ),
+            Self::Info => format!(
+                r#"<circle cx="12" cy="12" r="9" stroke="{color}" stroke-width="2" fill="none"/><path d="M12 11v5" stroke="{color}" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="7.5" r="1.2" fill="{color}"/>"#
+            ),
+            Self::Alert => format!(
+                r#"<path d="M12 3L2.5 19.5h19L12 3z" stroke="{color}" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M12 9.5v4.5" stroke="{color}" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.1" fill="{color}"/>"#
+            ),
+            Self::Export => format!(
+                r#"<path d="M12 3v12M7.5 7.5L12 3l4.5 4.5M4 15v3.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V15" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
+            Self::Copy => format!(
+                r#"<rect x="9" y="9" width="11" height="11" rx="2" stroke="{color}" stroke-width="2" fill="none"/><path d="M6 15H5.5A2.5 2.5 0 0 1 3 12.5v-7A2.5 2.5 0 0 1 5.5 3h7A2.5 2.5 0 0 1 15 5.5V6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            ),
+        }
+    }
+}
+
 /// Renders a crisp 24x24 vector SVG icon at `size` points with explicit hex `color` (e.g. `"#FFFFFF"`).
 pub fn tv_icon(icon: TvIcon, size: f32, color: &str) -> AnyElement {
     let markup = format!(
@@ -152,6 +260,62 @@ pub fn tv_icon(icon: TvIcon, size: f32, color: &str) -> AnyElement {
         .w(px(size))
         .h(px(size))
         .into_element()
+}
+
+/// Renders an `AppIcon` (delegating shared icons to `TvIcon`) at `size` points with explicit hex `color`.
+pub fn app_icon(icon: AppIcon, size: f32, color: &str) -> AnyElement {
+    let markup = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="{s}" height="{s}" fill="none">{body}</svg>"#,
+        s = size as u32,
+        body = icon.body(color)
+    );
+    svg(ImageSrc::svg_markup(&markup))
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .into_element()
+}
+
+/// Semantic hex icon color palette matching `theme.json` for dark/light modes.
+pub struct IconColors;
+
+impl IconColors {
+    #[inline]
+    pub fn fg(is_dark: bool) -> &'static str {
+        if is_dark { "#F2F2F5" } else { "#141418" }
+    }
+    #[inline]
+    pub fn muted(is_dark: bool) -> &'static str {
+        if is_dark { "#9A9BAA" } else { "#5F606C" }
+    }
+    #[inline]
+    pub fn primary(is_dark: bool) -> &'static str {
+        if is_dark { "#E5A93C" } else { "#B87D14" }
+    }
+    #[inline]
+    pub fn primary_fg(is_dark: bool) -> &'static str {
+        if is_dark { "#0D0B07" } else { "#FFFFFF" }
+    }
+    #[inline]
+    pub fn accent_fg(is_dark: bool) -> &'static str {
+        if is_dark { "#F4C76B" } else { "#7C5107" }
+    }
+    #[inline]
+    pub fn success(is_dark: bool) -> &'static str {
+        if is_dark { "#30A46C" } else { "#15803D" }
+    }
+    #[inline]
+    pub fn warning(is_dark: bool) -> &'static str {
+        if is_dark { "#F5A623" } else { "#B45309" }
+    }
+    #[inline]
+    pub fn danger(is_dark: bool) -> &'static str {
+        if is_dark { "#E5484D" } else { "#DC2626" }
+    }
+    #[inline]
+    pub fn white() -> &'static str {
+        "#FFFFFF"
+    }
 }
 
 /// Renders our official 3D Liquid Glass Dragonfly app icon inside a continuous-corner frame.

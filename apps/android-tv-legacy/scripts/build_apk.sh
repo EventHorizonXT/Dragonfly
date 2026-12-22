@@ -13,7 +13,7 @@ NDK25="${ANDROID_NDK25_HOME:-$SDK/ndk/25.2.9519653}"
 BUILD_TOOLS="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/35.0.0}"
 API19_JAR="$SDK/platforms/android-19/android.jar"
 API35_JAR="$SDK/platforms/android-35/android.jar"
-OUT_APK="${1:-$REPO_ROOT/dist/Dragonfly-TV-v26.12.22-android4.4-armv7.apk}"
+OUT_APK="${1:-$REPO_ROOT/dist/Dragonfly-TV-v26.12.23-android4.4-armv7.apk}"
 
 HOST_TAG="darwin-x86_64"
 if [[ ! -d "$NDK25/toolchains/llvm/prebuilt/$HOST_TAG" ]]; then

@@ -1,431 +1,809 @@
-//! Desktop IPTV Live screen: Cinema Live stage with On-Air Crimson LIVE pill,
-//! EPG Current + Next + progress bar, tabular latency probe results,
-//! and collapsible translucent right channel sidebar.
+//! Desktop IPTV Live screen (spec §2.6):
+//! - Main column: LIVE header (`live-active-channel`), 16:9 stage with bottom controls,
+//!   backup stream line switcher (`desktop-live-line-status`, `desktop-live-line-{i}`),
+//!   prev/next channel, probe trigger (`btn-probe-channel`), and latency results matched to TRUE URL indices.
+//! - Right Sidebar (`336px`, `GlassKind::Sidebar`): groups (`live-group-{i}`),
+//!   channels (`live-channel-{i}`), EPG current/next (`live-epg-current`, `live-epg-next`) + REAL progress bar.
 
+use core_player::PlayerState;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::{
+    epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
+    safe_url_summary,
+};
 use crate::design::{
-    ButtonVariant, EmptySize, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
-    apply_liquid_glass, empty_state, middle_truncate, status_badge,
+    ButtonVariant, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
+    apply_liquid_glass, status_badge,
 };
 use crate::state::AppStore;
 
 pub fn live_view(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let fullscreen = store.player_fullscreen.get();
+        let solid = store.reduce_transparency.get();
+        let root_pad_x = if fullscreen { 0.0 } else { 24.0 };
+        let root_pad_b = if fullscreen { 0.0 } else { 20.0 };
+
+        view()
+            .relative()
+            .flex_1()
+            .flex_row()
+            .px(px(root_pad_x))
+            .pb(px(root_pad_b))
+            .gap(px(if fullscreen { 0.0 } else { 16.0 }))
+            .child(
+                // Main live player column
+                if fullscreen {
+                    live_main_column(store, true, solid).into_element()
+                } else {
+                    scroll()
+                        .flex_1()
+                        .child(live_main_column(store, false, solid))
+                        .into_element()
+                },
+            )
+            // Docked right sidebar when not fullscreen; overlay slide-over drawer when fullscreen
+            .child(when(
+                move || store.live_sidebar_open.get() && !fullscreen,
+                move || live_sidebar_panel(store, false),
+            ))
+            .child(when(
+                move || store.live_sidebar_open.get() && fullscreen,
+                move || {
+                    view()
+                        .absolute()
+                        .top(px(16.0))
+                        .right(px(16.0))
+                        .bottom(px(16.0))
+                        .z_index(40)
+                        .child(live_sidebar_panel(store, true))
+                },
+            ))
+    })
+}
+
+fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl IntoElement {
     view()
         .flex_1()
-        .flex_row()
-        .child(
-            // Main live player area
-            scroll().flex_1().child(
+        .gap(px(if fullscreen { 0.0 } else { 12.0 }))
+        // Header row (h=48, hidden in fullscreen)
+        .child((!fullscreen).then(|| {
+            dynamic(move || {
+                let is_dark = store.appearance_mode.with(|m| m != "light");
                 view()
-                    .p_5()
-                    .gap_4()
+                    .min_h(px(48.0))
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(12.0))
                     .child(
                         view()
                             .flex_row()
-                            .justify_between()
                             .items_center()
-                            .flex_wrap()
-                            .gap_3()
+                            .gap(px(10.0))
+                            .child(status_badge(StatusBadgeKind::Live))
                             .child(
-                                view()
+                                text(move || {
+                                    store
+                                        .active_live_channel
+                                        .with(|c| c.as_ref().map(|ch| format!("直播：{}", ch.name)))
+                                        .unwrap_or_else(|| "电视直播".to_string())
+                                })
+                                .test_id("live-active-channel")
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                button()
+                                    .test_id("btn-toggle-live-sidebar")
+                                    .h(px(36.0))
+                                    .px_3()
                                     .flex_row()
                                     .items_center()
-                                    .gap_3()
-                                    .child(status_badge(StatusBadgeKind::Live))
+                                    .gap(px(6.0))
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.live_sidebar_open.update(|v| *v = !*v))
+                                    .child(app_icon(
+                                        if store.live_sidebar_open.get() {
+                                            AppIcon::SidebarCollapse
+                                        } else {
+                                            AppIcon::SidebarExpand
+                                        },
+                                        16.0,
+                                        IconColors::fg(is_dark),
+                                    ))
                                     .child(
-                                        text(move || {
-                                            store
-                                                .active_live_channel
-                                                .with(|c| {
-                                                    c.as_ref()
-                                                        .map(|ch| format!("直播：{}", ch.name))
-                                                })
-                                                .unwrap_or_else(|| "电视直播".to_string())
+                                        text(if store.live_sidebar_open.get() {
+                                            "收起频道栏"
+                                        } else {
+                                            "展开频道栏"
                                         })
-                                        .test_id("live-active-channel")
-                                        .text_size(px(20.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || theme().foreground),
                                     ),
                             )
                             .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(app_button(
-                                        "btn-live-prev",
-                                        ButtonVariant::Secondary,
-                                        "上一频道 (↑)",
-                                        move || store.step_live_channel(-1),
-                                    ))
-                                    .child(app_button(
-                                        "btn-live-next",
-                                        ButtonVariant::Secondary,
-                                        "下一频道 (↓)",
-                                        move || store.step_live_channel(1),
-                                    ))
-                                    .child(app_button(
-                                        "btn-probe-channel",
-                                        ButtonVariant::Primary,
-                                        "线路测速",
-                                        move || store.probe_active_live_channel(),
-                                    ))
-                                    .child(app_button(
-                                        "btn-toggle-live-sidebar",
-                                        ButtonVariant::Secondary,
-                                        move || {
-                                            if store.live_sidebar_open.get() {
-                                                "收起频道栏"
-                                            } else {
-                                                "展开频道栏"
-                                            }
+                                button()
+                                    .accessibility_label("全屏直播")
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || store.player_fullscreen.update(|v| *v = !*v))
+                                    .child(app_icon(
+                                        if store.player_fullscreen.get() {
+                                            AppIcon::ExitFullscreen
+                                        } else {
+                                            AppIcon::Shared(TvIcon::Maximize)
                                         },
-                                        move || store.live_sidebar_open.update(|v| *v = !*v),
+                                        16.0,
+                                        IconColors::fg(is_dark),
                                     )),
                             ),
                     )
-                    .child(
-                        // Deep cinema live stage + EPG readout
-                        view()
-                            .h(px(340.0))
-                            .p_5()
-                            .rounded(px(Radius::DOCK))
-                            .border_curve(BorderCurve::Continuous)
-                            .bg_linear_to_b()
-                            .gradient_from(AdaptiveColor::rgb(0x0d0e14, 0x0d0e14))
-                            .gradient_to(AdaptiveColor::rgb(0x050507, 0x050507))
-                            .border_1()
-                            .border_color(AdaptiveColor::new(rgba(0x14141833), rgba(0xffffff1a)))
-                            .justify_between()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        text(move || {
-                                            format!(
-                                                "状态：{:?} · 引擎：{}",
-                                                store.player_state.get(),
-                                                store.player_backend_name.get()
-                                            )
-                                        })
-                                        .text_xs()
-                                        .tabular_nums()
-                                        .text_color(AdaptiveColor::rgb(0x9a9baa, 0x9a9baa)),
-                                    )
-                                    .child(status_badge(StatusBadgeKind::Live)),
-                            )
-                            .child(
-                                view()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text(move || {
-                                            store
-                                                .active_live_channel
-                                                .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                                                .unwrap_or_else(|| {
-                                                    "请选择右侧直播频道或拖入 M3U/TXT 文件"
-                                                        .to_string()
-                                                })
-                                        })
-                                        .text_size(px(24.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(white()),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            middle_truncate(&store.player_stream_url.get(), 64)
-                                        })
-                                        .text_xs()
-                                        .text_color(AdaptiveColor::rgb(0x9a9baa, 0x9a9baa)),
-                                    ),
-                            )
-                            .child(
-                                // EPG Current + Next + progress bar
-                                view()
-                                    .p_3()
-                                    .gap_2()
-                                    .rounded(px(Radius::CONTROL))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(AdaptiveColor::new(rgba(0x16171da8), rgba(0x16171da8)))
-                                    .border_1()
-                                    .border_color(AdaptiveColor::new(
-                                        rgba(0xffffff1a),
-                                        rgba(0xffffff1a),
-                                    ))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                text(move || {
-                                                    store
-                                                        .live_epg_current
-                                                        .with(|p| {
-                                                            p.as_ref().map(|e| {
-                                                                format!("正在播出：{}", e.title)
-                                                            })
-                                                        })
-                                                        .unwrap_or_else(|| {
-                                                            "正在播出：暂无 EPG 节目单".to_string()
-                                                        })
-                                                })
-                                                .test_id("live-epg-current")
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(AdaptiveColor::rgb(0xf2f2f5, 0xf2f2f5)),
-                                            )
-                                            .child(
-                                                text(move || {
-                                                    store
-                                                        .live_epg_next
-                                                        .with(|p| {
-                                                            p.as_ref().map(|e| {
-                                                                format!("即将播出：{}", e.title)
-                                                            })
-                                                        })
-                                                        .unwrap_or_default()
-                                                })
-                                                .test_id("live-epg-next")
-                                                .text_xs()
-                                                .text_color(AdaptiveColor::rgb(0x9a9baa, 0x9a9baa)),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .h(px(4.0))
-                                            .rounded(px(Radius::PILL))
-                                            .bg(AdaptiveColor::new(
-                                                rgba(0xffffff1f),
-                                                rgba(0xffffff1f),
-                                            ))
-                                            .overflow_hidden()
-                                            .child(
-                                                view()
-                                                    .h_full()
-                                                    .w(relative(0.42))
-                                                    .rounded(px(Radius::PILL))
-                                                    .bg(move || theme().primary),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(dynamic(move || {
-                        let probes = store.live_probe_results.get();
-                        if probes.is_empty() {
-                            return None;
-                        }
-                        let cfg = GlassConfig::from_store(store);
-                        let card = view()
-                            .p_4()
-                            .gap_3()
-                            .rounded(px(Radius::CARD))
-                            .child(
-                                text("并发测速结果（按首包耗时升序）")
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .children(probes.into_iter().map(|r| {
-                                let badge = StatusBadgeKind::Latency {
-                                    ms: if r.reachable { r.latency_ms } else { None },
-                                    error: if r.reachable {
-                                        None
-                                    } else {
-                                        Some(r.error.unwrap_or_else(|| "error".into()))
-                                    },
-                                };
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .py_1()
-                                    .child(
-                                        text(middle_truncate(&r.url, 56))
-                                            .text_xs()
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                                    .child(status_badge(badge))
-                            }));
-                        Some(apply_liquid_glass(card, GlassKind::Panel, cfg))
-                    })),
-            ),
-        )
-        .child(when(store.live_sidebar_open, move || {
-            dynamic(move || {
-                let cfg = GlassConfig::from_store(store);
-                let side = view()
-                    .w(px(304.0))
-                    .border_l_1()
-                    .border_color(move || theme().sidebar_border)
-                    .p_4()
+            })
+        }))
+        // 16:9 black cinema live stage with clean minimal HUD (expands edge-to-edge in fullscreen)
+        .child(
+            {
+                let stage = view()
+                    .min_h(px(if fullscreen { 420.0 } else { 360.0 }))
+                    .h(px(if fullscreen { 720.0 } else { 360.0 }));
+                if fullscreen { stage.flex_1() } else { stage }
+            }
+            .p_5()
+            .rounded(px(if fullscreen { 0.0 } else { Radius::CARD }))
+            .border_curve(BorderCurve::Continuous)
+            .bg(rgb(0x050507))
+            .border_1()
+            .border_color(if fullscreen {
+                AdaptiveColor::TRANSPARENT
+            } else {
+                AdaptiveColor::new(rgba(0xffffff1a), rgba(0xffffff1a))
+            })
+            .justify_between()
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
                     .gap_3()
                     .child(
-                        text("频道列表与分组")
-                            .text_base()
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(status_badge(StatusBadgeKind::Live))
+                            .child(fullscreen.then(|| {
+                                text(move || {
+                                    store
+                                        .active_live_channel
+                                        .with(|c| c.as_ref().map(|ch| format!("直播：{}", ch.name)))
+                                        .unwrap_or_else(|| "电视直播".to_string())
+                                })
+                                .test_id("live-active-channel")
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(white())
+                            })),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(move || {
+                                    store.active_live_channel.with(|c| {
+                                        let total = c.as_ref().map(|x| x.urls.len()).unwrap_or(0);
+                                        let cur = store.tv_live_line_index.get();
+                                        if total == 0 {
+                                            "无可用线路".to_string()
+                                        } else {
+                                            format!("线路 {}/{total}", cur.min(total - 1) + 1)
+                                        }
+                                    })
+                                })
+                                .test_id("desktop-live-line-status")
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(rgb(0xf4c76b)),
+                            )
+                            .child(fullscreen.then(|| {
+                                view()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        button()
+                                            .test_id("btn-toggle-live-sidebar")
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(if solid {
+                                                rgb(0x262832)
+                                            } else {
+                                                rgba(0xffffff1f)
+                                            })
+                                            .items_center()
+                                            .justify_center()
+                                            .on_press(move || {
+                                                store.live_sidebar_open.update(|v| *v = !*v)
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    if store.live_sidebar_open.get() {
+                                                        "收起频道"
+                                                    } else {
+                                                        "频道栏"
+                                                    }
+                                                })
+                                                .text_xs()
+                                                .text_color(white()),
+                                            ),
+                                    )
+                                    .child(
+                                        button()
+                                            .accessibility_label("退出全屏")
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(if solid {
+                                                rgb(0x262832)
+                                            } else {
+                                                rgba(0xffffff1f)
+                                            })
+                                            .items_center()
+                                            .justify_center()
+                                            .on_press(move || store.player_fullscreen.set(false))
+                                            .child(text("退出全屏").text_xs().text_color(white())),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                view().items_center().gap_2().child(
+                    text(move || {
+                        store
+                            .active_live_channel
+                            .with(|c| c.as_ref().map(|ch| ch.name.clone()))
+                            .unwrap_or_else(|| "请选择右侧频道或拖入 M3U/TXT 文件".to_string())
+                    })
+                    .text_size(px(28.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(white()),
+                ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        button()
+                            .accessibility_label("播放或暂停直播")
+                            .h(px(36.0))
+                            .px_3()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(Radius::CONTROL))
+                            .bg(if solid {
+                                rgb(0x262832)
+                            } else {
+                                rgba(0xffffff1f)
+                            })
+                            .cursor_pointer()
+                            .on_press(move || store.toggle_play_pause())
+                            .child(dynamic(move || {
+                                let playing =
+                                    matches!(store.player_state.get(), PlayerState::Playing);
+                                app_icon(
+                                    AppIcon::Shared(if playing {
+                                        TvIcon::Pause
+                                    } else {
+                                        TvIcon::Play
+                                    }),
+                                    16.0,
+                                    "#FFFFFF",
+                                )
+                            }))
+                            .child(
+                                text(move || match store.player_state.get() {
+                                    PlayerState::Playing => "暂停",
+                                    _ => "播放",
+                                })
+                                .text_xs()
+                                .text_color(white()),
+                            ),
+                    )
+                    .child(
+                        text(move || {
+                            let is_demo = store.live_epg_is_demo.get();
+                            store
+                                .live_epg_current
+                                .with(|p| {
+                                    p.as_ref().map(|e| {
+                                        let range = format_epg_time_range(e, is_demo);
+                                        if range.is_empty() {
+                                            format!("正在播出：{}", e.title)
+                                        } else {
+                                            format!("正在播出：{range} {}", e.title)
+                                        }
+                                    })
+                                })
+                                .unwrap_or_else(|| "暂无节目单".to_string())
+                        })
+                        .text_xs()
+                        .number_of_lines(1)
+                        .text_color(rgb(0xd4d4dc)),
+                    ),
+            ),
+        )
+        // Action bar: line switch buttons + prev/next + probe (hidden in fullscreen)
+        .child((!fullscreen).then(|| {
+            dynamic(move || {
+                let ch_urls = store
+                    .active_live_channel
+                    .with(|c| c.as_ref().map(|x| x.urls.clone()))
+                    .unwrap_or_default();
+                let cur_line = store.tv_live_line_index.get();
+                let probing = store.live_probe_pending.get();
+
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(app_button(
+                                "btn-live-prev",
+                                ButtonVariant::Secondary,
+                                "上一频道",
+                                move || store.step_live_channel(-1),
+                            ))
+                            .child(app_button(
+                                "btn-live-next",
+                                ButtonVariant::Secondary,
+                                "下一频道",
+                                move || store.step_live_channel(1),
+                            ))
+                            .child(app_button(
+                                "btn-probe-channel",
+                                ButtonVariant::Primary,
+                                if probing {
+                                    "测速中..."
+                                } else {
+                                    "线路测速"
+                                },
+                                move || store.probe_active_live_channel(),
+                            )),
+                    )
+                    .child((ch_urls.len() > 1).then(|| {
+                        view().flex_row().items_center().gap(px(6.0)).children(
+                            (0..ch_urls.len()).map(move |i| {
+                                let active = i == cur_line;
+                                let tid = format!("desktop-live-line-{i}");
+                                button()
+                                    .test_id(&tid)
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Radius::PILL))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if active {
+                                            theme().primary
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .bg(move || if active { theme().accent } else { theme().card })
+                                    .cursor_pointer()
+                                    .on_press(move || store.switch_live_line_to(i))
+                                    .child(
+                                        text(format!("线路 {}", i + 1))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(move || {
+                                                if active {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    )
+                            }),
+                        )
+                    }))
+            })
+        }))
+        // Concurrent probe results mapped back to TRUE URL indices
+        .child((!fullscreen).then(|| {
+            dynamic(move || {
+                let probes = store.live_probe_results.get();
+                if probes.is_empty() {
+                    return None;
+                }
+                let ch_urls = store
+                    .active_live_channel
+                    .with(|c| c.as_ref().map(|x| x.urls.clone()))
+                    .unwrap_or_default();
+                let matched = resolve_live_probe_indices(&ch_urls, &probes);
+                let cfg = GlassConfig::from_store(store);
+                let card = view()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(Radius::CARD))
+                    .child(
+                        text("并发测速结果（按首包耗时升序）")
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().foreground),
                     )
-                    .child(
-                        // Group chips
-                        dynamic(move || {
-                            let groups = store.live_groups.get();
-                            let active = store.active_live_group.get();
-                            view().flex_row().flex_wrap().gap_2().children(
-                                groups.into_iter().enumerate().map(move |(idx, g)| {
-                                    let name = g.name.clone();
-                                    let selected = name == active;
-                                    let tid = format!("live-group-{idx}");
-                                    let click_name = name.clone();
-                                    button()
-                                        .test_id(&tid)
-                                        .px_3()
-                                        .py(px(5.0))
-                                        .rounded(px(Radius::PILL))
-                                        .border_1()
-                                        .border_color(move || {
-                                            if selected {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if selected {
-                                                theme().primary
-                                            } else {
-                                                theme().secondary
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .transition_colors()
-                                        .duration(Motion::DUR_FAST)
-                                        .ease_bezier(
-                                            Motion::EASE_OUT_STRONG.0,
-                                            Motion::EASE_OUT_STRONG.1,
-                                            Motion::EASE_OUT_STRONG.2,
-                                            Motion::EASE_OUT_STRONG.3,
-                                        )
-                                        .on_press(move || {
-                                            store.select_live_group(click_name.clone());
-                                        })
-                                        .child(
-                                            text(name)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if selected {
-                                                        theme().primary_foreground
-                                                    } else {
-                                                        theme().secondary_foreground
-                                                    }
-                                                }),
-                                        )
-                                }),
+                    .children(matched.into_iter().map(|(true_idx, r)| {
+                        let badge = StatusBadgeKind::Latency {
+                            ms: if r.reachable { r.latency_ms } else { None },
+                            error: if r.reachable {
+                                None
+                            } else {
+                                Some(r.error.unwrap_or_else(|| "error".into()))
+                            },
+                        };
+                        let reachable = r.reachable;
+                        let tid = format!("desktop-probe-result-{true_idx}");
+                        button()
+                            .test_id(&tid)
+                            .disabled(!reachable)
+                            .min_h(px(40.0))
+                            .px_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().muted)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .on_press(move || {
+                                if reachable {
+                                    store.switch_live_line_to(true_idx);
+                                }
+                            })
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        text(format!("线路 {}", true_idx + 1))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(safe_url_summary(&r.url, 44))
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
                             )
-                        }),
-                    )
-                    .child(
-                        // Channel list in active group
-                        scroll().flex_1().child(dynamic(move || {
-                            let groups = store.live_groups.get();
-                            let active_group = store.active_live_group.get();
-                            let active_ch_name = store
-                                .active_live_channel
-                                .with(|c| c.as_ref().map(|ch| ch.name.clone()));
-
-                            let channels = groups
-                                .into_iter()
-                                .find(|g| g.name == active_group)
-                                .map(|g| g.channels)
-                                .unwrap_or_default();
-
-                            if channels.is_empty() {
-                                return empty_state(
-                                    EmptySize::Card,
-                                    "直",
-                                    "请先导入含直播源的订阅或拖放 M3U 文件",
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .into_element();
-                            }
-
-                            view()
-                                .gap_2()
-                                .children(channels.into_iter().enumerate().map(move |(idx, ch)| {
-                                    let is_curr =
-                                        active_ch_name.as_deref() == Some(ch.name.as_str());
-                                    let tid = format!("live-channel-{idx}");
-                                    let label = ch.name.clone();
-                                    let lines_badge = format!("{}路", ch.urls.len());
-                                    button()
-                                        .test_id(&tid)
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(Radius::CONTROL))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .bg(move || {
-                                            if is_curr {
-                                                theme().accent
-                                            } else {
-                                                theme().card
-                                            }
-                                        })
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_curr {
-                                                theme().primary.opacity(0.45)
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .transition_colors()
-                                        .duration(Motion::DUR_FAST)
-                                        .ease_bezier(
-                                            Motion::EASE_OUT_STRONG.0,
-                                            Motion::EASE_OUT_STRONG.1,
-                                            Motion::EASE_OUT_STRONG.2,
-                                            Motion::EASE_OUT_STRONG.3,
-                                        )
-                                        .on_press(move || store.select_live_channel(ch.clone()))
-                                        .child(
-                                            text(label)
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if is_curr {
-                                                        theme().accent_foreground
-                                                    } else {
-                                                        theme().card_foreground
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            text(lines_badge)
-                                                .text_xs()
-                                                .tabular_nums()
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                }))
-                                .into_element()
-                        })),
-                    );
-                apply_liquid_glass(side, GlassKind::Sidebar, cfg)
+                            .child(status_badge(badge))
+                    }));
+                Some(apply_liquid_glass(card, GlassKind::Panel, cfg))
             })
         }))
+}
+
+fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
+    dynamic(move || {
+        let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let now_ts = store.live_epg_query_ts.get();
+        let is_demo = store.live_epg_is_demo.get();
+
+        let side =
+            view()
+                .w(px(336.0))
+                .flex_shrink_0()
+                .p(px(16.0))
+                .gap(px(12.0))
+                .rounded(px(Radius::DOCK))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            text("频道与节目单")
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label("收起频道栏")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(Radius::BADGE))
+                                .items_center()
+                                .justify_center()
+                                .on_press(move || store.live_sidebar_open.set(false))
+                                .child(app_icon(AppIcon::Close, 15.0, IconColors::muted(is_dark))),
+                        ),
+                )
+                // Groups strip
+                .child(dynamic(move || {
+                    let groups = store.live_groups.get();
+                    let active = store.active_live_group.get();
+                    scroll()
+                        .horizontal()
+                        .child(view().flex_row().gap_2().children(
+                            groups.into_iter().enumerate().map(move |(idx, g)| {
+                                let name = g.name.clone();
+                                let selected = name == active;
+                                let tid = format!("live-group-{idx}");
+                                let click_name = name.clone();
+                                button()
+                                    .test_id(&tid)
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Radius::PILL))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if selected {
+                                            theme().primary
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if selected {
+                                            theme().primary
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        store.select_live_group(click_name.clone());
+                                    })
+                                    .child(
+                                        text(name)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if selected {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    )
+                            }),
+                        ))
+                }))
+                // Channel list
+                .child(scroll().flex_1().child(dynamic(move || {
+                    let groups = store.live_groups.get();
+                    let active_group = store.active_live_group.get();
+                    let active_ch_name = store
+                        .active_live_channel
+                        .with(|c| c.as_ref().map(|ch| ch.name.clone()));
+
+                    let channels = groups
+                        .into_iter()
+                        .find(|g| g.name == active_group)
+                        .map(|g| g.channels)
+                        .unwrap_or_default();
+
+                    if channels.is_empty() {
+                        return view()
+                            .p_4()
+                            .items_center()
+                            .gap_3()
+                            .child(icon_empty_box(AppIcon::Shared(TvIcon::Live), is_dark, 44.0))
+                            .child(
+                                text("请导入含直播源的订阅或拖入 M3U")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .into_element();
+                    }
+
+                    view()
+                        .gap(px(6.0))
+                        .children(channels.into_iter().enumerate().map(move |(idx, ch)| {
+                            let is_curr = active_ch_name.as_deref() == Some(ch.name.as_str());
+                            let tid = format!("live-channel-{idx}");
+                            let label = ch.name.clone();
+                            let lines_badge = format!("{}线", ch.urls.len());
+                            button()
+                                .test_id(&tid)
+                                .h(px(48.0))
+                                .px_3()
+                                .rounded(px(Radius::CONTROL))
+                                .border_curve(BorderCurve::Continuous)
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .bg(move || {
+                                    if is_curr {
+                                        theme().accent
+                                    } else {
+                                        theme().card
+                                    }
+                                })
+                                .border_1()
+                                .border_color(move || {
+                                    if is_curr {
+                                        theme().primary.opacity(0.55)
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .cursor_pointer()
+                                .transition_colors()
+                                .duration(Motion::DUR_FAST)
+                                .on_press(move || store.select_live_channel(ch.clone()))
+                                .child(
+                                    text(format!("{:02}", idx + 1))
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(label)
+                                        .flex_1()
+                                        .text_sm()
+                                        .font_weight(if is_curr {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .number_of_lines(1)
+                                        .text_color(move || {
+                                            if is_curr {
+                                                theme().accent_foreground
+                                            } else {
+                                                theme().card_foreground
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    text(lines_badge)
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(is_curr.then(|| {
+                                    app_icon(
+                                        AppIcon::Shared(TvIcon::Check),
+                                        14.0,
+                                        IconColors::primary(is_dark),
+                                    )
+                                }))
+                        }))
+                        .into_element()
+                })))
+                // EPG Current + Next + real clamped progress bar
+                .child(dynamic(move || {
+                    let curr = store.live_epg_current.get();
+                    let next = store.live_epg_next.get();
+                    let progress = curr.as_ref().and_then(|p| epg_progress_ratio(p, now_ts));
+                    view()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(Radius::CONTROL))
+                        .bg(move || theme().muted)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(curr.as_ref().and_then(|e| {
+                                    let range = format_epg_time_range(e, is_demo);
+                                    (!range.is_empty()).then(|| {
+                                        text(range)
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .text_color(move || theme().primary)
+                                    })
+                                }))
+                                .child(
+                                    text(
+                                        curr.as_ref()
+                                            .map(|e| format!("正在播出：{}", e.title))
+                                            .unwrap_or_else(|| "正在播出：暂无节目单".to_string()),
+                                    )
+                                    .test_id("live-epg-current")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .flex_1()
+                                    .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(progress.map(|pct| {
+                            view()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(Radius::PILL))
+                                .bg(move || theme().border)
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(pct))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(move || theme().primary),
+                                )
+                        }))
+                        .child(
+                            view()
+                                .test_id("desktop-live-epg-next")
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(next.as_ref().and_then(|e| {
+                                    let range = format_epg_time_range(e, is_demo);
+                                    (!range.is_empty()).then(|| {
+                                        text(range)
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .text_color(move || theme().muted_foreground)
+                                    })
+                                }))
+                                .child(
+                                    text(
+                                        next.as_ref()
+                                            .map(|e| format!("即将播出：{}", e.title))
+                                            .unwrap_or_else(|| "即将播出：暂无预告".to_string()),
+                                    )
+                                    .test_id("live-epg-next")
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .flex_1()
+                                    .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                }));
+
+        apply_liquid_glass(side, GlassKind::Sidebar, cfg)
+    })
 }

@@ -1,222 +1,627 @@
-//! Desktop Discover view: EmptyState onboarding, Cinema Hero Continue-Watching / Featured
-//! spotlight banner, category tabs, skeleton loading grid (zero CLS), and 2:3 poster wall.
+//! Desktop Discover view (spec §2.2):
+//! - Onboarding empty state with official 3D `brand_logo(72)` and single primary CTA.
+//! - Direct horizontal site strip (`site-chip-{key}`) with friendly Chinese names & Refresh.
+//! - 16:9 widescreen Hero Spotlight (`C×248`, `R=20`) with dark left scrim & content-hugging actions.
+//! - Conditional Continue Watching horizontal row (`desktop-continue-row`, real progress bar, `btn-hero-resume`).
+//! - Category underline tabs + responsive 5-col / 6-col `media_poster_card` poster wall.
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::components::poster_card;
-use crate::design::{
-    ButtonVariant, EmptySize, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
-    apply_liquid_glass, empty_state, skeleton_poster_grid, status_badge,
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
+use crate::components::media_art::{
+    content_badge, friendly_site, is_supported_site_type, media_art_frame, media_poster_card,
+    site_type_short,
 };
+use crate::design::{Motion, Radius};
+use crate::layouts::desktop::desktop_content_width;
+use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
 pub fn discover_view(store: AppStore) -> impl IntoElement {
     scroll().flex_1().child(
         view()
-            .p_5()
-            .gap_4()
-            .child(when(
-                move || store.active_repo.with(Option::is_none),
-                move || {
-                    empty_state(
-                        EmptySize::Page,
-                        "D",
-                        "欢迎使用 Dragonfly（蜻蜓）桌面端",
-                        Some("导入 TVBox / CatVod 订阅配置，或一键载入内置测试订阅体验完整点播、聚合搜索与直播流程。"),
-                        Some((
-                            "btn-empty-load-demo",
-                            "载入内置测试订阅",
-                            Box::new(move || store.load_demo_subscription()),
-                        )),
-                        Some((
-                            "btn-empty-open-repo",
-                            "输入订阅链接",
-                            Box::new(move || store.repo_modal_open.set(true)),
-                        )),
-                    )
-                },
-            ))
-            .child(
-                // Cinema Hero Spotlight (latest watch history or first featured VOD)
-                dynamic(move || {
-                    if store.active_repo.with(Option::is_none) {
-                        return None;
-                    }
-                    let cfg = GlassConfig::from_store(store);
-                    let resume_item = store.history_items.with(|list| list.first().cloned());
-                    let featured_vod = store.poster_items.with(|list| list.first().cloned());
+            .px(px(24.0))
+            .pb(px(24.0))
+            .gap(px(20.0))
+            .items_center()
+            .child(dynamic(move || {
+                let content_w = desktop_content_width(store);
+                let is_dark = store.appearance_mode.with(|m| m != "light");
 
-                    if let Some(hist) = resume_item {
-                        let site_key = hist.site_key.clone();
-                        let vod_id = hist.vod_id.clone();
-                        let pos_label = format_duration_ms(hist.position_ms.max(0) as u64);
-                        let dur_label = format_duration_ms(hist.duration_ms.max(0) as u64);
-                        let hero = view()
-                            .p_5()
-                            .rounded(px(Radius::DOCK))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .gap_2()
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(status_badge(StatusBadgeKind::Quality(
-                                                "继续观看".to_string(),
-                                            )))
-                                            .child(
-                                                text(format!(
-                                                    "{} · {} ({pos_label} / {dur_label})",
-                                                    hist.play_flag, hist.episode_name
-                                                ))
-                                                .text_xs()
-                                                .tabular_nums()
-                                                .text_color(move || theme().muted_foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        text(hist.title)
-                                            .text_size(px(22.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .number_of_lines(1)
-                                            .text_color(move || theme().foreground),
-                                    ),
-                            )
-                            .child(app_button(
-                                "btn-hero-resume",
-                                ButtonVariant::Primary,
-                                "继续播放",
-                                move || store.open_detail(site_key.clone(), vod_id.clone()),
-                            ));
-                        return Some(apply_liquid_glass(hero, GlassKind::Panel, cfg));
-                    }
-
-                    let vod = featured_vod?;
-                    let site_key = vod.site_key.clone();
-                    let vod_id = vod.vod_id.clone();
-                    let subtitle = [
-                        vod.year.clone().unwrap_or_default(),
-                        vod.remarks.clone(),
-                    ]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                    let hero = view()
-                        .p_5()
-                        .rounded(px(Radius::DOCK))
-                        .flex_row()
+                if store.active_repo.with(Option::is_none) {
+                    return view()
+                        .w(px(content_w))
+                        .pt(px(80.0))
                         .items_center()
-                        .justify_between()
-                        .gap_4()
                         .child(
                             view()
-                                .flex_1()
-                                .gap_2()
+                                .max_w(px(560.0))
+                                .items_center()
+                                .gap(px(16.0))
+                                .child(brand_logo(72.0))
+                                .child(
+                                    text("欢迎使用 Dragonfly（蜻蜓）桌面端")
+                                        .text_size(px(28.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text("导入 TVBox / CatVod 订阅，或先载入内置测试订阅体验完整点播、聚合搜索与直播。")
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
                                 .child(
                                     view()
+                                        .pt_2()
                                         .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(status_badge(StatusBadgeKind::Quality(
-                                            "今日放映".to_string(),
-                                        )))
+                                        .gap(px(12.0))
                                         .child(
-                                            text(subtitle)
-                                                .text_xs()
-                                                .tabular_nums()
-                                                .text_color(move || theme().muted_foreground),
+                                            button()
+                                                .test_id("btn-empty-load-demo")
+                                                .h(px(40.0))
+                                                .px_5()
+                                                .rounded(px(Radius::CONTROL))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .bg(move || {
+                                                    if is_dark {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().accent_foreground
+                                                    }
+                                                })
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_press(move || store.load_demo_subscription())
+                                                .child(
+                                                    text("载入测试订阅")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || {
+                                                            if is_dark {
+                                                                theme().primary_foreground
+                                                            } else {
+                                                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                                            }
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .test_id("btn-empty-open-repo")
+                                                .h(px(40.0))
+                                                .px_5()
+                                                .rounded(px(Radius::CONTROL))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .bg(move || theme().secondary)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    store.app_push_modal_open.set(false);
+                                                    store.repo_modal_open.set(true);
+                                                })
+                                                .child(
+                                                    text("输入订阅链接")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || theme().secondary_foreground),
+                                                ),
                                         ),
-                                )
-                                .child(
-                                    text(vod.title)
-                                        .text_size(px(22.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .number_of_lines(1)
-                                        .text_color(move || theme().foreground),
                                 ),
                         )
-                        .child(app_button(
-                            "btn-hero-play",
-                            ButtonVariant::Primary,
-                            "立即播放",
-                            move || store.open_detail(site_key.clone(), vod_id.clone()),
-                        ));
-                    Some(apply_liquid_glass(hero, GlassKind::Panel, cfg))
-                }),
-            )
-            .child(
-                // Category tabs
-                dynamic(move || {
-                    let cats = store.categories.get();
-                    if cats.is_empty() {
-                        return None;
-                    }
-                    let active_cat = store.active_category_id.get();
-                    let all_active = active_cat.is_none();
-                    Some(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(category_chip("cat-tab-all", "全部推荐", all_active, move || {
-                                store.select_category(None);
-                            }))
-                            .children(cats.into_iter().map(move |cat| {
-                                let tid_val = cat.type_id.clone();
-                                let label = cat.type_name.clone();
-                                let selected = active_cat.as_deref() == Some(tid_val.as_str());
-                                let test_id = format!("cat-tab-{tid_val}");
-                                category_chip(&test_id, label, selected, move || {
-                                    store.select_category(Some(tid_val.clone()));
-                                })
-                            })),
-                    )
-                }),
-            )
-            .child(
-                // Skeleton loading grid (Kubai 017) or 2:3 Poster grid
-                dynamic(move || {
-                    let items = store.poster_items.get();
-                    if items.is_empty() {
-                        if store.loading.get() && store.active_repo.with(Option::is_some) {
-                            return Some(skeleton_poster_grid(8).into_element());
-                        }
-                        return None;
-                    }
-                    let reduce_tx = store.reduce_transparency.get();
-                    Some(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_4()
-                            .children(items.into_iter().map(move |vod| {
-                                let tid = format!("vod-card-{}", vod.vod_id);
-                                poster_card(
-                                    vod,
-                                    tid,
-                                    false,
-                                    reduce_tx,
-                                    move |site_key, vod_id| {
-                                        store.open_detail(site_key, vod_id);
-                                    },
-                                )
-                            }))
-                            .into_element(),
-                    )
-                }),
-            ),
+                        .into_element();
+                }
+
+                view()
+                    .w(px(content_w))
+                    .gap(px(20.0))
+                    // 1. Direct horizontal site strip (keeps `site-chip-{key}` directly clickable!)
+                    .child(site_strip(store, is_dark))
+                    // 2. Widescreen 16:9 Cinema Hero Spotlight
+                    .child(hero_spotlight(store, content_w, is_dark))
+                    // 3. Conditional Continue Watching horizontal row
+                    .child(continue_watching_row(store, is_dark))
+                    // 4. Category underline tabs
+                    .child(category_bar(store))
+                    // 5. Responsive 2:3 Poster Wall
+                    .child(poster_wall(store, content_w))
+                    .into_element()
+            })),
     )
 }
 
-fn category_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
+fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
+    dynamic(move || {
+        let sites = store.sites.get();
+        if sites.is_empty() {
+            return None;
+        }
+        let active_key = store.active_site_key.get();
+        let all_sites = sites.clone();
+        Some(
+            view()
+                .h(px(40.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    scroll().horizontal().flex_1().child(
+                        view().flex_row().items_center().gap(px(8.0)).children(
+                            sites
+                                .into_iter()
+                                .filter(|s| is_supported_site_type(s.site_type))
+                                .map(move |site| {
+                                    let key = site.key.clone();
+                                    let display = friendly_site(&all_sites, &key);
+                                    let proto = site_type_short(site.site_type);
+                                    let is_active = active_key.as_deref() == Some(key.as_str());
+                                    let tid = format!("site-chip-{key}");
+                                    button()
+                                        .test_id(&tid)
+                                        .h(px(36.0))
+                                        .px_3()
+                                        .gap(px(6.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .rounded(px(Radius::PILL))
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_active {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_active {
+                                                if is_dark {
+                                                    theme().primary
+                                                } else {
+                                                    theme().accent_foreground
+                                                }
+                                            } else {
+                                                theme().card
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .transition_colors()
+                                        .duration(Motion::DUR_FAST)
+                                        .on_press(move || store.select_site(key.clone()))
+                                        .child(is_active.then(|| {
+                                            app_icon(
+                                                AppIcon::Shared(TvIcon::Check),
+                                                13.0,
+                                                if is_dark {
+                                                    IconColors::primary_fg(true)
+                                                } else {
+                                                    IconColors::white()
+                                                },
+                                            )
+                                        }))
+                                        .child(
+                                            text(display)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || {
+                                                    if is_active {
+                                                        if is_dark {
+                                                            theme().primary_foreground
+                                                        } else {
+                                                            AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                                        }
+                                                    } else {
+                                                        theme().foreground
+                                                    }
+                                                }),
+                                        )
+                                        .child(text(proto).text_xs().text_color(move || {
+                                            if is_active {
+                                                if is_dark {
+                                                    theme().primary_foreground.opacity(0.75)
+                                                } else {
+                                                    AdaptiveColor::new(
+                                                        rgba(0xffffffcc),
+                                                        rgba(0xffffffcc),
+                                                    )
+                                                }
+                                            } else {
+                                                theme().muted_foreground
+                                            }
+                                        }))
+                                }),
+                        ),
+                    ),
+                )
+                .child(
+                    button()
+                        .accessibility_label("刷新当前站点")
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .rounded(px(Radius::PILL))
+                        .bg(move || theme().card)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(move || theme().accent))
+                        .on_press(move || store.refresh_active_site())
+                        .child(app_icon(
+                            AppIcon::Shared(TvIcon::Refresh),
+                            15.0,
+                            IconColors::muted(is_dark),
+                        )),
+                ),
+        )
+    })
+}
+
+fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoElement {
+    dynamic(move || {
+        let vod = store.poster_items.with(|list| list.first().cloned())?;
+        let sk_play = vod.site_key.clone();
+        let vid_play = vod.vod_id.clone();
+        let sk_detail = vod.site_key.clone();
+        let vid_detail = vod.vod_id.clone();
+        let title = vod.title.clone();
+        let meta = [vod.year.clone().unwrap_or_default(), vod.remarks.clone()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let hero_h = 248.0;
+
+        Some(
+            view()
+                .relative()
+                .w(px(content_w))
+                .h(px(hero_h))
+                .rounded(px(Radius::DOCK))
+                .border_curve(BorderCurve::Continuous)
+                .overflow_hidden()
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(rgb(0x0b0e17))
+                // Full-bleed widescreen 16:9 bespoke theatrical art
+                .child(view().absolute().inset_0().child(media_art_frame(
+                    &title,
+                    None,
+                    content_w,
+                    hero_h,
+                    Radius::DOCK,
+                    false,
+                )))
+                // Dark left-to-right gradient scrim for crisp >= 68% contrast on hero typography
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg_linear_to_r()
+                        .gradient_from(rgba(0x09090be0))
+                        .gradient_to(rgba(0x09090b28)),
+                )
+                // Content column (capped at ~52% width)
+                .child(
+                    view()
+                        .relative()
+                        .h_full()
+                        .max_w(px((content_w * 0.56).max(320.0)))
+                        .p(px(24.0))
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(content_badge(
+                            "今日放映",
+                            AdaptiveColor::new(rgba(0xe5a93c33), rgba(0xe5a93c33)),
+                            AdaptiveColor::rgb(0xf4c76b, 0xf4c76b),
+                            Some(AdaptiveColor::new(rgba(0xe5a93c66), rgba(0xe5a93c66))),
+                            Radius::PILL,
+                        ))
+                        .child(
+                            text(title)
+                                .text_size(px(34.0))
+                                .line_height(px(42.0))
+                                .font_weight(FontWeight::BOLD)
+                                .number_of_lines(2)
+                                .text_color(white()),
+                        )
+                        .child(
+                            text(meta)
+                                .text_sm()
+                                .tabular_nums()
+                                .text_color(rgb(0xd4d4dc)),
+                        )
+                        .child(
+                            view()
+                                .pt_1()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    button()
+                                        .test_id("btn-hero-play")
+                                        .self_start()
+                                        .h(px(40.0))
+                                        .px_5()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded(px(Radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(rgb(0xe5a93c))
+                                        .cursor_pointer()
+                                        .active(|s| s.opacity(0.84))
+                                        .on_press(move || {
+                                            store.quick_play_vod(
+                                                sk_play.clone(),
+                                                vid_play.clone(),
+                                                None,
+                                            );
+                                        })
+                                        .child(app_icon(
+                                            AppIcon::Shared(TvIcon::Play),
+                                            16.0,
+                                            "#0D0B07",
+                                        ))
+                                        .child(
+                                            text("立即播放")
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0d0b07)),
+                                        ),
+                                )
+                                .child({
+                                    let solid = store.reduce_transparency.get();
+                                    let detail_bg = if solid {
+                                        AdaptiveColor::rgb(0x262832, 0x262832)
+                                    } else {
+                                        AdaptiveColor::new(rgba(0xffffff1f), rgba(0xffffff1f))
+                                    };
+                                    let detail_border = if solid {
+                                        AdaptiveColor::rgb(0x3a3d4c, 0x3a3d4c)
+                                    } else {
+                                        AdaptiveColor::new(rgba(0xffffff38), rgba(0xffffff38))
+                                    };
+                                    button()
+                                        .h(px(40.0))
+                                        .px_4()
+                                        .rounded(px(Radius::CONTROL))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .bg(detail_bg)
+                                        .border_1()
+                                        .border_color(detail_border)
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            store
+                                                .open_detail(sk_detail.clone(), vid_detail.clone());
+                                        })
+                                        .child(
+                                            text("查看详情")
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(white()),
+                                        )
+                                }),
+                        ),
+                ),
+        )
+    })
+}
+
+fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
+    dynamic(move || {
+        let items = store.history_items.get();
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            view()
+                .test_id("desktop-continue-row")
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text("继续观看")
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    store.refresh_library();
+                                    store.navigate_root(Route::History);
+                                })
+                                .child(
+                                    text("全部记录")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().accent_foreground),
+                                ),
+                        ),
+                )
+                .child(
+                    scroll().horizontal().child(
+                        view().flex_row().gap(px(16.0)).children(
+                            items
+                                .into_iter()
+                                .take(10)
+                                .enumerate()
+                                .map(move |(idx, hist)| {
+                                    let sk = hist.site_key.clone();
+                                    let vid = hist.vod_id.clone();
+                                    let sk_play = hist.site_key.clone();
+                                    let vid_play = hist.vod_id.clone();
+                                    let ep_idx = hist.episode_index.max(0) as usize;
+                                    let pos = hist.position_ms.max(0) as u64;
+                                    let dur = hist.duration_ms.max(0) as u64;
+                                    let pct = if dur > 0 {
+                                        (pos as f32 / dur as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let tid = format!(
+                                        "desktop-continue-{}-{}",
+                                        hist.site_key, hist.vod_id
+                                    );
+                                    let play_tid = if idx == 0 {
+                                        "btn-hero-resume".to_string()
+                                    } else {
+                                        format!("desktop-continue-play-{idx}")
+                                    };
+
+                                    view()
+                                        .test_id(&tid)
+                                        .w(px(224.0))
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            store.open_detail(sk.clone(), vid.clone());
+                                        })
+                                        .child(
+                                            view()
+                                                .relative()
+                                                .w(px(224.0))
+                                                .h(px(126.0))
+                                                .rounded(px(Radius::CONTROL))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .child(media_art_frame(
+                                                    &hist.title,
+                                                    None,
+                                                    224.0,
+                                                    126.0,
+                                                    Radius::CONTROL,
+                                                    false,
+                                                ))
+                                                .child(
+                                                    // Bottom gradient + independent resume Play button
+                                                    button()
+                                                        .test_id(&play_tid)
+                                                        .accessibility_label(format!(
+                                                            "继续播放 {}",
+                                                            hist.title
+                                                        ))
+                                                        .absolute()
+                                                        .right(px(8.0))
+                                                        .bottom(px(10.0))
+                                                        .w(px(32.0))
+                                                        .h(px(32.0))
+                                                        .rounded(px(Radius::PILL))
+                                                        .bg(rgb(0xe5a93c))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .on_press(move || {
+                                                            store.quick_play_vod(
+                                                                sk_play.clone(),
+                                                                vid_play.clone(),
+                                                                Some(ep_idx),
+                                                            );
+                                                        })
+                                                        .child(app_icon(
+                                                            AppIcon::Shared(TvIcon::Play),
+                                                            14.0,
+                                                            "#0D0B07",
+                                                        )),
+                                                )
+                                                .child(
+                                                    // 4pt real progress bar along bottom edge
+                                                    (dur > 0).then(|| {
+                                                        view()
+                                                            .absolute()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .bottom_0()
+                                                            .h(px(4.0))
+                                                            .bg(rgba(0xffffff38))
+                                                            .child(
+                                                                view()
+                                                                    .h_full()
+                                                                    .w(relative(pct))
+                                                                    .bg(rgb(0xe5a93c)),
+                                                            )
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            text(hist.title)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .number_of_lines(1)
+                                                .text_color(move || theme().foreground),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{} · {}",
+                                                hist.episode_name,
+                                                format_duration_ms(pos)
+                                            ))
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().muted_foreground),
+                                        )
+                                }),
+                        ),
+                    ),
+                ),
+        )
+    })
+}
+
+fn category_bar(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let cats = store.categories.get();
+        if cats.is_empty() {
+            return None;
+        }
+        let active_cat = store.active_category_id.get();
+        let all_active = active_cat.is_none();
+        Some(
+            scroll().horizontal().child(
+                view()
+                    .h(px(40.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(16.0))
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .child(cat_tab(
+                        "cat-tab-all",
+                        "全部推荐",
+                        all_active,
+                        move || {
+                            store.select_category(None);
+                        },
+                    ))
+                    .children(cats.into_iter().map(move |cat| {
+                        let tid_val = cat.type_id.clone();
+                        let label = cat.type_name.clone();
+                        let selected = active_cat.as_deref() == Some(tid_val.as_str());
+                        let test_id = format!("cat-tab-{tid_val}");
+                        cat_tab(&test_id, label, selected, move || {
+                            store.select_category(Some(tid_val.clone()));
+                        })
+                    })),
+            ),
+        )
+    })
+}
+
+fn cat_tab<L: IntoReactive<SharedString>, F: Fn() + 'static>(
     tid: &str,
     label: L,
     selected: bool,
@@ -224,53 +629,135 @@ fn category_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
 ) -> impl IntoElement + use<L, F> {
     button()
         .test_id(tid)
-        .px_3()
-        .py(px(6.0))
-        .rounded(px(Radius::PILL))
-        .border_1()
-        .border_color(move || {
-            if selected {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected {
-                theme().primary
-            } else {
-                theme().secondary
-            }
-        })
+        .h(px(40.0))
+        .px_1()
+        .justify_between()
+        .items_center()
         .cursor_pointer()
-        .transition_colors()
-        .duration(Motion::DUR_FAST)
-        .ease_bezier(
-            Motion::EASE_OUT_STRONG.0,
-            Motion::EASE_OUT_STRONG.1,
-            Motion::EASE_OUT_STRONG.2,
-            Motion::EASE_OUT_STRONG.3,
-        )
-        .hover(|s| {
-            s.bg(move || {
-                if selected {
-                    theme().primary
-                } else {
-                    theme().accent
-                }
-            })
-        })
         .on_press(on_press)
+        .child(view().h(px(2.0)))
         .child(
             text(label)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
+                .text_sm()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(move || {
                     if selected {
-                        theme().primary_foreground
+                        theme().foreground
                     } else {
-                        theme().secondary_foreground
+                        theme().muted_foreground
                     }
                 }),
         )
+        .child(
+            view()
+                .w_full()
+                .h(px(2.0))
+                .rounded(px(Radius::PILL))
+                .bg(move || {
+                    if selected {
+                        theme().primary
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                }),
+        )
+}
+
+fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
+    dynamic(move || {
+        let items = store.poster_items.get();
+        let gap_x = 16.0;
+        let cols = ((content_w + gap_x) / 176.0).floor().clamp(2.0, 8.0) as usize;
+        let card_w = ((content_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
+
+        if items.is_empty() {
+            if store.loading.get() {
+                return Some(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(gap_x))
+                        .children((0..cols.max(5)).map(|_| {
+                            view()
+                                .w(px(card_w))
+                                .gap(px(8.0))
+                                .animate_pulse()
+                                .child(
+                                    view()
+                                        .w(px(card_w))
+                                        .h(px((card_w * 1.5).round()))
+                                        .rounded(px(Radius::CARD))
+                                        .bg(move || theme().muted),
+                                )
+                                .child(
+                                    view()
+                                        .h(px(14.0))
+                                        .w(px(card_w * 0.72))
+                                        .rounded(px(4.0))
+                                        .bg(move || theme().muted),
+                                )
+                        }))
+                        .into_element(),
+                );
+            }
+            return Some(
+                view()
+                    .py_8()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        text("当前分类暂无影片")
+                            .text_sm()
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        button()
+                            .h(px(36.0))
+                            .px_4()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .on_press(move || store.select_category(None))
+                            .child(
+                                text("返回全部推荐")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().secondary_foreground),
+                            ),
+                    )
+                    .into_element(),
+            );
+        }
+
+        let reduce_tx = store.reduce_transparency.get();
+        let sites = store.sites.get();
+        Some(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(gap_x))
+                .children(items.into_iter().map(move |vod| {
+                    let tid = format!("vod-card-{}", vod.vod_id);
+                    media_poster_card(
+                        vod,
+                        &sites,
+                        tid,
+                        card_w,
+                        Radius::CARD,
+                        false,
+                        reduce_tx,
+                        false,
+                        move |site_key, vod_id| {
+                            store.open_detail(site_key, vod_id);
+                        },
+                    )
+                }))
+                .into_element(),
+        )
+    })
 }
