@@ -1,6 +1,7 @@
 /target
 /dist
 .nsh/
+apps/android-tv-legacy/.build/
 .DS_Store
 *.db
 *.db-wal

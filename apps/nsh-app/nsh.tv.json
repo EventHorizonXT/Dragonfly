@@ -1,0 +1,15 @@
+{
+  "name": "Dragonfly TV",
+  "id": "dev.dragonfly.tv",
+  "version": "26.12.22",
+  "build": 261222,
+  "rust": ".",
+  "root": "App",
+  "icon": "assets/icon.png",
+  "theme": "theme.json",
+  "appearance": "dark",
+  "android": {
+    "usesCleartextTraffic": true,
+    "screenOrientation": "landscape"
+  }
+}

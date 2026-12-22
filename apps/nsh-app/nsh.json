@@ -7,5 +7,9 @@
   "root": "App",
   "icon": "assets/icon.png",
   "theme": "theme.json",
-  "appearance": "dark"
+  "appearance": "dark",
+  "android": {
+    "usesCleartextTraffic": true,
+    "screenOrientation": "sensor"
+  }
 }

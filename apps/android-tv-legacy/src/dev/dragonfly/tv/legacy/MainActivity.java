@@ -1,0 +1,1141 @@
+package dev.dragonfly.tv.legacy;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridView;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Dragonfly TV (Android 4.4+ / 32-bit armeabi-v7a) thin native UI shell.
+ *
+ * Strictly Cinema Editorial Flat (0 blur, 0 shadow, high-contrast amber D-Pad focus)
+ * powered 100% by the shared Rust core (`libdragonfly_core.so`).
+ */
+public class MainActivity extends Activity {
+    private static final int TAB_DISCOVER = 0;
+    private static final int TAB_LIVE = 1;
+    private static final int TAB_SEARCH = 2;
+    private static final int TAB_LIBRARY = 3;
+    private static final int TAB_SETTINGS = 4;
+
+    private int activeTab = TAB_DISCOVER;
+    private final List<Button> navButtons = new ArrayList<Button>();
+    private FrameLayout contentHost;
+    private TextView headerStatus;
+
+    // Active subscription state
+    private String activeRepoName = "未导入订阅仓";
+    private JSONArray sites = new JSONArray();
+    private JSONArray liveSources = new JSONArray();
+    private int activeSiteIndex = 0;
+    private String activeCategoryTid = "";
+    private int activePage = 1;
+
+    private JSONArray homeCategories = new JSONArray();
+    private final List<JSONObject> gridItems = new ArrayList<JSONObject>();
+    private VodGridAdapter discoverAdapter;
+
+    // Detail overlay state
+    private ScrollView detailOverlay;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        buildShell();
+        bootstrapCore();
+    }
+
+    private void buildShell() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(TvTheme.BG_CANVAS);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        // Top 10-foot TV navigation bar
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(TvTheme.BG_SURFACE);
+        topBar.setPadding(TvTheme.dp(this, 24), TvTheme.dp(this, 12), TvTheme.dp(this, 24), TvTheme.dp(this, 12));
+
+        TextView brand = new TextView(this);
+        brand.setText("Dragonfly TV");
+        brand.setTextColor(TvTheme.ACCENT_AMBER);
+        brand.setTextSize(20);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brandLp.rightMargin = TvTheme.dp(this, 24);
+        topBar.addView(brand, brandLp);
+
+        String[] labels = new String[]{"发现", "直播", "搜索", "历史与收藏", "订阅仓"};
+        navButtons.clear();
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            Button btn = makeChipButton(labels[i], i == activeTab);
+            btn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    switchTab(idx);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = TvTheme.dp(this, 10);
+            topBar.addView(btn, lp);
+            navButtons.add(btn);
+        }
+
+        View spacer = new View(this);
+        topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        headerStatus = new TextView(this);
+        headerStatus.setText("Android 4.4+ · 32位极速版");
+        headerStatus.setTextColor(TvTheme.TEXT_MUTED);
+        headerStatus.setTextSize(13);
+        topBar.addView(headerStatus);
+
+        col.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        contentHost = new FrameLayout(this);
+        contentHost.setPadding(TvTheme.dp(this, 24), TvTheme.dp(this, 14), TvTheme.dp(this, 24), TvTheme.dp(this, 14));
+        col.addView(contentHost, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        root.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Fullscreen detail modal overlay
+        detailOverlay = new ScrollView(this);
+        detailOverlay.setBackgroundColor(TvTheme.BG_CANVAS);
+        detailOverlay.setVisibility(View.GONE);
+        root.addView(detailOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+        renderActiveTab();
+    }
+
+    private void bootstrapCore() {
+        String dataDir = getFilesDir().getAbsolutePath();
+        headerStatus.setText("正在启动 Rust 核心...");
+        CoreBridge.initApp(dataDir, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok) {
+                    headerStatus.setText("核心启动失败: " + error);
+                    toast("核心初始化失败: " + error);
+                    return;
+                }
+                refreshCoreState(true);
+            }
+        });
+    }
+
+    private void refreshCoreState(final boolean loadHomeIfReady) {
+        CoreBridge.getState(new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) return;
+                JSONObject data = env.optJSONObject("data");
+                if (data == null) return;
+                JSONObject active = data.optJSONObject("active_repo");
+                if (active != null) {
+                    activeRepoName = active.optString("name", "已激活订阅仓");
+                    sites = active.optJSONArray("sites");
+                    if (sites == null) sites = new JSONArray();
+                    liveSources = active.optJSONArray("lives");
+                    if (liveSources == null) liveSources = new JSONArray();
+                    if (activeSiteIndex >= sites.length()) activeSiteIndex = 0;
+                    headerStatus.setText(activeRepoName + " · " + sites.length() + " 站点 / " + liveSources.length() + " 直播源");
+                    if (loadHomeIfReady && sites.length() > 0) {
+                        loadActiveSiteHome();
+                    } else {
+                        renderActiveTab();
+                    }
+                } else {
+                    activeRepoName = "未导入订阅仓";
+                    sites = new JSONArray();
+                    liveSources = new JSONArray();
+                    headerStatus.setText("请先在「订阅仓」导入 TVBox 配置地址");
+                    renderActiveTab();
+                }
+            }
+        });
+    }
+
+    private void switchTab(int tab) {
+        activeTab = tab;
+        for (int i = 0; i < navButtons.size(); i++) {
+            styleChipButton(navButtons.get(i), i == activeTab);
+        }
+        renderActiveTab();
+    }
+
+    private void renderActiveTab() {
+        contentHost.removeAllViews();
+        switch (activeTab) {
+            case TAB_DISCOVER:
+                renderDiscoverTab();
+                break;
+            case TAB_LIVE:
+                renderLiveTab();
+                break;
+            case TAB_SEARCH:
+                renderSearchTab();
+                break;
+            case TAB_LIBRARY:
+                renderLibraryTab();
+                break;
+            case TAB_SETTINGS:
+                renderSettingsTab();
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void renderDiscoverTab() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        if (sites.length() == 0) {
+            box.addView(makeEmptyState(
+                    "尚未配置影视订阅源",
+                    "按遥控器进入顶部「订阅仓」导入任意 TVBox / CatVod JSON 或图片隐写接口，即可解锁全部影视与 IPTV 直播。",
+                    "前往订阅仓",
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) { switchTab(TAB_SETTINGS); }
+                    }));
+            contentHost.addView(box);
+            return;
+        }
+
+        // Site selector row
+        HorizontalScrollView siteScroll = new HorizontalScrollView(this);
+        siteScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout siteRow = new LinearLayout(this);
+        siteRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < Math.min(sites.length(), 25); i++) {
+            final int idx = i;
+            JSONObject s = sites.optJSONObject(i);
+            String label = s != null ? s.optString("name", "源" + (i + 1)) : "源";
+            Button b = makeChipButton(label, i == activeSiteIndex);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    activeSiteIndex = idx;
+                    activeCategoryTid = "";
+                    activePage = 1;
+                    loadActiveSiteHome();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = TvTheme.dp(this, 8);
+            siteRow.addView(b, lp);
+        }
+        siteScroll.addView(siteRow);
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scLp.bottomMargin = TvTheme.dp(this, 10);
+        box.addView(siteScroll, scLp);
+
+        // Category tabs row
+        if (homeCategories.length() > 0) {
+            HorizontalScrollView catScroll = new HorizontalScrollView(this);
+            catScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout catRow = new LinearLayout(this);
+            catRow.setOrientation(LinearLayout.HORIZONTAL);
+
+            Button allBtn = makeChipButton("推荐首页", activeCategoryTid.length() == 0);
+            allBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    activeCategoryTid = "";
+                    activePage = 1;
+                    loadActiveSiteHome();
+                }
+            });
+            LinearLayout.LayoutParams lp0 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp0.rightMargin = TvTheme.dp(this, 8);
+            catRow.addView(allBtn, lp0);
+
+            for (int i = 0; i < Math.min(homeCategories.length(), 20); i++) {
+                JSONObject c = homeCategories.optJSONObject(i);
+                if (c == null) continue;
+                final String tid = c.optString("type_id", "");
+                String cname = c.optString("type_name", "分类");
+                Button cb = makeChipButton(cname, tid.equals(activeCategoryTid));
+                cb.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        activeCategoryTid = tid;
+                        activePage = 1;
+                        loadCategoryPage(false);
+                    }
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.rightMargin = TvTheme.dp(this, 8);
+                catRow.addView(cb, clp);
+            }
+            catScroll.addView(catRow);
+            LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cslp.bottomMargin = TvTheme.dp(this, 12);
+            box.addView(catScroll, cslp);
+        }
+
+        // 5-column TV Poster Grid
+        GridView grid = new GridView(this);
+        grid.setNumColumns(5);
+        grid.setHorizontalSpacing(TvTheme.dp(this, 14));
+        grid.setVerticalSpacing(TvTheme.dp(this, 16));
+        grid.setSelector(TvTheme.focusableBox(this, 0x00000000, TvTheme.BG_ACTIVE, 10, 2));
+        discoverAdapter = new VodGridAdapter(gridItems);
+        grid.setAdapter(discoverAdapter);
+        grid.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                if (pos < gridItems.size()) {
+                    openDetail(gridItems.get(pos));
+                }
+            }
+        });
+        box.addView(grid, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        if (activeCategoryTid.length() > 0) {
+            Button moreBtn = makeChipButton("加载第 " + (activePage + 1) + " 页", false);
+            moreBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    activePage += 1;
+                    loadCategoryPage(true);
+                }
+            });
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.topMargin = TvTheme.dp(this, 8);
+            mlp.gravity = Gravity.CENTER_HORIZONTAL;
+            box.addView(moreBtn, mlp);
+        }
+
+        contentHost.addView(box);
+    }
+
+    private void loadActiveSiteHome() {
+        JSONObject s = sites.optJSONObject(activeSiteIndex);
+        if (s == null) return;
+        final String siteKey = s.optString("key", "");
+        headerStatus.setText("正在加载 " + s.optString("name", siteKey) + "...");
+        CoreBridge.getHome(siteKey, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("加载首页失败: " + error);
+                    headerStatus.setText("加载失败: " + error);
+                    return;
+                }
+                JSONObject data = env.optJSONObject("data");
+                if (data == null) return;
+                homeCategories = data.optJSONArray("categories");
+                if (homeCategories == null) homeCategories = new JSONArray();
+                gridItems.clear();
+                JSONArray items = data.optJSONArray("items");
+                if (items != null) {
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.optJSONObject(i);
+                        if (item != null) gridItems.add(item);
+                    }
+                }
+                headerStatus.setText(activeRepoName + " · " + gridItems.size() + " 部影片");
+                if (activeTab == TAB_DISCOVER) {
+                    renderActiveTab();
+                }
+            }
+        });
+    }
+
+    private void loadCategoryPage(final boolean append) {
+        JSONObject s = sites.optJSONObject(activeSiteIndex);
+        if (s == null) return;
+        String siteKey = s.optString("key", "");
+        headerStatus.setText("正在加载分类第 " + activePage + " 页...");
+        CoreBridge.getCategory(siteKey, activeCategoryTid, activePage, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("加载分类失败: " + error);
+                    return;
+                }
+                if (!append) gridItems.clear();
+                JSONArray arr = env.optJSONArray("data");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item != null) gridItems.add(item);
+                    }
+                }
+                headerStatus.setText(activeRepoName + " · 当前 " + gridItems.size() + " 部");
+                if (activeTab == TAB_DISCOVER) {
+                    renderActiveTab();
+                }
+            }
+        });
+    }
+
+    private void renderLiveTab() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = makeSectionTitle("IPTV 电视直播源（遥控器 ↑/↓ 换台 · OK 频道抽屉 · 0-9 数字直达）");
+        box.addView(title);
+
+        // Quick custom M3U / TXT input
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText liveInput = makeInput("输入 M3U / TXT 直播源 URL（支持 http:// 与 https://）");
+        Button loadBtn = makePrimaryButton("加载并全屏播放");
+        loadBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String u = liveInput.getText().toString().trim();
+                if (u.length() > 0) {
+                    launchLivePlaylist(u);
+                } else {
+                    toast("请先输入直播源 URL");
+                }
+            }
+        });
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.rightMargin = TvTheme.dp(this, 12);
+        row.addView(liveInput, ilp);
+        row.addView(loadBtn);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = TvTheme.dp(this, 16);
+        box.addView(row, rlp);
+
+        if (liveSources.length() == 0) {
+            box.addView(makeEmptyState(
+                    "订阅仓中暂无内置直播源",
+                    "你可以在上方直接输入任意 M3U / TVBox TXT 直播列表地址，或导入包含 lives 字段的订阅仓。",
+                    null, null));
+        } else {
+            ScrollView sv = new ScrollView(this);
+            LinearLayout list = new LinearLayout(this);
+            list.setOrientation(LinearLayout.VERTICAL);
+            for (int i = 0; i < liveSources.length(); i++) {
+                JSONObject src = liveSources.optJSONObject(i);
+                if (src == null) continue;
+                final String name = src.optString("name", "直播源 #" + (i + 1));
+                final String url = src.optString("url", "");
+                Button b = makeChipButton("● " + name + "   (" + url + ")", false);
+                b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                b.setSingleLine(true);
+                b.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { launchLivePlaylist(url); }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.bottomMargin = TvTheme.dp(this, 10);
+                list.addView(b, lp);
+            }
+            sv.addView(list);
+            box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+
+        contentHost.addView(box);
+    }
+
+    private void launchLivePlaylist(String url) {
+        toast("正在解析直播源...");
+        CoreBridge.loadLive(url, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("解析直播源失败: " + error);
+                    return;
+                }
+                JSONArray groups = env.optJSONArray("data");
+                if (groups == null || groups.length() == 0) {
+                    toast("未在直播源中发现有效频道");
+                    return;
+                }
+                Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
+                intent.putExtra(PlayerActivity.EXTRA_MODE, "live");
+                intent.putExtra(PlayerActivity.EXTRA_LIVE_GROUPS_JSON, groups.toString());
+                intent.putExtra(PlayerActivity.EXTRA_LIVE_GROUP_INDEX, 0);
+                intent.putExtra(PlayerActivity.EXTRA_LIVE_CHANNEL_INDEX, 0);
+                startActivity(intent);
+            }
+        });
+    }
+
+    private void renderSearchTab() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText kwInput = makeInput("输入影片名称 / 演员（多站点 5s 并发聚合搜索）");
+        Button searchBtn = makePrimaryButton("聚合搜索");
+        final List<JSONObject> results = new ArrayList<JSONObject>();
+        final VodGridAdapter searchAdapter = new VodGridAdapter(results);
+
+        searchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String kw = kwInput.getText().toString().trim();
+                if (kw.length() == 0) {
+                    toast("请输入搜索关键词");
+                    return;
+                }
+                headerStatus.setText("正在聚合搜索「" + kw + "」...");
+                CoreBridge.searchJson(kw, 1, new CoreBridge.JsonCallback() {
+                    @Override
+                    public void onResult(boolean ok, JSONObject env, String error) {
+                        if (!ok || env == null) {
+                            toast("搜索失败: " + error);
+                            return;
+                        }
+                        JSONObject data = env.optJSONObject("data");
+                        results.clear();
+                        if (data != null) {
+                            JSONArray arr = data.optJSONArray("items");
+                            if (arr != null) {
+                                for (int i = 0; i < arr.length(); i++) {
+                                    JSONObject it = arr.optJSONObject(i);
+                                    if (it != null) results.add(it);
+                                }
+                            }
+                        }
+                        searchAdapter.notifyDataSetChanged();
+                        headerStatus.setText("搜索完成，找到 " + results.size() + " 条结果");
+                    }
+                });
+            }
+        });
+
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.rightMargin = TvTheme.dp(this, 12);
+        row.addView(kwInput, ilp);
+        row.addView(searchBtn);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = TvTheme.dp(this, 14);
+        box.addView(row, rlp);
+
+        GridView grid = new GridView(this);
+        grid.setNumColumns(5);
+        grid.setHorizontalSpacing(TvTheme.dp(this, 14));
+        grid.setVerticalSpacing(TvTheme.dp(this, 16));
+        grid.setSelector(TvTheme.focusableBox(this, 0x00000000, TvTheme.BG_ACTIVE, 10, 2));
+        grid.setAdapter(searchAdapter);
+        grid.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                if (pos < results.size()) openDetail(results.get(pos));
+            }
+        });
+        box.addView(grid, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        contentHost.addView(box);
+    }
+
+    private void renderLibraryTab() {
+        ScrollView sv = new ScrollView(this);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        box.addView(makeSectionTitle("最近观看（点击续播）"));
+        final LinearLayout historyBox = new LinearLayout(this);
+        historyBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(historyBox);
+
+        box.addView(makeSectionTitle("我的收藏"));
+        final LinearLayout favBox = new LinearLayout(this);
+        favBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(favBox);
+
+        CoreBridge.listHistory(20, 0, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                historyBox.removeAllViews();
+                JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
+                if (arr == null || arr.length() == 0) {
+                    historyBox.addView(makeMutedLine("暂无观看记录"));
+                    return;
+                }
+                for (int i = 0; i < arr.length(); i++) {
+                    final JSONObject h = arr.optJSONObject(i);
+                    if (h == null) continue;
+                    String label = h.optString("title", "影片") + " · " + h.optString("episode_name", "")
+                            + "  (" + (h.optLong("position_ms", 0) / 1000) + "s)";
+                    Button b = makeChipButton(label, false);
+                    b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                    b.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            JSONObject stub = new JSONObject();
+                            try {
+                                stub.put("site_key", h.optString("site_key"));
+                                stub.put("vod_id", h.optString("vod_id"));
+                                stub.put("title", h.optString("title"));
+                                stub.put("poster", h.optString("poster"));
+                                stub.put("resume_ms", h.optLong("position_ms", 0));
+                            } catch (Throwable ignored) {}
+                            openDetail(stub);
+                        }
+                    });
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
+                    historyBox.addView(b, lp);
+                }
+            }
+        });
+
+        CoreBridge.listFavorites(30, 0, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                favBox.removeAllViews();
+                JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
+                if (arr == null || arr.length() == 0) {
+                    favBox.addView(makeMutedLine("暂无收藏影片"));
+                    return;
+                }
+                for (int i = 0; i < arr.length(); i++) {
+                    final JSONObject f = arr.optJSONObject(i);
+                    if (f == null) continue;
+                    Button b = makeChipButton("★ " + f.optString("title", "收藏"), false);
+                    b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+                    b.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) { openDetail(f); }
+                    });
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
+                    favBox.addView(b, lp);
+                }
+            }
+        });
+
+        sv.addView(box);
+        contentHost.addView(sv);
+    }
+
+    private void renderSettingsTab() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        box.addView(makeSectionTitle("导入 TVBox / CatVod 订阅仓库"));
+        box.addView(makeMutedLine("支持单仓 JSON、多仓索引、非标准注释 JSON5 及图片隐写（** + Base64），内置 Rust rustls 现代 HTTPS 栈，完美解决 Android 4.4 证书过期问题。"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText urlInput = makeInput("https://.../config.json");
+        Button importBtn = makePrimaryButton("拉取并激活");
+        importBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String url = urlInput.getText().toString().trim();
+                if (url.length() == 0) {
+                    toast("请先输入订阅地址");
+                    return;
+                }
+                syncRepoUrl(url);
+            }
+        });
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.rightMargin = TvTheme.dp(this, 12);
+        row.addView(urlInput, ilp);
+        row.addView(importBtn);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = TvTheme.dp(this, 12);
+        rlp.bottomMargin = TvTheme.dp(this, 20);
+        box.addView(row, rlp);
+
+        box.addView(makeSectionTitle("当前运行环境"));
+        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.22 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
+        box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
+        box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
+
+        sv.addView(box);
+        contentHost.addView(sv);
+    }
+
+    private void syncRepoUrl(String url) {
+        headerStatus.setText("正在拉取订阅仓...");
+        CoreBridge.syncRepo(url, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("导入失败: " + error);
+                    headerStatus.setText("导入失败: " + error);
+                    return;
+                }
+                JSONObject data = env.optJSONObject("data");
+                if (data == null) return;
+                String kind = data.optString("kind", "");
+                if ("multi_repo".equals(kind)) {
+                    final JSONArray repos = data.optJSONArray("repos");
+                    if (repos != null && repos.length() > 0) {
+                        showMultiRepoPicker(repos);
+                    }
+                } else {
+                    toast("订阅仓激活成功！");
+                    activeTab = TAB_DISCOVER;
+                    for (int i = 0; i < navButtons.size(); i++) {
+                        styleChipButton(navButtons.get(i), i == activeTab);
+                    }
+                    refreshCoreState(true);
+                }
+            }
+        });
+    }
+
+    private void showMultiRepoPicker(final JSONArray repos) {
+        String[] names = new String[repos.length()];
+        for (int i = 0; i < repos.length(); i++) {
+            JSONObject r = repos.optJSONObject(i);
+            names[i] = r != null ? r.optString("name", "子仓 " + (i + 1)) : "子仓";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("检测到多仓订阅，请选择子仓库")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        JSONObject chosen = repos.optJSONObject(which);
+                        if (chosen != null) {
+                            syncRepoUrl(chosen.optString("url", ""));
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void openDetail(final JSONObject summary) {
+        final String siteKey = summary.optString("site_key", "");
+        final String vodId = summary.optString("vod_id", "");
+        final long resumeMs = summary.optLong("resume_ms", 0L);
+        if (siteKey.length() == 0 || vodId.length() == 0) {
+            toast("缺少影片标识");
+            return;
+        }
+        headerStatus.setText("正在获取影片详情...");
+        CoreBridge.getDetail(siteKey, vodId, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("详情加载失败: " + error);
+                    return;
+                }
+                JSONObject detail = env.optJSONObject("data");
+                if (detail != null) {
+                    showDetailOverlay(detail, resumeMs);
+                }
+            }
+        });
+    }
+
+    private void showDetailOverlay(final JSONObject detail, final long resumeMs) {
+        detailOverlay.removeAllViews();
+        final JSONObject sum = detail.optJSONObject("summary");
+        final String siteKey = sum != null ? sum.optString("site_key", "") : "";
+        final String vodId = sum != null ? sum.optString("vod_id", "") : "";
+        final String title = sum != null ? sum.optString("title", "未命名") : "未命名";
+        final String poster = sum != null ? sum.optString("poster", "") : "";
+
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(TvTheme.dp(this, 32), TvTheme.dp(this, 24), TvTheme.dp(this, 32), TvTheme.dp(this, 24));
+
+        // Top action row
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        Button backBtn = makeChipButton("← 返回", false);
+        backBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { detailOverlay.setVisibility(View.GONE); }
+        });
+        Button favBtn = makeChipButton("★ 收藏 / 取消", false);
+        favBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    JSONObject fav = new JSONObject();
+                    fav.put("id", siteKey + "::" + vodId);
+                    fav.put("site_key", siteKey);
+                    fav.put("vod_id", vodId);
+                    fav.put("title", title);
+                    if (poster.length() > 0) fav.put("poster", poster);
+                    fav.put("created_at", System.currentTimeMillis() / 1000L);
+                    CoreBridge.toggleFavorite(fav.toString(), new CoreBridge.JsonCallback() {
+                        @Override
+                        public void onResult(boolean ok, JSONObject env, String error) {
+                            if (ok && env != null) {
+                                toast(env.optBoolean("data", false) ? "已加入收藏" : "已取消收藏");
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {}
+            }
+        });
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.rightMargin = TvTheme.dp(this, 12);
+        top.addView(backBtn, blp);
+        top.addView(favBtn);
+        page.addView(top);
+
+        // Hero meta row
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.HORIZONTAL);
+        hero.setPadding(0, TvTheme.dp(this, 18), 0, TvTheme.dp(this, 18));
+
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        img.setBackground(TvTheme.solidBox(this, TvTheme.BG_SURFACE, 8));
+        ImageLoader.load(img, poster);
+        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(TvTheme.dp(this, 150), TvTheme.dp(this, 210));
+        imgLp.rightMargin = TvTheme.dp(this, 22);
+        hero.addView(img, imgLp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        TextView tView = new TextView(this);
+        tView.setText(title);
+        tView.setTextColor(TvTheme.TEXT_PRIMARY);
+        tView.setTextSize(26);
+        tView.setTypeface(Typeface.DEFAULT_BOLD);
+        info.addView(tView);
+
+        String metaText = joinNonEmpty(" · ", detail.optString("year", ""), detail.optString("area", ""),
+                sum != null ? sum.optString("remarks", "") : "");
+        if (metaText.length() > 0) {
+            TextView mView = new TextView(this);
+            mView.setText(metaText);
+            mView.setTextColor(TvTheme.ACCENT_AMBER);
+            mView.setTextSize(14);
+            mView.setPadding(0, TvTheme.dp(this, 6), 0, TvTheme.dp(this, 10));
+            info.addView(mView);
+        }
+        TextView syn = new TextView(this);
+        syn.setText(detail.optString("synopsis", "暂无剧情简介"));
+        syn.setTextColor(TvTheme.TEXT_MUTED);
+        syn.setTextSize(14);
+        syn.setMaxLines(5);
+        syn.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(syn);
+
+        hero.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        page.addView(hero);
+
+        // Sources & Episodes
+        JSONArray sources = detail.optJSONArray("sources");
+        if (sources != null && sources.length() > 0) {
+            for (int sIdx = 0; sIdx < sources.length(); sIdx++) {
+                JSONObject src = sources.optJSONObject(sIdx);
+                if (src == null) continue;
+                final String flag = src.optString("flag", "默认线路");
+                final JSONArray eps = src.optJSONArray("episodes");
+                if (eps == null || eps.length() == 0) continue;
+
+                page.addView(makeSectionTitle("播放线路：" + flag + "（共 " + eps.length() + " 集）"));
+                LinearLayout epRowWrap = new LinearLayout(this);
+                epRowWrap.setOrientation(LinearLayout.VERTICAL);
+
+                LinearLayout curRow = null;
+                for (int eIdx = 0; eIdx < eps.length(); eIdx++) {
+                    if (eIdx % 6 == 0) {
+                        curRow = new LinearLayout(this);
+                        curRow.setOrientation(LinearLayout.HORIZONTAL);
+                        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        rlp.bottomMargin = TvTheme.dp(this, 8);
+                        epRowWrap.addView(curRow, rlp);
+                    }
+                    final int epIndex = eIdx;
+                    final JSONObject ep = eps.optJSONObject(eIdx);
+                    final String epName = ep != null ? ep.optString("name", "第" + (eIdx + 1) + "集") : "播放";
+                    final String epUrl = ep != null ? ep.optString("url", "") : "";
+                    Button epBtn = makeChipButton(epName, eIdx == 0);
+                    epBtn.setSingleLine(true);
+                    epBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            resolveAndPlay(siteKey, vodId, title, poster, flag, epIndex, epName, epUrl, eps, resumeMs);
+                        }
+                    });
+                    LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    elp.rightMargin = TvTheme.dp(this, 8);
+                    curRow.addView(epBtn, elp);
+                }
+                page.addView(epRowWrap);
+            }
+        } else {
+            page.addView(makeMutedLine("该站点未返回可播放剧集列表"));
+        }
+
+        detailOverlay.addView(page);
+        detailOverlay.setVisibility(View.VISIBLE);
+        backBtn.requestFocus();
+    }
+
+    private void resolveAndPlay(final String siteKey, final String vodId, final String title,
+                                final String poster, final String flag, final int epIndex,
+                                final String epName, final String epUrl, final JSONArray eps,
+                                final long resumeMs) {
+        toast("正在解析播放地址...");
+        CoreBridge.resolvePlay(siteKey, flag, epUrl, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (!ok || env == null) {
+                    toast("解析失败: " + error);
+                    return;
+                }
+                JSONObject data = env.optJSONObject("data");
+                if (data == null) return;
+                String playUrl = data.optString("url", epUrl);
+                JSONObject hdr = data.optJSONObject("headers");
+
+                Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
+                intent.putExtra(PlayerActivity.EXTRA_MODE, "vod");
+                intent.putExtra(PlayerActivity.EXTRA_TITLE, title);
+                intent.putExtra(PlayerActivity.EXTRA_URL, playUrl);
+                if (hdr != null) intent.putExtra(PlayerActivity.EXTRA_HEADERS_JSON, hdr.toString());
+                intent.putExtra(PlayerActivity.EXTRA_SITE_KEY, siteKey);
+                intent.putExtra(PlayerActivity.EXTRA_VOD_ID, vodId);
+                intent.putExtra(PlayerActivity.EXTRA_POSTER, poster);
+                intent.putExtra(PlayerActivity.EXTRA_PLAY_FLAG, flag);
+                intent.putExtra(PlayerActivity.EXTRA_EPISODE_INDEX, epIndex);
+                intent.putExtra(PlayerActivity.EXTRA_EPISODE_NAME, epName);
+                intent.putExtra(PlayerActivity.EXTRA_EPISODES_JSON, eps.toString());
+                intent.putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs);
+                startActivity(intent);
+            }
+        });
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && detailOverlay.getVisibility() == View.VISIBLE) {
+            detailOverlay.setVisibility(View.GONE);
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private class VodGridAdapter extends BaseAdapter {
+        private final List<JSONObject> list;
+
+        VodGridAdapter(List<JSONObject> list) {
+            this.list = list;
+        }
+
+        @Override public int getCount() { return list.size(); }
+        @Override public Object getItem(int pos) { return list.get(pos); }
+        @Override public long getItemId(int pos) { return pos; }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout card;
+            ImageView img;
+            TextView title;
+            TextView badge;
+            if (convertView == null) {
+                card = new LinearLayout(MainActivity.this);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setPadding(TvTheme.dp(MainActivity.this, 6), TvTheme.dp(MainActivity.this, 6),
+                        TvTheme.dp(MainActivity.this, 6), TvTheme.dp(MainActivity.this, 8));
+                card.setBackground(TvTheme.solidBox(MainActivity.this, TvTheme.BG_SURFACE, 8));
+
+                FrameLayout posterWrap = new FrameLayout(MainActivity.this);
+                img = new ImageView(MainActivity.this);
+                img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                img.setBackgroundColor(TvTheme.BG_ELEVATED);
+                posterWrap.addView(img, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, TvTheme.dp(MainActivity.this, 185)));
+
+                badge = new TextView(MainActivity.this);
+                badge.setTextColor(TvTheme.TEXT_PRIMARY);
+                badge.setTextSize(11);
+                badge.setBackgroundColor(0xCC090A0D);
+                badge.setPadding(TvTheme.dp(MainActivity.this, 6), TvTheme.dp(MainActivity.this, 2),
+                        TvTheme.dp(MainActivity.this, 6), TvTheme.dp(MainActivity.this, 2));
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.RIGHT);
+                posterWrap.addView(badge, blp);
+                card.addView(posterWrap);
+
+                title = new TextView(MainActivity.this);
+                title.setTextColor(TvTheme.TEXT_PRIMARY);
+                title.setTextSize(14);
+                title.setSingleLine(true);
+                title.setEllipsize(TextUtils.TruncateAt.END);
+                title.setPadding(0, TvTheme.dp(MainActivity.this, 6), 0, 0);
+                card.addView(title);
+
+                card.setTag(new View[]{img, title, badge});
+            } else {
+                card = (LinearLayout) convertView;
+                View[] h = (View[]) card.getTag();
+                img = (ImageView) h[0];
+                title = (TextView) h[1];
+                badge = (TextView) h[2];
+            }
+            JSONObject item = list.get(position);
+            title.setText(item.optString("title", "未命名"));
+            String rem = item.optString("remarks", "");
+            badge.setText(rem);
+            badge.setVisibility(rem.length() > 0 ? View.VISIBLE : View.GONE);
+            ImageLoader.load(img, item.optString("poster", ""));
+            return card;
+        }
+    }
+
+    private Button makeChipButton(String label, boolean active) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setFocusable(true);
+        b.setTextSize(14);
+        b.setPadding(TvTheme.dp(this, 16), TvTheme.dp(this, 8), TvTheme.dp(this, 16), TvTheme.dp(this, 8));
+        styleChipButton(b, active);
+        return b;
+    }
+
+    private void styleChipButton(Button b, boolean active) {
+        b.setTextColor(active ? TvTheme.ACCENT_AMBER : TvTheme.TEXT_PRIMARY);
+        b.setBackground(TvTheme.focusableBox(this, active ? TvTheme.BG_ACTIVE : TvTheme.BG_ELEVATED,
+                TvTheme.BG_ACTIVE, 8, 2));
+    }
+
+    private Button makePrimaryButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setFocusable(true);
+        b.setTextColor(TvTheme.TEXT_DARK);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setPadding(TvTheme.dp(this, 20), TvTheme.dp(this, 10), TvTheme.dp(this, 20), TvTheme.dp(this, 10));
+        b.setBackground(TvTheme.focusableBox(this, TvTheme.ACCENT_AMBER, 0xFFFCD34D, 8, 2));
+        return b;
+    }
+
+    private EditText makeInput(String hint) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setHintTextColor(TvTheme.TEXT_MUTED);
+        et.setTextColor(TvTheme.TEXT_PRIMARY);
+        et.setTextSize(15);
+        et.setSingleLine(true);
+        et.setPadding(TvTheme.dp(this, 14), TvTheme.dp(this, 10), TvTheme.dp(this, 14), TvTheme.dp(this, 10));
+        et.setBackground(TvTheme.focusableBox(this, TvTheme.BG_SURFACE, TvTheme.BG_ELEVATED, 8, 2));
+        return et;
+    }
+
+    private TextView makeSectionTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(TvTheme.TEXT_PRIMARY);
+        tv.setTextSize(17);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, TvTheme.dp(this, 12), 0, TvTheme.dp(this, 8));
+        return tv;
+    }
+
+    private TextView makeMutedLine(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(TvTheme.TEXT_MUTED);
+        tv.setTextSize(14);
+        tv.setPadding(0, TvTheme.dp(this, 3), 0, TvTheme.dp(this, 3));
+        return tv;
+    }
+
+    private View makeEmptyState(String title, String body, String cta, View.OnClickListener onClick) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setGravity(Gravity.CENTER);
+        wrap.setPadding(TvTheme.dp(this, 48), TvTheme.dp(this, 64), TvTheme.dp(this, 48), TvTheme.dp(this, 64));
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(TvTheme.TEXT_PRIMARY);
+        t.setTextSize(22);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        wrap.addView(t);
+
+        TextView b = new TextView(this);
+        b.setText(body);
+        b.setTextColor(TvTheme.TEXT_MUTED);
+        b.setTextSize(15);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(0, TvTheme.dp(this, 12), 0, TvTheme.dp(this, 20));
+        wrap.addView(b);
+
+        if (cta != null && onClick != null) {
+            Button btn = makePrimaryButton(cta);
+            btn.setOnClickListener(onClick);
+            wrap.addView(btn);
+        }
+        return wrap;
+    }
+
+    private static String joinNonEmpty(String sep, String... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p != null && p.length() > 0) {
+                if (sb.length() > 0) sb.append(sep);
+                sb.append(p);
+            }
+        }
+        return sb.toString();
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+}

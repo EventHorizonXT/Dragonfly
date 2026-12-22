@@ -14,15 +14,21 @@ pub enum FormFactor {
 }
 
 /// Resolves the active `FormFactor` from the persisted user override string
-/// (`"auto"`, `"desktop"`, `"tv"`, `"mobile"`).
+/// (`"auto"`, `"desktop"`, `"tv"`, `"mobile"`), falling back to any compile-time
+/// packaging default (`DRAGONFLY_DEFAULT_FORM_FACTOR`) and then runtime OS detection.
 pub fn resolve_form_factor(override_mode: &str) -> FormFactor {
     match override_mode {
         "desktop" => FormFactor::Desktop,
         "tv" => FormFactor::Tv,
         "mobile" => FormFactor::Mobile,
-        _ => match nsh_core::element::try_os() {
-            Some(Os::Ios | Os::Android) => FormFactor::Mobile,
-            _ => FormFactor::Desktop,
+        _ => match option_env!("DRAGONFLY_DEFAULT_FORM_FACTOR") {
+            Some("tv") => FormFactor::Tv,
+            Some("mobile") => FormFactor::Mobile,
+            Some("desktop") => FormFactor::Desktop,
+            _ => match nsh_core::element::try_os() {
+                Some(Os::Ios | Os::Android) => FormFactor::Mobile,
+                _ => FormFactor::Desktop,
+            },
         },
     }
 }

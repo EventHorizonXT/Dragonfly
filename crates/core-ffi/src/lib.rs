@@ -9,11 +9,16 @@ pub mod c_abi;
 pub mod service;
 
 pub use c_abi::{
-    omnibox_free_string, omnibox_get_detail, omnibox_get_home, omnibox_init_app,
-    omnibox_list_history, omnibox_resolve_play, omnibox_save_history, omnibox_search_stream,
-    omnibox_sync_repo, omnibox_sync_webdav, SearchEventCallback,
+    omnibox_free_string, omnibox_get_category, omnibox_get_detail, omnibox_get_home,
+    omnibox_get_state, omnibox_init_app, omnibox_list_favorites, omnibox_list_history,
+    omnibox_load_live, omnibox_resolve_play, omnibox_save_history, omnibox_search_json,
+    omnibox_search_stream, omnibox_sync_repo, omnibox_sync_webdav, omnibox_toggle_favorite,
+    SearchEventCallback,
 };
-pub use service::{HomeResponse, InitResult, OmniBoxCore, SearchSummary, SyncRepoResponse};
+pub use service::{
+    AppStateSnapshot, HomeResponse, InitResult, OmniBoxCore, SearchCollectResponse, SearchSummary,
+    SyncRepoResponse,
+};
 
 #[cfg(test)]
 mod tests {
@@ -200,6 +205,40 @@ mod tests {
         let list_res = take_c_json(omnibox_list_history(10, 0));
         assert_eq!(list_res["ok"], true);
         assert_eq!(list_res["data"][0]["position_ms"], 180000);
+
+        // 6b. get_state, search_json, toggle_favorite & list_favorites
+        let state_res = take_c_json(omnibox_get_state());
+        assert_eq!(state_res["ok"], true);
+        assert_eq!(
+            state_res["data"]["active_repo"]["sites"][0]["key"],
+            "cms_hd"
+        );
+
+        let search_json_res = take_c_json(unsafe { omnibox_search_json(c_kw.as_ptr(), 1) });
+        assert_eq!(search_json_res["ok"], true);
+        assert!(!search_json_res["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let fav_json = serde_json::json!({
+            "id": "cms_hd::1002",
+            "site_key": "cms_hd",
+            "vod_id": "1002",
+            "title": "三体",
+            "poster": null,
+            "created_at": 1700000000
+        })
+        .to_string();
+        let c_fav = CString::new(fav_json).unwrap();
+        let fav_on = take_c_json(unsafe { omnibox_toggle_favorite(c_fav.as_ptr()) });
+        assert_eq!(fav_on["ok"], true);
+        assert_eq!(fav_on["data"], true);
+        let favs = take_c_json(omnibox_list_favorites(10, 0));
+        assert_eq!(favs["ok"], true);
+        assert_eq!(favs["data"].as_array().unwrap().len(), 1);
+        let fav_off = take_c_json(unsafe { omnibox_toggle_favorite(c_fav.as_ptr()) });
+        assert_eq!(fav_off["data"], false);
 
         // 7. Null pointer safety check at FFI boundary (must never crash)
         let null_err = take_c_json(unsafe { omnibox_get_home(std::ptr::null()) });

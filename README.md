@@ -36,7 +36,9 @@ Dragonfly 采用严格日历版本制，详见 [RELEASING.md](./RELEASING.md)：
 
 - **macOS (Apple Silicon)**：`Dragonfly-v26.12.22-macos-arm64.dmg`（可选安装 `brew install mpv` 自动启用硬解）
 - **iOS (arm64)**：`Dragonfly-v26.12.22-ios-arm64-unsigned.ipa`（需自签或使用 AltStore / SideStore / TrollStore）
-- **Android / Android TV (arm64-v8a)**：`Dragonfly-v26.12.22-android-arm64.apk`
+- **Android 手机版 (Android 8.0+, 64 位)**：`Dragonfly-Mobile-v26.12.22-android-arm64.apk`（独立包名 `dev.dragonfly.app`，液态玻璃触控布局）
+- **Android TV 现代版 (Android 8.0+, 64 位 / 32 位)**：`Dragonfly-TV-v26.12.22-android8plus-arm64.apk` / `Dragonfly-TV-v26.12.22-android8plus-armv7.apk`（独立包名 `dev.dragonfly.tv`，强制大屏横屏与零模糊 D-Pad 焦点引擎）
+- **Android TV 老盒子兼容专版 (Android 4.4+, 32 位)**：`Dragonfly-TV-v26.12.22-android4.4-armv7.apk`（`minSdk 19`、`armeabi-v7a`、原生轻量 TV 薄壳 + Rust `core-ffi` 内置现代 TLS，兼容 Android 4.4–7.x 老款 32 位电视盒子，工程位于 `apps/android-tv-legacy/`）
 - **Windows (x86_64)**：`Dragonfly-v26.12.22-windows-x64.exe` / `portable.zip` / `.msix`
 - **HarmonyOS Next**：源码位于 `apps/harmony-app/`，配合 `OHOS_NDK_HOME` 运行 `apps/harmony-app/scripts/build_ohos_core.sh` 后在 DevEco Studio 中构建 `.hap`
 

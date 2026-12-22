@@ -265,3 +265,91 @@ pub unsafe extern "C" fn omnibox_sync_webdav(
             .map_err(|e| e.to_string())
     })
 }
+
+/// Returns active repository config (sites + live sources) and stored repo records.
+#[no_mangle]
+pub extern "C" fn omnibox_get_state() -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_state())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Fetches paginated category VOD items for `(site_key, tid, page)`.
+///
+/// # Safety
+/// Both string arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_category(
+    site_key: *const c_char,
+    tid: *const c_char,
+    page: u32,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let key = unsafe { read_c_str(site_key, "site_key") }?;
+        let cat = unsafe { read_c_str(tid, "tid") }?;
+        let core = get_core()?;
+        let empty = std::collections::HashMap::new();
+        runtime()
+            .block_on(core.get_category(&key, &cat, page, &empty))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Executes concurrent aggregate search and returns all results as one JSON payload.
+///
+/// # Safety
+/// `keyword` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_search_json(keyword: *const c_char, page: u32) -> *mut c_char {
+    ffi_guard(|| {
+        let kw = unsafe { read_c_str(keyword, "keyword") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.search_collect(&kw, page))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Lists saved favorites ordered by `created_at DESC`.
+#[no_mangle]
+pub extern "C" fn omnibox_list_favorites(limit: u32, offset: u32) -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.list_favorites(limit as usize, offset as usize))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Toggles a `FavoriteItem` JSON record in SQLite (`true` = favorited, `false` = removed).
+///
+/// # Safety
+/// `favorite_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_toggle_favorite(favorite_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let json = unsafe { read_c_str(favorite_json, "favorite_json") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.toggle_favorite(&json))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Fetches and parses a remote IPTV M3U or TVBox TXT playlist into channel groups.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_load_live(url: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let u = unsafe { read_c_str(url, "url") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.load_live_playlist(&u))
+            .map_err(|e| e.to_string())
+    })
+}

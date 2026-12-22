@@ -42,6 +42,20 @@ pub enum SyncRepoResponse {
     MultiRepo { repos: Vec<RepoIndexEntry> },
 }
 
+/// Snapshot of the active subscription repository and all stored repositories.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStateSnapshot {
+    pub active_repo: Option<RepoConfig>,
+    pub repos: Vec<RepoRecord>,
+}
+
+/// Aggregated search payload returned by [`OmniBoxCore::search_collect`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchCollectResponse {
+    pub summary: SearchSummary,
+    pub items: Vec<VodSummary>,
+}
+
 /// Response payload returned by [`OmniBoxCore::get_home`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeResponse {
@@ -294,6 +308,64 @@ impl OmniBoxCore {
         offset: usize,
     ) -> Result<Vec<WatchHistory>, AppError> {
         self.storage.list_history(limit, offset).await
+    }
+
+    /// Returns the currently active repository (with sites & live sources) and all stored repos.
+    pub async fn get_state(&self) -> Result<AppStateSnapshot, AppError> {
+        let active_repo = self.active_repo.read().await.clone();
+        let repos = self.storage.list_repos().await?;
+        Ok(AppStateSnapshot { active_repo, repos })
+    }
+
+    /// Runs concurrent aggregate search across searchable sites and collects all items into
+    /// a single response (ideal for JNI/thin-shell hosts that avoid cross-thread C callbacks).
+    pub async fn search_collect(
+        &self,
+        keyword: &str,
+        page: u32,
+    ) -> Result<SearchCollectResponse, AppError> {
+        let collected = Arc::new(std::sync::Mutex::new(Vec::<VodSummary>::new()));
+        let sink = Arc::clone(&collected);
+        let summary = self
+            .search_stream(keyword, page, move |ev| {
+                if let SearchEvent::SiteResults { items, .. } = ev {
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.extend(items);
+                    }
+                }
+            })
+            .await?;
+        let items = collected.lock().map(|g| g.clone()).unwrap_or_default();
+        Ok(SearchCollectResponse { summary, items })
+    }
+
+    /// Lists saved favorites ordered by `created_at DESC`.
+    pub async fn list_favorites(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FavoriteItem>, AppError> {
+        self.storage.list_favorites(limit, offset).await
+    }
+
+    /// Toggles a `FavoriteItem` JSON record in local SQLite.
+    /// Returns `true` if now favorited, `false` if removed.
+    pub async fn toggle_favorite(&self, favorite_json: &str) -> Result<bool, AppError> {
+        let item: FavoriteItem = serde_json::from_str(favorite_json)
+            .map_err(|e| AppError::Storage(format!("Invalid FavoriteItem JSON payload: {e}")))?;
+        if self
+            .storage
+            .is_favorite(&item.site_key, &item.vod_id)
+            .await?
+        {
+            self.storage
+                .remove_favorite(&item.site_key, &item.vod_id)
+                .await?;
+            Ok(false)
+        } else {
+            self.storage.add_favorite(item).await?;
+            Ok(true)
+        }
     }
 
     /// Persists a `FavoriteItem` JSON record to local SQLite.
