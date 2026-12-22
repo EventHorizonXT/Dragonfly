@@ -2,6 +2,7 @@
 //! asynchronous workflows running on a dedicated Tokio runtime.
 
 pub mod demo;
+pub mod lan_push;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use core_config::{
     ConfigFetcher, ConfigFilterOptions, ParsedSubscription, apply_site_rules,
     parse_subscription_bytes,
@@ -60,6 +61,7 @@ struct StoreRuntime {
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     backend_name: String,
     demo_url: AsyncMutex<Option<String>>,
+    lan_push_url: AsyncMutex<Option<String>>,
 }
 
 impl StoreRuntime {
@@ -106,6 +108,7 @@ impl StoreRuntime {
             player: Arc::new(AsyncMutex::new(controller)),
             backend_name,
             demo_url: AsyncMutex::new(None),
+            lan_push_url: AsyncMutex::new(None),
         }
     }
 }
@@ -127,12 +130,25 @@ pub struct AppStore {
     pub status_banner: Signal<Option<String>>,
     pub loading: Signal<bool>,
 
-    // TV layout shared state (Milestone 2 ready)
+    // TV layout shared state (FongMi TV Leanback & Remote Framework)
     pub tv_live_drawer_open: Signal<bool>,
     pub tv_digit_buffer: Signal<String>,
     pub tv_focused_zone: Signal<String>,
     pub tv_row_focus_index: Signal<usize>,
     pub tv_menu_open: Signal<bool>,
+    pub tv_push_modal_open: Signal<bool>,
+    pub tv_site_picker_open: Signal<bool>,
+    pub tv_player_osd_visible: Signal<bool>,
+    pub tv_live_info_visible: Signal<bool>,
+    pub tv_episode_reverse: Signal<bool>,
+    pub tv_episode_range_idx: Signal<usize>,
+    pub tv_search_history: Signal<Vec<String>>,
+    pub tv_lan_push_url: Signal<Option<String>>,
+    pub tv_live_line_index: Signal<usize>,
+    pub tv_back_exit_armed: Signal<bool>,
+    pub tv_clock_text: Signal<String>,
+    tv_osd_nonce: Signal<u64>,
+    tv_live_info_nonce: Signal<u64>,
 
     // Mobile layout shared state (Milestone 2 ready)
     pub mobile_landscape: Signal<bool>,
@@ -226,9 +242,27 @@ impl AppStore {
             loading: signal(false),
             tv_live_drawer_open: signal(false),
             tv_digit_buffer: signal(String::new()),
-            tv_focused_zone: signal("grid".to_string()),
+            tv_focused_zone: signal("home_tiles".to_string()),
             tv_row_focus_index: signal(0),
             tv_menu_open: signal(false),
+            tv_push_modal_open: signal(false),
+            tv_site_picker_open: signal(false),
+            tv_player_osd_visible: signal(false),
+            tv_live_info_visible: signal(true),
+            tv_episode_reverse: signal(false),
+            tv_episode_range_idx: signal(0),
+            tv_search_history: signal(vec![
+                "三体".to_string(),
+                "流浪地球2".to_string(),
+                "沙丘2".to_string(),
+                "繁花".to_string(),
+            ]),
+            tv_lan_push_url: signal(None),
+            tv_live_line_index: signal(0),
+            tv_back_exit_armed: signal(false),
+            tv_clock_text: signal(Local::now().format("%H:%M").to_string()),
+            tv_osd_nonce: signal(0),
+            tv_live_info_nonce: signal(0),
             mobile_landscape: signal(false),
             mobile_brightness: signal(80),
             mobile_long_press_2x: signal(false),
@@ -824,6 +858,7 @@ impl AppStore {
         if trimmed.is_empty() {
             return;
         }
+        self.push_search_history(trimmed.clone());
         self.search_query.set(trimmed.clone());
         self.search_results.set(Vec::new());
         self.searching.set(true);
@@ -974,6 +1009,8 @@ impl AppStore {
 
                     store.selected_play_flag.set(default_flag);
                     store.active_episode_index.set(resumed_ep_idx);
+                    store.tv_episode_reverse.set(false);
+                    store.tv_episode_range_idx.set(resumed_ep_idx / 20);
                     store.is_current_favorite.set(is_fav);
                     store.detail_resume_hint.set(hint);
                     store.current_detail.set(Some(detail));
@@ -1148,6 +1185,7 @@ impl AppStore {
                     } else {
                         "开始播放 · 已记录观看历史".to_string()
                     });
+                    store.tv_player_osd_visible.set(false);
                     store.navigate(Route::Player);
                 }
                 Ok(Err(err)) => store.log_error("player", &format!("播放启动失败: {err}")),
@@ -1434,6 +1472,7 @@ impl AppStore {
 
             if let Ok((Ok(()), state, ch, url, curr, next)) = rx.await {
                 store.active_live_channel.set(Some(ch.clone()));
+                store.tv_live_line_index.set(0);
                 store.live_epg_current.set(curr);
                 store.live_epg_next.set(next);
                 store.live_probe_results.set(Vec::new());
@@ -1443,6 +1482,7 @@ impl AppStore {
                 store.player_is_live.set(true);
                 store.player_state.set(state);
                 store.player_notice.set(format!("正在直播：{}", ch.name));
+                store.flash_tv_live_info();
             }
         });
     }
@@ -1690,6 +1730,315 @@ impl AppStore {
                 self.select_live_channel(ch);
             }
         }
+    }
+
+    /// Starts the local LAN HTTP Push server once and wires incoming phone commands to the TV.
+    pub fn ensure_lan_push_server(&self) {
+        if self.tv_lan_push_url.with(Option::is_some) {
+            return;
+        }
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (url_tx, url_rx) = oneshot::channel();
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio_rt().spawn(async move {
+                let mut guard = rt.lan_push_url.lock().await;
+                if let Some(existing) = guard.as_ref() {
+                    let _ = url_tx.send(Some(existing.clone()));
+                    return;
+                }
+                let started = lan_push::start_lan_push_server(cmd_tx).await;
+                if let Some(ref url) = started {
+                    *guard = Some(url.clone());
+                }
+                let _ = url_tx.send(started);
+            });
+
+            if let Ok(Some(url)) = url_rx.await {
+                store.tv_lan_push_url.set(Some(url));
+            }
+
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    lan_push::LanPushCommand::ImportRepo(url) => {
+                        store.tv_push_modal_open.set(false);
+                        store.repo_input_url.set(url.clone());
+                        store
+                            .status_banner
+                            .set(Some(format!("收到手机推送订阅：{url}")));
+                        store.import_repo_url(url, None);
+                    }
+                    lan_push::LanPushCommand::Search(kw) => {
+                        store.tv_push_modal_open.set(false);
+                        store
+                            .status_banner
+                            .set(Some(format!("收到手机推送搜索：「{kw}」")));
+                        store.run_aggregate_search(kw);
+                    }
+                    lan_push::LanPushCommand::LoadLive(url) => {
+                        store.tv_push_modal_open.set(false);
+                        store
+                            .status_banner
+                            .set(Some("收到手机推送直播源，正在加载...".to_string()));
+                        store.load_live_source(
+                            LiveSourceConfig {
+                                name: "手机推送直播源".to_string(),
+                                url,
+                                epg: None,
+                                logo: None,
+                                ua: None,
+                                boot: false,
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// Switches active VOD site left/right directly from the FongMi TV home toolbar.
+    pub fn step_site(&self, delta: isize) {
+        let sites = self.sites.get_untracked();
+        if sites.is_empty() {
+            return;
+        }
+        let active_key = self.active_site_key.get_untracked();
+        let cur_idx = active_key
+            .as_deref()
+            .and_then(|k| sites.iter().position(|s| s.key == k))
+            .unwrap_or(0) as isize;
+        let next_idx = (cur_idx + delta).rem_euclid(sites.len() as isize) as usize;
+        let next_site = sites[next_idx].clone();
+        self.status_banner
+            .set(Some(format!("切换站点：{}", next_site.name)));
+        self.select_site(next_site.key);
+    }
+
+    /// Refreshes the currently active VOD site (FongMi Home Up-on-title shortcut).
+    pub fn refresh_active_site(&self) {
+        if let Some(key) = self.active_site_key.get_untracked() {
+            self.status_banner
+                .set(Some("正在刷新当前站点推荐...".to_string()));
+            self.select_site(key);
+        }
+    }
+
+    /// Switches backup stream lines on the active Live TV channel (`←/→` when drawer is hidden).
+    pub fn step_live_line(&self, delta: isize) {
+        let Some(ch) = self.active_live_channel.get_untracked() else {
+            return;
+        };
+        let total = ch.urls.len();
+        if total <= 1 {
+            self.status_banner
+                .set(Some(format!("{} · 当前仅 1 条可用线路", ch.name)));
+            self.flash_tv_live_info();
+            return;
+        }
+        let cur = self.tv_live_line_index.get_untracked() as isize;
+        let next_idx = (cur + delta).rem_euclid(total as isize) as usize;
+        let next_url = ch.urls[next_idx].clone();
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let stream = PlayableStream {
+                    url: next_url.clone(),
+                    headers: ch.headers.clone(),
+                    subtitles: Vec::new(),
+                    is_live: true,
+                };
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                let state = ctrl.state();
+                let _ = tx.send((res, state, next_url));
+            });
+            if let Ok((Ok(()), state, url)) = rx.await {
+                store.tv_live_line_index.set(next_idx);
+                store.player_stream_url.set(url);
+                store.player_state.set(state);
+                store.player_notice.set(format!(
+                    "{} · 已切换至线路 {}/{}",
+                    ch.name,
+                    next_idx + 1,
+                    total
+                ));
+                store.status_banner.set(Some(format!(
+                    "{} · 线路 {}/{}",
+                    ch.name,
+                    next_idx + 1,
+                    total
+                )));
+                store.flash_tv_live_info();
+            }
+        });
+    }
+
+    /// Plays the previous or next episode in the current VOD play source.
+    pub fn step_vod_episode(&self, delta: isize) {
+        let active_flag = self.selected_play_flag.get_untracked();
+        let target = self.current_detail.with(|d| {
+            let det = d.as_ref()?;
+            let src = det
+                .play_sources
+                .iter()
+                .find(|s| s.flag == active_flag)
+                .or_else(|| det.play_sources.first())?;
+            if src.episodes.is_empty() {
+                return None;
+            }
+            let cur = self.active_episode_index.get_untracked() as isize;
+            let next = cur + delta;
+            if next < 0 || next >= src.episodes.len() as isize {
+                return None;
+            }
+            Some((
+                src.flag.clone(),
+                next as usize,
+                src.episodes[next as usize].clone(),
+            ))
+        });
+        if let Some((flag, idx, ep)) = target {
+            self.play_episode(flag, idx, ep);
+        } else {
+            self.status_banner.set(Some(
+                if delta < 0 {
+                    "已经是第一集"
+                } else {
+                    "已经是最后一集"
+                }
+                .to_string(),
+            ));
+        }
+    }
+
+    /// Toggles episode sort order on the TV detail page (正序 / 倒序).
+    pub fn toggle_episode_reverse(&self) {
+        let next = !self.tv_episode_reverse.get_untracked();
+        self.tv_episode_reverse.set(next);
+        self.tv_episode_range_idx.set(0);
+    }
+
+    /// Records a search keyword into the local FongMi TV recent search list.
+    pub fn push_search_history(&self, kw: String) {
+        let kw = kw.trim().to_string();
+        if kw.is_empty() {
+            return;
+        }
+        self.tv_search_history.update(|list| {
+            list.retain(|item| item != &kw);
+            list.insert(0, kw);
+            list.truncate(12);
+        });
+    }
+
+    /// Clears TV recent search keywords.
+    pub fn clear_search_history(&self) {
+        self.tv_search_history.set(Vec::new());
+    }
+
+    /// Deletes a single watch history item from SQLite and refreshes UI state.
+    pub fn delete_history_entry(&self, site_key: String, vod_id: String) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let _ = rt.storage.delete_history(&site_key, &vod_id).await;
+                let items = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let _ = tx.send(items);
+            });
+            if let Ok(items) = rx.await {
+                store.history_items.set(items);
+                store
+                    .status_banner
+                    .set(Some("已删除该观看记录".to_string()));
+            }
+        });
+    }
+
+    /// Deletes a single favorite item from SQLite and refreshes UI state.
+    pub fn remove_favorite_entry(&self, site_key: String, vod_id: String) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let _ = rt.storage.remove_favorite(&site_key, &vod_id).await;
+                let items = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let _ = tx.send(items);
+            });
+            if let Ok(items) = rx.await {
+                store.favorite_items.set(items);
+                store.status_banner.set(Some("已移出收藏夹".to_string()));
+            }
+        });
+    }
+
+    /// Shows the TV VOD player OSD and optionally schedules a 4s auto-hide timer.
+    pub fn flash_tv_player_osd(&self, auto_hide: bool) {
+        self.tv_player_osd_visible.set(true);
+        let nonce = self.tv_osd_nonce.get_untracked().wrapping_add(1);
+        self.tv_osd_nonce.set(nonce);
+        if auto_hide {
+            let store = *self;
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_secs(4), move || {
+                    if store.tv_osd_nonce.get_untracked() == nonce
+                        && store.route.get_untracked() == Route::Player
+                    {
+                        store.tv_player_osd_visible.set(false);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Shows the TV Live bottom info bar and schedules a 4s auto-hide timer.
+    pub fn flash_tv_live_info(&self) {
+        self.tv_live_info_visible.set(true);
+        let nonce = self.tv_live_info_nonce.get_untracked().wrapping_add(1);
+        self.tv_live_info_nonce.set(nonce);
+        let store = *self;
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_secs(4), move || {
+                if store.tv_live_info_nonce.get_untracked() == nonce
+                    && store.route.get_untracked() == Route::Live
+                    && !store.tv_live_drawer_open.get_untracked()
+                {
+                    store.tv_live_info_visible.set(false);
+                }
+            });
+        });
+    }
+
+    /// Updates the live clock text displayed in the FongMi TV home top-right corner.
+    pub fn refresh_tv_clock(&self) {
+        self.tv_clock_text
+            .set(Local::now().format("%H:%M").to_string());
+    }
+
+    /// FongMi Home double-Back exit guard: first press shows toast & returns `true` (consumed),
+    /// second press within 2.5s returns `false` (allow OS exit).
+    pub fn handle_tv_home_back_guard(&self) -> bool {
+        if self.tv_back_exit_armed.get_untracked() {
+            self.tv_back_exit_armed.set(false);
+            return false;
+        }
+        self.tv_back_exit_armed.set(true);
+        self.status_banner
+            .set(Some("再按一次返回键退出 Dragonfly TV".to_string()));
+        let store = *self;
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(2500), move || {
+                store.tv_back_exit_armed.set(false);
+            });
+        });
+        true
     }
 
     /// Adjusts the simulated mobile screen brightness percentage (`0..=100`).

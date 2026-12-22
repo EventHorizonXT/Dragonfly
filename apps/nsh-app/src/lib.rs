@@ -16,6 +16,7 @@ use crate::state::AppStore;
 #[native_module("omnibox/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
+    registry.assets(assets!());
 }
 
 /// Root OmniBox component mounted by `nsh run`, `nsh package`, `nsh test`, and `cargo run`.

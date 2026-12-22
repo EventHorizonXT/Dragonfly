@@ -1,172 +1,416 @@
-//! D-Pad focus state machine with per-row focus memory for OmniBox TV layout.
+//! FongMi TV-inspired 10-foot D-Pad Remote Control Framework.
+//!
+//! Features:
+//! - Complete reactive focus state machine covering Home, Detail (with 20-ep range chunks & 6-col
+//!   2D episode grid), Fullscreen VOD Player (auto-hiding OSD + direct ←/→ seek), Fullscreen Live
+//!   TV (↑/↓/PgUp/PgDn zap, ←/→ backup stream line switch, 3-column drawer), 2-Pane Remote
+//!   Keyboard Search (6x7 grid with seamless cross-pane →/← focus), Library, Settings, and focus-
+//!   trapped modals (SitePicker, PushModal, RepoModal, QuickMenu).
+//! - Automatic scroll-into-view via `tv_focus_ref(...)` (`ElementRef::reveal` with
+//!   `ScrollAlignment::Nearest`) without tearing down list nodes on D-Pad navigation.
+//! - Android hardware `on_back_press` integration with Home double-Back exit guard.
 
+use core_model::{Episode, LiveChannel};
 use nsh_core::prelude::*;
 
 use crate::router::Route;
 use crate::state::AppStore;
 
-/// Active focus zone on TV screens.
+/// Number of columns in the FongMi Home 2:3 poster wall.
+pub const HOME_GRID_COLS: usize = 5;
+/// Number of columns in the Detail 2D episode grid.
+pub const DETAIL_EP_COLS: usize = 6;
+/// Number of episodes per range tab (`1-20`, `21-40`, ...).
+pub const EPISODE_RANGE_SIZE: usize = 20;
+/// Number of columns in the remote Search keyboard (`6` icon keys + `6x6` A-Z/0-9).
+pub const SEARCH_KB_COLS: usize = 6;
+/// Total keys on the remote Search keyboard (`6` action icons + `26` letters + `10` digits = 42).
+pub const SEARCH_KB_KEYS: usize = 42;
+/// Number of columns in the Search results right pane.
+pub const SEARCH_RESULT_COLS: usize = 3;
+/// Number of columns in History / Favorites grid.
+pub const LIBRARY_GRID_COLS: usize = 4;
+
+/// Characters on rows 1..=6 of the 6-column FongMi remote keyboard (indices 6..42).
+pub const SEARCH_KB_CHARS: [char; 36] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S',
+    'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+];
+
+/// Active D-Pad focus zone across all FongMi TV screens and modals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TvZone {
-    TopRail,
-    Hero,
-    Categories,
-    Grid,
-    SearchGrid,
+    // Home (Route::Discover)
+    HomeSiteBar,
+    HomeFuncTiles,
+    HomeEmptyActions,
+    HomeHistory,
+    HomeCategories,
+    HomeGrid,
+
+    // 2-Pane Remote Search (Route::Search)
+    SearchKeyboard,
+    SearchHistory,
+    SearchResults,
+
+    // Detail (Route::Detail)
+    DetailPreview,
     DetailActions,
     DetailSources,
+    DetailRanges,
     DetailEpisodes,
-    PlayerControls,
+
+    // Fullscreen VOD Player (Route::Player)
+    PlayerStage,
+    PlayerOsd,
+
+    // Fullscreen Live TV (Route::Live)
+    LiveStage,
     LiveGroups,
     LiveChannels,
-    LibraryList,
+    LiveEpg,
+
+    // Sub-pages
+    LibraryHeader,
+    LibraryGrid,
     SettingsList,
-    Menu,
+
+    // Focus-trapped Modals
+    SitePicker,
+    PushModal,
+    RepoModal,
+    MenuOverlay,
 }
 
 impl TvZone {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::TopRail => "top_rail",
-            Self::Hero => "hero",
-            Self::Categories => "categories",
-            Self::Grid => "grid",
-            Self::SearchGrid => "search_grid",
+            Self::HomeSiteBar => "home_site_bar",
+            Self::HomeFuncTiles => "home_tiles",
+            Self::HomeEmptyActions => "home_empty",
+            Self::HomeHistory => "home_history",
+            Self::HomeCategories => "home_categories",
+            Self::HomeGrid => "home_grid",
+            Self::SearchKeyboard => "search_keyboard",
+            Self::SearchHistory => "search_history",
+            Self::SearchResults => "search_results",
+            Self::DetailPreview => "detail_preview",
             Self::DetailActions => "detail_actions",
             Self::DetailSources => "detail_sources",
+            Self::DetailRanges => "detail_ranges",
             Self::DetailEpisodes => "detail_episodes",
-            Self::PlayerControls => "player_controls",
+            Self::PlayerStage => "player_stage",
+            Self::PlayerOsd => "player_osd",
+            Self::LiveStage => "live_stage",
             Self::LiveGroups => "live_groups",
             Self::LiveChannels => "live_channels",
-            Self::LibraryList => "library_list",
+            Self::LiveEpg => "live_epg",
+            Self::LibraryHeader => "library_header",
+            Self::LibraryGrid => "library_grid",
             Self::SettingsList => "settings_list",
-            Self::Menu => "menu",
+            Self::SitePicker => "site_picker",
+            Self::PushModal => "push_modal",
+            Self::RepoModal => "repo_modal",
+            Self::MenuOverlay => "menu_overlay",
         }
     }
 }
 
-/// Top rail routes in exact horizontal D-Pad order.
-pub const TOP_RAIL_ROUTES: [Route; 6] = [
-    Route::Discover,
-    Route::Search,
-    Route::Live,
-    Route::History,
-    Route::Favorites,
-    Route::Settings,
-];
+/// Attaches an `ElementRef` that automatically reveals itself inside any ancestor `scroll()`
+/// container whenever `is_focused()` transitions to `true`.
+pub fn tv_focus_ref(is_focused: impl Fn() -> bool + 'static) -> ElementRef {
+    let el = element_ref();
+    effect(move || {
+        if is_focused() {
+            el.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
+        }
+    });
+    el
+}
 
-/// Reactive D-Pad focus controller with per-row position memory.
+/// Reactive D-Pad focus controller with per-zone position memory and modal focus restoration.
 #[derive(Clone, Copy)]
 pub struct TvFocus {
     pub zone: Signal<TvZone>,
-    pub top_idx: Signal<usize>,
-    pub hero_idx: Signal<usize>,
+    pub tile_idx: Signal<usize>,
+    pub empty_idx: Signal<usize>,
+    pub history_idx: Signal<usize>,
     pub cat_idx: Signal<usize>,
     pub grid_idx: Signal<usize>,
-    pub search_idx: Signal<usize>,
+
+    pub kb_idx: Signal<usize>,
+    pub search_hist_idx: Signal<usize>,
+    pub search_res_idx: Signal<usize>,
+
     pub detail_action_idx: Signal<usize>,
     pub detail_src_idx: Signal<usize>,
+    pub detail_range_idx: Signal<usize>,
     pub detail_ep_idx: Signal<usize>,
-    pub player_idx: Signal<usize>,
+
+    pub player_osd_idx: Signal<usize>,
+
     pub live_group_idx: Signal<usize>,
     pub live_ch_idx: Signal<usize>,
+    pub live_epg_idx: Signal<usize>,
+
+    pub library_header_idx: Signal<usize>,
     pub library_idx: Signal<usize>,
     pub settings_idx: Signal<usize>,
+
+    pub site_picker_idx: Signal<usize>,
+    pub push_modal_idx: Signal<usize>,
+    pub repo_modal_idx: Signal<usize>,
     pub menu_idx: Signal<usize>,
-    prev_zone_before_menu: Signal<TvZone>,
+
+    prev_zone_before_modal: Signal<TvZone>,
 }
 
 impl TvFocus {
     pub fn new(store: AppStore) -> Self {
-        let initial_zone = match store.route.get_untracked() {
-            Route::Discover => TvZone::TopRail,
-            Route::Search => TvZone::SearchGrid,
-            Route::Detail { .. } => TvZone::DetailEpisodes,
-            Route::Player => TvZone::PlayerControls,
-            Route::Live => TvZone::LiveChannels,
-            Route::History | Route::Favorites => TvZone::LibraryList,
-            Route::Settings => TvZone::SettingsList,
-        };
+        let initial_zone = default_zone_for_route(&store.route.get_untracked());
         store.tv_focused_zone.set(initial_zone.as_str().to_string());
         Self {
             zone: signal(initial_zone),
-            top_idx: signal(0),
-            hero_idx: signal(0),
+            tile_idx: signal(0),
+            empty_idx: signal(0),
+            history_idx: signal(0),
             cat_idx: signal(0),
             grid_idx: signal(0),
-            search_idx: signal(0),
+            kb_idx: signal(6), // 'A' by default so OK immediately types
+            search_hist_idx: signal(0),
+            search_res_idx: signal(0),
             detail_action_idx: signal(0),
             detail_src_idx: signal(0),
+            detail_range_idx: signal(0),
             detail_ep_idx: signal(0),
-            player_idx: signal(0),
+            player_osd_idx: signal(0),
             live_group_idx: signal(0),
             live_ch_idx: signal(0),
+            live_epg_idx: signal(0),
+            library_header_idx: signal(0),
             library_idx: signal(0),
             settings_idx: signal(0),
+            site_picker_idx: signal(0),
+            push_modal_idx: signal(0),
+            repo_modal_idx: signal(0),
             menu_idx: signal(0),
-            prev_zone_before_menu: signal(TvZone::TopRail),
+            prev_zone_before_modal: signal(TvZone::HomeFuncTiles),
+        }
+    }
+
+    /// Returns whether `(zone, idx)` is the exact active D-Pad focus target.
+    pub fn is(&self, target_zone: TvZone, idx: usize) -> bool {
+        if self.zone.get() != target_zone {
+            return false;
+        }
+        self.index_for(target_zone) == idx
+    }
+
+    /// Returns whether `target_zone` is currently focused (for single-item zones like `HomeSiteBar`).
+    pub fn is_zone(&self, target_zone: TvZone) -> bool {
+        self.zone.get() == target_zone
+    }
+
+    fn index_for(&self, z: TvZone) -> usize {
+        match z {
+            TvZone::HomeSiteBar
+            | TvZone::DetailPreview
+            | TvZone::PlayerStage
+            | TvZone::LiveStage => 0,
+            TvZone::HomeFuncTiles => self.tile_idx.get(),
+            TvZone::HomeEmptyActions => self.empty_idx.get(),
+            TvZone::HomeHistory => self.history_idx.get(),
+            TvZone::HomeCategories => self.cat_idx.get(),
+            TvZone::HomeGrid => self.grid_idx.get(),
+            TvZone::SearchKeyboard => self.kb_idx.get(),
+            TvZone::SearchHistory => self.search_hist_idx.get(),
+            TvZone::SearchResults => self.search_res_idx.get(),
+            TvZone::DetailActions => self.detail_action_idx.get(),
+            TvZone::DetailSources => self.detail_src_idx.get(),
+            TvZone::DetailRanges => self.detail_range_idx.get(),
+            TvZone::DetailEpisodes => self.detail_ep_idx.get(),
+            TvZone::PlayerOsd => self.player_osd_idx.get(),
+            TvZone::LiveGroups => self.live_group_idx.get(),
+            TvZone::LiveChannels => self.live_ch_idx.get(),
+            TvZone::LiveEpg => self.live_epg_idx.get(),
+            TvZone::LibraryHeader => self.library_header_idx.get(),
+            TvZone::LibraryGrid => self.library_idx.get(),
+            TvZone::SettingsList => self.settings_idx.get(),
+            TvZone::SitePicker => self.site_picker_idx.get(),
+            TvZone::PushModal => self.push_modal_idx.get(),
+            TvZone::RepoModal => self.repo_modal_idx.get(),
+            TvZone::MenuOverlay => self.menu_idx.get(),
+        }
+    }
+
+    fn index_for_untracked(&self, z: TvZone) -> usize {
+        match z {
+            TvZone::HomeSiteBar
+            | TvZone::DetailPreview
+            | TvZone::PlayerStage
+            | TvZone::LiveStage => 0,
+            TvZone::HomeFuncTiles => self.tile_idx.get_untracked(),
+            TvZone::HomeEmptyActions => self.empty_idx.get_untracked(),
+            TvZone::HomeHistory => self.history_idx.get_untracked(),
+            TvZone::HomeCategories => self.cat_idx.get_untracked(),
+            TvZone::HomeGrid => self.grid_idx.get_untracked(),
+            TvZone::SearchKeyboard => self.kb_idx.get_untracked(),
+            TvZone::SearchHistory => self.search_hist_idx.get_untracked(),
+            TvZone::SearchResults => self.search_res_idx.get_untracked(),
+            TvZone::DetailActions => self.detail_action_idx.get_untracked(),
+            TvZone::DetailSources => self.detail_src_idx.get_untracked(),
+            TvZone::DetailRanges => self.detail_range_idx.get_untracked(),
+            TvZone::DetailEpisodes => self.detail_ep_idx.get_untracked(),
+            TvZone::PlayerOsd => self.player_osd_idx.get_untracked(),
+            TvZone::LiveGroups => self.live_group_idx.get_untracked(),
+            TvZone::LiveChannels => self.live_ch_idx.get_untracked(),
+            TvZone::LiveEpg => self.live_epg_idx.get_untracked(),
+            TvZone::LibraryHeader => self.library_header_idx.get_untracked(),
+            TvZone::LibraryGrid => self.library_idx.get_untracked(),
+            TvZone::SettingsList => self.settings_idx.get_untracked(),
+            TvZone::SitePicker => self.site_picker_idx.get_untracked(),
+            TvZone::PushModal => self.push_modal_idx.get_untracked(),
+            TvZone::RepoModal => self.repo_modal_idx.get_untracked(),
+            TvZone::MenuOverlay => self.menu_idx.get_untracked(),
         }
     }
 
     pub fn set_zone(&self, store: AppStore, next: TvZone) {
         self.zone.set(next);
         store.tv_focused_zone.set(next.as_str().to_string());
-        let row_idx = match next {
-            TvZone::TopRail => self.top_idx.get_untracked(),
-            TvZone::Hero => self.hero_idx.get_untracked(),
-            TvZone::Categories => self.cat_idx.get_untracked(),
-            TvZone::Grid => self.grid_idx.get_untracked(),
-            TvZone::SearchGrid => self.search_idx.get_untracked(),
-            TvZone::DetailActions => self.detail_action_idx.get_untracked(),
-            TvZone::DetailSources => self.detail_src_idx.get_untracked(),
-            TvZone::DetailEpisodes => self.detail_ep_idx.get_untracked(),
-            TvZone::PlayerControls => self.player_idx.get_untracked(),
-            TvZone::LiveGroups => self.live_group_idx.get_untracked(),
-            TvZone::LiveChannels => self.live_ch_idx.get_untracked(),
-            TvZone::LibraryList => self.library_idx.get_untracked(),
-            TvZone::SettingsList => self.settings_idx.get_untracked(),
-            TvZone::Menu => self.menu_idx.get_untracked(),
-        };
-        store.tv_row_focus_index.set(row_idx);
+        store.tv_row_focus_index.set(self.index_for_untracked(next));
+    }
+
+    pub fn sync_route_focus(&self, store: AppStore, route: &Route) {
+        let target = default_zone_for_route(route);
+        if matches!(route, Route::Detail { .. }) {
+            self.detail_src_idx.set(0);
+            self.detail_range_idx.set(0);
+            self.detail_ep_idx.set(0);
+            self.detail_action_idx.set(0);
+        } else if matches!(route, Route::Player) {
+            store.tv_player_osd_visible.set(false);
+            self.player_osd_idx.set(0);
+        } else if matches!(route, Route::Live) {
+            store.tv_live_drawer_open.set(false);
+            store.flash_tv_live_info();
+        } else if matches!(route, Route::History | Route::Favorites) {
+            self.library_idx.set(0);
+            self.library_header_idx.set(0);
+        }
+        self.set_zone(store, target);
+    }
+
+    // -------------------------------------------------------------------------
+    // Focus-trapped Modal Lifecycles
+    // -------------------------------------------------------------------------
+
+    fn remember_before_modal(&self) {
+        let cur = self.zone.get_untracked();
+        if !matches!(
+            cur,
+            TvZone::SitePicker | TvZone::PushModal | TvZone::RepoModal | TvZone::MenuOverlay
+        ) {
+            self.prev_zone_before_modal.set(cur);
+        }
+    }
+
+    fn restore_after_modal(&self, store: AppStore) {
+        let prev = self.prev_zone_before_modal.get_untracked();
+        self.set_zone(store, prev);
+    }
+
+    pub fn open_site_picker(&self, store: AppStore) {
+        self.remember_before_modal();
+        let active_idx = store
+            .active_site_key
+            .get_untracked()
+            .and_then(|k| store.sites.with(|s| s.iter().position(|x| x.key == k)))
+            .unwrap_or(0);
+        self.site_picker_idx.set(active_idx);
+        store.tv_site_picker_open.set(true);
+        self.set_zone(store, TvZone::SitePicker);
+    }
+
+    pub fn close_site_picker(&self, store: AppStore) {
+        store.tv_site_picker_open.set(false);
+        self.restore_after_modal(store);
+    }
+
+    pub fn open_push_modal(&self, store: AppStore) {
+        self.remember_before_modal();
+        store.ensure_lan_push_server();
+        self.push_modal_idx.set(0);
+        store.tv_push_modal_open.set(true);
+        self.set_zone(store, TvZone::PushModal);
+    }
+
+    pub fn close_push_modal(&self, store: AppStore) {
+        store.tv_push_modal_open.set(false);
+        self.restore_after_modal(store);
+    }
+
+    pub fn open_repo_modal(&self, store: AppStore) {
+        self.remember_before_modal();
+        self.repo_modal_idx.set(0);
+        store.repo_modal_open.set(true);
+        self.set_zone(store, TvZone::RepoModal);
+    }
+
+    pub fn close_repo_modal(&self, store: AppStore) {
+        store.repo_modal_open.set(false);
+        self.restore_after_modal(store);
     }
 
     pub fn open_menu(&self, store: AppStore) {
-        let cur = self.zone.get_untracked();
-        if cur != TvZone::Menu {
-            self.prev_zone_before_menu.set(cur);
-        }
+        self.remember_before_modal();
         self.menu_idx.set(0);
         store.tv_menu_open.set(true);
-        self.set_zone(store, TvZone::Menu);
+        self.set_zone(store, TvZone::MenuOverlay);
     }
 
     pub fn close_menu(&self, store: AppStore) {
         store.tv_menu_open.set(false);
-        let prev = self.prev_zone_before_menu.get_untracked();
-        self.set_zone(store, prev);
+        self.restore_after_modal(store);
     }
 
-    pub fn sync_route_focus(&self, store: AppStore, route: &Route) {
-        let target = match route {
-            Route::Discover => TvZone::Hero,
-            Route::Search => TvZone::SearchGrid,
-            Route::Detail { .. } => TvZone::DetailEpisodes,
-            Route::Player => TvZone::PlayerControls,
-            Route::Live => TvZone::LiveChannels,
-            Route::History | Route::Favorites => TvZone::LibraryList,
-            Route::Settings => TvZone::SettingsList,
-        };
-        self.set_zone(store, target);
-    }
+    // -------------------------------------------------------------------------
+    // D-Pad Movement (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`)
+    // -------------------------------------------------------------------------
 
-    /// Handles `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`.
     pub fn move_dir(&self, store: AppStore, dx: isize, dy: isize) {
+        // 1. Focus-trapped modals always win
+        if store.tv_site_picker_open.get_untracked() {
+            let total = store.sites.with(Vec::len) + 1;
+            if dy != 0 && total > 0 {
+                let next = step_clamped(self.site_picker_idx.get_untracked(), dy, total);
+                self.site_picker_idx.set(next);
+                store.tv_row_focus_index.set(next);
+            }
+            return;
+        }
+        if store.tv_push_modal_open.get_untracked() {
+            if dx != 0 || dy != 0 {
+                let delta = if dx != 0 { dx } else { dy };
+                let next = step_clamped(self.push_modal_idx.get_untracked(), delta, 3);
+                self.push_modal_idx.set(next);
+                store.tv_row_focus_index.set(next);
+            }
+            return;
+        }
+        if store.repo_modal_open.get_untracked() {
+            let total = 3 + store.multi_repo_entries.with(Vec::len);
+            let delta = if dy != 0 { dy } else { dx };
+            if delta != 0 {
+                let next = step_clamped(self.repo_modal_idx.get_untracked(), delta, total);
+                self.repo_modal_idx.set(next);
+                store.tv_row_focus_index.set(next);
+            }
+            return;
+        }
         if store.tv_menu_open.get_untracked() {
             let total = menu_item_count(store);
-            if total == 0 {
-                return;
-            }
-            if dy != 0 {
+            if dy != 0 && total > 0 {
                 let next = step_clamped(self.menu_idx.get_untracked(), dy, total);
                 self.menu_idx.set(next);
                 store.tv_row_focus_index.set(next);
@@ -174,121 +418,261 @@ impl TvFocus {
             return;
         }
 
-        let zone = self.zone.get_untracked();
         let route = store.route.get_untracked();
+        let zone = self.zone.get_untracked();
 
-        // Fullscreen Live TV with drawer closed: Up/Down zaps channels directly.
+        // 2. Fullscreen VOD Player special routing
+        if route == Route::Player {
+            if !store.tv_player_osd_visible.get_untracked() {
+                if dx < 0 {
+                    store.seek_relative(-10_000);
+                } else if dx > 0 {
+                    store.seek_relative(30_000);
+                } else if dy != 0 {
+                    store.flash_tv_player_osd(true);
+                    self.set_zone(store, TvZone::PlayerOsd);
+                }
+            } else if dx != 0 {
+                let next = step_clamped(self.player_osd_idx.get_untracked(), dx, 6);
+                self.player_osd_idx.set(next);
+                store.tv_row_focus_index.set(next);
+                store.flash_tv_player_osd(true);
+            } else if dy < 0 {
+                store.tv_player_osd_visible.set(false);
+                self.set_zone(store, TvZone::PlayerStage);
+            }
+            return;
+        }
+
+        // 3. Fullscreen Live TV special routing
         if route == Route::Live && !store.tv_live_drawer_open.get_untracked() {
             if dy < 0 {
                 store.step_live_channel(-1);
             } else if dy > 0 {
                 store.step_live_channel(1);
+            } else if dx < 0 {
+                store.step_live_line(-1);
+            } else if dx > 0 {
+                store.step_live_line(1);
             }
             return;
         }
 
+        // 4. Zone-specific Leanback 2D navigation
         match zone {
-            TvZone::TopRail => {
+            // --- HOME (FongMi TV) ---
+            TvZone::HomeSiteBar => {
                 if dx != 0 {
-                    let next =
-                        step_clamped(self.top_idx.get_untracked(), dx, TOP_RAIL_ROUTES.len());
-                    self.top_idx.set(next);
-                    store.tv_row_focus_index.set(next);
+                    store.step_site(dx);
+                } else if dy < 0 {
+                    store.refresh_active_site();
                 } else if dy > 0 {
-                    match route {
-                        Route::Discover => self.set_zone(store, TvZone::Hero),
-                        Route::Search => self.set_zone(store, TvZone::SearchGrid),
-                        Route::Detail { .. } => self.set_zone(store, TvZone::DetailActions),
-                        Route::History | Route::Favorites => {
-                            self.set_zone(store, TvZone::LibraryList)
-                        }
-                        Route::Settings => self.set_zone(store, TvZone::SettingsList),
-                        _ => {}
-                    }
+                    self.set_zone(store, TvZone::HomeFuncTiles);
                 }
             }
-            TvZone::Hero => {
+            TvZone::HomeFuncTiles => {
                 if dx != 0 {
-                    let next = step_clamped(self.hero_idx.get_untracked(), dx, 2);
-                    self.hero_idx.set(next);
+                    let next = step_clamped(self.tile_idx.get_untracked(), dx, 7);
+                    self.tile_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    self.set_zone(store, TvZone::TopRail);
+                    self.set_zone(store, TvZone::HomeSiteBar);
+                } else if dy > 0 {
+                    self.move_down_from_home_tiles(store);
+                }
+            }
+            TvZone::HomeEmptyActions => {
+                if dx != 0 {
+                    let next = step_clamped(self.empty_idx.get_untracked(), dx, 2);
+                    self.empty_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dy < 0 {
+                    self.set_zone(store, TvZone::HomeFuncTiles);
+                }
+            }
+            TvZone::HomeHistory => {
+                let count = store.history_items.with(Vec::len);
+                if dx != 0 && count > 0 {
+                    let next = step_clamped(self.history_idx.get_untracked(), dx, count);
+                    self.history_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dy < 0 {
+                    self.set_zone(store, TvZone::HomeFuncTiles);
                 } else if dy > 0 {
                     if !store.categories.with(Vec::is_empty) {
-                        self.set_zone(store, TvZone::Categories);
+                        self.set_zone(store, TvZone::HomeCategories);
                     } else if !store.poster_items.with(Vec::is_empty) {
-                        self.set_zone(store, TvZone::Grid);
+                        self.set_zone(store, TvZone::HomeGrid);
                     }
                 }
             }
-            TvZone::Categories => {
+            TvZone::HomeCategories => {
                 let count = store.categories.with(Vec::len) + 1;
                 if dx != 0 {
                     let next = step_clamped(self.cat_idx.get_untracked(), dx, count);
                     self.cat_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    self.set_zone(store, TvZone::Hero);
+                    if !store.history_items.with(Vec::is_empty) {
+                        self.set_zone(store, TvZone::HomeHistory);
+                    } else {
+                        self.set_zone(store, TvZone::HomeFuncTiles);
+                    }
                 } else if dy > 0 && !store.poster_items.with(Vec::is_empty) {
-                    self.set_zone(store, TvZone::Grid);
+                    self.set_zone(store, TvZone::HomeGrid);
                 }
             }
-            TvZone::Grid => {
+            TvZone::HomeGrid => {
                 let count = store.poster_items.with(Vec::len);
                 if count == 0 {
-                    self.set_zone(store, TvZone::Hero);
+                    self.set_zone(store, TvZone::HomeFuncTiles);
                     return;
                 }
-                let cols = 4usize;
-                let cur = self.grid_idx.get_untracked().min(count.saturating_sub(1));
+                let cur = self.grid_idx.get_untracked().min(count - 1);
                 if dx != 0 {
                     let next = step_clamped(cur, dx, count);
                     self.grid_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    if cur >= cols {
-                        let next = cur - cols;
+                    if cur >= HOME_GRID_COLS {
+                        let next = cur - HOME_GRID_COLS;
                         self.grid_idx.set(next);
                         store.tv_row_focus_index.set(next);
                     } else if !store.categories.with(Vec::is_empty) {
-                        self.set_zone(store, TvZone::Categories);
+                        self.set_zone(store, TvZone::HomeCategories);
+                    } else if !store.history_items.with(Vec::is_empty) {
+                        self.set_zone(store, TvZone::HomeHistory);
                     } else {
-                        self.set_zone(store, TvZone::Hero);
+                        self.set_zone(store, TvZone::HomeFuncTiles);
                     }
                 } else if dy > 0 {
-                    let next = (cur + cols).min(count - 1);
+                    let next = (cur + HOME_GRID_COLS).min(count - 1);
                     self.grid_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 }
             }
-            TvZone::SearchGrid => {
-                let count = store.search_results.with(Vec::len);
-                if dx != 0 && count > 0 {
-                    let next = step_clamped(self.search_idx.get_untracked(), dx, count);
-                    self.search_idx.set(next);
-                    store.tv_row_focus_index.set(next);
-                } else if dy < 0 {
-                    let cur = self.search_idx.get_untracked();
-                    if cur >= 4 {
-                        self.search_idx.set(cur - 4);
-                        store.tv_row_focus_index.set(cur - 4);
+
+            // --- 2-PANE REMOTE SEARCH ---
+            TvZone::SearchKeyboard => {
+                let cur = self.kb_idx.get_untracked().min(SEARCH_KB_KEYS - 1);
+                let col = cur % SEARCH_KB_COLS;
+                if dx > 0 {
+                    if col == SEARCH_KB_COLS - 1 {
+                        // Seamlessly cross to right pane
+                        if !store.search_results.with(Vec::is_empty) {
+                            self.set_zone(store, TvZone::SearchResults);
+                        } else if !store.tv_search_history.with(Vec::is_empty) {
+                            self.set_zone(store, TvZone::SearchHistory);
+                        }
                     } else {
-                        self.set_zone(store, TvZone::TopRail);
+                        let next = (cur + 1).min(SEARCH_KB_KEYS - 1);
+                        self.kb_idx.set(next);
+                        store.tv_row_focus_index.set(next);
                     }
-                } else if dy > 0 && count > 0 {
-                    let next = (self.search_idx.get_untracked() + 4).min(count - 1);
-                    self.search_idx.set(next);
+                } else if dx < 0 {
+                    if col > 0 {
+                        let next = cur - 1;
+                        self.kb_idx.set(next);
+                        store.tv_row_focus_index.set(next);
+                    }
+                } else if dy < 0 {
+                    if cur >= SEARCH_KB_COLS {
+                        let next = cur - SEARCH_KB_COLS;
+                        self.kb_idx.set(next);
+                        store.tv_row_focus_index.set(next);
+                    }
+                } else if dy > 0 && cur + SEARCH_KB_COLS < SEARCH_KB_KEYS {
+                    let next = cur + SEARCH_KB_COLS;
+                    self.kb_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 }
             }
-            TvZone::DetailActions => {
-                if dx != 0 {
-                    let next = step_clamped(self.detail_action_idx.get_untracked(), dx, 2);
-                    self.detail_action_idx.set(next);
+            TvZone::SearchHistory => {
+                let count = store.tv_search_history.with(Vec::len);
+                if count == 0 {
+                    self.set_zone(store, TvZone::SearchKeyboard);
+                    return;
+                }
+                let cur = self.search_hist_idx.get_untracked().min(count - 1);
+                if dx < 0 {
+                    if cur.is_multiple_of(3) {
+                        self.set_zone(store, TvZone::SearchKeyboard);
+                    } else {
+                        self.search_hist_idx.set(cur - 1);
+                        store.tv_row_focus_index.set(cur - 1);
+                    }
+                } else if dx > 0 {
+                    let next = (cur + 1).min(count - 1);
+                    self.search_hist_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    self.set_zone(store, TvZone::TopRail);
+                    if cur >= 3 {
+                        self.search_hist_idx.set(cur - 3);
+                        store.tv_row_focus_index.set(cur - 3);
+                    }
+                } else if dy > 0 {
+                    if cur + 3 < count {
+                        self.search_hist_idx.set(cur + 3);
+                        store.tv_row_focus_index.set(cur + 3);
+                    } else if !store.search_results.with(Vec::is_empty) {
+                        self.set_zone(store, TvZone::SearchResults);
+                    }
+                }
+            }
+            TvZone::SearchResults => {
+                let count = store.search_results.with(Vec::len);
+                if count == 0 {
+                    self.set_zone(store, TvZone::SearchKeyboard);
+                    return;
+                }
+                let cur = self.search_res_idx.get_untracked().min(count - 1);
+                let col = cur % SEARCH_RESULT_COLS;
+                if dx < 0 {
+                    if col == 0 {
+                        self.set_zone(store, TvZone::SearchKeyboard);
+                    } else {
+                        self.search_res_idx.set(cur - 1);
+                        store.tv_row_focus_index.set(cur - 1);
+                    }
+                } else if dx > 0 {
+                    let next = (cur + 1).min(count - 1);
+                    self.search_res_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dy < 0 {
+                    if cur >= SEARCH_RESULT_COLS {
+                        self.search_res_idx.set(cur - SEARCH_RESULT_COLS);
+                        store.tv_row_focus_index.set(cur - SEARCH_RESULT_COLS);
+                    } else if !store.tv_search_history.with(Vec::is_empty) {
+                        self.set_zone(store, TvZone::SearchHistory);
+                    }
+                } else if dy > 0 {
+                    let next = (cur + SEARCH_RESULT_COLS).min(count - 1);
+                    self.search_res_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                }
+            }
+
+            // --- DETAIL (FongMi Preview + 20-ep Ranges + 6-col 2D Episodes) ---
+            TvZone::DetailPreview => {
+                if dx > 0 {
+                    self.set_zone(store, TvZone::DetailActions);
+                } else if dy > 0 {
+                    self.set_zone(store, TvZone::DetailSources);
+                }
+            }
+            TvZone::DetailActions => {
+                let cur = self.detail_action_idx.get_untracked();
+                if dx < 0 {
+                    if cur == 0 {
+                        self.set_zone(store, TvZone::DetailPreview);
+                    } else {
+                        self.detail_action_idx.set(cur - 1);
+                        store.tv_row_focus_index.set(cur - 1);
+                    }
+                } else if dx > 0 {
+                    let next = (cur + 1).min(3);
+                    self.detail_action_idx.set(next);
+                    store.tv_row_focus_index.set(next);
                 } else if dy > 0 {
                     self.set_zone(store, TvZone::DetailSources);
                 }
@@ -302,32 +686,58 @@ impl TvFocus {
                     self.detail_src_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    self.set_zone(store, TvZone::DetailActions);
+                    self.set_zone(store, TvZone::DetailPreview);
+                } else if dy > 0 {
+                    if active_detail_episode_count(store) > EPISODE_RANGE_SIZE {
+                        self.set_zone(store, TvZone::DetailRanges);
+                    } else {
+                        self.set_zone(store, TvZone::DetailEpisodes);
+                    }
+                }
+            }
+            TvZone::DetailRanges => {
+                let ranges = episode_range_count(active_detail_episode_count(store));
+                if dx != 0 && ranges > 0 {
+                    let next = step_clamped(self.detail_range_idx.get_untracked(), dx, ranges);
+                    self.detail_range_idx.set(next);
+                    store.tv_episode_range_idx.set(next);
+                    self.detail_ep_idx.set(0);
+                    store.tv_row_focus_index.set(next);
+                } else if dy < 0 {
+                    self.set_zone(store, TvZone::DetailSources);
                 } else if dy > 0 {
                     self.set_zone(store, TvZone::DetailEpisodes);
                 }
             }
             TvZone::DetailEpisodes => {
-                let count = active_detail_episode_count(store);
-                if dx != 0 && count > 0 {
-                    let next = step_clamped(self.detail_ep_idx.get_untracked(), dx, count);
+                let count = visible_detail_episodes(store).len();
+                if count == 0 {
+                    self.set_zone(store, TvZone::DetailSources);
+                    return;
+                }
+                let cur = self.detail_ep_idx.get_untracked().min(count - 1);
+                if dx != 0 {
+                    let next = step_clamped(cur, dx, count);
                     self.detail_ep_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 } else if dy < 0 {
-                    self.set_zone(store, TvZone::DetailSources);
-                }
-            }
-            TvZone::PlayerControls => {
-                if dx != 0 {
-                    let next = step_clamped(self.player_idx.get_untracked(), dx, 5);
-                    self.player_idx.set(next);
-                    store.tv_row_focus_index.set(next);
-                } else if dy < 0 {
-                    store.adjust_volume(10);
+                    if cur >= DETAIL_EP_COLS {
+                        let next = cur - DETAIL_EP_COLS;
+                        self.detail_ep_idx.set(next);
+                        store.tv_row_focus_index.set(next);
+                    } else if active_detail_episode_count(store) > EPISODE_RANGE_SIZE {
+                        self.set_zone(store, TvZone::DetailRanges);
+                    } else {
+                        self.set_zone(store, TvZone::DetailSources);
+                    }
                 } else if dy > 0 {
-                    store.adjust_volume(-10);
+                    let next = (cur + DETAIL_EP_COLS).min(count - 1);
+                    self.detail_ep_idx.set(next);
+                    store.tv_row_focus_index.set(next);
                 }
             }
+
+            // --- LIVE TV 3-COLUMN DRAWER ---
             TvZone::LiveGroups => {
                 let count = store.live_groups.with(Vec::len);
                 if dy != 0 && count > 0 {
@@ -350,87 +760,202 @@ impl TvFocus {
                     store.tv_row_focus_index.set(next);
                 } else if dx < 0 {
                     self.set_zone(store, TvZone::LiveGroups);
+                } else if dx > 0 {
+                    self.live_epg_idx.set(0);
+                    self.set_zone(store, TvZone::LiveEpg);
                 }
             }
-            TvZone::LibraryList => {
-                let count = match route {
-                    Route::Favorites => store.favorite_items.with(Vec::len),
-                    _ => store.history_items.with(Vec::len),
-                };
-                if dy < 0 {
-                    let cur = self.library_idx.get_untracked();
-                    if cur == 0 {
-                        self.set_zone(store, TvZone::TopRail);
-                    } else {
-                        self.library_idx.set(cur - 1);
-                        store.tv_row_focus_index.set(cur - 1);
+            TvZone::LiveEpg => {
+                let line_count = store
+                    .active_live_channel
+                    .with(|c| c.as_ref().map(|ch| ch.urls.len()).unwrap_or(0));
+                let total = line_count + 1; // backup lines + probe button
+                if dy != 0 && total > 0 {
+                    let next = step_clamped(self.live_epg_idx.get_untracked(), dy, total);
+                    self.live_epg_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dx < 0 {
+                    self.set_zone(store, TvZone::LiveChannels);
+                }
+            }
+
+            // --- LIBRARY (History / Favorites) ---
+            TvZone::LibraryHeader => {
+                let max_btns = if route == Route::History { 2 } else { 1 };
+                if dx != 0 {
+                    let next = step_clamped(self.library_header_idx.get_untracked(), dx, max_btns);
+                    self.library_header_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dy > 0 {
+                    let count = library_item_count(store, &route);
+                    if count > 0 {
+                        self.set_zone(store, TvZone::LibraryGrid);
                     }
-                } else if dy > 0 && count > 0 {
-                    let next = (self.library_idx.get_untracked() + 1).min(count - 1);
+                }
+            }
+            TvZone::LibraryGrid => {
+                let count = library_item_count(store, &route);
+                if count == 0 {
+                    self.set_zone(store, TvZone::LibraryHeader);
+                    return;
+                }
+                let cur = self.library_idx.get_untracked().min(count - 1);
+                if dx != 0 {
+                    let next = step_clamped(cur, dx, count);
+                    self.library_idx.set(next);
+                    store.tv_row_focus_index.set(next);
+                } else if dy < 0 {
+                    if cur >= LIBRARY_GRID_COLS {
+                        self.library_idx.set(cur - LIBRARY_GRID_COLS);
+                        store.tv_row_focus_index.set(cur - LIBRARY_GRID_COLS);
+                    } else {
+                        self.set_zone(store, TvZone::LibraryHeader);
+                    }
+                } else if dy > 0 {
+                    let next = (cur + LIBRARY_GRID_COLS).min(count - 1);
                     self.library_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 }
             }
+
+            // --- SETTINGS ---
             TvZone::SettingsList => {
-                let total = 7usize; // 4 layout modes + 2 appearance + repo
-                if dy < 0 {
-                    let cur = self.settings_idx.get_untracked();
-                    if cur == 0 {
-                        self.set_zone(store, TvZone::TopRail);
-                    } else {
-                        self.settings_idx.set(cur - 1);
-                        store.tv_row_focus_index.set(cur - 1);
-                    }
-                } else if dy > 0 {
-                    let next = (self.settings_idx.get_untracked() + 1).min(total - 1);
+                const SETTINGS_TOTAL: usize = 9;
+                if dy != 0 {
+                    let next = step_clamped(self.settings_idx.get_untracked(), dy, SETTINGS_TOTAL);
                     self.settings_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 }
             }
-            TvZone::Menu => {}
+
+            _ => {}
         }
     }
 
-    /// Handles `Enter` (OK button on TV remote).
+    fn move_down_from_home_tiles(&self, store: AppStore) {
+        if store.active_repo.with(Option::is_none) && store.poster_items.with(Vec::is_empty) {
+            self.set_zone(store, TvZone::HomeEmptyActions);
+        } else if !store.history_items.with(Vec::is_empty) {
+            self.set_zone(store, TvZone::HomeHistory);
+        } else if !store.categories.with(Vec::is_empty) {
+            self.set_zone(store, TvZone::HomeCategories);
+        } else if !store.poster_items.with(Vec::is_empty) {
+            self.set_zone(store, TvZone::HomeGrid);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // OK / Enter Activation
+    // -------------------------------------------------------------------------
+
     pub fn activate(&self, store: AppStore) {
+        // 1. Modals
+        if store.tv_site_picker_open.get_untracked() {
+            let idx = self.site_picker_idx.get_untracked();
+            let sites = store.sites.get_untracked();
+            if let Some(site) = sites.get(idx) {
+                store.select_site(site.key.clone());
+                self.close_site_picker(store);
+            } else {
+                self.close_site_picker(store);
+                self.open_push_modal(store);
+            }
+            return;
+        }
+        if store.tv_push_modal_open.get_untracked() {
+            match self.push_modal_idx.get_untracked() {
+                0 => {
+                    self.close_push_modal(store);
+                    store.load_demo_subscription();
+                }
+                1 => {
+                    self.close_push_modal(store);
+                    self.open_repo_modal(store);
+                }
+                _ => self.close_push_modal(store),
+            }
+            return;
+        }
+        if store.repo_modal_open.get_untracked() {
+            match self.repo_modal_idx.get_untracked() {
+                0 => {
+                    let url = store.repo_input_url.get_untracked();
+                    store.import_repo_url(url, None);
+                }
+                1 => {
+                    self.close_repo_modal(store);
+                    store.load_demo_subscription();
+                }
+                2 => self.close_repo_modal(store),
+                i => {
+                    if let Some(entry) = store
+                        .multi_repo_entries
+                        .with(|list| list.get(i - 3).cloned())
+                    {
+                        store.select_sub_repo(entry);
+                    }
+                }
+            }
+            return;
+        }
         if store.tv_menu_open.get_untracked() {
             activate_menu_item(store, *self, self.menu_idx.get_untracked());
             return;
         }
 
         let route = store.route.get_untracked();
+
+        // 2. Fullscreen VOD Player
+        if route == Route::Player {
+            if !store.tv_player_osd_visible.get_untracked() {
+                store.toggle_play_pause();
+            } else {
+                self.activate_player_osd(store, self.player_osd_idx.get_untracked());
+            }
+            return;
+        }
+
+        // 3. Fullscreen Live TV with drawer hidden -> OK opens 3-column drawer
         if route == Route::Live && !store.tv_live_drawer_open.get_untracked() {
             store.tv_live_drawer_open.set(true);
             self.set_zone(store, TvZone::LiveChannels);
             return;
         }
 
+        // 4. Zone dispatch
         match self.zone.get_untracked() {
-            TvZone::TopRail => {
-                let idx = self.top_idx.get_untracked().min(TOP_RAIL_ROUTES.len() - 1);
-                let target = TOP_RAIL_ROUTES[idx].clone();
-                if matches!(target, Route::History | Route::Favorites) {
-                    store.refresh_library();
-                } else if matches!(target, Route::Settings) {
-                    store.refresh_logs();
-                }
-                store.navigate_root(target.clone());
-                self.sync_route_focus(store, &target);
-            }
-            TvZone::Hero => {
-                let idx = self.hero_idx.get_untracked();
-                if store.active_repo.with(Option::is_none) {
-                    if idx == 0 {
-                        store.load_demo_subscription();
-                    } else {
-                        store.repo_modal_open.set(true);
-                    }
-                } else if let Some(vod) = store.poster_items.with(|list| list.first().cloned()) {
-                    store.open_detail(vod.site_key, vod.vod_id);
-                    self.set_zone(store, TvZone::DetailEpisodes);
+            TvZone::HomeSiteBar => {
+                if store.sites.with(Vec::is_empty) {
+                    self.open_push_modal(store);
+                } else {
+                    self.open_site_picker(store);
                 }
             }
-            TvZone::Categories => {
+            TvZone::HomeFuncTiles => self.activate_home_tile(store, self.tile_idx.get_untracked()),
+            TvZone::HomeEmptyActions => match self.empty_idx.get_untracked() {
+                0 => self.open_push_modal(store),
+                _ => {
+                    store.load_demo_subscription();
+                    self.set_zone(store, TvZone::HomeFuncTiles);
+                }
+            },
+            TvZone::HomeHistory => {
+                let idx = self.history_idx.get_untracked();
+                if let Some((sk, vid)) = store
+                    .history_items
+                    .with(|l| l.get(idx).map(|h| (h.site_key.clone(), h.vod_id.clone())))
+                {
+                    store.open_detail(sk, vid);
+                    self.sync_route_focus(
+                        store,
+                        &Route::Detail {
+                            site_key: String::new(),
+                            vod_id: String::new(),
+                        },
+                    );
+                }
+            }
+            TvZone::HomeCategories => {
                 let idx = self.cat_idx.get_untracked();
                 if idx == 0 {
                     store.select_category(None);
@@ -439,31 +964,67 @@ impl TvFocus {
                 }
                 self.grid_idx.set(0);
             }
-            TvZone::Grid => {
+            TvZone::HomeGrid => {
                 let idx = self.grid_idx.get_untracked();
                 if let Some(vod) = store.poster_items.with(|l| l.get(idx).cloned()) {
                     store.open_detail(vod.site_key, vod.vod_id);
-                    self.set_zone(store, TvZone::DetailEpisodes);
+                    self.set_zone(store, TvZone::DetailPreview);
                 }
             }
-            TvZone::SearchGrid => {
-                let idx = self.search_idx.get_untracked();
+
+            // --- Search ---
+            TvZone::SearchKeyboard => self.activate_search_key(store, self.kb_idx.get_untracked()),
+            TvZone::SearchHistory => {
+                let idx = self.search_hist_idx.get_untracked();
+                if let Some(kw) = store.tv_search_history.with(|l| l.get(idx).cloned()) {
+                    store.run_aggregate_search(kw);
+                    self.search_res_idx.set(0);
+                }
+            }
+            TvZone::SearchResults => {
+                let idx = self.search_res_idx.get_untracked();
                 if let Some(vod) = store.search_results.with(|l| l.get(idx).cloned()) {
                     store.open_detail(vod.site_key, vod.vod_id);
-                    self.set_zone(store, TvZone::DetailEpisodes);
+                    self.set_zone(store, TvZone::DetailPreview);
                 }
             }
-            TvZone::DetailActions => {
-                let idx = self.detail_action_idx.get_untracked();
-                if idx == 0 {
-                    if let Some((flag, ep)) = first_episode_of_active_source(store) {
-                        store.play_episode(flag, 0, ep);
-                        self.set_zone(store, TvZone::PlayerControls);
+
+            // --- Detail ---
+            TvZone::DetailPreview => {
+                let resume_idx = store.active_episode_index.get_untracked();
+                if let Some((flag, ep)) = episode_at_active_source(store, resume_idx)
+                    .or_else(|| episode_at_active_source(store, 0))
+                {
+                    store.play_episode(flag, resume_idx, ep);
+                    self.set_zone(store, TvZone::PlayerStage);
+                }
+            }
+            TvZone::DetailActions => match self.detail_action_idx.get_untracked() {
+                0 => {
+                    let resume_idx = store.active_episode_index.get_untracked();
+                    if let Some((flag, ep)) = episode_at_active_source(store, resume_idx)
+                        .or_else(|| episode_at_active_source(store, 0))
+                    {
+                        store.play_episode(flag, resume_idx, ep);
+                        self.set_zone(store, TvZone::PlayerStage);
                     }
-                } else {
-                    store.toggle_favorite();
                 }
-            }
+                1 => store.toggle_favorite(),
+                2 => {
+                    if let Some(title) = store
+                        .current_detail
+                        .with(|d| d.as_ref().map(|x| x.summary.title.clone()))
+                    {
+                        store.run_aggregate_search(title);
+                        self.set_zone(store, TvZone::SearchResults);
+                    }
+                }
+                _ => {
+                    store.toggle_episode_reverse();
+                    self.detail_range_idx.set(0);
+                    self.detail_ep_idx.set(0);
+                }
+            },
             TvZone::DetailSources => {
                 let idx = self.detail_src_idx.get_untracked();
                 if let Some(flag) = store.current_detail.with(|d| {
@@ -472,36 +1033,28 @@ impl TvFocus {
                         .map(|s| s.flag.clone())
                 }) {
                     store.selected_play_flag.set(flag);
+                    store.tv_episode_range_idx.set(0);
+                    self.detail_range_idx.set(0);
                     self.detail_ep_idx.set(0);
                 }
             }
+            TvZone::DetailRanges => {
+                let idx = self.detail_range_idx.get_untracked();
+                store.tv_episode_range_idx.set(idx);
+                self.detail_ep_idx.set(0);
+                self.set_zone(store, TvZone::DetailEpisodes);
+            }
             TvZone::DetailEpisodes => {
                 let idx = self.detail_ep_idx.get_untracked();
-                if let Some((flag, ep)) = episode_at_active_source(store, idx) {
-                    store.play_episode(flag, idx, ep);
-                    self.set_zone(store, TvZone::PlayerControls);
+                let visible = visible_detail_episodes(store);
+                if let Some((real_idx, ep)) = visible.get(idx).cloned() {
+                    let flag = active_play_flag(store);
+                    store.play_episode(flag, real_idx, ep);
+                    self.set_zone(store, TvZone::PlayerStage);
                 }
             }
-            TvZone::PlayerControls => match self.player_idx.get_untracked() {
-                0 => store.toggle_play_pause(),
-                1 => store.seek_relative(-10_000),
-                2 => store.seek_relative(30_000),
-                3 => {
-                    let cur = store.player_rate.get_untracked();
-                    let next = if cur < 1.2 {
-                        1.5
-                    } else if cur < 1.8 {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    store.set_playback_rate(next);
-                }
-                _ => {
-                    store.go_back();
-                    self.set_zone(store, TvZone::DetailEpisodes);
-                }
-            },
+
+            // --- Live Drawer ---
             TvZone::LiveGroups => {
                 let idx = self.live_group_idx.get_untracked();
                 if let Some(g) = store.live_groups.with(|l| l.get(idx).cloned()) {
@@ -516,9 +1069,32 @@ impl TvFocus {
                 if let Some(ch) = channels.get(idx).cloned() {
                     store.select_live_channel(ch);
                     store.tv_live_drawer_open.set(false);
+                    self.set_zone(store, TvZone::LiveStage);
                 }
             }
-            TvZone::LibraryList => {
+            TvZone::LiveEpg => {
+                let line_count = store
+                    .active_live_channel
+                    .with(|c| c.as_ref().map(|ch| ch.urls.len()).unwrap_or(0));
+                let idx = self.live_epg_idx.get_untracked();
+                if idx < line_count {
+                    let cur = store.tv_live_line_index.get_untracked() as isize;
+                    store.step_live_line(idx as isize - cur);
+                } else {
+                    store.probe_active_live_channel();
+                }
+            }
+
+            // --- Library ---
+            TvZone::LibraryHeader => match self.library_header_idx.get_untracked() {
+                0 => {
+                    store.go_back();
+                    let now = store.route.get_untracked();
+                    self.sync_route_focus(store, &now);
+                }
+                _ => store.clear_history(),
+            },
+            TvZone::LibraryGrid => {
                 let idx = self.library_idx.get_untracked();
                 let target = match route {
                     Route::Favorites => store
@@ -530,44 +1106,249 @@ impl TvFocus {
                 };
                 if let Some((sk, vid)) = target {
                     store.open_detail(sk, vid);
-                    self.set_zone(store, TvZone::DetailEpisodes);
+                    self.set_zone(store, TvZone::DetailPreview);
                 }
             }
-            TvZone::SettingsList => match self.settings_idx.get_untracked() {
-                0 => store.set_layout_override("auto"),
-                1 => store.set_layout_override("desktop"),
-                2 => store.set_layout_override("tv"),
-                3 => store.set_layout_override("mobile"),
-                4 => store.set_appearance_mode("dark"),
-                5 => store.set_appearance_mode("light"),
-                _ => store.repo_modal_open.set(true),
-            },
-            TvZone::Menu => {}
+
+            // --- Settings ---
+            TvZone::SettingsList => {
+                self.activate_settings_item(store, self.settings_idx.get_untracked())
+            }
+
+            _ => {}
         }
     }
 
-    /// Handles `Escape` / `Backspace` (Back button on TV remote).
-    pub fn back(&self, store: AppStore) {
+    pub fn activate_home_tile(&self, store: AppStore, idx: usize) {
+        self.tile_idx.set(idx);
+        match idx {
+            0 => {
+                // 点播 / 切换站源
+                if store.sites.with(Vec::is_empty) {
+                    self.open_push_modal(store);
+                } else {
+                    self.open_site_picker(store);
+                }
+            }
+            1 => {
+                // 直播
+                store.navigate(Route::Live);
+                self.sync_route_focus(store, &Route::Live);
+            }
+            2 => {
+                // 搜索
+                store.navigate(Route::Search);
+                self.sync_route_focus(store, &Route::Search);
+            }
+            3 => {
+                // 历史
+                store.refresh_library();
+                store.navigate(Route::History);
+                self.sync_route_focus(store, &Route::History);
+            }
+            4 => {
+                // 收藏
+                store.refresh_library();
+                store.navigate(Route::Favorites);
+                self.sync_route_focus(store, &Route::Favorites);
+            }
+            5 => {
+                // 手机扫码推送
+                self.open_push_modal(store);
+            }
+            _ => {
+                // 设置
+                store.refresh_logs();
+                store.navigate(Route::Settings);
+                self.sync_route_focus(store, &Route::Settings);
+            }
+        }
+    }
+
+    pub fn activate_search_key(&self, store: AppStore, idx: usize) {
+        self.kb_idx.set(idx);
+        match idx {
+            0 => self.open_push_modal(store),
+            1 => {
+                store.search_query.update(|q| {
+                    q.pop();
+                });
+            }
+            2 => {
+                store.search_query.set(String::new());
+                store.search_results.set(Vec::new());
+            }
+            3 => {
+                // Quick-fill hot keyword "三体" for 1-click remote demo
+                let next_hot = store
+                    .tv_search_history
+                    .with(|h| h.first().cloned())
+                    .unwrap_or_else(|| "三体".to_string());
+                store.run_aggregate_search(next_hot);
+                self.search_res_idx.set(0);
+            }
+            4 => {
+                let q = store.search_query.get_untracked();
+                if !q.trim().is_empty() {
+                    store.run_aggregate_search(q);
+                    self.search_res_idx.set(0);
+                } else {
+                    store
+                        .status_banner
+                        .set(Some("请先拼写片名或选择右侧热词".to_string()));
+                }
+            }
+            5 => {
+                store.go_back();
+                let now = store.route.get_untracked();
+                self.sync_route_focus(store, &now);
+            }
+            k if (6..SEARCH_KB_KEYS).contains(&k) => {
+                let ch = SEARCH_KB_CHARS[k - 6];
+                store.search_query.update(|q| q.push(ch));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn activate_player_osd(&self, store: AppStore, idx: usize) {
+        self.player_osd_idx.set(idx);
+        store.flash_tv_player_osd(true);
+        match idx {
+            0 => store.toggle_play_pause(),
+            1 => store.step_vod_episode(-1),
+            2 => store.step_vod_episode(1),
+            3 => {
+                // Cycle to next play source smoothly with progress preservation
+                let cur_flag = store.selected_play_flag.get_untracked();
+                let next_flag = store.current_detail.with(|d| {
+                    let sources = &d.as_ref()?.play_sources;
+                    if sources.len() <= 1 {
+                        return None;
+                    }
+                    let pos = sources.iter().position(|s| s.flag == cur_flag).unwrap_or(0);
+                    Some(sources[(pos + 1) % sources.len()].flag.clone())
+                });
+                if let Some(flag) = next_flag {
+                    store.switch_player_source(flag);
+                } else {
+                    store
+                        .status_banner
+                        .set(Some("当前影片暂无其他备用线路".to_string()));
+                }
+            }
+            4 => {
+                let cur = store.player_rate.get_untracked();
+                let next = if cur < 1.15 {
+                    1.25
+                } else if cur < 1.4 {
+                    1.5
+                } else if cur < 1.8 {
+                    2.0
+                } else {
+                    1.0
+                };
+                store.set_playback_rate(next);
+            }
+            _ => {
+                store.tv_player_osd_visible.set(false);
+                store.go_back();
+                let now = store.route.get_untracked();
+                self.sync_route_focus(store, &now);
+            }
+        }
+    }
+
+    pub fn activate_settings_item(&self, store: AppStore, idx: usize) {
+        self.settings_idx.set(idx);
+        match idx {
+            0 => self.open_push_modal(store),
+            1 => self.open_repo_modal(store),
+            2 => store.load_demo_subscription(),
+            3 => store.set_layout_override("tv"),
+            4 => store.set_layout_override("desktop"),
+            5 => store.set_layout_override("mobile"),
+            6 => store.set_layout_override("auto"),
+            7 => store.export_logs(),
+            _ => {
+                store.go_back();
+                let now = store.route.get_untracked();
+                self.sync_route_focus(store, &now);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Back Button (`Escape` / `Backspace` / Android `on_back_press`)
+    // -------------------------------------------------------------------------
+
+    /// Handles Back key press. Returns `true` if consumed internally, or `false` if OS may exit.
+    pub fn handle_system_back(&self, store: AppStore) -> bool {
+        if store.tv_site_picker_open.get_untracked() {
+            self.close_site_picker(store);
+            return true;
+        }
+        if store.tv_push_modal_open.get_untracked() {
+            self.close_push_modal(store);
+            return true;
+        }
         if store.repo_modal_open.get_untracked() {
-            store.repo_modal_open.set(false);
-            return;
+            self.close_repo_modal(store);
+            return true;
         }
         if store.tv_menu_open.get_untracked() {
             self.close_menu(store);
-            return;
+            return true;
         }
-        if store.route.get_untracked() == Route::Live && store.tv_live_drawer_open.get_untracked() {
+
+        let route = store.route.get_untracked();
+        if route == Route::Player && store.tv_player_osd_visible.get_untracked() {
+            store.tv_player_osd_visible.set(false);
+            self.set_zone(store, TvZone::PlayerStage);
+            return true;
+        }
+        if route == Route::Live && store.tv_live_drawer_open.get_untracked() {
             store.tv_live_drawer_open.set(false);
-            return;
+            self.set_zone(store, TvZone::LiveStage);
+            return true;
         }
-        let prev_route = store.route.get_untracked();
-        if prev_route != Route::Discover {
+
+        if route != Route::Discover {
             store.go_back();
-            let now_route = store.route.get_untracked();
-            self.sync_route_focus(store, &now_route);
-        } else {
-            self.set_zone(store, TvZone::TopRail);
+            let now = store.route.get_untracked();
+            self.sync_route_focus(store, &now);
+            return true;
         }
+
+        // On Home: if scrolled down into history/categories/grid, first jump back up to tiles!
+        let zone = self.zone.get_untracked();
+        if !matches!(zone, TvZone::HomeFuncTiles | TvZone::HomeSiteBar) {
+            self.set_zone(store, TvZone::HomeFuncTiles);
+            return true;
+        }
+
+        // FongMi Home double-Back exit guard
+        store.handle_tv_home_back_guard()
+    }
+
+    pub fn back(&self, store: AppStore) {
+        let _ = self.handle_system_back(store);
+    }
+}
+
+// =============================================================================
+// Shared Pure Helpers for TV Views
+// =============================================================================
+
+pub fn default_zone_for_route(route: &Route) -> TvZone {
+    match route {
+        Route::Discover => TvZone::HomeFuncTiles,
+        Route::Search => TvZone::SearchKeyboard,
+        Route::Detail { .. } => TvZone::DetailPreview,
+        Route::Player => TvZone::PlayerStage,
+        Route::Live => TvZone::LiveStage,
+        Route::History | Route::Favorites => TvZone::LibraryGrid,
+        Route::Settings => TvZone::SettingsList,
     }
 }
 
@@ -575,11 +1356,10 @@ fn step_clamped(cur: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
-    let next = cur as isize + delta;
-    next.clamp(0, len as isize - 1) as usize
+    (cur as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
-pub fn active_live_channels(store: AppStore) -> Vec<core_model::LiveChannel> {
+pub fn active_live_channels(store: AppStore) -> Vec<LiveChannel> {
     let groups = store.live_groups.get_untracked();
     let active = store.active_live_group.get_untracked();
     groups
@@ -589,7 +1369,22 @@ pub fn active_live_channels(store: AppStore) -> Vec<core_model::LiveChannel> {
         .unwrap_or_default()
 }
 
-fn active_detail_episode_count(store: AppStore) -> usize {
+pub fn active_play_flag(store: AppStore) -> String {
+    let selected = store.selected_play_flag.get_untracked();
+    store.current_detail.with(|d| {
+        d.as_ref()
+            .and_then(|det| {
+                det.play_sources
+                    .iter()
+                    .find(|s| s.flag == selected)
+                    .or_else(|| det.play_sources.first())
+            })
+            .map(|s| s.flag.clone())
+            .unwrap_or(selected)
+    })
+}
+
+pub fn active_detail_episode_count(store: AppStore) -> usize {
     let active_flag = store.selected_play_flag.get_untracked();
     store.current_detail.with(|d| {
         d.as_ref()
@@ -604,11 +1399,44 @@ fn active_detail_episode_count(store: AppStore) -> usize {
     })
 }
 
-fn first_episode_of_active_source(store: AppStore) -> Option<(String, core_model::Episode)> {
-    episode_at_active_source(store, 0)
+pub fn episode_range_count(total_eps: usize) -> usize {
+    if total_eps == 0 {
+        return 0;
+    }
+    total_eps.div_ceil(EPISODE_RANGE_SIZE)
 }
 
-fn episode_at_active_source(store: AppStore, idx: usize) -> Option<(String, core_model::Episode)> {
+/// Returns `(original_index, Episode)` pairs for the active 20-episode chunk, honoring reverse order.
+pub fn visible_detail_episodes(store: AppStore) -> Vec<(usize, Episode)> {
+    let active_flag = store.selected_play_flag.get();
+    let reverse = store.tv_episode_reverse.get();
+    let range_idx = store.tv_episode_range_idx.get();
+
+    let all: Vec<(usize, Episode)> = store.current_detail.with(|d| {
+        let Some(src) = d.as_ref().and_then(|det| {
+            det.play_sources
+                .iter()
+                .find(|s| s.flag == active_flag)
+                .or_else(|| det.play_sources.first())
+        }) else {
+            return Vec::new();
+        };
+        let mut indexed: Vec<(usize, Episode)> = src.episodes.iter().cloned().enumerate().collect();
+        if reverse {
+            indexed.reverse();
+        }
+        indexed
+    });
+
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let start = (range_idx * EPISODE_RANGE_SIZE).min(all.len().saturating_sub(1));
+    let end = (start + EPISODE_RANGE_SIZE).min(all.len());
+    all[start..end].to_vec()
+}
+
+pub fn episode_at_active_source(store: AppStore, idx: usize) -> Option<(String, Episode)> {
     let active_flag = store.selected_play_flag.get_untracked();
     store.current_detail.with(|d| {
         let src = d
@@ -622,9 +1450,15 @@ fn episode_at_active_source(store: AppStore, idx: usize) -> Option<(String, core
     })
 }
 
+fn library_item_count(store: AppStore, route: &Route) -> usize {
+    match route {
+        Route::Favorites => store.favorite_items.with(Vec::len),
+        _ => store.history_items.with(Vec::len),
+    }
+}
+
 pub fn menu_item_count(store: AppStore) -> usize {
-    let site_count = store.sites.with(Vec::len);
-    site_count + 5 // 1 repo modal + 4 layout overrides
+    store.sites.with(Vec::len) + 6 // Push + Repo + Desktop + TV + Mobile + Auto
 }
 
 fn activate_menu_item(store: AppStore, focus: TvFocus, idx: usize) {
@@ -638,17 +1472,21 @@ fn activate_menu_item(store: AppStore, focus: TvFocus, idx: usize) {
     match offset {
         0 => {
             focus.close_menu(store);
-            store.repo_modal_open.set(true);
+            focus.open_push_modal(store);
         }
         1 => {
             focus.close_menu(store);
-            store.set_layout_override("desktop");
+            focus.open_repo_modal(store);
         }
         2 => {
             focus.close_menu(store);
-            store.set_layout_override("tv");
+            store.set_layout_override("desktop");
         }
         3 => {
+            focus.close_menu(store);
+            store.set_layout_override("tv");
+        }
+        4 => {
             focus.close_menu(store);
             store.set_layout_override("mobile");
         }

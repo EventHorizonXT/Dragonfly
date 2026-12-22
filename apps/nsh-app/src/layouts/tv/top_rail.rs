@@ -1,158 +1,63 @@
-//! Flat 10-foot TV top navigation rail with Cinema Amber active underline.
+//! Lightweight FongMi TV sub-page header with Back icon button and page title.
+//! Used by History, Favorites, and Settings sub-pages (Home uses its own FongMi toolbar).
 
-use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::design::{Radius, Spacing, surface_elevated};
+use crate::components::icons::{TvIcon, tv_icon};
 use crate::state::AppStore;
 
-use super::focus::{TOP_RAIL_ROUTES, TvFocus, TvZone};
+use super::focus::{TvFocus, TvZone, tv_focus_ref};
 
-const TAB_LABELS: [&str; 6] = ["发现", "搜索", "直播", "历史", "收藏", "设置"];
+/// Renders a crisp flat sub-page header bar with back button and optional right action.
+pub fn tv_subpage_header(
+    store: AppStore,
+    focus: TvFocus,
+    icon: TvIcon,
+    icon_hex: &'static str,
+    title: &'static str,
+    back_zone: TvZone,
+    back_idx: usize,
+) -> impl IntoElement {
+    let is_focused = move || focus.is(back_zone, back_idx);
+    let back_ref = tv_focus_ref(is_focused);
 
-pub fn tv_top_rail(store: AppStore, focus: TvFocus) -> impl IntoElement {
     view()
-        .px(px(Spacing::TV_SAFE))
-        .pt(px(Spacing::LG))
-        .pb(px(Spacing::MD))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(Spacing::LG))
-        .bg(move || theme().card)
-        .border_b_1()
-        .border_color(move || theme().border)
+        .gap(px(16.0))
         .child(
-            // Wordmark
             view()
-                .flex_row()
+                .test_id("tv-subpage-back")
+                .element_ref(&back_ref)
+                .w(px(44.0))
+                .h(px(44.0))
+                .rounded(px(12.0))
                 .items_center()
-                .gap(px(Spacing::SM))
-                .child(
-                    view()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().primary)
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            text("D")
-                                .text_base()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().primary_foreground),
-                        ),
-                )
-                .child(
-                    text("DRAGONFLY · 蜻蜓")
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().primary),
-                ),
+                .justify_center()
+                .cursor_pointer()
+                .bg(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0x252f44, 0x252f44)
+                    } else {
+                        AdaptiveColor::rgb(0x161b28, 0x161b28)
+                    }
+                })
+                .border_2()
+                .border_color(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0xffffff, 0xffffff)
+                    } else {
+                        AdaptiveColor::rgb(0x242c3f, 0x242c3f)
+                    }
+                })
+                .on_press(move || focus.back(store))
+                .child(tv_icon(TvIcon::Back, 20.0, "#F8FAFC")),
         )
+        .child(tv_icon(icon, 24.0, icon_hex))
         .child(
-            // Navigation tabs
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(Spacing::SM))
-                .children(TOP_RAIL_ROUTES.iter().enumerate().map(|(idx, route)| {
-                    let target = route.clone();
-                    let label = TAB_LABELS[idx];
-                    let nav_key = target.nav_key();
-                    let tid = format!("tv-nav-{nav_key}");
-                    let is_active = move || store.route.with(|r| r.nav_key() == nav_key);
-                    let is_focused =
-                        move || focus.zone.get() == TvZone::TopRail && focus.top_idx.get() == idx;
-
-                    button()
-                        .test_id(&tid)
-                        .px_4()
-                        .py_2()
-                        .rounded(px(Radius::CONTROL))
-                        .bg(move || {
-                            if is_focused() {
-                                surface_elevated()
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .border_b_1()
-                        .border_color(move || {
-                            if is_active() {
-                                theme().primary
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .outline(px(2.0))
-                        .outline_color(move || {
-                            if is_focused() {
-                                theme().primary
-                            } else {
-                                AdaptiveColor::TRANSPARENT
-                            }
-                        })
-                        .outline_offset(px(2.0))
-                        .on_press(move || {
-                            focus.top_idx.set(idx);
-                            if matches!(
-                                target,
-                                crate::router::Route::History | crate::router::Route::Favorites
-                            ) {
-                                store.refresh_library();
-                            } else if matches!(target, crate::router::Route::Settings) {
-                                store.refresh_logs();
-                            }
-                            store.navigate_root(target.clone());
-                            focus.sync_route_focus(store, &target);
-                        })
-                        .child(
-                            text(label)
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || {
-                                    if is_active() || is_focused() {
-                                        theme().primary
-                                    } else {
-                                        theme().foreground
-                                    }
-                                }),
-                        )
-                })),
-        )
-        .child(
-            // Active site & Menu hint
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(Spacing::MD))
-                .child(
-                    text(move || {
-                        store
-                            .active_site_key
-                            .get()
-                            .unwrap_or_else(|| "未选源".to_string())
-                    })
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    button()
-                        .test_id("tv-btn-open-menu")
-                        .px_3()
-                        .py_1()
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().secondary)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .on_press(move || focus.open_menu(store))
-                        .child(
-                            text("MENU 换源")
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        ),
-                ),
+            text(title)
+                .text_size(px(24.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff)),
         )
 }

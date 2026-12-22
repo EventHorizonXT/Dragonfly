@@ -1,478 +1,673 @@
-//! TV Discover view: asymmetric 2-column Editorial Hero Stage, horizontal category rail,
-//! and 4-column flat zero-blur poster grid with unmistakable D-Pad focus outlines.
+//! Authentic FongMi TV (蜂蜜TV) 10-foot Leanback Home Screen.
+//!
+//! Layout hierarchy (zero AI clutter, zero blur, zero shadow):
+//! 1. Top Toolbar: Official 3D Dragonfly Logo + switchable Site Title (←/→ switches site, OK opens
+//!    Site Picker, ↑ refreshes) + live right-aligned `HH:MM` clock.
+//! 2. Row 1: 7 crisp vector-icon Function Tiles (`点播 / 直播 / 搜索 / 历史 / 收藏 / 推送 / 设置`).
+//! 3. Row 2: Continue-Watching History row (auto-hidden when empty) or clean Onboarding Banner.
+//! 4. Row 3: Minimal Category Tab Bar (`推荐 / 电影 / 连续剧 / ...`).
+//! 5. Row 4: 5-column 2:3 vertical cinema poster wall with real covers / bespoke vector art.
 
-use nsh_base::{button, theme};
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use crate::design::{
-    Radius, Spacing, StatusBadgeKind, apply_flat_tv_surface, status_badge, surface_elevated,
-};
-use crate::state::AppStore;
+use crate::components::icons::{TvIcon, brand_logo, tv_icon};
+use crate::design::Motion;
+use crate::state::{AppStore, format_duration_ms};
 
-use super::focus::{TvFocus, TvZone};
+use super::focus::{TvFocus, TvZone, tv_focus_ref};
+use super::poster::{cinema_poster_art_svg, fongmi_poster_card};
+
+struct TileSpec {
+    test_id: &'static str,
+    label: &'static str,
+    icon: TvIcon,
+    icon_hex: &'static str,
+    badge_bg: u32,
+}
+
+const HOME_TILES: [TileSpec; 7] = [
+    TileSpec {
+        test_id: "tv-tile-vod",
+        label: "点播",
+        icon: TvIcon::Vod,
+        icon_hex: "#FBBF24",
+        badge_bg: 0x2a2114,
+    },
+    TileSpec {
+        test_id: "tv-tile-live",
+        label: "直播",
+        icon: TvIcon::Live,
+        icon_hex: "#38BDF8",
+        badge_bg: 0x122638,
+    },
+    TileSpec {
+        test_id: "tv-tile-search",
+        label: "搜索",
+        icon: TvIcon::Search,
+        icon_hex: "#C084FC",
+        badge_bg: 0x241836,
+    },
+    TileSpec {
+        test_id: "tv-tile-history",
+        label: "历史",
+        icon: TvIcon::History,
+        icon_hex: "#34D399",
+        badge_bg: 0x112b24,
+    },
+    TileSpec {
+        test_id: "tv-tile-favorites",
+        label: "收藏",
+        icon: TvIcon::Favorite,
+        icon_hex: "#FB7185",
+        badge_bg: 0x301722,
+    },
+    TileSpec {
+        test_id: "tv-tile-push",
+        label: "推送",
+        icon: TvIcon::PushQr,
+        icon_hex: "#22D3EE",
+        badge_bg: 0x112a33,
+    },
+    TileSpec {
+        test_id: "tv-tile-settings",
+        label: "设置",
+        icon: TvIcon::Settings,
+        icon_hex: "#CBD5E1",
+        badge_bg: 0x1e2433,
+    },
+];
 
 pub fn tv_discover_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
     scroll().flex_1().child(
         view()
-            .p(px(Spacing::TV_SAFE))
-            .gap(px(Spacing::XXL))
-            .child(when(
-                move || store.active_repo.with(Option::is_none),
-                move || {
-                    let f_load = move || {
-                        focus.zone.get() == TvZone::Hero && focus.hero_idx.get() == 0
-                    };
-                    let f_repo = move || {
-                        focus.zone.get() == TvZone::Hero && focus.hero_idx.get() == 1
-                    };
-                    view()
-                        .p(px(Spacing::TV_SAFE))
-                        .gap(px(Spacing::XL))
-                        .rounded(px(Radius::DOCK))
-                        .bg(move || theme().card)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            text("欢迎进入 Dragonfly（蜻蜓）TV 大屏影院")
-                                .text_size(px(34.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text("全程支持遥控器方向键、确认、返回、菜单 (M) 与数字键直达换台。零模糊纯平面高对比渲染。")
-                                .text_base()
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap(px(Spacing::LG))
-                                .child(
-                                    button()
-                                        .test_id("tv-btn-load-demo")
-                                        .px_6()
-                                        .py_3()
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(move || theme().primary)
-                                        .outline(px(2.5))
-                                        .outline_color(move || {
-                                            if f_load() {
-                                                theme().foreground
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .outline_offset(px(4.0))
-                                        .on_press(move || store.load_demo_subscription())
-                                        .child(
-                                            text("载入测试订阅")
-                                                .text_base()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(move || theme().primary_foreground),
-                                        ),
-                                )
-                                .child(
-                                    button()
-                                        .test_id("tv-btn-open-repo")
-                                        .px_6()
-                                        .py_3()
-                                        .rounded(px(Radius::CONTROL))
-                                        .bg(move || theme().secondary)
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .outline(px(2.5))
-                                        .outline_color(move || {
-                                            if f_repo() {
-                                                theme().primary
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .outline_offset(px(4.0))
-                                        .on_press(move || store.repo_modal_open.set(true))
-                                        .child(
-                                            text("配置订阅仓库")
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
-                                        ),
-                                ),
-                        )
-                },
-            ))
-            .child(
-                // Asymmetric 2-column Editorial Hero Stage
-                dynamic(move || {
-                    if store.active_repo.with(Option::is_none) {
-                        return None;
-                    }
-                    let vod = store.poster_items.with(|l| l.first().cloned())?;
-                    let hero_focused = focus.zone.get() == TvZone::Hero;
-                    let cta_idx = focus.hero_idx.get();
-                    let sk_play = vod.site_key.clone();
-                    let vid_play = vod.vod_id.clone();
-                    let sk_detail = vod.site_key.clone();
-                    let vid_detail = vod.vod_id.clone();
-                    let initial = vod.title.chars().next().unwrap_or('影').to_string();
-                    let meta = [vod.year.clone().unwrap_or_default(), vod.remarks.clone()]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    let live_epg = store
-                        .live_epg_current
-                        .with(|p| p.as_ref().map(|e| e.title.clone()))
-                        .unwrap_or_else(|| "按直播切换频道与 EPG".to_string());
-
-                    Some(
-                        view()
-                            .flex_row()
-                            .gap(px(Spacing::XL))
-                            .child(
-                                // Left editorial hero column
-                                view()
-                                    .flex_1()
-                                    .p(px(Spacing::XXL))
-                                    .gap(px(Spacing::LG))
-                                    .justify_between()
-                                    .rounded(px(Radius::DOCK))
-                                    .bg(move || theme().card)
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .child(
-                                        view()
-                                            .gap(px(Spacing::SM))
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(Spacing::SM))
-                                                    .child(status_badge(StatusBadgeKind::Quality(
-                                                        "TV 精选放映".to_string(),
-                                                    )))
-                                                    .child(
-                                                        text(meta)
-                                                            .text_sm()
-                                                            .tabular_nums()
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                text(vod.title)
-                                                    .text_size(px(36.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .number_of_lines(1)
-                                                    .text_color(move || theme().foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .gap(px(Spacing::MD))
-                                            .child(
-                                                button()
-                                                    .test_id("tv-hero-play")
-                                                    .px_6()
-                                                    .py_3()
-                                                    .rounded(px(Radius::CONTROL))
-                                                    .bg(move || theme().primary)
-                                                    .outline(px(2.5))
-                                                    .outline_color(move || {
-                                                        if hero_focused && cta_idx == 0 {
-                                                            theme().foreground
-                                                        } else {
-                                                            AdaptiveColor::TRANSPARENT
-                                                        }
-                                                    })
-                                                    .outline_offset(px(4.0))
-                                                    .on_press(move || {
-                                                        store.open_detail(
-                                                            sk_play.clone(),
-                                                            vid_play.clone(),
-                                                        );
-                                                        focus.set_zone(
-                                                            store,
-                                                            TvZone::DetailEpisodes,
-                                                        );
-                                                    })
-                                                    .child(
-                                                        text("立即播放")
-                                                            .text_base()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(move || {
-                                                                theme().primary_foreground
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                button()
-                                                    .test_id("tv-hero-detail")
-                                                    .px_6()
-                                                    .py_3()
-                                                    .rounded(px(Radius::CONTROL))
-                                                    .bg(move || theme().secondary)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .outline(px(2.5))
-                                                    .outline_color(move || {
-                                                        if hero_focused && cta_idx == 1 {
-                                                            theme().primary
-                                                        } else {
-                                                            AdaptiveColor::TRANSPARENT
-                                                        }
-                                                    })
-                                                    .outline_offset(px(4.0))
-                                                    .on_press(move || {
-                                                        store.open_detail(
-                                                            sk_detail.clone(),
-                                                            vid_detail.clone(),
-                                                        );
-                                                        focus.set_zone(
-                                                            store,
-                                                            TvZone::DetailEpisodes,
-                                                        );
-                                                    })
-                                                    .child(
-                                                        text("详情选集")
-                                                            .text_base()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().foreground),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                // Right 16:9 spotlight panel + live EPG strip
-                                view()
-                                    .w(px(360.0))
-                                    .h(px(204.0))
-                                    .p(px(Spacing::LG))
-                                    .justify_between()
-                                    .rounded(px(Radius::DOCK))
-                                    .bg(surface_elevated)
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(status_badge(StatusBadgeKind::Live))
-                                            .child(
-                                                text("焦点位置记忆")
-                                                    .text_xs()
-                                                    .text_color(move || theme().muted_foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        view().items_center().justify_center().child(
-                                            text(initial)
-                                                .text_size(px(48.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(move || theme().primary),
-                                        ),
-                                    )
-                                    .child(
-                                        view()
-                                            .px_3()
-                                            .py_2()
-                                            .rounded(px(Radius::BADGE))
-                                            .bg(move || theme().card)
-                                            .border_1()
-                                            .border_color(move || theme().border)
-                                            .child(
-                                                text(format!("正在直播：{live_epg}"))
-                                                    .text_xs()
-                                                    .number_of_lines(1)
-                                                    .text_color(move || theme().foreground),
-                                            ),
-                                    ),
-                            ),
-                    )
-                }),
-            )
-            .child(
-                // Horizontal Category Rail
-                dynamic(move || {
-                    let cats = store.categories.get();
-                    if cats.is_empty() {
-                        return None;
-                    }
-                    let in_cats = focus.zone.get() == TvZone::Categories;
-                    let f_idx = focus.cat_idx.get();
-                    let active_cat = store.active_category_id.get();
-
-                    Some(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(Spacing::MD))
-                            .child(tv_cat_chip(
-                                "tv-cat-0",
-                                "全部推荐".to_string(),
-                                active_cat.is_none(),
-                                in_cats && f_idx == 0,
-                                move || {
-                                    focus.cat_idx.set(0);
-                                    store.select_category(None);
-                                },
-                            ))
-                            .children(cats.into_iter().enumerate().map(move |(i, cat)| {
-                                let idx = i + 1;
-                                let tid_val = cat.type_id.clone();
-                                let selected = active_cat.as_deref() == Some(tid_val.as_str());
-                                let tid = format!("tv-cat-{idx}");
-                                tv_cat_chip(
-                                    &tid,
-                                    cat.type_name,
-                                    selected,
-                                    in_cats && f_idx == idx,
-                                    move || {
-                                        focus.cat_idx.set(idx);
-                                        store.select_category(Some(tid_val.clone()));
-                                    },
-                                )
-                            })),
-                    )
-                }),
-            )
-            .child(
-                // 4-Column Flat Poster Grid
-                dynamic(move || {
-                    let items = store.poster_items.get();
-                    if items.is_empty() {
-                        return None;
-                    }
-                    let in_grid = focus.zone.get() == TvZone::Grid;
-                    let f_idx = focus.grid_idx.get();
-
-                    Some(
-                        view()
-                            .gap(px(Spacing::MD))
-                            .child(
-                                text("推荐片库")
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(Spacing::XL))
-                                    .children(items.into_iter().enumerate().map(move |(idx, vod)| {
-                                        let focused = in_grid && f_idx == idx;
-                                        let tid = format!("tv-poster-{idx}");
-                                        let sk = vod.site_key.clone();
-                                        let vid = vod.vod_id.clone();
-                                        let initial =
-                                            vod.title.chars().next().unwrap_or('影').to_string();
-                                        let card = view()
-                                            .test_id(&tid)
-                                            .w(px(270.0))
-                                            .p(px(Spacing::LG))
-                                            .gap(px(Spacing::MD))
-                                            .cursor_pointer()
-                                            .on_press(move || {
-                                                focus.grid_idx.set(idx);
-                                                store.open_detail(sk.clone(), vid.clone());
-                                                focus.set_zone(store, TvZone::DetailEpisodes);
-                                            })
-                                            .child(
-                                                view()
-                                                    .h(px(148.0))
-                                                    .rounded(px(Radius::CONTROL))
-                                                    .bg(move || theme().muted)
-                                                    .border_1()
-                                                    .border_color(move || theme().border)
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        text(initial)
-                                                            .text_size(px(40.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(move || theme().primary),
-                                                    ),
-                                            )
-                                            .child(
-                                                view()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        text(vod.title)
-                                                            .text_base()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .number_of_lines(1)
-                                                            .text_color(move || theme().foreground),
-                                                    )
-                                                    .child(
-                                                        text(vod.remarks)
-                                                            .text_xs()
-                                                            .number_of_lines(1)
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            }),
-                                                    ),
-                                            );
-                                        apply_flat_tv_surface(card, focused)
-                                    })),
-                            ),
-                    )
-                }),
-            ),
+            .test_id("tv-home-scroll-content")
+            .px(px(36.0))
+            .pt(px(18.0))
+            .pb(px(40.0))
+            .gap(px(15.0))
+            .child(fongmi_top_toolbar(store, focus))
+            .child(fongmi_function_tiles(store, focus))
+            .child(fongmi_empty_or_history(store, focus))
+            .child(fongmi_category_strip(store, focus))
+            .child(fongmi_poster_wall(store, focus)),
     )
 }
 
-fn tv_cat_chip<F: Fn() + 'static>(
-    tid: &str,
-    label: String,
-    selected: bool,
-    focused: bool,
-    on_press: F,
-) -> impl IntoElement + use<F> {
-    button()
-        .test_id(tid)
-        .px_5()
-        .py_2()
-        .rounded(px(Radius::PILL))
-        .bg(move || {
-            if selected {
-                theme().primary
-            } else if focused {
-                surface_elevated()
-            } else {
-                theme().card
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if focused || selected {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .outline(px(2.0))
-        .outline_color(move || {
-            if focused {
-                theme().primary
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .outline_offset(px(2.0))
-        .on_press(on_press)
+/// Top Toolbar: Official 3D Dragonfly Logo + Switchable Site Title + Live Clock (`HH:MM`).
+fn fongmi_top_toolbar(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    let site_bar_ref = tv_focus_ref(move || focus.is_zone(TvZone::HomeSiteBar));
+
+    view()
+        .test_id("tv-home-toolbar")
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(48.0))
         .child(
-            text(label)
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || {
-                    if selected {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .child(brand_logo(44.0))
+                .child(
+                    view()
+                        .test_id("tv-home-site-switcher")
+                        .element_ref(&site_bar_ref)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(9.0))
+                        .rounded(px(12.0))
+                        .border_curve(BorderCurve::Continuous)
+                        .cursor_pointer()
+                        .bg(move || {
+                            if focus.is_zone(TvZone::HomeSiteBar) {
+                                AdaptiveColor::rgb(0x1f2636, 0x1f2636)
+                            } else {
+                                AdaptiveColor::rgb(0x131722, 0x131722)
+                            }
+                        })
+                        .border_2()
+                        .border_color(move || {
+                            if focus.is_zone(TvZone::HomeSiteBar) {
+                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                            } else {
+                                AdaptiveColor::rgb(0x222838, 0x222838)
+                            }
+                        })
+                        .on_press(move || {
+                            focus.set_zone(store, TvZone::HomeSiteBar);
+                            if store.sites.with(Vec::is_empty) {
+                                focus.open_push_modal(store);
+                            } else {
+                                focus.open_site_picker(store);
+                            }
+                        })
+                        .child(tv_icon(TvIcon::ChevronLeft, 16.0, "#94A3B8"))
+                        .child(
+                            text(move || {
+                                let key = store.active_site_key.get();
+                                let sites = store.sites.get();
+                                if let Some(k) = key
+                                    && let Some(pos) = sites.iter().position(|s| s.key == k)
+                                {
+                                    let name = &sites[pos].name;
+                                    return format!("{name}  ({}/{})", pos + 1, sites.len());
+                                }
+                                if let Some(repo) = store.active_repo.get() {
+                                    repo.name
+                                } else {
+                                    "Dragonfly TV · 请配置源".to_string()
+                                }
+                            })
+                            .test_id("tv-active-site-title")
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xf8fafc)),
+                        )
+                        .child(tv_icon(TvIcon::ChevronRight, 16.0, "#94A3B8")),
+                ),
         )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .child(when(store.loading, move || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x161d2b))
+                        .child(tv_icon(TvIcon::Refresh, 14.0, "#F5A524"))
+                        .child(
+                            text("加载中")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf5a524)),
+                        )
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(tv_icon(TvIcon::Clock, 18.0, "#94A3B8"))
+                        .child(
+                            text(move || store.tv_clock_text.get())
+                                .test_id("tv-home-clock")
+                                .text_size(px(24.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums()
+                                .text_color(rgb(0xe2e8f0)),
+                        ),
+                ),
+        )
+}
+
+/// Row 1: 7 FongMi Square Vector-Icon Function Tiles.
+fn fongmi_function_tiles(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    let ease = Motion::EASE_OUT_STRONG;
+    let dur = Motion::DUR_FAST;
+
+    view()
+        .test_id("tv-home-func-tiles")
+        .flex_row()
+        .gap(px(16.0))
+        .children(HOME_TILES.iter().enumerate().map(move |(idx, spec)| {
+            let is_focused = move || focus.is(TvZone::HomeFuncTiles, idx);
+            let tile_ref = tv_focus_ref(is_focused);
+
+            view()
+                .test_id(spec.test_id)
+                .element_ref(&tile_ref)
+                .flex_1()
+                .h(px(86.0))
+                .rounded(px(14.0))
+                .border_curve(BorderCurve::Continuous)
+                .items_center()
+                .justify_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .bg(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0x1f2738, 0x1f2738)
+                    } else {
+                        AdaptiveColor::rgb(0x141824, 0x141824)
+                    }
+                })
+                .border_2()
+                .border_color(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0xffffff, 0xffffff)
+                    } else {
+                        AdaptiveColor::rgb(0x202636, 0x202636)
+                    }
+                })
+                .outline(px(2.5))
+                .outline_color(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .outline_offset(px(2.0))
+                .backdrop_filter_none()
+                .shadow_none()
+                .transition_transform()
+                .duration(dur)
+                .ease_bezier(ease.0, ease.1, ease.2, ease.3)
+                .scale(move || if is_focused() { 1.05_f32 } else { 1.0_f32 })
+                .on_press(move || {
+                    focus.set_zone(store, TvZone::HomeFuncTiles);
+                    focus.activate_home_tile(store, idx);
+                })
+                .child(
+                    view()
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded(px(10.0))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(rgb(spec.badge_bg))
+                        .items_center()
+                        .justify_center()
+                        .child(tv_icon(spec.icon, 21.0, spec.icon_hex)),
+                )
+                .child(
+                    text(spec.label)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if is_focused() {
+                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                            } else {
+                                AdaptiveColor::rgb(0xd8dde8, 0xd8dde8)
+                            }
+                        }),
+                )
+        }))
+}
+
+/// Row 2: Onboarding card when no subscription is loaded, or horizontal Continue Watching strip.
+fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    dynamic(move || {
+        let has_repo = store.active_repo.get().is_some();
+        let has_posters = !store.poster_items.get().is_empty();
+        if !has_repo && !has_posters {
+            let ref0 = tv_focus_ref(move || focus.is(TvZone::HomeEmptyActions, 0));
+            let ref1 = tv_focus_ref(move || focus.is(TvZone::HomeEmptyActions, 1));
+            return Some(
+                view()
+                    .test_id("tv-empty-onboarding")
+                    .p(px(28.0))
+                    .rounded(px(18.0))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(rgb(0x131722))
+                    .border_1()
+                    .border_color(rgb(0x232a3b))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(24.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap(px(8.0))
+                            .child(
+                                text("欢迎使用 Dragonfly TV")
+                                    .text_size(px(26.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff)),
+                            )
+                            .child(
+                                text("手机扫码即可推送 TVBox / CatVod 订阅接口、直播源与搜片关键词，也可立即载入内置测试片库。")
+                                    .text_size(px(15.0))
+                                    .text_color(rgb(0x94a3b8)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(14.0))
+                            .child(
+                                view()
+                                    .test_id("tv-btn-open-push")
+                                    .element_ref(&ref0)
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .px(px(22.0))
+                                    .py(px(14.0))
+                                    .rounded(px(12.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0xf5a524))
+                                    .border_2()
+                                    .border_color(move || {
+                                        if focus.is(TvZone::HomeEmptyActions, 0) {
+                                            AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                        } else {
+                                            AdaptiveColor::TRANSPARENT
+                                        }
+                                    })
+                                    .on_press(move || focus.open_push_modal(store))
+                                    .child(tv_icon(TvIcon::PushQr, 20.0, "#0B0E14"))
+                                    .child(
+                                        text("手机扫码推送")
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0x0b0e14)),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .test_id("tv-btn-load-demo")
+                                    .element_ref(&ref1)
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .px(px(22.0))
+                                    .py(px(14.0))
+                                    .rounded(px(12.0))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x1c2333))
+                                    .border_2()
+                                    .border_color(move || {
+                                        if focus.is(TvZone::HomeEmptyActions, 1) {
+                                            AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                        } else {
+                                            AdaptiveColor::rgb(0x2c354b, 0x2c354b)
+                                        }
+                                    })
+                                    .on_press(move || store.load_demo_subscription())
+                                    .child(tv_icon(TvIcon::Sparkles, 18.0, "#FBBF24"))
+                                    .child(
+                                        text("载入演示片库")
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf8fafc)),
+                                    ),
+                            ),
+                    )
+                    .into_element(),
+            );
+        }
+
+        let history = store.history_items.get();
+        if history.is_empty() {
+            return None;
+        }
+
+        Some(
+            view()
+                .test_id("tv-home-history-row")
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(tv_icon(TvIcon::History, 16.0, "#34D399"))
+                        .child(
+                            text("继续观看")
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xf1f5f9)),
+                        ),
+                )
+                .child(
+                    scroll().horizontal().child(
+                        view().flex_row().gap(px(14.0)).py(px(4.0)).children(
+                            history
+                                .into_iter()
+                                .take(10)
+                                .enumerate()
+                                .map(move |(idx, item)| {
+                                    let is_focused = move || focus.is(TvZone::HomeHistory, idx);
+                                    let card_ref = tv_focus_ref(is_focused);
+                                    let sk = item.site_key.clone();
+                                    let vid = item.vod_id.clone();
+                                    let progress_ratio = if item.duration_ms > 0 {
+                                        (item.position_ms.max(0) as f32 / item.duration_ms as f32)
+                                            .clamp(0.05, 1.0)
+                                    } else {
+                                        0.15
+                                    };
+                                    let art = cinema_poster_art_svg(&item.title, 216, 102);
+                                    let sub_line = format!(
+                                        "{} · {}",
+                                        item.episode_name,
+                                        format_duration_ms(item.position_ms.max(0) as u64)
+                                    );
+
+                                    view()
+                                        .test_id(&format!("tv-home-history-{idx}"))
+                                        .element_ref(&card_ref)
+                                        .relative()
+                                        .w(px(216.0))
+                                        .h(px(102.0))
+                                        .rounded(px(12.0))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .bg(rgb(0x141824))
+                                        .border_2()
+                                        .border_color(move || {
+                                            if is_focused() {
+                                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                            } else {
+                                                AdaptiveColor::rgb(0x232a3c, 0x232a3c)
+                                            }
+                                        })
+                                        .outline(px(2.5))
+                                        .outline_color(move || {
+                                            if is_focused() {
+                                                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            } else {
+                                                AdaptiveColor::TRANSPARENT
+                                            }
+                                        })
+                                        .outline_offset(px(2.0))
+                                        .on_press(move || {
+                                            store.open_detail(sk.clone(), vid.clone());
+                                            focus.set_zone(store, TvZone::DetailPreview);
+                                        })
+                                        .child(
+                                            svg(ImageSrc::svg_markup(&art))
+                                                .absolute()
+                                                .inset_0()
+                                                .w(px(216.0))
+                                                .h(px(102.0)),
+                                        )
+                                        .child(
+                                            view()
+                                                .absolute()
+                                                .inset_0()
+                                                .bg(rgba(0x0b0e1488))
+                                                .p(px(12.0))
+                                                .justify_between()
+                                                .child(
+                                                    view()
+                                                        .self_end()
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgba(0x0b0e14cc))
+                                                        .child(
+                                                            text(item.play_flag)
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0x34d399)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            text(item.title)
+                                                                .text_size(px(15.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .number_of_lines(1)
+                                                                .text_color(rgb(0xffffff)),
+                                                        )
+                                                        .child(
+                                                            text(sub_line)
+                                                                .text_size(px(12.0))
+                                                                .tabular_nums()
+                                                                .number_of_lines(1)
+                                                                .text_color(rgb(0xcbd5e1)),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .w_full()
+                                                                .h(px(4.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgba(0xffffff33))
+                                                                .overflow_hidden()
+                                                                .child(
+                                                                    view()
+                                                                        .h_full()
+                                                                        .w(relative(progress_ratio))
+                                                                        .bg(rgb(0xf5a524)),
+                                                                ),
+                                                        ),
+                                                ),
+                                        )
+                                }),
+                        ),
+                    ),
+                )
+                .into_element(),
+        )
+    })
+}
+
+/// Row 3: Minimal Category Tab Strip (`推荐` + site categories).
+fn fongmi_category_strip(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    dynamic(move || {
+        let cats = store.categories.get();
+        if cats.is_empty() {
+            return None;
+        }
+
+        let mut entries: Vec<(Option<String>, String)> = vec![(None, "首页推荐".to_string())];
+        for c in cats {
+            entries.push((Some(c.type_id), c.type_name));
+        }
+
+        Some(
+            scroll().horizontal().child(
+                view()
+                    .test_id("tv-home-categories")
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .py(px(4.0))
+                    .children(
+                        entries
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(idx, (tid, name))| {
+                                let is_focused = move || focus.is(TvZone::HomeCategories, idx);
+                                let cat_ref = tv_focus_ref(is_focused);
+                                let tid_bg = tid.clone();
+                                let tid_border = tid.clone();
+                                let tid_text = tid.clone();
+                                let tid_press = tid.clone();
+
+                                view()
+                                    .test_id(&format!("tv-cat-{idx}"))
+                                    .element_ref(&cat_ref)
+                                    .px(px(18.0))
+                                    .py(px(9.0))
+                                    .rounded(px(10.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .cursor_pointer()
+                                    .bg(move || {
+                                        if is_focused() {
+                                            AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                        } else if store.active_category_id.get() == tid_bg {
+                                            AdaptiveColor::rgb(0x1f2738, 0x1f2738)
+                                        } else {
+                                            AdaptiveColor::rgb(0x121621, 0x121621)
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || {
+                                        if is_focused()
+                                            || store.active_category_id.get() == tid_border
+                                        {
+                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                        } else {
+                                            AdaptiveColor::rgb(0x202636, 0x202636)
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        focus.cat_idx.set(idx);
+                                        focus.set_zone(store, TvZone::HomeCategories);
+                                        store.select_category(tid_press.clone());
+                                        focus.grid_idx.set(0);
+                                    })
+                                    .child(
+                                        text(name)
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || {
+                                                if is_focused() {
+                                                    AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                                                } else if store.active_category_id.get() == tid_text
+                                                {
+                                                    AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                } else {
+                                                    AdaptiveColor::rgb(0xcbd5e1, 0xcbd5e1)
+                                                }
+                                            }),
+                                    )
+                            }),
+                    ),
+            ),
+        )
+    })
+}
+
+/// Row 4: 5-Column FongMi 2:3 Vertical Cinema Poster Wall.
+fn fongmi_poster_wall(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    dynamic(move || {
+        let items = store.poster_items.get();
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            view()
+                .test_id("tv-home-poster-wall")
+                .flex_row()
+                .flex_wrap()
+                .gap(px(22.0))
+                .pt(px(2.0))
+                .children(items.into_iter().enumerate().map(move |(idx, vod)| {
+                    let sk = vod.site_key.clone();
+                    let vid = vod.vod_id.clone();
+                    let test_id_str = format!("tv-vod-card-{}", vod.vod_id);
+                    let is_focused = move || focus.is(TvZone::HomeGrid, idx);
+                    fongmi_poster_card(
+                        vod,
+                        220.0,
+                        262.0,
+                        test_id_str,
+                        None,
+                        is_focused,
+                        move || {
+                            focus.grid_idx.set(idx);
+                            store.open_detail(sk.clone(), vid.clone());
+                            focus.set_zone(store, TvZone::DetailPreview);
+                        },
+                    )
+                })),
+        )
+    })
 }

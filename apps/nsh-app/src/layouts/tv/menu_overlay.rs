@@ -1,12 +1,11 @@
-//! TV Quick Menu overlay triggered by the `m` key (source switcher, repo config, layout mode).
+//! FongMi TV Quick Menu Drawer (`m` or `F1` key) for fast source switching, LAN Push, and layout mode.
 
-use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::design::{Radius, Spacing, surface_elevated};
+use crate::components::icons::{TvIcon, tv_icon};
 use crate::state::AppStore;
 
-use super::focus::{TvFocus, TvZone};
+use super::focus::{TvFocus, TvZone, tv_focus_ref};
 
 pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
     when(store.tv_menu_open, move || {
@@ -14,149 +13,261 @@ pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
             .test_id("tv-menu-overlay")
             .absolute()
             .inset_0()
-            .z_index(80)
-            .bg(AdaptiveColor::new(rgba(0x09090bcc), rgba(0x09090bcc)))
-            .items_center()
-            .justify_center()
+            .z_index(75)
+            .bg(rgba(0x05070bcc))
+            .flex_row()
+            .justify_end()
             .child(
                 view()
-                    .w(px(520.0))
-                    .p(px(Spacing::XXL))
-                    .gap(px(Spacing::MD))
-                    .rounded(px(Radius::MODAL))
-                    .bg(move || theme().card)
-                    .border_1()
-                    .border_color(move || theme().border)
+                    .w(px(380.0))
+                    .h_full()
+                    .p(px(26.0))
+                    .gap(px(18.0))
+                    .bg(rgb(0x111622))
+                    .border_l_1()
+                    .border_color(rgb(0x253047))
                     .child(
                         view()
                             .flex_row()
-                            .justify_between()
                             .items_center()
+                            .justify_between()
                             .child(
-                                text("TV 快捷菜单（换源 / 形态切换）")
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(move || theme().foreground),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(tv_icon(TvIcon::Menu, 20.0, "#FBBF24"))
+                                    .child(
+                                        text("快捷菜单")
+                                            .text_size(px(20.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xffffff)),
+                                    ),
                             )
                             .child(
-                                button()
+                                view()
                                     .test_id("tv-menu-close")
                                     .px_3()
-                                    .py_1()
-                                    .rounded(px(Radius::BADGE))
-                                    .bg(move || theme().secondary)
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(0x1c2334))
+                                    .cursor_pointer()
                                     .on_press(move || focus.close_menu(store))
                                     .child(
                                         text("关闭 (Esc)")
                                             .text_xs()
-                                            .text_color(move || theme().secondary_foreground),
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xcbd5e1)),
                                     ),
                             ),
                     )
-                    .child(dynamic(move || {
+                    .child(scroll().flex_1().child(dynamic(move || {
                         let sites = store.sites.get();
-                        let focused_idx = focus.menu_idx.get();
-                        let in_menu = focus.zone.get() == TvZone::Menu;
+                        let active_key = store.active_site_key.get();
                         let site_len = sites.len();
-                        type MenuRow = (String, String, Box<dyn Fn() + 'static>);
-                        let mut rows: Vec<MenuRow> = sites
-                            .into_iter()
-                            .map(|s| {
-                                let key = s.key.clone();
-                                let label = format!("切换站点：{}", s.name);
-                                let tid = format!("tv-menu-site-{key}");
-                                (
-                                    tid,
-                                    label,
-                                    Box::new(move || {
-                                        store.select_site(key.clone());
-                                        focus.close_menu(store);
-                                    })
-                                        as Box<dyn Fn() + 'static>,
-                                )
-                            })
-                            .collect();
-                        rows.push((
-                            "tv-menu-open-repo".to_string(),
-                            "管理订阅仓库配置".to_string(),
-                            Box::new(move || {
-                                focus.close_menu(store);
-                                store.repo_modal_open.set(true);
-                            }),
-                        ));
-                        rows.push((
-                            "tv-menu-layout-desktop".to_string(),
-                            "切换为桌面端布局".to_string(),
-                            Box::new(move || {
-                                focus.close_menu(store);
-                                store.set_layout_override("desktop");
-                            }),
-                        ));
-                        rows.push((
-                            "tv-menu-layout-tv".to_string(),
-                            "保持 TV 大屏布局".to_string(),
-                            Box::new(move || {
-                                focus.close_menu(store);
-                                store.set_layout_override("tv");
-                            }),
-                        ));
-                        rows.push((
-                            "tv-menu-layout-mobile".to_string(),
-                            "切换为移动端布局".to_string(),
-                            Box::new(move || {
-                                focus.close_menu(store);
-                                store.set_layout_override("mobile");
-                            }),
-                        ));
-                        rows.push((
-                            "tv-menu-layout-auto".to_string(),
-                            "恢复自动识别形态".to_string(),
-                            Box::new(move || {
-                                focus.close_menu(store);
-                                store.set_layout_override("auto");
-                            }),
-                        ));
-                        let _ = site_len;
 
-                        view().gap_2().children(rows.into_iter().enumerate().map(
-                            move |(idx, (tid, label, cb))| {
-                                let selected = in_menu && focused_idx == idx;
-                                button()
-                                    .test_id(&tid)
-                                    .px_4()
-                                    .py_3()
-                                    .rounded(px(Radius::CONTROL))
-                                    .bg(move || {
-                                        if selected {
-                                            surface_elevated()
-                                        } else {
-                                            theme().secondary
-                                        }
-                                    })
-                                    .border_1()
-                                    .border_color(move || {
-                                        if selected {
-                                            theme().primary
-                                        } else {
-                                            theme().border
-                                        }
-                                    })
-                                    .on_press(cb)
-                                    .child(
-                                        text(label)
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if selected {
-                                                    theme().primary
-                                                } else {
-                                                    theme().foreground
-                                                }
-                                            }),
-                                    )
-                            },
-                        ))
-                    })),
+                        view()
+                            .gap(px(8.0))
+                            .child(
+                                text("切换点播站点")
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x94a3b8)),
+                            )
+                            .children(sites.into_iter().enumerate().map(move |(idx, s)| {
+                                let is_active = active_key.as_deref() == Some(s.key.as_str());
+                                let is_focused = move || focus.is(TvZone::MenuOverlay, idx);
+                                let item_ref = tv_focus_ref(is_focused);
+                                let sk = s.key.clone();
+
+                                menu_row(
+                                    &format!("tv-menu-site-{}", s.key),
+                                    &item_ref,
+                                    is_focused,
+                                    is_active,
+                                    if is_active {
+                                        TvIcon::Check
+                                    } else {
+                                        TvIcon::Vod
+                                    },
+                                    if is_active { "#FBBF24" } else { "#94A3B8" },
+                                    s.name,
+                                    move || {
+                                        store.select_site(sk.clone());
+                                        focus.close_menu(store);
+                                    },
+                                )
+                            }))
+                            .child(
+                                text("快捷功能与形态切换")
+                                    .mt(px(10.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0x94a3b8)),
+                            )
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len,
+                                "tv-menu-push",
+                                TvIcon::PushQr,
+                                "#22D3EE",
+                                "手机扫码推送",
+                                move || {
+                                    focus.close_menu(store);
+                                    focus.open_push_modal(store);
+                                },
+                            ))
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len + 1,
+                                "tv-menu-repo",
+                                TvIcon::Folder,
+                                "#FBBF24",
+                                "手动配置订阅地址",
+                                move || {
+                                    focus.close_menu(store);
+                                    focus.open_repo_modal(store);
+                                },
+                            ))
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len + 2,
+                                "tv-menu-layout-desktop",
+                                TvIcon::Sliders,
+                                "#C084FC",
+                                "切换至 Desktop 桌面端",
+                                move || {
+                                    focus.close_menu(store);
+                                    store.set_layout_override("desktop");
+                                },
+                            ))
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len + 3,
+                                "tv-menu-layout-tv",
+                                TvIcon::Live,
+                                "#38BDF8",
+                                "保持 TV 遥控模式",
+                                move || {
+                                    focus.close_menu(store);
+                                    store.set_layout_override("tv");
+                                },
+                            ))
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len + 4,
+                                "tv-menu-layout-mobile",
+                                TvIcon::Vod,
+                                "#FB7185",
+                                "切换至 Mobile 移动端",
+                                move || {
+                                    focus.close_menu(store);
+                                    store.set_layout_override("mobile");
+                                },
+                            ))
+                            .child(menu_action(
+                                store,
+                                focus,
+                                site_len + 5,
+                                "tv-menu-layout-auto",
+                                TvIcon::Refresh,
+                                "#94A3B8",
+                                "恢复自动适配 (Auto)",
+                                move || {
+                                    focus.close_menu(store);
+                                    store.set_layout_override("auto");
+                                },
+                            ))
+                    }))),
             )
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menu_action(
+    _store: AppStore,
+    focus: TvFocus,
+    idx: usize,
+    tid: &str,
+    icon: TvIcon,
+    icon_hex: &'static str,
+    label: &str,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let is_focused = move || focus.is(TvZone::MenuOverlay, idx);
+    let r = tv_focus_ref(is_focused);
+    menu_row(
+        tid,
+        &r,
+        is_focused,
+        false,
+        icon,
+        icon_hex,
+        label.to_string(),
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menu_row(
+    tid: &str,
+    el_ref: &ElementRef,
+    is_focused: impl Fn() -> bool + Copy + 'static,
+    is_active: bool,
+    icon: TvIcon,
+    icon_hex: &'static str,
+    label: String,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    view()
+        .test_id(tid)
+        .element_ref(el_ref)
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(10.0))
+        .cursor_pointer()
+        .bg(move || {
+            if is_focused() {
+                AdaptiveColor::rgb(0xffffff, 0xffffff)
+            } else if is_active {
+                AdaptiveColor::rgb(0x232014, 0x232014)
+            } else {
+                AdaptiveColor::rgb(0x161c2a, 0x161c2a)
+            }
+        })
+        .border_2()
+        .border_color(move || {
+            if is_focused() || is_active {
+                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+            } else {
+                AdaptiveColor::rgb(0x232c40, 0x232c40)
+            }
+        })
+        .on_press(on_press)
+        .child(dynamic(move || {
+            tv_icon(icon, 17.0, if is_focused() { "#0B0E14" } else { icon_hex })
+        }))
+        .child(
+            text(label)
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if is_focused() {
+                        AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                    } else if is_active {
+                        AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                    } else {
+                        AdaptiveColor::rgb(0xf1f5f9, 0xf1f5f9)
+                    }
+                }),
+        )
+        .into_element()
 }

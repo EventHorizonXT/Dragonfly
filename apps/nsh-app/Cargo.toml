@@ -17,6 +17,7 @@ core-storage = { workspace = true }
 env_logger = "0.11"
 nsh-base = "0.10.1"
 nsh-core = "0.10.1"
+qrcode = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

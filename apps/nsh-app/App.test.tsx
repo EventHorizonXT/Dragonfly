@@ -148,56 +148,91 @@ test("Nocturne Cinema design system: appearance, glass intensity, reduce transpa
   await app.waitFor("请先填写 WebDAV 服务器地址");
 });
 
-test("TV D-Pad full flow: switch to TV -> remote nav -> row focus memory -> detail/play -> live drawer & digit zap -> quick menu", async () => {
+test("TV FongMi remote framework: home tiles & site switch -> 2D grid -> detail ranges & preview -> auto-hide player OSD -> 2-pane keyboard search -> LAN QR push -> 3-col live drawer & line switch", async () => {
   const app = await open(".", {
     width: 1280,
     height: 720,
     platform: "macos",
   });
 
-  // Switch to TV layout from Settings and navigate to TV Discover
+  // 1. Switch to TV layout from Settings and press Back to land on FongMi TV Home
   await app.press("id:nav-settings");
   await app.press("id:btn-layout-tv");
   await app.waitFor("id:tv-root");
-  await app.press("id:tv-nav-discover");
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:tv-home-toolbar");
 
-  // Load demo subscription via TV onboarding button
+  // 2. Load demo subscription via TV onboarding button
   await app.press("id:tv-btn-load-demo");
   await app.waitFor("流浪地球2");
+  await app.waitFor("沙丘2");
 
-  // Pure D-Pad navigation: Down into Hero/Categories/Grid, Right/Left, Up back to TopRail
-  await app.keyboard.press("ArrowDown"); // Hero
-  await app.keyboard.press("ArrowDown"); // Categories
+  // 3. Pure D-Pad site switching on FongMi top toolbar (Up -> SiteBar -> Right -> XML -> Left -> JSON)
+  await app.keyboard.press("ArrowUp");
   await app.keyboard.press("ArrowRight");
-  await app.keyboard.press("ArrowDown"); // Grid
-  await app.keyboard.press("ArrowRight");
+  await app.waitFor("星际穿越");
   await app.keyboard.press("ArrowLeft");
-  await app.keyboard.press("Enter"); // Opens VOD Detail
-  await app.waitFor("id:tv-detail-title");
+  await app.waitFor("流浪地球2");
+  await app.keyboard.press("ArrowDown"); // Back to HomeFuncTiles
 
-  // Play episode with Enter
+  // 4. Navigate down to 5-col Poster Wall, pick 三体 (index 1) and open FongMi Detail
+  await app.keyboard.press("ArrowDown"); // HomeCategories
+  await app.keyboard.press("ArrowDown"); // HomeGrid index 0 (流浪地球2)
+  await app.keyboard.press("ArrowRight"); // HomeGrid index 1 (三体)
+  await app.keyboard.press("Enter");
+  await app.waitFor("id:tv-detail-title");
+  await app.waitFor("id:tv-detail-preview");
+  await app.waitFor("id:tv-detail-ranges"); // 24 episodes -> 1-20 & 21-24 range tabs
+
+  // 5. Enter Fullscreen Player from DetailPreview, test direct hidden-OSD seek & ↓ OSD reveal & two-step Esc
   await app.keyboard.press("Enter");
   await app.waitFor("id:tv-player-stage");
-  await app.keyboard.press("Escape");
+  await app.keyboard.press("ArrowRight"); // Direct +30s seek while OSD is hidden
+  await app.waitFor("00:30 / 45:00");
+  await app.keyboard.press("ArrowDown"); // Reveal bottom vector-icon OSD
+  await app.waitFor("id:tv-player-osd");
+  await app.keyboard.press("Escape"); // First Back hides OSD, stays in player
+  await app.waitFor("id:tv-player-stage");
+  await app.keyboard.press("Escape"); // Second Back returns to Detail
   await app.waitFor("id:tv-detail-title");
+  await app.keyboard.press("Escape"); // Return to Home
+  await app.waitFor("id:tv-home-toolbar");
 
-  // Open Live TV via TopRail nav button
-  await app.press("id:tv-nav-live");
+  // 6. Test 2-Pane Remote Keyboard Search (key press + backspace + hot chip aggregate search)
+  await app.press("id:tv-tile-search");
+  await app.waitFor("id:tv-search-root");
+  await app.waitFor("id:tv-search-alnum-grid");
+  await app.keyboard.press("Enter"); // Types 'A' on default focused key
+  await app.waitFor("A");
+  await app.press("id:tv-kb-backspace");
+  await app.press("id:tv-search-hot-0"); // Searches "三体" across all sites
+  await app.waitFor("id:tv-search-card-cms_json_hd-1002");
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:tv-home-toolbar");
+
+  // 7. Test LAN QR Push modal
+  await app.press("id:tv-tile-push");
+  await app.waitFor("id:tv-push-modal");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("http://")));
+  await app.keyboard.press("Escape");
+
+  // 8. Test Fullscreen Live TV: 3-column left drawer + backup line switch + direct digit zap
+  await app.press("id:tv-tile-live");
   await app.waitFor("id:tv-live-stage");
-
-  // Press OK (Enter) to open flat two-column left drawer
   await app.keyboard.press("Enter");
   await app.waitFor("id:tv-live-drawer");
-  await app.keyboard.press("ArrowLeft"); // Move to Groups column
-  await app.keyboard.press("ArrowRight"); // Back to Channels column
+  await app.keyboard.press("ArrowLeft"); // Groups column
+  await app.keyboard.press("ArrowRight"); // Channels column
+  await app.keyboard.press("ArrowRight"); // EPG & Lines column
   await app.keyboard.press("Escape"); // Close drawer
 
-  // Direct digit key zapping: press "2" -> jumps to CCTV-5 体育
-  await app.keyboard.press("2");
+  await app.keyboard.press("ArrowRight"); // Switch backup stream line
+  await app.waitFor("线路 2/2");
+  await app.keyboard.press("2"); // Direct digit zap -> CCTV-5 体育
   await app.waitFor("频道直达: 2");
   await app.waitFor("CCTV-5 体育");
 
-  // Open TV Quick Menu with 'm' and switch back to Desktop cleanly
+  // 9. Open TV Quick Menu with 'm' and switch back to Desktop cleanly
   await app.keyboard.press("m");
   await app.waitFor("id:tv-menu-overlay");
   await app.press("id:tv-menu-layout-desktop");
