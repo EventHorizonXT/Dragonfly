@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check-and-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Verify UI layering redline (no reqwest/serde_json in UI crate)
+        run: |
+          if grep -rn "reqwest\|serde_json" apps/nsh-app/Cargo.toml apps/nsh-app/src/; then
+            echo "Redline #1 violation detected in apps/nsh-app" >&2
+            exit 1
+          fi

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="5.1">
+  <list page="1" pagecount="5" pagesize="20" recordcount="100">
+    <video>
+      <last>2026-12-20 20:00:00</last>
+      <id>2001</id>
+      <tid>1</tid>
+      <name><![CDATA[星际穿越]]></name>
+      <type>科幻片</type>
+      <pic>https://img.example.com/2001.jpg</pic>
+      <year>2014</year>
+      <note><![CDATA[IMAX 4K]]></note>
+    </video>
+    <video>
+      <last>2026-12-20 19:00:00</last>
+      <id>2002</id>
+      <tid>2</tid>
+      <name><![CDATA[漫长的季节]]></name>
+      <type>悬疑剧</type>
+      <pic>https://img.example.com/2002.jpg</pic>
+      <year>2023</year>
+      <note><![CDATA[全12集]]></note>
+    </video>
+  </list>
+  <class>
+    <ty id="1">电影</ty>
+    <ty id="2">连续剧</ty>
+    <ty id="4">纪录片</ty>
+  </class>
+</rss>

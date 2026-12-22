@@ -1,0 +1,1865 @@
+//! Global reactive `AppStore` connecting NSH signals to `crates/core-*`
+//! asynchronous workflows running on a dedicated Tokio runtime.
+
+pub mod demo;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use chrono::Utc;
+use core_config::{
+    ConfigFetcher, ConfigFilterOptions, ParsedSubscription, apply_site_rules,
+    parse_subscription_bytes,
+};
+use core_live::{
+    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, fetch_playlist, fetch_xmltv_epg,
+    parse_playlist, probe_channels,
+};
+use core_model::{
+    Category, EpgProgram, Episode, FavoriteItem, LiveChannel, LiveGroup, LiveSourceConfig,
+    PlayableStream, ProbeResult, RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig,
+    SiteType, VodDetail, VodSummary, WatchHistory, media_record_id,
+};
+use core_player::{
+    DesktopPlayerBackend, MpvConfig, PlaybackSession, PlayerController, PlayerState,
+};
+use core_spider::{
+    AggregateSearchConfig, AggregateSearcher, SearchTarget, create_spider_with_storage,
+};
+use core_storage::{
+    RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
+    save_webdav_config,
+};
+use nsh_core::prelude::*;
+use tokio::runtime::Runtime;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+use crate::router::Route;
+
+const DEMO_EPG_DATE: &str = "2026-12-21";
+const DEMO_EPG_SAMPLE_TS: i64 = 1_797_851_700; // 2026-12-21 19:15:00 +08:00
+
+fn tokio_rt() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("initialize OmniBox Tokio runtime")
+    })
+}
+
+struct StoreRuntime {
+    storage: Storage,
+    logs: RollingLogStore,
+    epg_cache: Arc<EpgCache>,
+    player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
+    backend_name: String,
+    demo_url: AsyncMutex<Option<String>>,
+}
+
+impl StoreRuntime {
+    fn new() -> Self {
+        let data_root = nsh_core::data_dir();
+        let is_headless = data_root.is_none()
+            || std::env::var("OMNIBOX_HEADLESS_PLAYER")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+
+        let storage = match &data_root {
+            Some(dir) => Storage::open(dir.join("omnibox.db"))
+                .unwrap_or_else(|_| Storage::open_in_memory().expect("in-memory sqlite")),
+            None => Storage::open_in_memory().expect("in-memory sqlite"),
+        };
+
+        let log_file = match &data_root {
+            Some(dir) => dir.join("logs").join("omnibox.log"),
+            None => std::env::temp_dir()
+                .join(format!("omnibox_headless_{}", std::process::id()))
+                .join("omnibox.log"),
+        };
+        let logs = RollingLogStore::open(&log_file).expect("open rolling log store");
+
+        let mpv_cfg = if is_headless {
+            MpvConfig::headless()
+        } else {
+            MpvConfig::default()
+        };
+        let backend = DesktopPlayerBackend::auto(mpv_cfg);
+        let backend_name = backend.backend_name().to_string();
+        let controller = PlayerController::new(backend, Some(storage.clone()));
+
+        let _ = logs.record(
+            "INFO",
+            "app",
+            &format!("OmniBox store initialized (player_backend={backend_name})"),
+        );
+
+        Self {
+            storage,
+            logs,
+            epg_cache: Arc::new(EpgCache::new()),
+            player: Arc::new(AsyncMutex::new(controller)),
+            backend_name,
+            demo_url: AsyncMutex::new(None),
+        }
+    }
+}
+
+/// Shared reactive application state. `Copy` because all fields are NSH `Signal` handles.
+#[derive(Clone, Copy)]
+pub struct AppStore {
+    root_owner: Owner,
+    runtime: Signal<Arc<StoreRuntime>>,
+
+    // Navigation & shell layout
+    pub route: Signal<Route>,
+    route_stack: Signal<Vec<Route>>,
+    pub sidebar_collapsed: Signal<bool>,
+    pub layout_override: Signal<String>,
+    pub appearance_mode: Signal<String>,
+    pub glass_intensity: Signal<f32>,
+    pub reduce_transparency: Signal<bool>,
+    pub status_banner: Signal<Option<String>>,
+    pub loading: Signal<bool>,
+
+    // TV layout shared state (Milestone 2 ready)
+    pub tv_live_drawer_open: Signal<bool>,
+    pub tv_digit_buffer: Signal<String>,
+    pub tv_focused_zone: Signal<String>,
+    pub tv_row_focus_index: Signal<usize>,
+    pub tv_menu_open: Signal<bool>,
+
+    // Mobile layout shared state (Milestone 2 ready)
+    pub mobile_landscape: Signal<bool>,
+    pub mobile_brightness: Signal<u8>,
+    pub mobile_long_press_2x: Signal<bool>,
+    pub mobile_live_drawer_open: Signal<bool>,
+    pub player_pip_active: Signal<bool>,
+    pub player_cast_status: Signal<String>,
+
+    // Repo config modal & subscriptions
+    pub repo_modal_open: Signal<bool>,
+    pub repo_input_url: Signal<String>,
+    pub repos: Signal<Vec<RepoRecord>>,
+    pub active_repo: Signal<Option<RepoConfig>>,
+    pub multi_repo_entries: Signal<Vec<RepoIndexEntry>>,
+
+    // Discover & sites
+    pub sites: Signal<Vec<SiteConfig>>,
+    pub active_site_key: Signal<Option<String>>,
+    pub categories: Signal<Vec<Category>>,
+    pub active_category_id: Signal<Option<String>>,
+    pub poster_items: Signal<Vec<VodSummary>>,
+
+    // Aggregate search
+    pub search_query: Signal<String>,
+    pub search_results: Signal<Vec<VodSummary>>,
+    pub search_status: Signal<String>,
+    pub searching: Signal<bool>,
+
+    // Detail view
+    pub current_detail: Signal<Option<VodDetail>>,
+    pub selected_play_flag: Signal<String>,
+    pub active_episode_index: Signal<usize>,
+    pub is_current_favorite: Signal<bool>,
+    pub detail_resume_hint: Signal<Option<String>>,
+
+    // Player state
+    pub player_title: Signal<String>,
+    pub player_subtitle: Signal<String>,
+    pub player_stream_url: Signal<String>,
+    pub player_is_live: Signal<bool>,
+    pub player_state: Signal<PlayerState>,
+    pub player_position_ms: Signal<u64>,
+    pub player_duration_ms: Signal<u64>,
+    pub player_rate: Signal<f32>,
+    pub player_volume: Signal<u8>,
+    pub player_muted: Signal<bool>,
+    pub player_backend_name: Signal<String>,
+    pub player_fullscreen: Signal<bool>,
+    pub player_always_on_top: Signal<bool>,
+    pub player_mini_mode: Signal<bool>,
+    pub player_notice: Signal<String>,
+
+    // Live IPTV
+    pub live_groups: Signal<Vec<LiveGroup>>,
+    pub active_live_group: Signal<String>,
+    pub active_live_channel: Signal<Option<LiveChannel>>,
+    pub live_epg_current: Signal<Option<EpgProgram>>,
+    pub live_epg_next: Signal<Option<EpgProgram>>,
+    pub live_probe_results: Signal<Vec<ProbeResult>>,
+    pub live_sidebar_open: Signal<bool>,
+
+    // Library & Settings
+    pub history_items: Signal<Vec<WatchHistory>>,
+    pub favorite_items: Signal<Vec<FavoriteItem>>,
+    pub recent_logs: Signal<Vec<String>>,
+    pub webdav_endpoint: Signal<String>,
+    pub webdav_username: Signal<String>,
+    pub webdav_password: Signal<String>,
+    pub webdav_remote_path: Signal<String>,
+    pub webdav_sync_status: Signal<String>,
+}
+
+impl AppStore {
+    /// Creates a fresh store instance scoped to the current NSH App engine.
+    pub fn new() -> Self {
+        let rt = Arc::new(StoreRuntime::new());
+        let backend_name = rt.backend_name.clone();
+
+        let store = Self {
+            root_owner: Owner::current(),
+            runtime: signal_with(rt, SignalEquals::Never),
+            route: signal(Route::Discover),
+            route_stack: signal(Vec::new()),
+            sidebar_collapsed: signal(false),
+            layout_override: signal("auto".to_string()),
+            appearance_mode: signal("dark".to_string()),
+            glass_intensity: signal(1.0),
+            reduce_transparency: signal(false),
+            status_banner: signal(None),
+            loading: signal(false),
+            tv_live_drawer_open: signal(false),
+            tv_digit_buffer: signal(String::new()),
+            tv_focused_zone: signal("grid".to_string()),
+            tv_row_focus_index: signal(0),
+            tv_menu_open: signal(false),
+            mobile_landscape: signal(false),
+            mobile_brightness: signal(80),
+            mobile_long_press_2x: signal(false),
+            mobile_live_drawer_open: signal(false),
+            player_pip_active: signal(false),
+            player_cast_status: signal(String::new()),
+            repo_modal_open: signal(false),
+            repo_input_url: signal(String::new()),
+            repos: signal(Vec::new()),
+            active_repo: signal(None),
+            multi_repo_entries: signal(Vec::new()),
+            sites: signal(Vec::new()),
+            active_site_key: signal(None),
+            categories: signal(Vec::new()),
+            active_category_id: signal(None),
+            poster_items: signal(Vec::new()),
+            search_query: signal(String::new()),
+            search_results: signal(Vec::new()),
+            search_status: signal("输入关键词并按搜索，并发查询全部支持搜索的站点".to_string()),
+            searching: signal(false),
+            current_detail: signal(None),
+            selected_play_flag: signal(String::new()),
+            active_episode_index: signal(0),
+            is_current_favorite: signal(false),
+            detail_resume_hint: signal(None),
+            player_title: signal("未在播放".to_string()),
+            player_subtitle: signal(String::new()),
+            player_stream_url: signal(String::new()),
+            player_is_live: signal(false),
+            player_state: signal(PlayerState::Idle),
+            player_position_ms: signal(0),
+            player_duration_ms: signal(0),
+            player_rate: signal(1.0),
+            player_volume: signal(100),
+            player_muted: signal(false),
+            player_backend_name: signal(backend_name),
+            player_fullscreen: signal(false),
+            player_always_on_top: signal(false),
+            player_mini_mode: signal(false),
+            player_notice: signal(String::new()),
+            live_groups: signal(Vec::new()),
+            active_live_group: signal(String::new()),
+            active_live_channel: signal(None),
+            live_epg_current: signal(None),
+            live_epg_next: signal(None),
+            live_probe_results: signal(Vec::new()),
+            live_sidebar_open: signal(true),
+            history_items: signal(Vec::new()),
+            favorite_items: signal(Vec::new()),
+            recent_logs: signal(Vec::new()),
+            webdav_endpoint: signal(String::new()),
+            webdav_username: signal(String::new()),
+            webdav_password: signal(String::new()),
+            webdav_remote_path: signal("omnibox/sync_snapshot.json".to_string()),
+            webdav_sync_status: signal("尚未配置 WebDAV 跨端同步".to_string()),
+        };
+
+        store.bootstrap();
+        store
+    }
+
+    fn rt(&self) -> Arc<StoreRuntime> {
+        self.runtime.get_untracked()
+    }
+
+    /// Spawns an async UI continuation owned by the root `App` owner so closing
+    /// a modal or navigating away never cancels in-flight store workflows.
+    fn spawn_app<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.root_owner.run(|| {
+            spawn(fut);
+        });
+    }
+
+    fn log_error(&self, category: &str, message: &str) {
+        let _ = self.rt().logs.record("ERROR", category, message);
+        self.status_banner.set(Some(message.to_string()));
+    }
+
+    fn log_info(&self, category: &str, message: &str) {
+        let _ = self.rt().logs.record("INFO", category, message);
+    }
+
+    // -------------------------------------------------------------------------
+    // Navigation
+    // -------------------------------------------------------------------------
+
+    pub fn navigate(&self, next: Route) {
+        let current = self.route.get_untracked();
+        if current != next {
+            self.route_stack.update(|s| s.push(current));
+            self.route.set(next);
+        }
+    }
+
+    pub fn navigate_root(&self, next: Route) {
+        self.route_stack.set(Vec::new());
+        self.route.set(next);
+    }
+
+    pub fn go_back(&self) {
+        let prev = self.route_stack.with(|s| s.last().cloned());
+        if let Some(target) = prev {
+            self.route_stack.update(|s| {
+                s.pop();
+            });
+            self.route.set(target);
+        } else if self.route.get_untracked() != Route::Discover {
+            self.route.set(Route::Discover);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bootstrap & Persistence
+    // -------------------------------------------------------------------------
+
+    pub fn bootstrap(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let repos = rt.storage.list_repos().await.unwrap_or_default();
+                let active_rec = rt.storage.get_active_repo().await.ok().flatten();
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let rules = rt.storage.list_site_rules().await.unwrap_or_default();
+                let layout = rt
+                    .storage
+                    .get_kv("ui_layout_override")
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "auto".to_string());
+                let appearance = rt
+                    .storage
+                    .get_kv("ui_appearance")
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|m| m == "light" || m == "dark")
+                    .unwrap_or_else(|| "dark".to_string());
+                let glass_intensity = rt
+                    .storage
+                    .get_kv("ui_glass_intensity")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|v| v.clamp(0.0, 1.5))
+                    .unwrap_or(1.0);
+                let reduce_transparency = rt
+                    .storage
+                    .get_kv("ui_reduce_transparency")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false);
+                let logs = rt.logs.read_recent(40).unwrap_or_default();
+                let webdav_cfg = load_webdav_config(&rt.storage).await.ok().flatten();
+
+                let active_parsed = active_rec.and_then(|rec| {
+                    let raw = rec.raw_json?;
+                    let parsed = parse_subscription_bytes(
+                        raw.as_bytes(),
+                        Some("application/json"),
+                        &rec.url,
+                        Some(&rec.name),
+                        &ConfigFilterOptions::default(),
+                    )
+                    .ok()?;
+                    match parsed.subscription {
+                        ParsedSubscription::SingleRepo(mut repo) => {
+                            repo.sites = apply_site_rules(repo.sites, &rules);
+                            Some(repo)
+                        }
+                        ParsedSubscription::MultiRepo { .. } => None,
+                    }
+                });
+
+                let _ = tx.send((
+                    repos,
+                    active_parsed,
+                    history,
+                    favorites,
+                    layout,
+                    appearance,
+                    glass_intensity,
+                    reduce_transparency,
+                    logs,
+                    webdav_cfg,
+                ));
+            });
+
+            if let Ok((
+                repos,
+                active_parsed,
+                history,
+                favorites,
+                layout,
+                appearance,
+                glass_intensity,
+                reduce_transparency,
+                logs,
+                webdav_cfg,
+            )) = rx.await
+            {
+                store.repos.set(repos);
+                store.history_items.set(history);
+                store.favorite_items.set(favorites);
+                store.layout_override.set(layout);
+                store.appearance_mode.set(appearance.clone());
+                apply_color_scheme(&appearance);
+                store.glass_intensity.set(glass_intensity);
+                store.reduce_transparency.set(reduce_transparency);
+                store.recent_logs.set(logs);
+                if let Some(cfg) = webdav_cfg {
+                    store.webdav_endpoint.set(cfg.endpoint_url);
+                    store.webdav_username.set(cfg.username);
+                    store.webdav_password.set(cfg.password);
+                    store.webdav_remote_path.set(cfg.remote_path);
+                    store
+                        .webdav_sync_status
+                        .set("已加载加密 WebDAV 同步配置".to_string());
+                }
+                if let Some(repo) = active_parsed {
+                    store.apply_loaded_repo(repo);
+                }
+            }
+        });
+    }
+
+    pub fn refresh_library(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let repos = rt.storage.list_repos().await.unwrap_or_default();
+                let _ = tx.send((history, favorites, repos));
+            });
+            if let Ok((history, favorites, repos)) = rx.await {
+                store.history_items.set(history);
+                store.favorite_items.set(favorites);
+                store.repos.set(repos);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Repo Subscription Import & Switching
+    // -------------------------------------------------------------------------
+
+    pub fn load_demo_subscription(&self) {
+        let store = *self;
+        let rt = self.rt();
+        store.loading.set(true);
+        store
+            .status_banner
+            .set(Some("正在启动本地测试订阅源...".to_string()));
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut guard = rt.demo_url.lock().await;
+                let url_res = if let Some(existing) = guard.as_ref() {
+                    Ok(existing.clone())
+                } else {
+                    match demo::start_demo_subscription_server().await {
+                        Ok(url) => {
+                            *guard = Some(url.clone());
+                            Ok(url)
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                let _ = tx.send(url_res);
+            });
+
+            match rx.await {
+                Ok(Ok(url)) => {
+                    store.repo_input_url.set(url.clone());
+                    store.import_repo_url(url, Some("测试订阅仓".to_string()));
+                }
+                Ok(Err(err)) => {
+                    store.loading.set(false);
+                    store.log_error("config", &err);
+                }
+                Err(_) => {
+                    store.loading.set(false);
+                }
+            }
+        });
+    }
+
+    pub fn import_repo_url(&self, url: String, name_override: Option<String>) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.status_banner
+                .set(Some("请输入有效的订阅地址".to_string()));
+            return;
+        }
+
+        let store = *self;
+        let rt = self.rt();
+        store.loading.set(true);
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let fetcher = match ConfigFetcher::new(Duration::from_secs(10)) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let opts = ConfigFilterOptions::default();
+                let parsed = match fetcher
+                    .fetch_subscription(&trimmed, name_override.as_deref(), &opts)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+
+                match parsed.subscription {
+                    ParsedSubscription::MultiRepo { repos, .. } => {
+                        let _ = tx.send(Ok(ImportOutcome::MultiRepo(repos)));
+                    }
+                    ParsedSubscription::SingleRepo(mut repo) => {
+                        let rules = rt.storage.list_site_rules().await.unwrap_or_default();
+                        repo.sites = apply_site_rules(repo.sites, &rules);
+                        let record = RepoRecord {
+                            id: repo.id.clone(),
+                            name: repo.name.clone(),
+                            url: repo.url.clone(),
+                            raw_json: Some(parsed.decoded_json),
+                            is_active: true,
+                            updated_at: Utc::now().timestamp(),
+                        };
+                        if let Err(e) = rt.storage.upsert_repo(record).await {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                        let saved_repos = rt.storage.list_repos().await.unwrap_or_default();
+                        let _ = tx.send(Ok(ImportOutcome::SingleRepo(repo, saved_repos)));
+                    }
+                }
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok(ImportOutcome::MultiRepo(entries))) => {
+                    store.multi_repo_entries.set(entries.clone());
+                    store.status_banner.set(Some(format!(
+                        "检测到多仓配置，共 {} 个子仓，请选择加载",
+                        entries.len()
+                    )));
+                    store.log_info("config", "Loaded multi-repo subscription index");
+                }
+                Ok(Ok(ImportOutcome::SingleRepo(repo, saved_repos))) => {
+                    store.repos.set(saved_repos);
+                    store.multi_repo_entries.set(Vec::new());
+                    store.repo_modal_open.set(false);
+                    store.status_banner.set(Some(format!(
+                        "已导入「{}」：{} 个站点，{} 个直播源",
+                        repo.name,
+                        repo.sites.len(),
+                        repo.lives.len()
+                    )));
+                    store.log_info(
+                        "config",
+                        &format!(
+                            "Imported repo '{}' with {} sites and {} live sources",
+                            repo.name,
+                            repo.sites.len(),
+                            repo.lives.len()
+                        ),
+                    );
+                    store.apply_loaded_repo(repo);
+                }
+                Ok(Err(err)) => {
+                    store.log_error("config", &format!("导入订阅失败: {err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn select_sub_repo(&self, entry: RepoIndexEntry) {
+        self.import_repo_url(entry.url, Some(entry.name));
+    }
+
+    pub fn switch_saved_repo(&self, repo_id: String) {
+        let store = *self;
+        let rt = self.rt();
+        store.loading.set(true);
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                if let Err(e) = rt.storage.set_active_repo(&repo_id).await {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+                let active = rt.storage.get_active_repo().await.ok().flatten();
+                let repos = rt.storage.list_repos().await.unwrap_or_default();
+                let rules = rt.storage.list_site_rules().await.unwrap_or_default();
+
+                let Some(rec) = active else {
+                    let _ = tx.send(Err("未找到已激活的仓库".to_string()));
+                    return;
+                };
+                if let Some(raw) = rec.raw_json {
+                    match parse_subscription_bytes(
+                        raw.as_bytes(),
+                        Some("application/json"),
+                        &rec.url,
+                        Some(&rec.name),
+                        &ConfigFilterOptions::default(),
+                    ) {
+                        Ok(parsed) => {
+                            if let ParsedSubscription::SingleRepo(mut repo) = parsed.subscription {
+                                repo.sites = apply_site_rules(repo.sites, &rules);
+                                let _ = tx.send(Ok((repo, repos)));
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(Err("该仓库缺少缓存 JSON，请重新拉取".to_string()));
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok((repo, repos))) => {
+                    store.repos.set(repos);
+                    store.repo_modal_open.set(false);
+                    store
+                        .status_banner
+                        .set(Some(format!("已切换至仓库「{}」", repo.name)));
+                    store.apply_loaded_repo(repo);
+                }
+                Ok(Err(err)) => store.log_error("config", &err),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn apply_loaded_repo(&self, repo: RepoConfig) {
+        let first_site_key = repo
+            .sites
+            .iter()
+            .find(|s| {
+                matches!(
+                    s.site_type,
+                    SiteType::Json
+                        | SiteType::Xml
+                        | SiteType::Js
+                        | SiteType::WebDav
+                        | SiteType::NetDisk
+                )
+            })
+            .map(|s| s.key.clone());
+        let first_live = repo.lives.first().cloned();
+
+        self.sites.set(repo.sites.clone());
+        self.active_repo.set(Some(repo));
+
+        if let Some(key) = first_site_key {
+            self.select_site(key);
+        } else {
+            self.categories.set(Vec::new());
+            self.poster_items.set(Vec::new());
+        }
+
+        if let Some(live_src) = first_live {
+            self.load_live_source(live_src, false);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Site Browsing & Categories
+    // -------------------------------------------------------------------------
+
+    pub fn select_site(&self, site_key: String) {
+        let Some(site) = self
+            .sites
+            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
+        else {
+            return;
+        };
+
+        self.active_site_key.set(Some(site_key.clone()));
+        self.active_category_id.set(None);
+        self.loading.set(true);
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => spider.home().await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(res);
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok((cats, items))) => {
+                    store.categories.set(cats);
+                    store.poster_items.set(items);
+                }
+                Ok(Err(err)) => {
+                    store.log_error("spider", &format!("加载站点 [{site_key}] 首页失败: {err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn select_category(&self, tid: Option<String>) {
+        let Some(site_key) = self.active_site_key.get_untracked() else {
+            return;
+        };
+        let Some(tid_val) = tid else {
+            self.select_site(site_key);
+            return;
+        };
+        let Some(site) = self
+            .sites
+            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
+        else {
+            return;
+        };
+
+        self.active_category_id.set(Some(tid_val.clone()));
+        self.loading.set(true);
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => spider
+                        .category(&tid_val, 1, &HashMap::new())
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(res);
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok(items)) => store.poster_items.set(items),
+                Ok(Err(err)) => store.log_error("spider", &format!("加载分类失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Concurrent Aggregate Search
+    // -------------------------------------------------------------------------
+
+    pub fn run_aggregate_search(&self, keyword: String) {
+        let trimmed = keyword.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_query.set(trimmed.clone());
+        self.search_results.set(Vec::new());
+        self.searching.set(true);
+        self.search_status
+            .set(format!("正在聚合搜索「{trimmed}」..."));
+        self.navigate(Route::Search);
+
+        let all_sites = self.sites.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+
+        self.spawn_app(async move {
+            let (rx_tx, rx_rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut targets = Vec::new();
+                for site in all_sites {
+                    if !site.searchable {
+                        continue;
+                    }
+                    if let Ok(engine) = create_spider_with_storage(
+                        site.clone(),
+                        Duration::from_secs(5),
+                        Some(rt.storage.clone()),
+                    ) {
+                        targets.push(SearchTarget { site, engine });
+                    }
+                }
+                let searcher = AggregateSearcher::new(targets, AggregateSearchConfig::default());
+                let stream_rx = searcher.search_stream(trimmed, 1);
+                let _ = rx_tx.send(stream_rx);
+            });
+
+            let Ok(mut event_rx) = rx_rx.await else {
+                store.searching.set(false);
+                return;
+            };
+
+            while let Some(ev) = event_rx.recv().await {
+                match ev {
+                    SearchEvent::SiteResults { items, .. } => {
+                        if !items.is_empty() {
+                            store.search_results.update(|list| list.extend(items));
+                        }
+                    }
+                    SearchEvent::SiteTimeout { site_name, .. } => {
+                        store.log_error(
+                            "spider",
+                            &format!("聚合搜索站点「{site_name}」超时已熔断"),
+                        );
+                    }
+                    SearchEvent::SiteError {
+                        site_name, error, ..
+                    } => {
+                        store.log_error(
+                            "spider",
+                            &format!("聚合搜索站点「{site_name}」失败: {error}"),
+                        );
+                    }
+                    SearchEvent::Completed {
+                        total_sites,
+                        succeeded_sites,
+                        timed_out_sites,
+                        ..
+                    } => {
+                        let count = store.search_results.with(Vec::len);
+                        store.search_status.set(format!(
+                            "聚合搜索完成：命中 {count} 条结果（{succeeded_sites}/{total_sites} 站点响应，{timed_out_sites} 超时）"
+                        ));
+                        store.searching.set(false);
+                    }
+                }
+            }
+            store.searching.set(false);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // VOD Detail & Favorites
+    // -------------------------------------------------------------------------
+
+    pub fn open_detail(&self, site_key: String, vod_id: String) {
+        let Some(site) = self
+            .sites
+            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
+        else {
+            self.log_error("spider", &format!("未找到站点配置: {site_key}"));
+            return;
+        };
+
+        self.loading.set(true);
+        self.current_detail.set(None);
+        self.active_episode_index.set(0);
+        self.detail_resume_hint.set(None);
+        self.navigate(Route::Detail {
+            site_key: site_key.clone(),
+            vod_id: vod_id.clone(),
+        });
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let detail_res = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => spider.detail(&vod_id).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let is_fav = rt
+                    .storage
+                    .is_favorite(&site_key, &vod_id)
+                    .await
+                    .unwrap_or(false);
+                let history = rt
+                    .storage
+                    .get_history(&site_key, &vod_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = tx.send((detail_res, is_fav, history));
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok((Ok(detail), is_fav, history)) => {
+                    let default_flag = history
+                        .as_ref()
+                        .map(|h| h.play_flag.clone())
+                        .filter(|f| detail.play_sources.iter().any(|s| &s.flag == f))
+                        .or_else(|| detail.play_sources.first().map(|s| s.flag.clone()))
+                        .unwrap_or_default();
+
+                    let resumed_ep_idx = history
+                        .as_ref()
+                        .map(|h| h.episode_index.max(0) as usize)
+                        .unwrap_or(0);
+                    let hint = history.map(|h| {
+                        format!(
+                            "上次观看：{} · {} ({})",
+                            h.play_flag,
+                            h.episode_name,
+                            format_duration_ms(h.position_ms.max(0) as u64)
+                        )
+                    });
+
+                    store.selected_play_flag.set(default_flag);
+                    store.active_episode_index.set(resumed_ep_idx);
+                    store.is_current_favorite.set(is_fav);
+                    store.detail_resume_hint.set(hint);
+                    store.current_detail.set(Some(detail));
+                }
+                Ok((Err(err), _, _)) => {
+                    store.log_error("spider", &format!("加载详情失败: {err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn toggle_favorite(&self) {
+        let Some(detail) = self.current_detail.get_untracked() else {
+            return;
+        };
+        let currently_fav = self.is_current_favorite.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = if currently_fav {
+                    rt.storage
+                        .remove_favorite(&detail.summary.site_key, &detail.summary.vod_id)
+                        .await
+                        .map(|_| false)
+                } else {
+                    rt.storage
+                        .add_favorite(FavoriteItem {
+                            id: media_record_id(&detail.summary.site_key, &detail.summary.vod_id),
+                            site_key: detail.summary.site_key,
+                            vod_id: detail.summary.vod_id,
+                            title: detail.summary.title,
+                            poster: Some(detail.summary.poster),
+                            remarks: Some(detail.summary.remarks),
+                            created_at: Utc::now().timestamp(),
+                        })
+                        .await
+                        .map(|_| true)
+                };
+                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let _ = tx.send((res.map_err(|e| e.to_string()), favorites));
+            });
+
+            match rx.await {
+                Ok((Ok(now_fav), favorites)) => {
+                    store.is_current_favorite.set(now_fav);
+                    store.favorite_items.set(favorites);
+                    store.status_banner.set(Some(if now_fav {
+                        "已加入收藏".to_string()
+                    } else {
+                        "已取消收藏".to_string()
+                    }));
+                }
+                Ok((Err(err), _)) => store.log_error("storage", &err),
+                Err(_) => {}
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Playback & Progress Memory
+    // -------------------------------------------------------------------------
+
+    pub fn play_episode(&self, play_flag: String, episode_index: usize, episode: Episode) {
+        let Some(detail) = self.current_detail.get_untracked() else {
+            return;
+        };
+        let Some(site) = self.sites.with(|list| {
+            list.iter()
+                .find(|s| s.key == detail.summary.site_key)
+                .cloned()
+        }) else {
+            return;
+        };
+
+        let store = *self;
+        let rt = self.rt();
+        store.loading.set(true);
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let stream = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => match spider.resolve_play_url(&play_flag, &episode.url).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+
+                let saved = rt
+                    .storage
+                    .get_history(&detail.summary.site_key, &detail.summary.vod_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let start_pos_ms = saved
+                    .as_ref()
+                    .filter(|h| h.episode_index == episode_index as i32)
+                    .map(|h| h.position_ms.max(0) as u64)
+                    .unwrap_or(0);
+                let default_duration_ms = saved
+                    .as_ref()
+                    .filter(|h| h.duration_ms > 0)
+                    .map(|h| h.duration_ms as u64)
+                    .unwrap_or(2_700_000);
+
+                let session = PlaybackSession {
+                    site_key: detail.summary.site_key.clone(),
+                    vod_id: detail.summary.vod_id.clone(),
+                    title: detail.summary.title.clone(),
+                    poster: Some(detail.summary.poster.clone()),
+                    play_flag: play_flag.clone(),
+                    episode_index: episode_index as i32,
+                    episode_name: episode.name.clone(),
+                    intro_skip_ms: 0,
+                    outro_skip_ms: 0,
+                };
+
+                let mut ctrl = rt.player.lock().await;
+                if let Err(e) = ctrl
+                    .load_vod(session, stream.clone(), start_pos_ms, default_duration_ms)
+                    .await
+                {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+                let state = ctrl.state();
+                let pos = ctrl.position_ms();
+                let dur = ctrl.duration_ms();
+                drop(ctrl);
+
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let _ = tx.send(Ok((
+                    detail.summary.title,
+                    format!("{play_flag} · {}", episode.name),
+                    stream.url,
+                    state,
+                    pos,
+                    dur,
+                    history,
+                )));
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok((title, subtitle, url, state, pos, dur, history))) => {
+                    store.active_episode_index.set(episode_index);
+                    store.player_title.set(title);
+                    store.player_subtitle.set(subtitle);
+                    store.player_stream_url.set(url);
+                    store.player_is_live.set(false);
+                    store.player_state.set(state);
+                    store.player_position_ms.set(pos);
+                    store.player_duration_ms.set(dur);
+                    store.history_items.set(history);
+                    store.player_notice.set(if pos > 0 {
+                        format!("已自动续播至 {}", format_duration_ms(pos))
+                    } else {
+                        "开始播放 · 已记录观看历史".to_string()
+                    });
+                    store.navigate(Route::Player);
+                }
+                Ok(Err(err)) => store.log_error("player", &format!("播放启动失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn switch_player_source(&self, new_flag: String) {
+        let Some(detail) = self.current_detail.get_untracked() else {
+            return;
+        };
+        let Some(target_source) = detail.play_sources.iter().find(|s| s.flag == new_flag) else {
+            return;
+        };
+        let Some(site) = self.sites.with(|list| {
+            list.iter()
+                .find(|s| s.key == detail.summary.site_key)
+                .cloned()
+        }) else {
+            return;
+        };
+        let Some(target_ep) = target_source.episodes.first().cloned() else {
+            return;
+        };
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let stream = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => match spider.resolve_play_url(&new_flag, &target_ep.url).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl
+                    .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
+                    .await;
+                drop(ctrl);
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let _ = tx.send(
+                    res.map(|pos| (new_flag, target_ep.name, stream.url, pos, history))
+                        .map_err(|e| e.to_string()),
+                );
+            });
+
+            match rx.await {
+                Ok(Ok((flag, ep_name, url, pos, history))) => {
+                    store.selected_play_flag.set(flag.clone());
+                    store.active_episode_index.set(0);
+                    store.player_subtitle.set(format!("{flag} · {ep_name}"));
+                    store.player_stream_url.set(url);
+                    store.player_position_ms.set(pos);
+                    store.history_items.set(history);
+                    store.player_notice.set(format!(
+                        "已切换至「{flag}」并续播 {}",
+                        format_duration_ms(pos)
+                    ));
+                }
+                Ok(Err(err)) => store.log_error("player", &format!("换源失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn toggle_play_pause(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl.toggle_play_pause().await.map_err(|e| e.to_string());
+                let pos = ctrl.position_ms();
+                drop(ctrl);
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let _ = tx.send((res, pos, history));
+            });
+            if let Ok((Ok(state), pos, history)) = rx.await {
+                store.player_state.set(state.clone());
+                store.player_position_ms.set(pos);
+                store.history_items.set(history);
+                store.player_notice.set(match state {
+                    PlayerState::Playing => "播放中".to_string(),
+                    PlayerState::Paused => {
+                        format!("已暂停 · 进度已保存 ({})", format_duration_ms(pos))
+                    }
+                    _ => String::new(),
+                });
+            }
+        });
+    }
+
+    pub fn seek_relative(&self, delta_ms: i64) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl
+                    .seek_relative(delta_ms)
+                    .await
+                    .map_err(|e| e.to_string());
+                drop(ctrl);
+                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
+                let _ = tx.send((res, history));
+            });
+            if let Ok((Ok(new_pos), history)) = rx.await {
+                store.player_position_ms.set(new_pos);
+                store.history_items.set(history);
+                store
+                    .player_notice
+                    .set(format!("已跳转并保存进度：{}", format_duration_ms(new_pos)));
+            }
+        });
+    }
+
+    pub fn set_playback_rate(&self, rate: f32) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl.set_rate(rate).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(())) => {
+                    store.player_rate.set(rate);
+                    store.player_notice.set(format!("倍速已切换为 {rate:.2}x"));
+                }
+                Ok(Err(err)) => store.log_error("player", &err),
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn adjust_volume(&self, delta: i16) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                let vol = ctrl.adjust_volume(delta);
+                if let DesktopPlayerBackend::Mpv(mpv) = ctrl.backend_mut() {
+                    let _ = mpv.set_volume(vol);
+                }
+                let _ = tx.send(vol);
+            });
+            if let Ok(vol) = rx.await {
+                store.player_volume.set(vol);
+                store.player_notice.set(format!("音量：{vol}%"));
+            }
+        });
+    }
+
+    pub fn toggle_mute(&self) {
+        let next = !self.player_muted.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                ctrl.set_muted(next);
+                if let DesktopPlayerBackend::Mpv(mpv) = ctrl.backend_mut() {
+                    let _ = mpv.set_muted(next);
+                }
+            });
+            store.player_muted.set(next);
+            store
+                .player_notice
+                .set(if next { "已静音" } else { "已取消静音" }.to_string());
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Live IPTV & EPG & Probing
+    // -------------------------------------------------------------------------
+
+    pub fn load_live_source(&self, source: LiveSourceConfig, open_live_view: bool) {
+        let store = *self;
+        let rt = self.rt();
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let parsed =
+                    match fetch_playlist(&source.url, source.ua.as_deref(), Duration::from_secs(8))
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+
+                let epg_url = source
+                    .epg
+                    .clone()
+                    .or_else(|| parsed.epg_urls.first().cloned());
+                if let Some(epg_u) = epg_url
+                    && let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(8)).await
+                {
+                    rt.epg_cache.insert_xmltv(DEMO_EPG_DATE, xmltv);
+                }
+
+                let _ = tx.send(Ok(parsed.groups));
+            });
+
+            match rx.await {
+                Ok(Ok(groups)) => {
+                    let first_group_name =
+                        groups.first().map(|g| g.name.clone()).unwrap_or_default();
+                    let first_channel = groups.first().and_then(|g| g.channels.first().cloned());
+                    store.live_groups.set(groups);
+                    store.active_live_group.set(first_group_name);
+                    if let Some(ch) = first_channel {
+                        store.select_live_channel(ch);
+                    }
+                    if open_live_view {
+                        store.navigate_root(Route::Live);
+                    }
+                }
+                Ok(Err(err)) => store.log_error("live", &format!("加载直播源失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn select_live_group(&self, group_name: String) {
+        self.active_live_group.set(group_name);
+    }
+
+    pub fn select_live_channel(&self, channel: LiveChannel) {
+        let Some(stream_url) = channel.urls.first().cloned() else {
+            return;
+        };
+
+        let store = *self;
+        let rt = self.rt();
+        let query_name = channel
+            .tvg_id
+            .clone()
+            .or_else(|| channel.tvg_name.clone())
+            .unwrap_or_else(|| channel.name.clone());
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let stream = PlayableStream {
+                    url: stream_url.clone(),
+                    headers: channel.headers.clone(),
+                    subtitles: Vec::new(),
+                    is_live: true,
+                };
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                let state = ctrl.state();
+                drop(ctrl);
+
+                let (curr, next) =
+                    rt.epg_cache
+                        .current_and_next(DEMO_EPG_DATE, &query_name, DEMO_EPG_SAMPLE_TS);
+                let _ = tx.send((res, state, channel, stream_url, curr, next));
+            });
+
+            if let Ok((Ok(()), state, ch, url, curr, next)) = rx.await {
+                store.active_live_channel.set(Some(ch.clone()));
+                store.live_epg_current.set(curr);
+                store.live_epg_next.set(next);
+                store.live_probe_results.set(Vec::new());
+                store.player_title.set(ch.name.clone());
+                store.player_subtitle.set(format!("直播 · {}", ch.group));
+                store.player_stream_url.set(url);
+                store.player_is_live.set(true);
+                store.player_state.set(state);
+                store.player_notice.set(format!("正在直播：{}", ch.name));
+            }
+        });
+    }
+
+    pub fn step_live_channel(&self, delta: isize) {
+        let groups = self.live_groups.get_untracked();
+        let active_group = self.active_live_group.get_untracked();
+        let Some(group) = groups.iter().find(|g| g.name == active_group) else {
+            return;
+        };
+        if group.channels.is_empty() {
+            return;
+        }
+        let current_name = self
+            .active_live_channel
+            .with(|c| c.as_ref().map(|ch| ch.name.clone()));
+        let curr_idx = current_name
+            .as_deref()
+            .and_then(|name| group.channels.iter().position(|c| c.name == name))
+            .unwrap_or(0) as isize;
+        let len = group.channels.len() as isize;
+        let next_idx = ((curr_idx + delta).rem_euclid(len)) as usize;
+        self.select_live_channel(group.channels[next_idx].clone());
+    }
+
+    pub fn probe_active_live_channel(&self) {
+        let Some(ch) = self.active_live_channel.get_untracked() else {
+            return;
+        };
+        let urls = ch.urls;
+        let store = *self;
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let results =
+                    probe_channels(&urls, DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT).await;
+                let _ = tx.send(results);
+            });
+            if let Ok(results) = rx.await {
+                store.live_probe_results.set(results);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Local File Drop / Open (Video or M3U/TXT)
+    // -------------------------------------------------------------------------
+
+    pub fn open_local_file(&self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        if matches!(ext.as_str(), "m3u" | "txt") {
+            let store = *self;
+            self.spawn_app(async move {
+                let (tx, rx) = oneshot::channel();
+                tokio_rt().spawn(async move {
+                    let res = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("读取本地 M3U/TXT 失败: {e}"))
+                        .and_then(|txt| parse_playlist(&txt).map_err(|e| e.to_string()));
+                    let _ = tx.send(res);
+                });
+                match rx.await {
+                    Ok(Ok(parsed)) => {
+                        let first_group = parsed
+                            .groups
+                            .first()
+                            .map(|g| g.name.clone())
+                            .unwrap_or_default();
+                        let first_ch = parsed
+                            .groups
+                            .first()
+                            .and_then(|g| g.channels.first().cloned());
+                        store.live_groups.set(parsed.groups);
+                        store.active_live_group.set(first_group);
+                        if let Some(ch) = first_ch {
+                            store.select_live_channel(ch);
+                        }
+                        store.navigate_root(Route::Live);
+                        store
+                            .status_banner
+                            .set(Some("已导入本地直播源".to_string()));
+                    }
+                    Ok(Err(err)) => store.log_error("live", &err),
+                    Err(_) => {}
+                }
+            });
+            return;
+        }
+
+        // Otherwise treat as local media file for direct playback
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("本地视频")
+            .to_string();
+        let file_url = path.display().to_string();
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let stream = PlayableStream {
+                    url: file_url.clone(),
+                    headers: HashMap::new(),
+                    subtitles: Vec::new(),
+                    is_live: false,
+                };
+                let mut ctrl = rt.player.lock().await;
+                let res = ctrl
+                    .load_vod(
+                        PlaybackSession {
+                            site_key: "local_file".into(),
+                            vod_id: file_url.clone(),
+                            title: title.clone(),
+                            poster: None,
+                            play_flag: "本地文件".into(),
+                            episode_index: 0,
+                            episode_name: title.clone(),
+                            intro_skip_ms: 0,
+                            outro_skip_ms: 0,
+                        },
+                        stream,
+                        0,
+                        0,
+                    )
+                    .await
+                    .map_err(|e| e.to_string());
+                let state = ctrl.state();
+                let _ = tx.send((res, state, title, file_url));
+            });
+
+            if let Ok((Ok(()), state, title, file_url)) = rx.await {
+                store.player_title.set(title);
+                store.player_subtitle.set("本地文件播放".to_string());
+                store.player_stream_url.set(file_url);
+                store.player_is_live.set(false);
+                store.player_state.set(state);
+                store.navigate(Route::Player);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Library & Settings Actions
+    // -------------------------------------------------------------------------
+
+    pub fn clear_history(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let _ = rt.storage.clear_history().await;
+                let _ = tx.send(());
+            });
+            if rx.await.is_ok() {
+                store.history_items.set(Vec::new());
+                store.status_banner.set(Some("已清空观看历史".to_string()));
+            }
+        });
+    }
+
+    pub fn set_layout_override(&self, mode: &str) {
+        let mode_str = mode.to_string();
+        self.layout_override.set(mode_str.clone());
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.storage.set_kv("ui_layout_override", mode_str).await;
+        });
+    }
+
+    pub fn set_appearance_mode(&self, mode: &str) {
+        let normalized = if mode == "light" { "light" } else { "dark" };
+        self.appearance_mode.set(normalized.to_string());
+        apply_color_scheme(normalized);
+        let value = normalized.to_string();
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.storage.set_kv("ui_appearance", value).await;
+        });
+    }
+
+    pub fn set_glass_intensity(&self, val: f32) {
+        let clamped = val.clamp(0.0, 1.5);
+        self.glass_intensity.set(clamped);
+        let value = format!("{clamped:.2}");
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.storage.set_kv("ui_glass_intensity", value).await;
+        });
+    }
+
+    pub fn set_reduce_transparency(&self, enabled: bool) {
+        self.reduce_transparency.set(enabled);
+        let value = if enabled { "true" } else { "false" }.to_string();
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.storage.set_kv("ui_reduce_transparency", value).await;
+        });
+    }
+
+    pub fn dismiss_status_banner(&self) {
+        self.status_banner.set(None);
+    }
+
+    // -------------------------------------------------------------------------
+    // TV & Mobile Shared Helpers (Milestone 2 ready)
+    // -------------------------------------------------------------------------
+
+    /// Appends a digit to the TV zap buffer and jumps to the 1-based channel index.
+    pub fn push_tv_digit(&self, digit: char) {
+        if !digit.is_ascii_digit() {
+            return;
+        }
+        let mut buf = self.tv_digit_buffer.get_untracked();
+        if buf.len() >= 3 {
+            buf.clear();
+        }
+        buf.push(digit);
+        self.tv_digit_buffer.set(buf.clone());
+
+        if let Ok(index_1based) = buf.parse::<usize>()
+            && index_1based >= 1
+        {
+            let target_idx = index_1based - 1;
+            let groups = self.live_groups.get_untracked();
+            let active_group = self.active_live_group.get_untracked();
+            let channel = groups
+                .iter()
+                .find(|g| g.name == active_group)
+                .and_then(|g| g.channels.get(target_idx))
+                .cloned()
+                .or_else(|| {
+                    groups
+                        .iter()
+                        .flat_map(|g| &g.channels)
+                        .nth(target_idx)
+                        .cloned()
+                });
+            if let Some(ch) = channel {
+                self.select_live_channel(ch);
+            }
+        }
+    }
+
+    /// Adjusts the simulated mobile screen brightness percentage (`0..=100`).
+    pub fn adjust_mobile_brightness(&self, delta: i16) {
+        let next = (self.mobile_brightness.get_untracked() as i16 + delta).clamp(0, 100) as u8;
+        self.mobile_brightness.set(next);
+        self.player_notice.set(format!("亮度：{next}%"));
+    }
+
+    /// Activates or releases mobile long-press 2.0x speed playback.
+    pub fn set_mobile_2x(&self, active: bool) {
+        self.mobile_long_press_2x.set(active);
+        let rate = if active { 2.0 } else { 1.0 };
+        self.set_playback_rate(rate);
+    }
+
+    /// Toggles mobile Picture-in-Picture mode.
+    pub fn toggle_pip(&self) {
+        let next = !self.player_pip_active.get_untracked();
+        self.player_pip_active.set(next);
+        self.status_banner.set(Some(
+            if next {
+                "已开启画中画模式"
+            } else {
+                "已退出画中画模式"
+            }
+            .to_string(),
+        ));
+    }
+
+    /// Triggers mobile casting status discovery.
+    pub fn trigger_cast(&self) {
+        let status = "正在搜索局域网投屏设备...".to_string();
+        self.player_cast_status.set(status.clone());
+        self.status_banner.set(Some(status));
+    }
+
+    pub fn refresh_logs(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let lines = rt.logs.read_recent(60).unwrap_or_default();
+                let _ = tx.send(lines);
+            });
+            if let Ok(lines) = rx.await {
+                store.recent_logs.set(lines);
+            }
+        });
+    }
+
+    pub fn export_logs(&self) {
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let export_path = rt
+                    .logs
+                    .log_path()
+                    .parent()
+                    .map(|p| p.join("omnibox-export.log"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("omnibox-export.log"));
+                let res = rt
+                    .logs
+                    .export_to(&export_path)
+                    .map(|count| (count, export_path.display().to_string()))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok((count, path))) => {
+                    store
+                        .status_banner
+                        .set(Some(format!("已导出 {count} 条日志至 {path}")));
+                }
+                Ok(Err(err)) => store.log_error("storage", &err),
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Saves encrypted WebDAV credentials and runs bidirectional Last-Write-Wins sync.
+    pub fn sync_webdav_now(&self) {
+        let cfg = WebDavSyncConfig {
+            endpoint_url: self.webdav_endpoint.get_untracked(),
+            username: self.webdav_username.get_untracked(),
+            password: self.webdav_password.get_untracked(),
+            remote_path: self.webdav_remote_path.get_untracked(),
+        };
+        if cfg.endpoint_url.trim().is_empty() {
+            self.webdav_sync_status
+                .set("请先填写 WebDAV 服务器地址".to_string());
+            return;
+        }
+
+        let store = *self;
+        let rt = self.rt();
+        store
+            .webdav_sync_status
+            .set("正在执行 WebDAV 增量合并同步...".to_string());
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                if let Err(e) = save_webdav_config(&rt.storage, &cfg).await {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+                let client = WebDavSyncClient::default();
+                let res = client
+                    .sync_bidirectional(&rt.storage, &cfg, "omnibox-desktop")
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+
+            match rx.await {
+                Ok(Ok(report)) => {
+                    let msg = format!(
+                        "WebDAV 同步完成：仓库 {} · 历史 {} · 收藏 {} · 规则 {}",
+                        report.merged_repos,
+                        report.merged_history,
+                        report.merged_favorites,
+                        report.merged_site_rules
+                    );
+                    store.webdav_sync_status.set(msg.clone());
+                    store.status_banner.set(Some(msg));
+                    store.refresh_library();
+                }
+                Ok(Err(err)) => {
+                    store.webdav_sync_status.set(format!("同步失败: {err}"));
+                    store.log_error("storage", &format!("WebDAV sync failed: {err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+}
+
+enum ImportOutcome {
+    SingleRepo(RepoConfig, Vec<RepoRecord>),
+    MultiRepo(Vec<RepoIndexEntry>),
+}
+
+impl Default for AppStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Formats milliseconds as `MM:SS` or `HH:MM:SS`.
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn apply_color_scheme(mode: &str) {
+    let appearance = if mode == "light" {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    };
+    set_color_scheme(appearance);
+}

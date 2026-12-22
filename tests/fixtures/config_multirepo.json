@@ -1,0 +1,20 @@
+{
+  // 多仓索引示例（带注释与尾随逗号）
+  "storeHouse": [],
+  "urls": [
+    {
+      "url": "https://repo.example.com/main/config.json",
+      "name": "主仓 · 精选4K",
+    },
+    {
+      "url": "./sub/backup.png",
+      "name": "备仓 · 图片隐写源",
+    },
+    /* 注释掉的失效线路
+    {
+      "url": "https://dead.example.com/old.json",
+      "name": "旧仓"
+    },
+    */
+  ],
+}

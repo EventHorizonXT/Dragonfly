@@ -1,0 +1,9 @@
+/target
+/dist
+.nsh/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.log
+.rustdesk_*

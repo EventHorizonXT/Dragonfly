@@ -1,0 +1,19 @@
+name: Release Policy Guard
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  validate-release-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Validate Dragonfly daily release & hotfix tag policy
+        run: |
+          chmod +x scripts/check-release-tag.sh
+          ALLOW_EXISTING_TAG=1 ./scripts/check-release-tag.sh "${GITHUB_REF_NAME}"

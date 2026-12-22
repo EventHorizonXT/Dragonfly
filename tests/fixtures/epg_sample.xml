@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="OmniBoxMockEPG">
+  <channel id="CCTV1">
+    <display-name lang="zh">CCTV-1</display-name>
+    <display-name lang="zh">CCTV-1 综合</display-name>
+  </channel>
+  <programme start="20261221190000 +0800" stop="20261221193000 +0800" channel="CCTV1">
+    <title lang="zh">新闻联播</title>
+    <desc lang="zh">每日全国及国际重要新闻播报。</desc>
+  </programme>
+  <programme start="20261221193000 +0800" stop="20261221193800 +0800" channel="CCTV1">
+    <title lang="zh">天气预报</title>
+    <desc lang="zh">全国主要城市天气预报。</desc>
+  </programme>
+  <programme start="20261221193800 +0800" stop="20261221200000 +0800" channel="CCTV1">
+    <title lang="zh">焦点访谈</title>
+  </programme>
+</tv>

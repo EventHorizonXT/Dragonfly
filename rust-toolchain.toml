@@ -1,0 +1,8 @@
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+# Additional cross-compilation targets for subsequent phases:
+# - iOS/macOS: aarch64-apple-darwin, x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
+# - Android: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+# - Windows/Linux: x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu
+# - HarmonyOS: aarch64-unknown-linux-ohos

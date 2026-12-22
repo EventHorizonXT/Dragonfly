@@ -1,0 +1,11 @@
+{
+  "name": "Dragonfly",
+  "id": "dev.dragonfly.app",
+  "version": "26.12.22",
+  "build": 261222,
+  "rust": ".",
+  "root": "App",
+  "icon": "assets/icon.svg",
+  "theme": "theme.json",
+  "appearance": "dark"
+}

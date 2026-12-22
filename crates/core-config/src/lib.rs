@@ -1,0 +1,346 @@
+//! Subscription configuration fetching, image steganography stripping,
+//! non-standard JSON sanitization, multi-repo resolution, and spam filtering.
+
+pub mod decoder;
+pub mod fetcher;
+pub mod filter;
+pub mod parser;
+
+pub use decoder::{decode_and_parse_value, decode_payload, sanitize_json};
+pub use fetcher::ConfigFetcher;
+pub use filter::{
+    apply_site_rules, ConfigFilterOptions, SiteFilter, DEFAULT_SPAM_KEYWORDS_PATTERN,
+};
+pub use parser::{parse_subscription_bytes, stable_repo_id, ParsedPayload, ParsedSubscription};
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use core_model::{SiteRule, SiteType};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+    }
+
+    fn read_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(fixture_path(name))
+            .unwrap_or_else(|e| panic!("failed to read fixture {name}: {e}"))
+    }
+
+    #[test]
+    fn sanitize_json_preserves_urls_and_strips_comments_and_trailing_commas() {
+        let raw = r#"
+        {
+            // top comment
+            "api": "https://api.example.com//v1/vod", /* inline comment */
+            "arr": [1, 2, /* trailing */ ],
+        }
+        "#;
+        let sanitized = sanitize_json(raw).expect("sanitize_json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&sanitized).expect("valid strict JSON after sanitize");
+        assert_eq!(parsed["api"], "https://api.example.com//v1/vod");
+        assert_eq!(parsed["arr"], serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn parse_commented_single_repo_fixture_with_builtin_spam_filter() {
+        let bytes = read_fixture("config_commented.json");
+        let parsed = parse_subscription_bytes(
+            &bytes,
+            Some("application/json"),
+            "https://repo.example.com/tvbox/config.json",
+            Some("测试主仓"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse commented fixture");
+
+        let repo = match parsed.subscription {
+            ParsedSubscription::SingleRepo(r) => r,
+            ParsedSubscription::MultiRepo { .. } => panic!("expected SingleRepo"),
+        };
+
+        assert_eq!(repo.name, "测试主仓");
+        // Relative spider URL resolved while keeping ;md5; suffix
+        assert_eq!(
+            repo.spider_jar.as_deref(),
+            Some("https://repo.example.com/tvbox/spider.jar;md5;abcdef0123456789")
+        );
+
+        // Built-in spam filter removes "澳门新葡京高清影院"
+        assert_eq!(repo.sites.len(), 4);
+        assert!(repo.sites.iter().all(|s| s.key != "spam_casino"));
+
+        // Verify site types & relative URL resolution
+        let cms_json = repo.sites.iter().find(|s| s.key == "cms_json_hd").unwrap();
+        assert_eq!(cms_json.site_type, SiteType::Json);
+        assert!(cms_json.searchable);
+        assert!(cms_json.quick_search);
+        assert!(cms_json.filterable);
+
+        let cms_xml = repo
+            .sites
+            .iter()
+            .find(|s| s.key == "cms_xml_classic")
+            .unwrap();
+        assert_eq!(cms_xml.site_type, SiteType::Xml);
+        assert!(cms_xml.searchable);
+        assert!(!cms_xml.quick_search);
+        assert!(cms_xml.filterable);
+
+        let drpy = repo.sites.iter().find(|s| s.key == "drpy_demo").unwrap();
+        assert_eq!(drpy.site_type, SiteType::Js);
+        assert_eq!(drpy.api, "https://repo.example.com/tvbox/js/drpy2.min.js");
+        assert_eq!(
+            drpy.ext,
+            Some(serde_json::Value::String(
+                "https://repo.example.com/tvbox/js/douban.js".into()
+            ))
+        );
+
+        let webdav = repo.sites.iter().find(|s| s.key == "webdav_home").unwrap();
+        assert_eq!(webdav.site_type, SiteType::WebDav);
+        assert!(!webdav.searchable);
+
+        // Lives & parses
+        assert_eq!(repo.lives.len(), 1);
+        assert_eq!(
+            repo.lives[0].url,
+            "https://repo.example.com/tvbox/live/iptv.m3u"
+        );
+        assert!(repo.lives[0].boot);
+        assert_eq!(repo.parses.len(), 1);
+        assert_eq!(repo.parses[0].url, "https://parse.example.com/?url=");
+    }
+
+    #[test]
+    fn disabling_builtin_filter_keeps_all_sites() {
+        let bytes = read_fixture("config_commented.json");
+        let opts = ConfigFilterOptions {
+            enable_builtin_filter: false,
+            ..Default::default()
+        };
+        let parsed = parse_subscription_bytes(
+            &bytes,
+            None,
+            "https://repo.example.com/config.json",
+            None,
+            &opts,
+        )
+        .expect("parse without filter");
+
+        let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.sites.len(), 5);
+        assert!(repo.sites.iter().any(|s| s.key == "spam_casino"));
+    }
+
+    #[test]
+    fn parse_image_steganography_fixture_with_and_without_header() {
+        let bytes = read_fixture("config_stego.png");
+
+        for ct in [Some("image/png"), None] {
+            let parsed = parse_subscription_bytes(
+                &bytes,
+                ct,
+                "https://cdn.example.com/stego.png",
+                Some("隐写仓"),
+                &ConfigFilterOptions::default(),
+            )
+            .expect("parse stego png");
+
+            let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+                panic!("expected SingleRepo");
+            };
+            assert_eq!(repo.sites.len(), 1);
+            assert_eq!(repo.sites[0].key, "stego_cms");
+            assert_eq!(repo.sites[0].name, "隐写高清影院");
+            assert_eq!(repo.lives.len(), 1);
+            assert_eq!(repo.lives[0].name, "隐写直播源");
+        }
+    }
+
+    #[test]
+    fn parse_multirepo_fixture() {
+        let bytes = read_fixture("config_multirepo.json");
+        let parsed = parse_subscription_bytes(
+            &bytes,
+            Some("application/json"),
+            "https://hub.example.com/index.json",
+            Some("多仓入口"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse multirepo");
+
+        let ParsedSubscription::MultiRepo { name, repos } = parsed.subscription else {
+            panic!("expected MultiRepo");
+        };
+        assert_eq!(name.as_deref(), Some("多仓入口"));
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name, "主仓 · 精选4K");
+        assert_eq!(repos[0].url, "https://repo.example.com/main/config.json");
+        assert_eq!(repos[1].name, "备仓 · 图片隐写源");
+        assert_eq!(repos[1].url, "https://hub.example.com/sub/backup.png");
+    }
+
+    #[test]
+    fn apply_site_rules_hides_and_reorders_by_weight() {
+        let bytes = read_fixture("config_commented.json");
+        let parsed = parse_subscription_bytes(
+            &bytes,
+            None,
+            "https://repo.example.com/config.json",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .unwrap();
+        let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+
+        let rules = vec![
+            SiteRule {
+                site_key: "drpy_demo".into(),
+                is_hidden: false,
+                custom_weight: 100,
+            },
+            SiteRule {
+                site_key: "webdav_home".into(),
+                is_hidden: true,
+                custom_weight: 0,
+            },
+        ];
+
+        let updated = apply_site_rules(repo.sites, &rules);
+        assert_eq!(updated.len(), 3);
+        assert_eq!(updated[0].key, "drpy_demo");
+        assert_eq!(updated[0].weight, 100);
+        assert!(updated.iter().all(|s| s.key != "webdav_home"));
+    }
+
+    #[tokio::test]
+    async fn fetcher_downloads_multirepo_and_switches_to_stego_sub_repo() {
+        let stego_bytes = read_fixture("config_stego.png");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let index_json = format!(
+            r#"{{
+                // multi-repo served by mock HTTP server
+                "urls": [
+                    {{ "name": "隐写子仓", "url": "http://{addr}/sub/stego.png", }},
+                ],
+            }}"#
+        );
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                if path == "/index.json" {
+                    let body = index_json.as_bytes();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        stego_bytes.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(&stego_bytes).await.unwrap();
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let fetcher = ConfigFetcher::with_client(client);
+        let opts = ConfigFilterOptions::default();
+
+        let index = fetcher
+            .fetch_subscription(&format!("http://{addr}/index.json"), None, &opts)
+            .await
+            .expect("fetch index");
+
+        let ParsedSubscription::MultiRepo { repos, .. } = index.subscription else {
+            panic!("expected MultiRepo");
+        };
+        assert_eq!(repos.len(), 1);
+
+        let (_raw_json, sub_repo) = fetcher
+            .fetch_sub_repo(&repos[0], &opts)
+            .await
+            .expect("fetch sub repo");
+
+        assert_eq!(sub_repo.name, "隐写子仓");
+        assert_eq!(sub_repo.sites.len(), 1);
+        assert_eq!(sub_repo.sites[0].key, "stego_cms");
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn error_and_edge_cases_never_panic() {
+        // Unterminated block comment returns ConfigParse error
+        assert!(sanitize_json("{ /* unterminated").is_err());
+
+        // Image stego missing "**" delimiter returns ConfigParse error
+        let bad_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        assert!(decode_payload(&bad_png, Some("image/png")).is_err());
+
+        // Corrupted Base64 after "**" returns ConfigParse error
+        assert!(decode_payload(b"prefix**!!!not_base64!!!", None).is_err());
+
+        // JSON5 unquoted keys + single quotes + legacy grouped lives format
+        let json5_raw = br#"{
+            sites: [
+                { key: 's1', name: 'Site 1', type: 1, api: 'https://s1.test/vod', },
+            ],
+            lives: [
+                {
+                    group: 'legacy',
+                    channels: [{ name: 'OldLive', urls: ['https://old.test/live.txt'] }],
+                },
+            ],
+        }"#;
+        let parsed = parse_subscription_bytes(
+            json5_raw,
+            None,
+            "https://example.com/cfg.json",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse json5 + legacy lives");
+        let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.sites.len(), 1);
+        assert_eq!(repo.lives.len(), 1);
+        assert_eq!(repo.lives[0].name, "OldLive");
+        assert_eq!(repo.lives[0].url, "https://old.test/live.txt");
+    }
+}

@@ -1,0 +1,33 @@
+{
+  "code": 1,
+  "msg": "数据列表",
+  "page": 1,
+  "pagecount": 12,
+  "limit": "20",
+  "total": 240,
+  "class": [
+    { "type_id": 1, "type_name": "电影" },
+    { "type_id": 2, "type_name": "连续剧" },
+    { "type_id": "3", "type_name": "动漫" }
+  ],
+  "list": [
+    {
+      "vod_id": 1001,
+      "vod_name": "流浪地球2",
+      "type_id": 1,
+      "type_name": "科幻片",
+      "vod_pic": "https://img.example.com/1001.jpg",
+      "vod_remarks": "4K HDR",
+      "vod_year": "2023"
+    },
+    {
+      "vod_id": "1002",
+      "vod_name": "三体",
+      "type_id": 2,
+      "type_name": "国产剧",
+      "vod_pic": "https://img.example.com/1002.jpg",
+      "vod_remarks": "全30集",
+      "vod_year": "2023"
+    }
+  ]
+}

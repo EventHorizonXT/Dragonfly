@@ -1,0 +1,77 @@
+{
+  // 单行注释：包含 URL 里的双斜杠不能被误删
+  "spider": "./spider.jar;md5;abcdef0123456789",
+  /*
+   * 多行块注释：OmniBox 测试订阅源
+   * 支持 JSON5 容错、尾随逗号、垃圾站点清洗
+   */
+  "sites": [
+    {
+      "key": "cms_json_hd",
+      "name": "极速蓝光资源",
+      "type": 1,
+      "api": "https://api.example.com/api.php/provide/vod/",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 1,
+    },
+    {
+      "key": "cms_xml_classic",
+      "name": "经典XML影视",
+      "type": 0,
+      "api": "https://xml.example.com/api.php/provide/vod/at/xml/",
+      "searchable": true,
+      "quickSearch": false,
+      "filterable": "1",
+    },
+    {
+      "key": "drpy_demo",
+      "name": "豆瓣推荐(JS)",
+      "type": 3,
+      "api": "./js/drpy2.min.js",
+      "ext": "./js/douban.js",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 1,
+    },
+    {
+      "key": "spam_casino",
+      "name": "澳门新葡京高清影院",
+      "type": 1,
+      "api": "https://spam.example.com/vod",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+    },
+    {
+      "key": "webdav_home",
+      "name": "家庭NAS WebDAV",
+      "type": 4,
+      "api": "https://nas.local/webdav",
+      "searchable": 0,
+      "quickSearch": 0,
+      "filterable": 0,
+    },
+  ],
+  "lives": [
+    {
+      "name": "央视卫视高清",
+      "type": 0,
+      "url": "./live/iptv.m3u",
+      "epg": "https://epg.example.com/api/diyp/?ch={name}&date={date}",
+      "logo": "https://logo.example.com/{name}.png",
+      "ua": "OmniBox/1.0",
+      "boot": true,
+    },
+  ],
+  "parses": [
+    {
+      "name": "默认解析",
+      "type": 1,
+      "url": "https://parse.example.com/?url=",
+      "ext": {
+        "flag": ["qq", "iqiyi", "youku",],
+      },
+    },
+  ],
+}

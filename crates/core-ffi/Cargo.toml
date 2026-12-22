@@ -1,0 +1,22 @@
+[package]
+name = "core-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+chrono = { workspace = true }
+core-config = { workspace = true }
+core-live = { workspace = true }
+core-model = { workspace = true }
+core-player = { workspace = true }
+core-spider = { workspace = true }
+core-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

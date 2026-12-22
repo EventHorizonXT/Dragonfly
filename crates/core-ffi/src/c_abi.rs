@@ -1,0 +1,267 @@
+//! C-ABI foreign function exports for HarmonyOS / iOS / Android native hosts.
+//!
+//! Every exported function catches Rust panics, returns a NUL-terminated UTF-8 JSON
+//! envelope (`{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`), and callers
+//! release returned strings via [`omnibox_free_string`].
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use serde::Serialize;
+use tokio::runtime::Runtime;
+
+use crate::service::OmniBoxCore;
+
+/// Streaming callback signature for [`omnibox_search_stream`].
+/// `event_json` is a borrowed UTF-8 JSON string valid for the duration of the callback.
+pub type SearchEventCallback = extern "C" fn(event_json: *const c_char, user_data: *mut c_void);
+
+struct SendUserData(*mut c_void);
+// SAFETY: Caller guarantees `user_data` pointer remains valid for the synchronous duration of `omnibox_search_stream`.
+unsafe impl Send for SendUserData {}
+unsafe impl Sync for SendUserData {}
+
+fn runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("initialize core-ffi Tokio runtime")
+    })
+}
+
+fn core_slot() -> &'static RwLock<Option<Arc<OmniBoxCore>>> {
+    static CORE: OnceLock<RwLock<Option<Arc<OmniBoxCore>>>> = OnceLock::new();
+    CORE.get_or_init(|| RwLock::new(None))
+}
+
+fn get_core() -> Result<Arc<OmniBoxCore>, String> {
+    core_slot()
+        .read()
+        .map_err(|_| "core-ffi state lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "OmniBoxCore not initialized; call omnibox_init_app() first".to_string())
+}
+
+#[derive(Serialize)]
+struct FfiOk<T: Serialize> {
+    ok: bool,
+    data: T,
+}
+
+#[derive(Serialize)]
+struct FfiErr {
+    ok: bool,
+    error: String,
+}
+
+fn into_c_json<T: Serialize>(res: Result<T, String>) -> *mut c_char {
+    let json = match res {
+        Ok(data) => serde_json::to_string(&FfiOk { ok: true, data })
+            .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialization error: {e}"}}"#)),
+        Err(error) => serde_json::to_string(&FfiErr { ok: false, error })
+            .unwrap_or_else(|_| r#"{"ok":false,"error":"unknown error"}"#.to_string()),
+    };
+    let sanitized = json.replace('\0', "");
+    CString::new(sanitized)
+        .unwrap_or_else(|_| CString::new(r#"{"ok":false,"error":"nul error"}"#).unwrap())
+        .into_raw()
+}
+
+unsafe fn read_c_str(ptr: *const c_char, name: &str) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err(format!("Null pointer passed for '{name}'"));
+    }
+    // SAFETY: Caller provides a valid NUL-terminated C string.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(ToOwned::to_owned)
+        .map_err(|e| format!("Invalid UTF-8 in '{name}': {e}"))
+}
+
+fn ffi_guard<T: Serialize>(f: impl FnOnce() -> Result<T, String>) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => into_c_json(res),
+        Err(_) => into_c_json::<()>(Err("Panic caught at FFI boundary".to_string())),
+    }
+}
+
+/// Frees a JSON string previously allocated and returned by any `omnibox_*` FFI function.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by this library and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: Reclaims the CString allocated via `CString::into_raw`.
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+/// Initializes the OmniBox core engine with `data_dir`.
+///
+/// # Safety
+/// `data_dir` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_init_app(data_dir: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let dir = unsafe { read_c_str(data_dir, "data_dir") }?;
+        let (core, info) = runtime()
+            .block_on(OmniBoxCore::init_app(dir))
+            .map_err(|e| e.to_string())?;
+        let mut slot = core_slot()
+            .write()
+            .map_err(|_| "core-ffi state lock poisoned".to_string())?;
+        *slot = Some(Arc::new(core));
+        Ok(info)
+    })
+}
+
+/// Fetches, parses, persists, and activates a TVBox / CatVod subscription URL.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_sync_repo(url: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let url_str = unsafe { read_c_str(url, "url") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.sync_repo(&url_str))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Fetches home categories and featured VOD cards for `site_key`.
+///
+/// # Safety
+/// `site_key` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_home(site_key: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let key = unsafe { read_c_str(site_key, "site_key") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_home(&key))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Executes concurrent aggregate search and delivers each `SearchEvent` as JSON to `callback`.
+///
+/// # Safety
+/// `keyword` must be a valid NUL-terminated UTF-8 string; `user_data` must remain valid until return.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_search_stream(
+    keyword: *const c_char,
+    page: u32,
+    callback: Option<SearchEventCallback>,
+    user_data: *mut c_void,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let kw = unsafe { read_c_str(keyword, "keyword") }?;
+        let core = get_core()?;
+        let wrapped_ud = Arc::new(SendUserData(user_data));
+
+        runtime()
+            .block_on(core.search_stream(&kw, page, move |ev| {
+                if let Some(cb) = callback {
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        if let Ok(c_str) = CString::new(json.replace('\0', "")) {
+                            cb(c_str.as_ptr(), wrapped_ud.0);
+                        }
+                    }
+                }
+            }))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Fetches VOD detail & play sources for `(site_key, vod_id)`.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_detail(
+    site_key: *const c_char,
+    vod_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let key = unsafe { read_c_str(site_key, "site_key") }?;
+        let vid = unsafe { read_c_str(vod_id, "vod_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_detail(&key, &vid))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Resolves an episode URL into a playable stream with headers & subtitles.
+///
+/// # Safety
+/// All three arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_resolve_play(
+    site_key: *const c_char,
+    flag: *const c_char,
+    url: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let key = unsafe { read_c_str(site_key, "site_key") }?;
+        let f = unsafe { read_c_str(flag, "flag") }?;
+        let u = unsafe { read_c_str(url, "url") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.resolve_play(&key, &f, &u))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Saves a `WatchHistory` JSON record into SQLite.
+///
+/// # Safety
+/// `history_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_save_history(history_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let json = unsafe { read_c_str(history_json, "history_json") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.save_history(&json))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
+/// Lists watch history ordered by `updated_at DESC`.
+#[no_mangle]
+pub extern "C" fn omnibox_list_history(limit: u32, offset: u32) -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.list_history(limit as usize, offset as usize))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Executes bidirectional WebDAV LWW sync using JSON config.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_sync_webdav(
+    config_json: *const c_char,
+    device_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let cfg = unsafe { read_c_str(config_json, "config_json") }?;
+        let dev = unsafe { read_c_str(device_id, "device_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.sync_webdav(&cfg, &dev))
+            .map_err(|e| e.to_string())
+    })
+}

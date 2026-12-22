@@ -1,0 +1,13 @@
+#EXTM3U x-tvg-url="https://epg.example.com/e.xml"
+#EXTINF:-1 tvg-id="CCTV1" tvg-name="CCTV-1" tvg-logo="https://logo.example.com/cctv1.png" group-title="央视频道",CCTV-1 综合
+#EXTVLCOPT:http-user-agent=OmniBoxPlayer/1.0
+#EXTVLCOPT:http-referrer=https://live.example.com/
+http://live.example.com/cctv1/index.m3u8
+#EXTINF:-1 tvg-id="CCTV1" tvg-name="CCTV-1" tvg-logo="https://logo.example.com/cctv1.png" group-title="央视频道",CCTV-1 综合
+http://backup.example.com/cctv1/index.m3u8|User-Agent=BackupUA/2.0
+#EXTINF:-1 tvg-id="CCTV5" tvg-name="CCTV-5" tvg-logo="https://logo.example.com/cctv5.png" group-title="央视频道",CCTV-5 体育
+http://live.example.com/cctv5/index.m3u8$超清线路
+#EXTINF:-1 tvg-id="HNTV" tvg-name="湖南卫视" group-title="卫视频道",湖南卫视
+http://live.example.com/hunan/index.m3u8
+#EXTINF:-1,未分组测试台
+http://live.example.com/other/test.m3u8

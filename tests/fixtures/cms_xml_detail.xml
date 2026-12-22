@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="5.1">
+  <list page="1" pagecount="1" pagesize="1" recordcount="1">
+    <video>
+      <last>2026-12-20 20:00:00</last>
+      <id>2001</id>
+      <tid>1</tid>
+      <name><![CDATA[星际穿越]]></name>
+      <type>科幻片</type>
+      <pic>https://img.example.com/2001.jpg</pic>
+      <lang>英语</lang>
+      <area>美国</area>
+      <year>2014</year>
+      <note><![CDATA[IMAX 4K]]></note>
+      <actor><![CDATA[马修·麦康纳,安妮·海瑟薇]]></actor>
+      <director><![CDATA[克里斯托弗·诺兰]]></director>
+      <des><![CDATA[近未来的地球黄沙遍野，库珀毅然接受穿越虫洞的任务。]]></des>
+      <dl>
+        <dd flag="m3u8"><![CDATA[正片$https://cdn.example.com/interstellar/main.m3u8#幕后花絮$https://cdn.example.com/interstellar/extra.m3u8]]></dd>
+        <dd flag="mp4"><![CDATA[1080P直链$https://cdn.example.com/interstellar/1080p.mp4]]></dd>
+      </dl>
+    </video>
+  </list>
+</rss>

@@ -1,0 +1,522 @@
+//! WebDAV media library spider (`SiteType::WebDav`) implementing `SpiderEngine`
+//! via standard `PROPFIND` (Depth: 1), Basic Auth, and automatic sibling subtitle discovery.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use core_model::{
+    AppError, Category, Episode, PlaySource, PlayableStream, SiteConfig, SubtitleTrack, VodDetail,
+    VodSummary,
+};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use reqwest::Method;
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::SpiderEngine;
+
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "mov", "avi", "flv", "ts", "m3u8", "webm", "m4v",
+];
+const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+
+/// WebDAV credentials extracted from `SiteConfig.ext` (never logged in plaintext).
+#[derive(Clone, Default)]
+struct WebDavAuth {
+    username: Option<String>,
+    password: Option<String>,
+    root_path: String,
+}
+
+impl WebDavAuth {
+    fn from_site(site: &SiteConfig) -> Self {
+        let mut auth = Self::default();
+        if let Some(serde_json::Value::Object(map)) = &site.ext {
+            auth.username = map
+                .get("username")
+                .or_else(|| map.get("user"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            auth.password = map
+                .get("password")
+                .or_else(|| map.get("pass"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            if let Some(root) = map
+                .get("root")
+                .or_else(|| map.get("path"))
+                .and_then(|v| v.as_str())
+            {
+                auth.root_path = root.trim().to_string();
+            }
+        }
+        auth
+    }
+
+    fn auth_header_value(&self) -> Option<String> {
+        let user = self.username.as_deref()?;
+        let pass = self.password.as_deref().unwrap_or("");
+        let token = STANDARD.encode(format!("{user}:{pass}"));
+        Some(format!("Basic {token}"))
+    }
+}
+
+/// WebDAV directory entry parsed from a `PROPFIND` `<multistatus>` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavEntry {
+    pub href: String,
+    pub display_name: String,
+    pub is_collection: bool,
+    pub content_length: Option<u64>,
+}
+
+/// Spider engine for browsing and streaming videos stored on a WebDAV server / NAS.
+#[derive(Clone)]
+pub struct WebDavSpider {
+    site: SiteConfig,
+    auth: WebDavAuth,
+    client: reqwest::Client,
+}
+
+impl WebDavSpider {
+    pub fn new(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
+        let is_local = Url::parse(&site.api)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .user_agent("OmniBox/0.1 (WebDAV-Spider)");
+        if is_local {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|e| AppError::Spider {
+            site_key: site.key.clone(),
+            message: format!("Failed to build WebDAV HTTP client: {e}"),
+        })?;
+        Ok(Self::with_client(site, client))
+    }
+
+    pub fn with_client(site: SiteConfig, client: reqwest::Client) -> Self {
+        let auth = WebDavAuth::from_site(&site);
+        Self { site, auth, client }
+    }
+
+    fn base_url(&self) -> Result<Url, AppError> {
+        let mut raw = self.site.api.trim().to_string();
+        if !raw.ends_with('/') {
+            raw.push('/');
+        }
+        let mut base = Url::parse(&raw).map_err(|e| AppError::Spider {
+            site_key: self.site.key.clone(),
+            message: format!("Invalid WebDAV base URL '{}': {e}", self.site.api),
+        })?;
+        if !self.auth.root_path.is_empty() {
+            let trimmed = self.auth.root_path.trim_start_matches('/');
+            if let Ok(joined) = base.join(trimmed) {
+                base = joined;
+            }
+        }
+        Ok(base)
+    }
+
+    fn resolve_target_url(&self, href_or_rel: &str) -> Result<Url, AppError> {
+        let trimmed = href_or_rel.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Url::parse(trimmed).map_err(|e| AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: format!("Invalid WebDAV URL '{trimmed}': {e}"),
+            });
+        }
+        let base = self.base_url()?;
+        if trimmed.is_empty() || trimmed == "/" {
+            return Ok(base);
+        }
+        base.join(trimmed).map_err(|e| AppError::Spider {
+            site_key: self.site.key.clone(),
+            message: format!("Failed to join WebDAV path '{trimmed}': {e}"),
+        })
+    }
+
+    async fn propfind(&self, target: &Url) -> Result<Vec<DavEntry>, AppError> {
+        let method = Method::from_bytes(b"PROPFIND").map_err(|e| AppError::Spider {
+            site_key: self.site.key.clone(),
+            message: format!("Invalid PROPFIND method: {e}"),
+        })?;
+
+        debug!(target: "core_spider", site = %self.site.key, path = %target.path(), "WebDAV PROPFIND");
+
+        let mut req = self
+            .client
+            .request(method, target.clone())
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"#,
+            );
+
+        if let Some(auth_val) = self.auth.auth_header_value() {
+            req = req.header("Authorization", auth_val);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            warn!(target: "core_spider", site = %self.site.key, error = %e, "WebDAV PROPFIND failed");
+            AppError::Network(format!("WebDAV request failed: {e}"))
+        })?;
+
+        if !resp.status().is_success() && resp.status().as_u16() != 207 {
+            return Err(AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: format!("WebDAV HTTP {}", resp.status()),
+            });
+        }
+
+        let xml = resp
+            .text()
+            .await
+            .map_err(|e| AppError::Network(format!("Failed reading WebDAV XML: {e}")))?;
+
+        let mut entries = parse_propfind_xml(&self.site.key, &xml)?;
+        let req_path = target.path().trim_end_matches('/');
+        // Filter out the directory self-entry returned by PROPFIND Depth: 1.
+        entries.retain(|entry| entry.href.trim_end_matches('/') != req_path);
+        Ok(entries)
+    }
+
+    fn entries_to_vods(&self, entries: &[DavEntry]) -> Vec<VodSummary> {
+        entries
+            .iter()
+            .filter(|e| e.is_collection || is_video_file(&e.display_name, &e.href))
+            .map(|e| {
+                let remarks = if e.is_collection {
+                    "文件夹".to_string()
+                } else {
+                    format_size(e.content_length)
+                };
+                VodSummary {
+                    site_key: self.site.key.clone(),
+                    vod_id: e.href.clone(),
+                    title: e.display_name.clone(),
+                    poster: String::new(),
+                    remarks,
+                    year: None,
+                }
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SpiderEngine for WebDavSpider {
+    async fn home(&self) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
+        let root = self.base_url()?;
+        let entries = self.propfind(&root).await?;
+
+        let categories: Vec<Category> = entries
+            .iter()
+            .filter(|e| e.is_collection)
+            .map(|e| Category {
+                type_id: e.href.clone(),
+                type_name: e.display_name.clone(),
+                filters: Vec::new(),
+            })
+            .collect();
+
+        let items = self.entries_to_vods(&entries);
+        Ok((categories, items))
+    }
+
+    async fn category(
+        &self,
+        tid: &str,
+        _page: u32,
+        _filters: &HashMap<String, String>,
+    ) -> Result<Vec<VodSummary>, AppError> {
+        let target = self.resolve_target_url(tid)?;
+        let entries = self.propfind(&target).await?;
+        Ok(self.entries_to_vods(&entries))
+    }
+
+    async fn detail(&self, vod_id: &str) -> Result<VodDetail, AppError> {
+        let target = self.resolve_target_url(vod_id)?;
+        let is_dir = vod_id.ends_with('/');
+
+        let (title, episodes) = if is_dir {
+            let entries = self.propfind(&target).await?;
+            let mut eps: Vec<Episode> = entries
+                .iter()
+                .filter(|e| !e.is_collection && is_video_file(&e.display_name, &e.href))
+                .map(|e| {
+                    let ep_url = self
+                        .resolve_target_url(&e.href)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| e.href.clone());
+                    Episode {
+                        name: e.display_name.clone(),
+                        url: ep_url,
+                    }
+                })
+                .collect();
+            eps.sort_by(|a, b| a.name.cmp(&b.name));
+            (file_name_from_href(vod_id), eps)
+        } else {
+            let name = file_name_from_href(vod_id);
+            (
+                name.clone(),
+                vec![Episode {
+                    name,
+                    url: target.to_string(),
+                }],
+            )
+        };
+
+        Ok(VodDetail {
+            summary: VodSummary {
+                site_key: self.site.key.clone(),
+                vod_id: vod_id.to_string(),
+                title,
+                poster: String::new(),
+                remarks: format!("WebDAV · {} 集", episodes.len()),
+                year: None,
+            },
+            director: None,
+            actors: None,
+            area: Some("WebDAV".into()),
+            content: Some(format!("WebDAV 路径：{}", target.path())),
+            play_sources: vec![PlaySource {
+                flag: "WebDAV直连".into(),
+                episodes,
+            }],
+        })
+    }
+
+    async fn search(&self, keyword: &str, _page: u32) -> Result<Vec<VodSummary>, AppError> {
+        let needle = keyword.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.base_url()?;
+        let entries = self.propfind(&root).await?;
+        let mut results: Vec<VodSummary> = self
+            .entries_to_vods(&entries)
+            .into_iter()
+            .filter(|v| v.title.to_ascii_lowercase().contains(&needle))
+            .collect();
+
+        // Also search immediate child folders (1 level deep) so TV/Movie subfolders are searchable.
+        for dir in entries.into_iter().filter(|e| e.is_collection).take(12) {
+            if let Ok(dir_url) = self.resolve_target_url(&dir.href) {
+                if let Ok(children) = self.propfind(&dir_url).await {
+                    results.extend(
+                        self.entries_to_vods(&children)
+                            .into_iter()
+                            .filter(|v| v.title.to_ascii_lowercase().contains(&needle)),
+                    );
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn resolve_play_url(&self, _flag: &str, url: &str) -> Result<PlayableStream, AppError> {
+        let target = self.resolve_target_url(url)?;
+        let mut headers = HashMap::new();
+        if let Some(auth) = self.auth.auth_header_value() {
+            headers.insert("Authorization".to_string(), auth);
+        }
+
+        // Best-effort sibling subtitle discovery (same stem with .srt / .ass / .vtt).
+        let mut subtitles = Vec::new();
+        if let Ok(parent) = target.join("./") {
+            if let Ok(siblings) = self.propfind(&parent).await {
+                let video_stem = file_stem(&file_name_from_href(target.path()));
+                for sib in siblings {
+                    if !sib.is_collection && is_subtitle_file(&sib.display_name, &sib.href) {
+                        let sib_stem = file_stem(&sib.display_name);
+                        if sib_stem.starts_with(&video_stem) || video_stem.starts_with(&sib_stem) {
+                            if let Ok(sub_url) = self.resolve_target_url(&sib.href) {
+                                let format = file_extension(&sib.display_name);
+                                subtitles.push(SubtitleTrack {
+                                    url: sub_url.to_string(),
+                                    name: sib.display_name,
+                                    lang: None,
+                                    format,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(PlayableStream {
+            url: target.to_string(),
+            headers,
+            subtitles,
+            is_live: false,
+        })
+    }
+}
+
+/// Parses a WebDAV `<multistatus>` XML response into a vector of [`DavEntry`].
+pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, AppError> {
+    let mut reader = Reader::from_str(xml.trim());
+    reader.config_mut().trim_text(true);
+
+    let mut entries = Vec::new();
+    let mut current: Option<DavEntry> = None;
+    let mut active_tag: Option<String> = None;
+    let mut in_resourcetype = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let local = local_name(e.name().as_ref());
+                match local.as_str() {
+                    "response" => {
+                        current = Some(DavEntry {
+                            href: String::new(),
+                            display_name: String::new(),
+                            is_collection: false,
+                            content_length: None,
+                        });
+                    }
+                    "resourcetype" => in_resourcetype = true,
+                    "collection" if in_resourcetype => {
+                        if let Some(entry) = current.as_mut() {
+                            entry.is_collection = true;
+                        }
+                    }
+                    _ if current.is_some() => {
+                        active_tag = Some(local);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let local = local_name(e.name().as_ref());
+                if local == "collection" && in_resourcetype {
+                    if let Some(entry) = current.as_mut() {
+                        entry.is_collection = true;
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if let (Some(entry), Some(tag)) = (current.as_mut(), active_tag.as_deref()) {
+                    let val = e
+                        .unescape()
+                        .map_err(|err| AppError::Spider {
+                            site_key: site_key.to_string(),
+                            message: format!("WebDAV XML text error: {err}"),
+                        })?
+                        .trim()
+                        .to_string();
+                    match tag {
+                        "href" => entry.href = val,
+                        "displayname" => entry.display_name = val,
+                        "getcontentlength" => entry.content_length = val.parse::<u64>().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let local = local_name(e.name().as_ref());
+                match local.as_str() {
+                    "resourcetype" => in_resourcetype = false,
+                    "response" => {
+                        if let Some(mut entry) = current.take() {
+                            if entry.display_name.is_empty() {
+                                entry.display_name = file_name_from_href(&entry.href);
+                            }
+                            if !entry.href.is_empty() {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                    _ => active_tag = None,
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(AppError::Spider {
+                    site_key: site_key.to_string(),
+                    message: format!("Malformed WebDAV XML: {err}"),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(entries)
+}
+
+fn local_name(raw: &[u8]) -> String {
+    let full = String::from_utf8_lossy(raw);
+    full.rsplit_once(':')
+        .map(|(_, local)| local)
+        .unwrap_or(&full)
+        .to_ascii_lowercase()
+}
+
+fn file_name_from_href(href: &str) -> String {
+    let trimmed = href.trim_end_matches('/');
+    let raw = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    percent_decode_lossy(raw)
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn file_extension(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+}
+
+fn file_stem(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(stem, _)| stem.to_ascii_lowercase())
+        .unwrap_or_else(|| name.to_ascii_lowercase())
+}
+
+fn is_video_file(name: &str, href: &str) -> bool {
+    file_extension(name)
+        .or_else(|| file_extension(href))
+        .is_some_and(|ext| VIDEO_EXTS.contains(&ext.as_str()))
+}
+
+fn is_subtitle_file(name: &str, href: &str) -> bool {
+    file_extension(name)
+        .or_else(|| file_extension(href))
+        .is_some_and(|ext| SUBTITLE_EXTS.contains(&ext.as_str()))
+}
+
+fn format_size(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) if b >= 1024 * 1024 * 1024 => format!("{:.2} GB", b as f64 / 1073741824.0),
+        Some(b) if b >= 1024 * 1024 => format!("{:.1} MB", b as f64 / 1048576.0),
+        Some(b) if b >= 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+        Some(b) => format!("{b} B"),
+        None => "视频".to_string(),
+    }
+}

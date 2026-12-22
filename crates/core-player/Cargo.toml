@@ -1,0 +1,15 @@
+[package]
+name = "core-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+core-model = { workspace = true }
+core-storage = { workspace = true }
+libloading = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

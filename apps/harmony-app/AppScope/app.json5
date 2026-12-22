@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "dev.dragonfly.app",
+    "vendor": "Dragonfly",
+    "versionCode": 2612220,
+    "versionName": "26.12.22",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}
