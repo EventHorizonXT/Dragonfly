@@ -837,6 +837,7 @@ dependencies = [
  "libloading",
  "reqwest",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "url",

@@ -291,14 +291,14 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                 .border_1()
                 .border_color(move || theme().border)
                 .bg(rgb(0x0b0e17))
-                // Full-bleed widescreen 16:9 bespoke theatrical art
+                // Full-bleed widescreen 16:9 cover artwork (falls back gracefully to theatrical SVG)
                 .child(view().absolute().inset_0().child(media_art_frame(
                     &title,
-                    None,
+                    Some(vod.poster.as_str()),
                     content_w,
                     hero_h,
                     Radius::DOCK,
-                    false,
+                    true,
                 )))
                 // Dark left-to-right gradient scrim for crisp >= 68% contrast on hero typography
                 .child(
@@ -520,11 +520,11 @@ fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
                                                 .overflow_hidden()
                                                 .child(media_art_frame(
                                                     &hist.title,
-                                                    None,
+                                                    hist.poster.as_deref(),
                                                     102.0,
                                                     58.0,
                                                     Radius::BADGE,
-                                                    false,
+                                                    true,
                                                 ))
                                                 .child((dur > 0).then(|| {
                                                     view()

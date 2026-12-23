@@ -47,7 +47,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 .pointer_events(PointerEvents::None)
                                 .child(native_video_surface(store)),
                         )
-                        .child(
+                        .child(when(store.desktop_player_hud_visible, move || {
                             view()
                                 .absolute()
                                 .top(px(16.0))
@@ -111,8 +111,8 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(0xf4c76b)),
                                         ),
-                                ),
-                        ),
+                                )
+                        })),
                 )
                 .child(when(store.desktop_player_hud_visible, move || {
                     view()
@@ -137,7 +137,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
         } else {
             content_w
         };
-        let stage_h = (stage_w * 9.0 / 16.0).clamp(320.0, 560.0);
+        let stage_h = (stage_w * 9.0 / 16.0).clamp(320.0, 900.0);
 
         view()
             .flex_1()

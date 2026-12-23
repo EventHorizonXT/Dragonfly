@@ -1,14 +1,18 @@
 package dev.dragonfly.android.player;
 
+import android.app.PictureInPictureParams;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.util.Rational;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -88,12 +92,20 @@ public class PlayerActivity extends AppCompatActivity {
     private Button speedBtn;
     private Button scaleBtn;
     private Button proxyBtn;
+    private Button qualityBtn;
+    private Button lockBtn;
+    private ImageView unlockFloatingBtn;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean osdVisible = true;
+    private boolean screenLocked = false;
     private boolean userSeeking = false;
     private long lastHistorySaveAt = 0L;
     private long lastBackPressAt = 0L;
+    private long lastTapUpAt = 0L;
+    private long playReqSeq = 0L;
+    private java.util.List<Models.QualityVariant> currentVariants = new java.util.ArrayList<>();
+    private final Runnable hideCenterBannerTask = this::hideCenterBanner;
 
     // Touch gesture tracking (Mobile)
     private float touchStartX, touchStartY;
@@ -367,6 +379,17 @@ public class PlayerActivity extends AppCompatActivity {
         proxyBtn.setOnClickListener(v -> toggleProxyMode());
         addActionBtn(actions, proxyBtn);
 
+        qualityBtn = Theme.makeChipButton(this, "画质", false);
+        qualityBtn.setVisibility(View.GONE);
+        qualityBtn.setOnClickListener(v -> showQualityPicker());
+        addActionBtn(actions, qualityBtn);
+
+        if (!BuildConfig.IS_TV) {
+            lockBtn = Theme.makeChipButton(this, "锁屏", false);
+            lockBtn.setOnClickListener(v -> setScreenLocked(true));
+            addActionBtn(actions, lockBtn);
+        }
+
         actScroll.addView(actions);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -379,7 +402,19 @@ public class PlayerActivity extends AppCompatActivity {
         root.addView(osd, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        if (!BuildConfig.IS_TV) {
+            unlockFloatingBtn = Theme.makeIconButton(this, Icons.Name.CLOSE, Theme.ACCENT_AMBER, 0xCC0D111A, "解锁屏幕");
+            unlockFloatingBtn.setVisibility(View.GONE);
+            unlockFloatingBtn.setOnClickListener(v -> setScreenLocked(false));
+            FrameLayout.LayoutParams uLp = new FrameLayout.LayoutParams(Theme.dp(this, 44), Theme.dp(this, 44), Gravity.START | Gravity.CENTER_VERTICAL);
+            uLp.leftMargin = Theme.dp(this, 24);
+            root.addView(unlockFloatingBtn, uLp);
+        }
+
         setContentView(root);
+        if (BuildConfig.IS_TV && playPauseBtn != null) {
+            playPauseBtn.requestFocus();
+        }
         scheduleHideOsd();
     }
 
@@ -397,6 +432,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void resolveAndPlayCurrent(long resumePosMs) {
+        final long mySeq = ++playReqSeq;
         Models.PlayLine line = detail.playLines.get(lineIndex);
         Models.EpisodeItem ep = line.episodes.get(episodeIndex);
         subtitleView.setText(currentEpisodeLabel());
@@ -408,21 +444,62 @@ public class PlayerActivity extends AppCompatActivity {
         HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
             @Override
             public void onSuccess(Models.PlayResolved data) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != playReqSeq) return;
                 currentResolvedUrl = data.url;
                 currentHeaders = data.headers != null ? data.headers : new HashMap<>();
+                currentVariants = data.variants != null ? data.variants : new java.util.ArrayList<>();
+                if (qualityBtn != null) {
+                    qualityBtn.setVisibility(currentVariants.size() > 1 ? View.VISIBLE : View.GONE);
+                    if (!currentVariants.isEmpty()) qualityBtn.setText(currentVariants.get(0).label);
+                }
                 startExoPlayback(currentResolvedUrl, currentHeaders, resumePosMs);
             }
 
             @Override
             public void onError(String message) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != playReqSeq) return;
                 loadingSpinner.setVisibility(View.GONE);
                 showCenterBanner("解析失败：" + message);
                 Toast.makeText(PlayerActivity.this, "解析失败，可点击「换线路」尝试其他源", Toast.LENGTH_LONG).show();
                 setOsdVisible(true);
             }
         });
+    }
+
+    private void showQualityPicker() {
+        if (currentVariants.size() <= 1) return;
+        String[] labels = new String[currentVariants.size()];
+        for (int i = 0; i < currentVariants.size(); i++) {
+            Models.QualityVariant q = currentVariants.get(i);
+            labels[i] = (q.url.equals(currentResolvedUrl) ? "● " : "   ") + q.label;
+        }
+        Theme.makeDarkAlert(this)
+                .setTitle("切换清晰度")
+                .setItems(labels, (d, which) -> {
+                    Models.QualityVariant chosen = currentVariants.get(which);
+                    long curPos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                    currentResolvedUrl = chosen.url;
+                    if (qualityBtn != null) qualityBtn.setText(chosen.label);
+                    startExoPlayback(currentResolvedUrl, currentHeaders, curPos);
+                    hideSystemBars();
+                })
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void setScreenLocked(boolean locked) {
+        screenLocked = locked;
+        if (locked) {
+            setOsdVisible(false);
+            if (unlockFloatingBtn != null) unlockFloatingBtn.setVisibility(View.VISIBLE);
+            showCenterBanner("屏幕已锁定（点击左侧解锁）");
+            hideCenterBannerDelayed();
+        } else {
+            if (unlockFloatingBtn != null) unlockFloatingBtn.setVisibility(View.GONE);
+            setOsdVisible(true);
+            showCenterBanner("屏幕已解锁");
+            hideCenterBannerDelayed();
+        }
     }
 
     private void startExoPlayback(String url, HashMap<String, String> headers, long resumeMs) {
@@ -585,6 +662,14 @@ public class PlayerActivity extends AppCompatActivity {
 
     private boolean handleStageTouch(View v, MotionEvent ev) {
         if (BuildConfig.IS_TV) return false;
+        if (screenLocked) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_UP && unlockFloatingBtn != null) {
+                unlockFloatingBtn.setVisibility(View.VISIBLE);
+                showCenterBanner("屏幕已锁定");
+                hideCenterBannerDelayed();
+            }
+            return true;
+        }
         int w = Math.max(1, v.getWidth());
         int h = Math.max(1, v.getHeight());
         switch (ev.getActionMasked()) {
@@ -642,7 +727,14 @@ public class PlayerActivity extends AppCompatActivity {
                 } else if (gestureMode == 4 && player != null) {
                     player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
                 } else if (gestureMode == 0) {
-                    setOsdVisible(!osdVisible);
+                    long now = System.currentTimeMillis();
+                    if (now - lastTapUpAt < 280L) {
+                        lastTapUpAt = 0L;
+                        togglePlayPause();
+                    } else {
+                        lastTapUpAt = now;
+                        setOsdVisible(!osdVisible);
+                    }
                 }
                 gestureMode = 0;
                 hideCenterBannerDelayed();
@@ -650,6 +742,14 @@ public class PlayerActivity extends AppCompatActivity {
             default:
                 return false;
         }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && osdVisible) {
+            scheduleHideOsd();
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override
@@ -677,9 +777,6 @@ public class PlayerActivity extends AppCompatActivity {
             setOsdVisible(true);
             playPauseBtn.requestFocus();
             return true;
-        } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP && osdVisible) {
-            setOsdVisible(false);
-            return true;
         } else if (keyCode == KeyEvent.KEYCODE_MENU) {
             showEpisodePicker();
             return true;
@@ -706,6 +803,9 @@ public class PlayerActivity extends AppCompatActivity {
         if (visible) {
             osdRoot.setVisibility(View.VISIBLE);
             osdRoot.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
+            if (BuildConfig.IS_TV && playPauseBtn != null) {
+                playPauseBtn.requestFocus();
+            }
             scheduleHideOsd();
         } else {
             osdRoot.animate().alpha(0f).setDuration(150).setInterpolator(Theme.easeOut())
@@ -720,16 +820,54 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void showCenterBanner(String text) {
+        handler.removeCallbacks(hideCenterBannerTask);
         statusCenterView.setText(text);
         statusCenterView.setVisibility(View.VISIBLE);
     }
 
     private void hideCenterBanner() {
+        handler.removeCallbacks(hideCenterBannerTask);
         statusCenterView.setVisibility(View.GONE);
     }
 
     private void hideCenterBannerDelayed() {
-        handler.postDelayed(this::hideCenterBanner, 1200L);
+        handler.removeCallbacks(hideCenterBannerTask);
+        handler.postDelayed(hideCenterBannerTask, 1200L);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && player != null && player.isPlaying()) {
+            try {
+                PictureInPictureParams params = new PictureInPictureParams.Builder()
+                        .setAspectRatio(new Rational(16, 9))
+                        .build();
+                enterPictureInPictureMode(params);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        if (isInPictureInPictureMode) {
+            setOsdVisible(false);
+            if (unlockFloatingBtn != null) unlockFloatingBtn.setVisibility(View.GONE);
+        }
     }
 
     private void saveWatchHistory(long posMs, long durMs) {
@@ -779,7 +917,8 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (player != null && player.isPlaying()) {
+        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+        if (!inPip && player != null && player.isPlaying()) {
             player.pause();
             saveWatchHistory(Math.max(0L, player.getCurrentPosition()), ExoPlayerHolder.safeDuration(player));
         }

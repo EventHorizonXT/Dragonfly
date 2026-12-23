@@ -399,7 +399,7 @@ impl TvFocus {
             return;
         }
         if store.repo_modal_open.get_untracked() {
-            let total = 3 + store.multi_repo_entries.with(Vec::len);
+            let total = 3 + store.multi_repo_entries.with(Vec::len) + store.repos.with(Vec::len);
             let delta = if dy != 0 { dy } else { dx };
             if delta != 0 {
                 let next = step_clamped(self.repo_modal_idx.get_untracked(), delta, total);
@@ -888,11 +888,19 @@ impl TvFocus {
                 }
                 2 => self.close_repo_modal(store),
                 i => {
-                    if let Some(entry) = store
-                        .multi_repo_entries
-                        .with(|list| list.get(i - 3).cloned())
+                    let multi_len = store.multi_repo_entries.with(Vec::len);
+                    if i < 3 + multi_len {
+                        if let Some(entry) = store
+                            .multi_repo_entries
+                            .with(|list| list.get(i - 3).cloned())
+                        {
+                            store.select_sub_repo(entry);
+                        }
+                    } else if let Some(repo_id) = store
+                        .repos
+                        .with(|list| list.get(i - 3 - multi_len).map(|r| r.id.clone()))
                     {
-                        store.select_sub_repo(entry);
+                        store.switch_saved_repo(repo_id);
                     }
                 }
             }

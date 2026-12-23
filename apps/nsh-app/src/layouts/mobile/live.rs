@@ -67,7 +67,31 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                             .flex_row()
                             .justify_between()
                             .items_center()
-                            .child(status_badge(StatusBadgeKind::Live))
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(status_badge(StatusBadgeKind::Live))
+                                    .child(
+                                        text(move || {
+                                            store
+                                                .active_live_channel
+                                                .with(|c| c.as_ref().map(|ch| ch.name.clone()))
+                                                .unwrap_or_else(|| "请选择直播频道".to_string())
+                                        })
+                                        .test_id("mobile-live-channel-name")
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1)
+                                        .text_color(white()),
+                                    ),
+                            )
                             .child(
                                 view()
                                     .flex_row()
@@ -135,20 +159,24 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                     ),
                             ),
                     )
-                    .child(
-                        view().items_center().child(
-                            text(move || {
-                                store
-                                    .active_live_channel
-                                    .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                                    .unwrap_or_else(|| "请选择直播频道".to_string())
-                            })
-                            .test_id("mobile-live-channel-name")
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(white()),
-                        ),
-                    )
+                    .child(when(
+                        move || {
+                            !matches!(store.player_state.get(), core_player::PlayerState::Playing)
+                        },
+                        move || {
+                            view().items_center().child(
+                                text(move || {
+                                    store
+                                        .active_live_channel
+                                        .with(|c| c.as_ref().map(|ch| ch.name.clone()))
+                                        .unwrap_or_else(|| "请选择直播频道".to_string())
+                                })
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(white()),
+                            )
+                        },
+                    ))
                     .child(
                         text(move || {
                             let is_demo = store.live_epg_is_demo.get();
@@ -610,7 +638,13 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                         ),
                 )
                 .child(when(
-                    move || !store.mobile_live_drawer_open.get(),
+                    move || {
+                        !store.mobile_live_drawer_open.get()
+                            && !matches!(
+                                store.player_state.get(),
+                                core_player::PlayerState::Playing
+                            )
+                    },
                     move || {
                         view().items_center().gap_2().child(
                             text(move || {

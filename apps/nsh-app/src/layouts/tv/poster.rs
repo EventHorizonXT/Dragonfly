@@ -256,7 +256,7 @@ pub fn fongmi_poster_card(
     let focus_ref = tv_focus_ref(is_focused);
     let art_markup = cinema_poster_art_svg(&vod.title, width as u32, height as u32);
     let fetch_cover = has_fetchable_cover(&vod.poster);
-    let cover_url = vod.poster.clone();
+    let cover_url = crate::components::media_art::resolve_cover_url(&vod.poster);
     let title = vod.title.clone();
     let remarks = vod.remarks.clone();
     let year = vod.year.clone().unwrap_or_default();

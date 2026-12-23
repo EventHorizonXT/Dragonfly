@@ -27,11 +27,15 @@ pub use cms::{
     parse_play_sources, CmsFormat, CmsSpider,
 };
 pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
-pub use netdisk::{NetDiskProvider, NetDiskSpider};
+pub use netdisk::{
+    global_cloud_credentials, sanitize_header_secret, set_global_cloud_credentials,
+    CloudDriveCredentials, NetDiskProvider, NetDiskSpider,
+};
 pub use search::{AggregateSearchConfig, AggregateSearcher, SearchTarget};
 pub use tvbox_native::{
-    detect_native_csp, looks_like_direct_stream, resolve_play_via_parses, AlistSpider,
-    AppYsV2Spider, DoubanSpider, NativeCspKind, XbpqSpider,
+    detect_native_csp, looks_like_direct_stream, resolve_play_via_parses,
+    should_try_external_parses, AlistSpider, AppYsV2Spider, DoubanSpider, NativeCspKind,
+    XbpqSpider,
 };
 pub use webdav::{parse_propfind_xml, DavEntry, WebDavSpider};
 

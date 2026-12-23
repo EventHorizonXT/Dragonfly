@@ -339,6 +339,10 @@ public final class Theme {
 
     /** Sleek pill button combining a leading vector icon + single-line truncated label + optional trailing icon. */
     public static LinearLayout makeIconPill(Context ctx, Icons.Name leftIcon, String label, Icons.Name rightIcon, boolean active) {
+        return makeIconPill(ctx, leftIcon, label, rightIcon, active, false);
+    }
+
+    public static LinearLayout makeIconPill(Context ctx, Icons.Name leftIcon, String label, Icons.Name rightIcon, boolean active, boolean flexLabel) {
         LinearLayout pill = new LinearLayout(ctx);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
@@ -366,8 +370,10 @@ public final class Theme {
         tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setIncludeFontPadding(false);
         tv.setTag("pill_label");
-        pill.addView(tv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams tvLp = flexLabel
+                ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pill.addView(tv, tvLp);
 
         if (rightIcon != null) {
             ImageView ri = new ImageView(ctx);
@@ -437,10 +443,13 @@ public final class Theme {
      */
     public static BottomSheetDialog makeDarkSheet(Context ctx, String title, View content) {
         BottomSheetDialog dialog = new BottomSheetDialog(ctx, dev.dragonfly.android.R.style.Theme_Dragonfly_BottomSheet);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
         LinearLayout sheet = new LinearLayout(ctx);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackground(topRoundedSheetBg(ctx, BG_SURFACE, 22f));
-        sheet.setPadding(dp(ctx, 18), dp(ctx, 10), dp(ctx, 18), dp(ctx, 20));
+        applyBottomInsetPadding(sheet, 18, 10, 18, 20, true);
 
         // Drag handle pill
         View handle = new View(ctx);

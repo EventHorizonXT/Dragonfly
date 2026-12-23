@@ -47,6 +47,8 @@ public final class CoreBridge {
     private static native String nativeRenameRepo(String repoId, String newName);
     private static native String nativeDeleteRepo(String repoId);
     private static native String nativeSetHomeSite(String repoId, String siteKey);
+    private static native String nativeProxyStream(String url, String headersJson, boolean isLive);
+    private static native String nativeProxyImage(String url);
     private static native String nativeGetHome(String siteKey);
     private static native String nativeGetCategory(String siteKey, String tid, int page);
     private static native String nativeSearchJson(String keyword, int page);
@@ -255,5 +257,49 @@ public final class CoreBridge {
                 return nativeLoadLive(url);
             }
         }, cb);
+    }
+
+    /**
+     * Routes an upstream media URL through the Rust LocalMediaProxy (modern TLS 1.3 +
+     * custom headers + M3U8 rewriting) so Android 4.4 API 19 MediaPlayer reads plain local HTTP.
+     */
+    public static String proxyStreamSync(String url, String headersJson, boolean isLive) {
+        if (!sLoaded || url == null || url.length() == 0) {
+            return url != null ? url : "";
+        }
+        try {
+            String raw = nativeProxyStream(url, headersJson != null ? headersJson : "{}", isLive);
+            JSONObject obj = new JSONObject(raw);
+            if (obj.optBoolean("ok", false)) {
+                String data = obj.optString("data", "");
+                if (data.length() > 0) {
+                    return data;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return url;
+    }
+
+    /**
+     * Routes a poster URL (including Douban / TLS 1.3 / @Referer= specs) through the Rust
+     * LocalMediaProxy over local HTTP so Android 4.4 HttpURLConnection succeeds reliably.
+     */
+    public static String proxyImageSync(String url) {
+        if (!sLoaded || url == null || url.length() == 0) {
+            return url != null ? url : "";
+        }
+        try {
+            String raw = nativeProxyImage(url);
+            JSONObject obj = new JSONObject(raw);
+            if (obj.optBoolean("ok", false)) {
+                String data = obj.optString("data", "");
+                if (data.length() > 0) {
+                    return data;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return url;
     }
 }

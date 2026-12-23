@@ -39,6 +39,7 @@ public final class HybridSpiderService {
     private final ExecutorService ioPool = Executors.newFixedThreadPool(6);
     private final ExecutorService searchPool = Executors.newFixedThreadPool(8);
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.atomic.AtomicLong searchSeq = new java.util.concurrent.atomic.AtomicLong(0);
 
     private volatile Models.ActiveRepo activeRepo;
     private volatile List<Models.RepoRecordItem> savedRepos = new ArrayList<>();
@@ -88,6 +89,7 @@ public final class HybridSpiderService {
         ioPool.execute(() -> {
             try {
                 CoreBridge.initAppSync(appCtx.getFilesDir().getAbsolutePath());
+                CloudDriveStore.get().loadFromStorage(appCtx);
                 refreshStateSync(appCtx);
                 main.post(() -> cb.onSuccess(activeRepo));
             } catch (Throwable t) {
@@ -176,10 +178,25 @@ public final class HybridSpiderService {
                     }
                 }
                 if (res.items.isEmpty() && !res.categories.isEmpty()) {
-                    try {
-                        String catJson = sp.categoryContent(res.categories.get(0).id, "1", false, new HashMap<>());
-                        res.items.addAll(Models.parseSpiderVodList(catJson, site));
-                    } catch (Throwable ignored) {
+                    int maxTry = Math.min(res.categories.size(), 3);
+                    for (int ci = 0; ci < maxTry && res.items.isEmpty(); ci++) {
+                        Models.CategoryItem cat = res.categories.get(ci);
+                        try {
+                            HashMap<String, String> defFilters = new HashMap<>();
+                            for (Models.FilterGroup fg : cat.filters) {
+                                if (!fg.values.isEmpty() && !fg.values.get(0).value.isEmpty()) {
+                                    defFilters.put(fg.key, fg.values.get(0).value);
+                                }
+                            }
+                            String catJson = sp.categoryContent(cat.id, "1", !defFilters.isEmpty(), defFilters);
+                            List<Models.VodItem> loaded = Models.parseSpiderVodList(catJson, site);
+                            if (loaded.isEmpty() && !defFilters.isEmpty()) {
+                                catJson = sp.categoryContent(cat.id, "1", false, new HashMap<>());
+                                loaded = Models.parseSpiderVodList(catJson, site);
+                            }
+                            res.items.addAll(loaded);
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
                 if (!res.categories.isEmpty() || !res.items.isEmpty()) {
@@ -223,7 +240,10 @@ public final class HybridSpiderService {
                 Log.w(TAG, "JAR categoryContent failed for " + site.key + ": " + jarErr.getMessage());
             }
         }
-        JSONObject env = CoreBridge.getCategorySync(site.key, tid, page);
+        String filtersJson = (filters != null && !filters.isEmpty()) ? new JSONObject(filters).toString() : null;
+        JSONObject env = filtersJson != null
+                ? CoreBridge.getCategoryFilteredSync(site.key, tid, page, filtersJson)
+                : CoreBridge.getCategorySync(site.key, tid, page);
         if (!env.optBoolean("ok", false)) {
             throw new IllegalStateException(env.optString("error", "加载分类失败"));
         }
@@ -286,6 +306,9 @@ public final class HybridSpiderService {
                     return;
                 }
                 resolved.url = LocalProxyServer.normalizeProxyScheme(resolved.url);
+                for (Models.QualityVariant q : resolved.variants) {
+                    q.url = LocalProxyServer.normalizeProxyScheme(q.url);
+                }
 
                 // Localhost JAR proxy (/proxy?...) or local media proxy (/media/...) is always directly playable!
                 if (WebViewSniffer.isLocalProxyUrl(resolved.url)) {
@@ -293,8 +316,13 @@ public final class HybridSpiderService {
                     return;
                 }
 
-                // If direct stream and no forced parse/jx -> play immediately!
-                if (!resolved.needSniff && !resolved.jx && WebViewSniffer.looksLikeDirectVideo(resolved.url)) {
+                // Strictly respect TVBox protocol (fixes P0-09):
+                // When spider explicitly returned parse=0 & jx=0 AND URL is NOT a known HTML video portal,
+                // play it directly without leaking private cloud-drive / CDN URLs to third-party `parses`!
+                boolean needsExternalParse = resolved.needSniff
+                        || resolved.jx
+                        || WebViewSniffer.isKnownWebPlayerPage(resolved.url);
+                if (!needsExternalParse) {
                     main.post(() -> cb.onSuccess(resolved));
                     return;
                 }
@@ -308,8 +336,8 @@ public final class HybridSpiderService {
                     }
                 }
 
-                // If spider explicitly requested parse=1 / jx=1 or returned an HTML webpage, use WebViewSniffer!
-                if (resolved.needSniff || resolved.jx || resolved.url.endsWith(".html") || resolved.url.endsWith(".htm")) {
+                // Fall back to hidden WebViewSniffer!
+                if (needsExternalParse) {
                     String sniffTarget = resolved.url;
                     if (resolved.jx && repo != null) {
                         // Prefer first type=0 web parse if jx=1
@@ -457,11 +485,14 @@ public final class HybridSpiderService {
         AtomicInteger done = new AtomicInteger(0);
         AtomicInteger totalFound = new AtomicInteger(0);
         String kw = keyword.trim();
+        long mySeq = searchSeq.incrementAndGet();
 
         ioPool.execute(() -> {
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(9);
             List<Future<?>> futures = new ArrayList<>();
             for (Models.SiteItem site : jarTargets) {
                 futures.add(searchPool.submit(() -> {
+                    if (searchSeq.get() != mySeq) return;
                     List<Models.VodItem> hits = new ArrayList<>();
                     try {
                         Spider sp = JarLoader.get().getSpider(appCtx, site, repo.spiderJar);
@@ -469,17 +500,21 @@ public final class HybridSpiderService {
                         hits.addAll(Models.parseSpiderVodList(json, site));
                     } catch (Throwable ignored) {
                     }
+                    if (searchSeq.get() != mySeq) return;
                     int d = done.incrementAndGet();
                     if (!hits.isEmpty()) {
                         totalFound.addAndGet(hits.size());
                         List<Models.VodItem> copy = new CopyOnWriteArrayList<>(hits);
-                        main.post(() -> cb.onBatch(copy, d, totalTasks));
+                        main.post(() -> {
+                            if (searchSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
+                        });
                     }
                 }));
             }
 
             if (!rustTargets.isEmpty()) {
                 futures.add(searchPool.submit(() -> {
+                    if (searchSeq.get() != mySeq) return;
                     List<Models.VodItem> hits = new ArrayList<>();
                     try {
                         JSONObject env = CoreBridge.searchJsonSync(kw, 1);
@@ -495,23 +530,35 @@ public final class HybridSpiderService {
                         }
                     } catch (Throwable ignored) {
                     }
+                    if (searchSeq.get() != mySeq) return;
                     int d = done.incrementAndGet();
                     if (!hits.isEmpty()) {
                         totalFound.addAndGet(hits.size());
                         List<Models.VodItem> copy = new CopyOnWriteArrayList<>(hits);
-                        main.post(() -> cb.onBatch(copy, d, totalTasks));
+                        main.post(() -> {
+                            if (searchSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
+                        });
                     }
                 }));
             }
 
             for (Future<?> f : futures) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0 || searchSeq.get() != mySeq) {
+                    f.cancel(true);
+                    continue;
+                }
                 try {
-                    f.get(8, TimeUnit.SECONDS);
+                    f.get(remaining, TimeUnit.NANOSECONDS);
                 } catch (Throwable ignored) {
                     f.cancel(true);
                 }
             }
-            main.post(() -> cb.onComplete(totalFound.get(), totalTasks, totalTasks));
+            if (searchSeq.get() == mySeq) {
+                main.post(() -> {
+                    if (searchSeq.get() == mySeq) cb.onComplete(totalFound.get(), totalTasks, totalTasks);
+                });
+            }
         });
     }
 

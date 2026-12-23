@@ -12,20 +12,25 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.net.URL;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Hidden Android WebView media sniffer (matching FongMi TV / TVBox sniffing behavior)
- * for `parse=1` / `jx=1` web player URLs. Intercepts `.m3u8`, `.mp4`, `.flv`, `.mpd`,
- * and video MIME streams along with their exact captured HTTP request headers.
+ * Hidden Android WebView media sniffer for `parse=1` / `jx=1` web player URLs.
+ * - Inspects strictly URL paths (never misclassifies `?url=xxx.m3u8` HTML parse pages!)
+ * - Returns a CancelHandle so rapid episode switches or Activity exit immediately destroy WebView.
  */
 public final class WebViewSniffer {
     public interface Callback {
         void onFound(String streamUrl, HashMap<String, String> headers);
         void onFailed(String reason);
+    }
+
+    public interface CancelHandle {
+        void cancel();
     }
 
     private WebViewSniffer() {
@@ -39,41 +44,94 @@ public final class WebViewSniffer {
                 || low.startsWith("proxy://");
     }
 
+    /**
+     * Returns true ONLY when the URL path itself identifies a playable media stream
+     * (never matching `.m3u8` inside a query parameter of an HTML parser page!).
+     */
     public static boolean looksLikeDirectVideo(String url) {
         if (url == null) return false;
         if (isLocalProxyUrl(url)) return true;
-        String low = url.toLowerCase(Locale.ROOT);
+        String low = url.trim().toLowerCase(Locale.ROOT);
         if (!(low.startsWith("http://") || low.startsWith("https://"))) return false;
-        if (low.contains(".js") || low.contains(".css") || low.contains(".png")
-                || low.contains(".jpg") || low.contains(".jpeg") || low.contains(".gif")
-                || low.contains(".ico") || low.contains(".woff") || low.contains(".svg")) {
+        String path = low.split("[?#]", 2)[0];
+        if (path.endsWith(".html") || path.endsWith(".htm") || path.endsWith(".shtml")
+                || path.endsWith(".js") || path.endsWith(".css") || path.endsWith(".png")
+                || path.endsWith(".jpg") || path.endsWith(".jpeg") || path.endsWith(".gif")
+                || path.endsWith(".ico") || path.endsWith(".woff") || path.endsWith(".svg")
+                || path.endsWith(".json")) {
             return false;
         }
-        String path = low.split("[?#]", 2)[0];
         return path.endsWith(".m3u8")
                 || path.endsWith(".mp4")
                 || path.endsWith(".flv")
                 || path.endsWith(".mpd")
                 || path.endsWith(".mkv")
                 || path.endsWith(".ts")
-                || low.contains(".m3u8?")
-                || low.contains(".mp4?")
-                || low.contains("m3u8")
-                || low.contains("/playm3u8")
-                || low.contains("/hls/")
+                || path.contains("/playm3u8")
+                || path.contains("/hls/")
                 || low.contains("mime=video");
     }
 
+    /**
+     * Returns true ONLY when the URL is clearly a web player/portal page that requires
+     * third-party TVBox JSON `parses` or WebView sniffing (never leaking private CDN/cloud URLs).
+     */
+    public static boolean isKnownWebPlayerPage(String url) {
+        if (url == null) return false;
+        String low = url.trim().toLowerCase(Locale.ROOT);
+        if (!(low.startsWith("http://") || low.startsWith("https://"))) return false;
+        if (isLocalProxyUrl(low) || looksLikeDirectVideo(low)) return false;
+        String path = low.split("[?#]", 2)[0];
+        if (path.endsWith(".html") || path.endsWith(".htm") || path.endsWith(".shtml")) {
+            return true;
+        }
+        try {
+            String host = new URL(low).getHost().toLowerCase(Locale.ROOT);
+            return host.endsWith("v.qq.com")
+                    || host.endsWith("iqiyi.com")
+                    || host.endsWith("youku.com")
+                    || host.endsWith("mgtv.com")
+                    || host.endsWith("bilibili.com")
+                    || host.endsWith("le.com")
+                    || host.endsWith("sohu.com")
+                    || host.endsWith("pptv.com")
+                    || host.endsWith("1905.com")
+                    || host.endsWith("ixigua.com")
+                    || host.endsWith("acfun.cn");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    public static void sniff(Context context, String pageUrl, Map<String, String> extraHeaders, long timeoutMs, Callback cb) {
+    public static CancelHandle sniff(Context context, String pageUrl, Map<String, String> extraHeaders, long timeoutMs, Callback cb) {
         Handler main = new Handler(Looper.getMainLooper());
+        AtomicBoolean done = new AtomicBoolean(false);
+        final WebView[] wvHolder = new WebView[1];
+        final Runnable[] timeoutHolder = new Runnable[1];
+
+        Runnable cleanup = () -> {
+            WebView wv = wvHolder[0];
+            wvHolder[0] = null;
+            if (wv != null) {
+                try {
+                    wv.stopLoading();
+                    wv.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+
         main.post(() -> {
-            AtomicBoolean done = new AtomicBoolean(false);
+            if (done.get()) return;
             WebView wv;
             try {
                 wv = new WebView(context.getApplicationContext());
+                wvHolder[0] = wv;
             } catch (Throwable t) {
-                cb.onFailed("WebView 不可用: " + t.getMessage());
+                if (done.compareAndSet(false, true)) {
+                    cb.onFailed("WebView 不可用: " + t.getMessage());
+                }
                 return;
             }
             WebSettings ws = wv.getSettings();
@@ -83,20 +141,13 @@ public final class WebViewSniffer {
             ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             ws.setUserAgentString(HttpClients.BROWSER_UA);
 
-            Runnable cleanup = () -> {
-                try {
-                    wv.stopLoading();
-                    wv.destroy();
-                } catch (Throwable ignored) {
-                }
-            };
-
             Runnable timeoutTask = () -> {
                 if (done.compareAndSet(false, true)) {
                     cleanup.run();
                     cb.onFailed("网页嗅探超时，未捕获到可播放视频流");
                 }
             };
+            timeoutHolder[0] = timeoutTask;
             main.postDelayed(timeoutTask, timeoutMs);
 
             wv.setWebViewClient(new WebViewClient() {
@@ -106,6 +157,10 @@ public final class WebViewSniffer {
                         return super.shouldInterceptRequest(view, request);
                     }
                     String reqUrl = request.getUrl().toString();
+                    // Never mistake the initial HTML page URL itself for a sniffed video stream!
+                    if (reqUrl.equals(pageUrl)) {
+                        return super.shouldInterceptRequest(view, request);
+                    }
                     if (looksLikeDirectVideo(reqUrl)) {
                         if (done.compareAndSet(false, true)) {
                             HashMap<String, String> hdrs = new HashMap<>();
@@ -135,5 +190,14 @@ public final class WebViewSniffer {
                 wv.loadUrl(pageUrl);
             }
         });
+
+        return () -> {
+            if (done.compareAndSet(false, true)) {
+                main.post(() -> {
+                    if (timeoutHolder[0] != null) main.removeCallbacks(timeoutHolder[0]);
+                    cleanup.run();
+                });
+            }
+        };
     }
 }

@@ -240,11 +240,14 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             .overflow_hidden()
                             .bg(rgb(0x0b0e17))
                             .on_press(move || store.open_detail(sk.clone(), vid.clone()))
-                            .child(
-                                view().absolute().inset_0().child(media_art_frame(
-                                    &vod.title, None, w, hero_h, 0.0, false,
-                                )),
-                            )
+                            .child(view().absolute().inset_0().child(media_art_frame(
+                                &vod.title,
+                                Some(vod.poster.as_str()),
+                                w,
+                                hero_h,
+                                0.0,
+                                true,
+                            )))
                             .child(
                                 view()
                                     .absolute()
@@ -586,24 +589,53 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     let reduce_tx = store.reduce_transparency.get();
                     let sites = store.sites.get();
 
+                    let has_more = store.category_has_more.get();
+                    let active_cat = store.active_category_id.get();
+                    let page = store.category_page.get();
+
                     Some(
                         view()
-                            .px(px(16.0))
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(gap))
-                            .children(items.into_iter().map(move |vod| {
-                                let tid = format!("mobile-vod-{}", vod.vod_id);
-                                media_poster_card(
-                                    vod,
-                                    &sites,
-                                    tid,
-                                    card_w,
-                                    Radius::CONTROL,
-                                    false,
-                                    reduce_tx,
-                                    false,
-                                    move |sk, vid| store.open_detail(sk, vid),
+                            .gap(px(14.0))
+                            .child(
+                                view()
+                                    .px(px(16.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(gap))
+                                    .children(items.into_iter().map(move |vod| {
+                                        let tid = format!("mobile-vod-{}", vod.vod_id);
+                                        media_poster_card(
+                                            vod,
+                                            &sites,
+                                            tid,
+                                            card_w,
+                                            Radius::CONTROL,
+                                            false,
+                                            reduce_tx,
+                                            false,
+                                            move |sk, vid| store.open_detail(sk, vid),
+                                        )
+                                    })),
+                            )
+                            .child((active_cat.is_some() && has_more).then(|| {
+                                view().px(px(16.0)).items_center().child(
+                                    button()
+                                        .test_id("mobile-btn-load-more")
+                                        .h(px(40.0))
+                                        .px(px(24.0))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(move || theme().card)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .items_center()
+                                        .justify_center()
+                                        .on_press(move || store.load_next_category_page())
+                                        .child(
+                                            text(format!("加载更多（第 {} 页）", page + 1))
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().foreground),
+                                        ),
                                 )
                             })),
                     )

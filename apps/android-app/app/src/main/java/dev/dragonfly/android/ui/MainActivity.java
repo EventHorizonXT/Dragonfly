@@ -1,6 +1,8 @@
 package dev.dragonfly.android.ui;
 
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.Typeface;
@@ -26,6 +28,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.recyclerview.widget.GridLayoutManager;
@@ -45,6 +48,7 @@ import java.util.List;
 import java.util.Locale;
 
 import dev.dragonfly.android.BuildConfig;
+import dev.dragonfly.android.core.CloudDriveStore;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.JarLoader;
@@ -76,6 +80,11 @@ public class MainActivity extends AppCompatActivity {
     private boolean hasMorePages = true;
     private final HashMap<String, String> activeFilters = new HashMap<>();
     private String lastSearchQuery = "";
+    private long lastExitBackAt = 0L;
+    private long homeReqSeq = 0L;
+    private long searchReqSeq = 0L;
+    private final List<String> cachedRecentSearches = new ArrayList<>();
+    private String cachedCustomLiveUrl = "";
 
     private final List<Models.VodItem> homeItems = new ArrayList<>();
     private final List<Models.VodItem> searchItems = new ArrayList<>();
@@ -86,8 +95,11 @@ public class MainActivity extends AppCompatActivity {
     private TextView statusPill;
     private ImageView topQuickActionBtn;
     private FrameLayout contentHost;
+    private View cachedHomeView;
     private final List<Button> tvNavButtons = new ArrayList<>();
     private final List<MobileNavSlot> mobileNavSlots = new ArrayList<>();
+    private final List<Button> categoryButtons = new ArrayList<>();
+    private final List<String> categoryButtonIds = new ArrayList<>();
     private PosterAdapter homeAdapter;
     private PosterAdapter searchAdapter;
     private SwipeRefreshLayout homeSwipeRefresh;
@@ -134,8 +146,43 @@ public class MainActivity extends AppCompatActivity {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
         buildShell();
+        setupBackNavigation();
         setupLanPushListener();
         bootstrapCore();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (activeTab == TAB_LIBRARY) {
+            renderActiveTab();
+        }
+    }
+
+    private void setupBackNavigation() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (activeTab != TAB_HOME) {
+                    switchTab(TAB_HOME);
+                    return;
+                }
+                if (!activeCategoryId.isEmpty()) {
+                    activeCategoryId = "";
+                    activeFilters.clear();
+                    renderCategoryChips();
+                    loadCurrentSiteHome();
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastExitBackAt < 2000L) {
+                    finish();
+                } else {
+                    lastExitBackAt = now;
+                    Toast.makeText(MainActivity.this, "再按一次返回退出 Dragonfly", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
     }
 
     private void setupLanPushListener() {
@@ -156,6 +203,22 @@ public class MainActivity extends AppCompatActivity {
                     runSearch(keyword);
                 });
             }
+
+            @Override
+            public void onPushCloudDrive(CloudDriveStore.Config config) {
+                new Thread(() -> {
+                    CloudDriveStore.get().save(getApplicationContext(), config);
+                    JarLoader.get().clear();
+                    Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
+                    if (repo != null && !repo.spiderJar.isEmpty()) {
+                        JarLoader.get().preload(getApplicationContext(), repo.spiderJar);
+                    }
+                    handler.post(() -> {
+                        Toast.makeText(MainActivity.this, "已收到并同步网盘凭据", Toast.LENGTH_SHORT).show();
+                        if (activeTab == TAB_CONFIG) renderActiveTab();
+                    });
+                }).start();
+            }
         });
     }
 
@@ -171,7 +234,7 @@ public class MainActivity extends AppCompatActivity {
         topBar.setBackgroundColor(Theme.BG_SURFACE);
         Theme.applyTopInsetPadding(topBar, BuildConfig.IS_TV ? 24 : 14, 10, BuildConfig.IS_TV ? 24 : 14, 10);
 
-        homeSitePill = Theme.makeIconPill(this, Icons.Name.HOME, "配置数据源", Icons.Name.CHEVRON_DOWN, true);
+        homeSitePill = Theme.makeIconPill(this, Icons.Name.HOME, "配置数据源", Icons.Name.CHEVRON_DOWN, true, !BuildConfig.IS_TV);
         homeSiteLabel = homeSitePill.findViewWithTag("pill_label");
         homeSitePill.setOnClickListener(v -> showHomeSitePicker());
 
@@ -213,12 +276,10 @@ public class MainActivity extends AppCompatActivity {
             topBar.addView(clockView, clp);
             handler.post(clockTick);
         } else {
-            // Mobile Top App Bar: Content-hugging Home Site Pill (left, bounded maxWidth) + Subtle Status + Search Shortcut (right)
-            // Zero overflow at 360dp-390dp; zero redundant "配置" button since it lives in Bottom Nav!
+            // Mobile Top App Bar: Flex-bounded Home Site Pill (never clips chevron at 360dp!) + Subtle Status + Search Shortcut
             FrameLayout pillHolder = new FrameLayout(this);
-            homeSiteLabel.setMaxWidth(Theme.dp(this, 196));
             pillHolder.addView(homeSitePill, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
             LinearLayout.LayoutParams hpLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             hpLp.rightMargin = Theme.dp(this, 8);
             topBar.addView(pillHolder, hpLp);
@@ -351,6 +412,7 @@ public class MainActivity extends AppCompatActivity {
         HybridSpiderService.get().bootstrap(this, new HybridSpiderService.ResultCallback<Models.ActiveRepo>() {
             @Override
             public void onSuccess(Models.ActiveRepo repo) {
+                loadLocalPrefsAsync();
                 onRepoStateUpdated(true);
             }
 
@@ -362,8 +424,27 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void loadLocalPrefsAsync() {
+        new Thread(() -> {
+            List<String> rec = loadRecentSearchesSync();
+            String live = "";
+            try {
+                String raw = CoreBridge.getKvSync("custom_live_url");
+                if (raw != null) live = raw.trim();
+            } catch (Throwable ignored) {
+            }
+            final String finalLive = live;
+            handler.post(() -> {
+                cachedRecentSearches.clear();
+                cachedRecentSearches.addAll(rec);
+                cachedCustomLiveUrl = finalLive;
+            });
+        }).start();
+    }
+
     private void onRepoStateUpdated(boolean loadHome) {
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
+        cachedHomeView = null;
         if (repo == null) {
             currentSite = null;
             categories = new ArrayList<>();
@@ -442,8 +523,19 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        if (cachedHomeView != null) {
+            ViewGroup parent = (ViewGroup) cachedHomeView.getParent();
+            if (parent != null) parent.removeView(cachedHomeView);
+            contentHost.addView(cachedHomeView);
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            updateCategoryChipStylesInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
 
         // Category Strip + Filter Pill + Refresh Icon
         LinearLayout catBar = new LinearLayout(this);
@@ -478,7 +570,10 @@ public class MainActivity extends AppCompatActivity {
         renderCategoryChips();
 
         FrameLayout gridWrap = new FrameLayout(this);
+        gridWrap.setClipChildren(false);
+        gridWrap.setClipToPadding(false);
         RecyclerView rv = new RecyclerView(this);
+        rv.setClipChildren(false);
         rv.setClipToPadding(false);
         int gPad = Theme.dp(this, BuildConfig.IS_TV ? 18 : 8);
         rv.setPadding(gPad, Theme.dp(this, 4), gPad, Theme.dp(this, 20));
@@ -523,6 +618,7 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         box.addView(gridWrap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        cachedHomeView = box;
         contentHost.addView(box);
     }
 
@@ -564,17 +660,22 @@ public class MainActivity extends AppCompatActivity {
     private void renderCategoryChips() {
         if (categoryRow == null) return;
         categoryRow.removeAllViews();
+        categoryButtons.clear();
+        categoryButtonIds.clear();
 
         Button recBtn = Theme.makeChipButton(this, "推荐", activeCategoryId.isEmpty());
         recBtn.setOnClickListener(v -> {
             activeCategoryId = "";
             activeFilters.clear();
+            updateCategoryChipStylesInPlace();
             loadCurrentSiteHome();
         });
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.rightMargin = Theme.dp(this, 6);
         categoryRow.addView(recBtn, rlp);
+        categoryButtons.add(recBtn);
+        categoryButtonIds.add("");
 
         for (Models.CategoryItem c : categories) {
             boolean selected = c.id.equals(activeCategoryId);
@@ -584,15 +685,29 @@ public class MainActivity extends AppCompatActivity {
                 activeFilters.clear();
                 activePage = 1;
                 hasMorePages = true;
-                renderCategoryChips();
+                updateCategoryChipStylesInPlace();
                 loadCategoryPage(1, false);
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.rightMargin = Theme.dp(this, 6);
             categoryRow.addView(cb, lp);
+            categoryButtons.add(cb);
+            categoryButtonIds.add(c.id);
         }
 
+        updateFilterPillVisual();
+    }
+
+    private void updateCategoryChipStylesInPlace() {
+        for (int i = 0; i < categoryButtons.size() && i < categoryButtonIds.size(); i++) {
+            boolean selected = categoryButtonIds.get(i).equals(activeCategoryId);
+            Theme.styleChip(this, categoryButtons.get(i), selected);
+        }
+        updateFilterPillVisual();
+    }
+
+    private void updateFilterPillVisual() {
         if (filterPill != null) {
             List<Models.FilterGroup> fg = findActiveCategoryFilters();
             boolean hasFilters = fg != null && !fg.isEmpty();
@@ -623,8 +738,19 @@ public class MainActivity extends AppCompatActivity {
         wrapper.setOrientation(LinearLayout.VERTICAL);
 
         ScrollView sv = new ScrollView(this);
+        if (cachedHomeView != null) {
+            ViewGroup parent = (ViewGroup) cachedHomeView.getParent();
+            if (parent != null) parent.removeView(cachedHomeView);
+            contentHost.addView(cachedHomeView);
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            updateCategoryChipStylesInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
 
         for (Models.FilterGroup fg : groups) {
             box.addView(Theme.makeTitle(this, fg.name, 13.5f));
@@ -716,13 +842,17 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadCurrentSiteHome() {
         if (currentSite == null) return;
+        long seq = ++homeReqSeq;
         activeCategoryId = "";
         activeFilters.clear();
         activePage = 1;
         hasMorePages = true;
-        if (activeTab == TAB_HOME && homeProgress == null) {
+        loadingMore = false;
+        if (activeTab == TAB_HOME && (cachedHomeView == null || homeProgress == null)) {
             renderActiveTab();
         }
+        homeItems.clear();
+        if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
         if (homeProgress != null && (homeSwipeRefresh == null || !homeSwipeRefresh.isRefreshing())) {
             homeProgress.setVisibility(View.VISIBLE);
         }
@@ -732,7 +862,7 @@ public class MainActivity extends AppCompatActivity {
         HybridSpiderService.get().loadHome(this, targetSite, new HybridSpiderService.ResultCallback<Models.HomeResult>() {
             @Override
             public void onSuccess(Models.HomeResult data) {
-                if (isFinishing() || currentSite == null || !currentSite.key.equals(targetSite.key)) return;
+                if (isFinishing() || seq != homeReqSeq || currentSite == null || !currentSite.key.equals(targetSite.key)) return;
                 if (homeProgress != null) homeProgress.setVisibility(View.GONE);
                 if (homeSwipeRefresh != null) homeSwipeRefresh.setRefreshing(false);
                 categories = data.categories;
@@ -745,9 +875,11 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onError(String message) {
-                if (isFinishing()) return;
+                if (isFinishing() || seq != homeReqSeq) return;
                 if (homeProgress != null) homeProgress.setVisibility(View.GONE);
                 if (homeSwipeRefresh != null) homeSwipeRefresh.setRefreshing(false);
+                homeItems.clear();
+                if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
                 statusPill.setText("切换首页源");
                 Toast.makeText(MainActivity.this, "「" + targetSite.name + "」加载失败，可点击左上角切换首页源", Toast.LENGTH_LONG).show();
             }
@@ -756,9 +888,14 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadCategoryPage(int page, boolean append) {
         if (currentSite == null || activeCategoryId.isEmpty()) return;
+        final long seq = append ? homeReqSeq : ++homeReqSeq;
         loadingMore = true;
-        if (!append && homeProgress != null && (homeSwipeRefresh == null || !homeSwipeRefresh.isRefreshing())) {
-            homeProgress.setVisibility(View.VISIBLE);
+        if (!append) {
+            homeItems.clear();
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            if (homeProgress != null && (homeSwipeRefresh == null || !homeSwipeRefresh.isRefreshing())) {
+                homeProgress.setVisibility(View.VISIBLE);
+            }
         }
         Models.SiteItem targetSite = currentSite;
         String targetCat = activeCategoryId;
@@ -766,8 +903,11 @@ public class MainActivity extends AppCompatActivity {
                 new HybridSpiderService.ResultCallback<List<Models.VodItem>>() {
                     @Override
                     public void onSuccess(List<Models.VodItem> data) {
+                        if (isFinishing() || seq != homeReqSeq || currentSite == null
+                                || !currentSite.key.equals(targetSite.key) || !targetCat.equals(activeCategoryId)) {
+                            return;
+                        }
                         loadingMore = false;
-                        if (isFinishing()) return;
                         if (homeProgress != null) homeProgress.setVisibility(View.GONE);
                         if (homeSwipeRefresh != null) homeSwipeRefresh.setRefreshing(false);
                         if (!append) homeItems.clear();
@@ -782,14 +922,22 @@ public class MainActivity extends AppCompatActivity {
                             }
                             if (!dup) homeItems.add(item);
                         }
+                        int added = homeItems.size() - before;
                         activePage = page;
-                        hasMorePages = (homeItems.size() - before) >= 8;
+                        hasMorePages = added > 0;
                         statusPill.setText("P" + page + " · " + homeItems.size() + "部");
-                        if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+                        if (homeAdapter != null) {
+                            if (append && added > 0) {
+                                homeAdapter.notifyItemRangeInserted(before, added);
+                            } else {
+                                homeAdapter.notifyDataSetChanged();
+                            }
+                        }
                     }
 
                     @Override
                     public void onError(String message) {
+                        if (isFinishing() || seq != homeReqSeq) return;
                         loadingMore = false;
                         if (homeProgress != null) homeProgress.setVisibility(View.GONE);
                         if (homeSwipeRefresh != null) homeSwipeRefresh.setRefreshing(false);
@@ -919,8 +1067,19 @@ public class MainActivity extends AppCompatActivity {
     // -------------------------------------------------------------------------
 
     private void renderSearchTab() {
+        if (cachedHomeView != null) {
+            ViewGroup parent = (ViewGroup) cachedHomeView.getParent();
+            if (parent != null) parent.removeView(cachedHomeView);
+            contentHost.addView(cachedHomeView);
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            updateCategoryChipStylesInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
         int hPad = Theme.dp(this, BuildConfig.IS_TV ? 24 : 12);
 
         // Sleek Unified Search Pill
@@ -996,15 +1155,14 @@ public class MainActivity extends AppCompatActivity {
         swLp.setMargins(hPad, Theme.dp(this, 12), hPad, Theme.dp(this, 6));
         box.addView(searchWrap, swLp);
 
-        // Recent Search Chips (compact horizontal strip when history exists)
-        List<String> recent = loadRecentSearches();
-        if (!recent.isEmpty()) {
+        // Recent Search Chips (cached off main thread + Clear history button)
+        if (!cachedRecentSearches.isEmpty()) {
             HorizontalScrollView recScroll = new HorizontalScrollView(this);
             recScroll.setHorizontalScrollBarEnabled(false);
             LinearLayout recRow = new LinearLayout(this);
             recRow.setOrientation(LinearLayout.HORIZONTAL);
             recRow.setPadding(hPad, Theme.dp(this, 2), hPad, Theme.dp(this, 4));
-            for (String kw : recent) {
+            for (String kw : cachedRecentSearches) {
                 Button rb = Theme.makeChipButton(this, kw, false);
                 rb.setTextSize(12f);
                 rb.setMinHeight(Theme.dp(this, 30));
@@ -1020,6 +1178,17 @@ public class MainActivity extends AppCompatActivity {
                 lp.rightMargin = Theme.dp(this, 6);
                 recRow.addView(rb, lp);
             }
+            Button clearRecBtn = Theme.makeChipButton(this, "清空", false);
+            clearRecBtn.setTextSize(11.5f);
+            clearRecBtn.setTextColor(Theme.ACCENT_RED);
+            clearRecBtn.setMinHeight(Theme.dp(this, 30));
+            clearRecBtn.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+            clearRecBtn.setOnClickListener(v -> {
+                cachedRecentSearches.clear();
+                new Thread(() -> CoreBridge.setKvSync("android_recent_searches", "")).start();
+                renderActiveTab();
+            });
+            recRow.addView(clearRecBtn);
             recScroll.addView(recRow);
             box.addView(recScroll);
         }
@@ -1053,7 +1222,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private List<String> loadRecentSearches() {
+    private List<String> loadRecentSearchesSync() {
         List<String> out = new ArrayList<>();
         try {
             String raw = CoreBridge.getKvSync("android_recent_searches");
@@ -1071,16 +1240,18 @@ public class MainActivity extends AppCompatActivity {
     private void saveRecentSearch(String kw) {
         if (kw == null || kw.trim().isEmpty()) return;
         String clean = kw.trim();
+        cachedRecentSearches.remove(clean);
+        cachedRecentSearches.add(0, clean);
+        while (cachedRecentSearches.size() > 8) {
+            cachedRecentSearches.remove(cachedRecentSearches.size() - 1);
+        }
+        List<String> snapshot = new ArrayList<>(cachedRecentSearches);
         new Thread(() -> {
             try {
-                List<String> cur = loadRecentSearches();
-                cur.remove(clean);
-                cur.add(0, clean);
-                if (cur.size() > 8) cur = cur.subList(0, 8);
                 StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < cur.size(); i++) {
+                for (int i = 0; i < snapshot.size(); i++) {
                     if (i > 0) sb.append('\n');
-                    sb.append(cur.get(i));
+                    sb.append(snapshot.get(i));
                 }
                 CoreBridge.setKvSync("android_recent_searches", sb.toString());
             } catch (Throwable ignored) {
@@ -1093,6 +1264,7 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "请先输入搜索关键词", Toast.LENGTH_SHORT).show();
             return;
         }
+        final long seq = ++searchReqSeq;
         lastSearchQuery = keyword.trim();
         saveRecentSearch(lastSearchQuery);
         if (activeSearchInput != null && !lastSearchQuery.equals(activeSearchInput.getText().toString())) {
@@ -1105,7 +1277,7 @@ public class MainActivity extends AppCompatActivity {
         HybridSpiderService.get().searchAllSites(this, lastSearchQuery, null, false, new HybridSpiderService.SearchStreamCallback() {
             @Override
             public void onBatch(List<Models.VodItem> newItems, int doneSites, int totalSites) {
-                if (isFinishing()) return;
+                if (isFinishing() || seq != searchReqSeq) return;
                 int start = searchItems.size();
                 searchItems.addAll(newItems);
                 if (searchAdapter != null) searchAdapter.notifyItemRangeInserted(start, newItems.size());
@@ -1116,9 +1288,13 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onComplete(int totalItems, int doneSites, int totalSites) {
-                if (isFinishing()) return;
+                if (isFinishing() || seq != searchReqSeq) return;
                 if (searchStatusText != null) {
-                    searchStatusText.setText("搜索完成 · 共 " + searchItems.size() + " 条（" + totalSites + " 站）");
+                    if (searchItems.isEmpty()) {
+                        searchStatusText.setText("未找到「" + lastSearchQuery + "」相关结果，可尝试简化片名或更换订阅仓");
+                    } else {
+                        searchStatusText.setText("搜索完成 · 共 " + searchItems.size() + " 条（" + totalSites + " 站）");
+                    }
                 }
             }
         });
@@ -1130,12 +1306,44 @@ public class MainActivity extends AppCompatActivity {
 
     private void renderLibraryTab() {
         ScrollView sv = new ScrollView(this);
+        if (cachedHomeView != null) {
+            ViewGroup parent = (ViewGroup) cachedHomeView.getParent();
+            if (parent != null) parent.removeView(cachedHomeView);
+            contentHost.addView(cachedHomeView);
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            updateCategoryChipStylesInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
         int pad = Theme.dp(this, BuildConfig.IS_TV ? 24 : 14);
         box.setPadding(pad, Theme.dp(this, 14), pad, Theme.dp(this, 28));
 
-        box.addView(Theme.makeTitle(this, "观看历史", 17f));
+        LinearLayout histHeader = new LinearLayout(this);
+        histHeader.setOrientation(LinearLayout.HORIZONTAL);
+        histHeader.setGravity(Gravity.CENTER_VERTICAL);
+        histHeader.addView(Theme.makeTitle(this, "观看历史", 17f),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button clearHistBtn = Theme.makeChipButton(this, "清空历史", false);
+        clearHistBtn.setTextSize(11.5f);
+        clearHistBtn.setTextColor(Theme.ACCENT_RED);
+        clearHistBtn.setMinHeight(Theme.dp(this, 30));
+        clearHistBtn.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+        clearHistBtn.setOnClickListener(v -> Theme.makeDarkAlert(this)
+                .setTitle("清空观看历史")
+                .setMessage("确定清空全部观看记录吗？")
+                .setPositiveButton("清空", (d, w) -> CoreBridge.clearHistory((ok, env, err) -> {
+                    Toast.makeText(this, ok ? "已清空观看历史" : ("清空失败: " + err), Toast.LENGTH_SHORT).show();
+                    if (activeTab == TAB_LIBRARY) renderActiveTab();
+                }))
+                .setNegativeButton("取消", null)
+                .show());
+        histHeader.addView(clearHistBtn);
+        box.addView(histHeader);
+
         LinearLayout histList = new LinearLayout(this);
         histList.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
@@ -1156,21 +1364,29 @@ public class MainActivity extends AppCompatActivity {
             histList.removeAllViews();
             JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
             if (arr == null || arr.length() == 0) {
+                clearHistBtn.setVisibility(View.GONE);
                 histList.addView(Theme.makeMuted(this, "暂无观看记录，播放影片后自动同步续播进度。", 13f));
                 return;
             }
+            clearHistBtn.setVisibility(View.VISIBLE);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject h = arr.optJSONObject(i);
                 if (h == null) continue;
                 String sk = h.optString("site_key", "");
                 String vid = h.optString("vod_id", "");
                 String title = h.optString("title", "影片");
+                String playFlag = h.optString("play_flag", "");
+                int epIdx = h.optInt("episode_index", 0);
                 String epName = h.optString("episode_name", "");
                 long pos = h.optLong("position_ms", 0L);
                 String poster = h.isNull("poster") ? "" : h.optString("poster", "");
                 String sub = (epName.isEmpty() ? "继续观看" : epName) + "  ·  " + Models.formatDuration(pos);
                 histList.addView(makeMediaRow(title, sub, poster,
-                        () -> DetailActivity.launch(this, sk, vid, title, poster, pos)));
+                        () -> DetailActivity.launch(this, sk, vid, title, poster, playFlag, epIdx, pos),
+                        () -> CoreBridge.deleteHistory(sk, vid, (dok, denv, derr) -> {
+                            Toast.makeText(this, dok ? "已删除记录" : ("删除失败: " + derr), Toast.LENGTH_SHORT).show();
+                            if (activeTab == TAB_LIBRARY) renderActiveTab();
+                        })));
             }
         });
 
@@ -1190,7 +1406,22 @@ public class MainActivity extends AppCompatActivity {
                 String poster = f.isNull("poster") ? "" : f.optString("poster", "");
                 String remarks = f.optString("remarks", "已收藏");
                 favList.addView(makeMediaRow(title, remarks.isEmpty() ? "已收藏" : remarks, poster,
-                        () -> DetailActivity.launch(this, sk, vid, title, poster, 0L)));
+                        () -> DetailActivity.launch(this, sk, vid, title, poster, 0L),
+                        () -> {
+                            try {
+                                JSONObject payload = new JSONObject();
+                                payload.put("id", sk + "::" + vid);
+                                payload.put("site_key", sk);
+                                payload.put("vod_id", vid);
+                                payload.put("title", title);
+                                payload.put("created_at", System.currentTimeMillis() / 1000L);
+                                CoreBridge.toggleFavorite(payload.toString(), (tok, tenv, terr) -> {
+                                    Toast.makeText(this, tok ? "已移除收藏" : ("操作失败: " + terr), Toast.LENGTH_SHORT).show();
+                                    if (activeTab == TAB_LIBRARY) renderActiveTab();
+                                });
+                            } catch (Throwable ignored) {
+                            }
+                        }));
             }
         });
 
@@ -1198,14 +1429,14 @@ public class MainActivity extends AppCompatActivity {
         contentHost.addView(sv);
     }
 
-    private View makeMediaRow(String title, String subtitle, String poster, Runnable onClick) {
+    private View makeMediaRow(String title, String subtitle, String poster, Runnable onClick, Runnable onDelete) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setFocusable(true);
         row.setClickable(true);
         row.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, false, 12f));
-        row.setPadding(Theme.dp(this, 10), Theme.dp(this, 8), Theme.dp(this, 12), Theme.dp(this, 8));
+        row.setPadding(Theme.dp(this, 10), Theme.dp(this, 8), Theme.dp(this, 10), Theme.dp(this, 8));
         Theme.attachPressFeedback(row, 0.98f);
         row.setOnClickListener(v -> onClick.run());
 
@@ -1235,7 +1466,15 @@ public class MainActivity extends AppCompatActivity {
 
         ImageView playIv = new ImageView(this);
         playIv.setImageDrawable(Icons.of(this, Icons.Name.PLAY, 16f, Theme.ACCENT_AMBER));
-        row.addView(playIv, new LinearLayout.LayoutParams(Theme.dp(this, 16), Theme.dp(this, 16)));
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(Theme.dp(this, 16), Theme.dp(this, 16));
+        pLp.rightMargin = Theme.dp(this, 8);
+        row.addView(playIv, pLp);
+
+        if (onDelete != null) {
+            ImageView delIv = Theme.makeIconButton(this, Icons.Name.TRASH, Theme.TEXT_MUTED, Theme.BG_PILL_SUBTLE, "删除");
+            delIv.setOnClickListener(v -> onDelete.run());
+            row.addView(delIv, new LinearLayout.LayoutParams(Theme.dp(this, 32), Theme.dp(this, 32)));
+        }
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1250,8 +1489,19 @@ public class MainActivity extends AppCompatActivity {
 
     private void renderConfigTab() {
         ScrollView sv = new ScrollView(this);
+        if (cachedHomeView != null) {
+            ViewGroup parent = (ViewGroup) cachedHomeView.getParent();
+            if (parent != null) parent.removeView(cachedHomeView);
+            contentHost.addView(cachedHomeView);
+            if (homeAdapter != null) homeAdapter.notifyDataSetChanged();
+            updateCategoryChipStylesInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
         int pad = Theme.dp(this, BuildConfig.IS_TV ? 24 : 14);
         box.setPadding(pad, Theme.dp(this, 14), pad, Theme.dp(this, 28));
 
@@ -1285,6 +1535,45 @@ public class MainActivity extends AppCompatActivity {
         ibLp.topMargin = Theme.dp(this, 10);
         importCard.addView(importBtn, ibLp);
         box.addView(importCard);
+
+        // Section 1.5: Cloud-Drive Pre-Configuration (Quark / UC / Ali / 115 / Baidu / TianYi / 123 / Bili)
+        CloudDriveStore.Config cloudCfg = CloudDriveStore.get().getCached();
+        int cloudCount = cloudCfg.configuredCount();
+        LinearLayout cloudCard = makeSectionCard(
+                "网盘账号预配置（夸克 / UC / 阿里 / 115 等）",
+                cloudCount > 0
+                        ? ("已提前配置 " + cloudCount + " 项凭据，自动同步给玩偶/聚剧等网盘爬虫与 /file/tokenm.json")
+                        : "提前填入夸克、UC、阿里云盘、115 等 Cookie/Token，看 4K 网盘源免反复扫码");
+
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        addCloudBadge(statusRow, "夸克", !cloudCfg.quarkCookie.isEmpty());
+        addCloudBadge(statusRow, "UC", !cloudCfg.ucCookie.isEmpty());
+        addCloudBadge(statusRow, "阿里", !cloudCfg.aliToken.isEmpty() || !cloudCfg.aliOpenToken.isEmpty());
+        addCloudBadge(statusRow, "115", !cloudCfg.cookie115.isEmpty());
+        addCloudBadge(statusRow, "百度", !cloudCfg.baiduCookie.isEmpty());
+        addCloudBadge(statusRow, "天翼", !cloudCfg.tianyiCookie.isEmpty());
+        addCloudBadge(statusRow, "123", !cloudCfg.cookie123.isEmpty());
+        addCloudBadge(statusRow, "B站", !cloudCfg.biliCookie.isEmpty());
+        chipScroll.addView(statusRow);
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srLp.topMargin = Theme.dp(this, 10);
+        cloudCard.addView(chipScroll, srLp);
+
+        Button editCloudBtn = Theme.makeChipButton(this, cloudCount > 0 ? "管理 / 修改网盘 Cookie" : "立即配置夸克 / UC 等网盘", true);
+        editCloudBtn.setOnClickListener(v -> showCloudDriveEditor());
+        LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ecLp.topMargin = Theme.dp(this, 10);
+        cloudCard.addView(editCloudBtn, ecLp);
+
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ccLp.topMargin = Theme.dp(this, 14);
+        box.addView(cloudCard, ccLp);
 
         // Section 2: Saved Repos
         List<Models.RepoRecordItem> repos = HybridSpiderService.get().getSavedRepos();
@@ -1353,7 +1642,7 @@ public class MainActivity extends AppCompatActivity {
                 addSmallMargin(btnBar, renameBtn);
 
                 Button refreshBtn = Theme.makeChipButton(this, "刷新", false);
-                refreshBtn.setOnClickListener(v -> importRepo(r.url, r.name));
+                refreshBtn.setOnClickListener(v -> importRepo(r.url, r.name, false, true));
                 addSmallMargin(btnBar, refreshBtn);
 
                 Button delBtn = Theme.makeChipButton(this, "删除", false);
@@ -1380,12 +1669,12 @@ public class MainActivity extends AppCompatActivity {
         liveRow.setOrientation(LinearLayout.HORIZONTAL);
         liveRow.setGravity(Gravity.CENTER_VERTICAL);
         EditText liveEt = Theme.makeInput(this, "M3U / TXT 直播源地址");
-        String curLive = CoreBridge.getKvSync("custom_live_url");
-        if (curLive != null) liveEt.setText(curLive);
+        if (!cachedCustomLiveUrl.isEmpty()) liveEt.setText(cachedCustomLiveUrl);
         Button saveLiveBtn = Theme.makeChipButton(this, "保存", true);
         saveLiveBtn.setOnClickListener(v -> {
-            String u = liveEt.getText().toString().trim();
-            CoreBridge.setKvSync("custom_live_url", u);
+            String u = extractFirstUrl(liveEt.getText().toString().trim());
+            cachedCustomLiveUrl = u;
+            new Thread(() -> CoreBridge.setKvSync("custom_live_url", u)).start();
             hideKeyboard(liveEt);
             Toast.makeText(this, u.isEmpty() ? "已恢复使用仓库内置直播源" : "已保存独立直播源", Toast.LENGTH_SHORT).show();
         });
@@ -1403,16 +1692,40 @@ public class MainActivity extends AppCompatActivity {
         box.addView(liveCard, lcLp);
 
         // Section 4: LAN Push & Engine Info
-        LinearLayout infoCard = makeSectionCard("局域网推送与内核", "手机浏览器访问下方地址即可向本机推送配置与搜片词");
+        LinearLayout infoCard = makeSectionCard("局域网推送与内核", "手机或电脑浏览器访问下方地址，可直接推送配置、搜片词及夸克/UC 网盘 Cookie");
+        String lanUrl = LocalProxyServer.getLanBaseUrl(this);
+        LinearLayout lanRow = new LinearLayout(this);
+        lanRow.setOrientation(LinearLayout.HORIZONTAL);
+        lanRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView lanTv = new TextView(this);
-        lanTv.setText(LocalProxyServer.getLanBaseUrl(this));
+        lanTv.setText(lanUrl);
         lanTv.setTextColor(Theme.ACCENT_CYAN);
-        lanTv.setTextSize(14f);
+        lanTv.setTextSize(13.5f);
         lanTv.setTypeface(Typeface.MONOSPACE);
+        lanTv.setSingleLine(true);
+        lanTv.setEllipsize(TextUtils.TruncateAt.END);
+        lanRow.addView(lanTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button copyLanBtn = Theme.makeChipButton(this, "复制地址", false);
+        copyLanBtn.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Dragonfly LAN Push", lanUrl));
+                    Toast.makeText(this, "已复制推送地址：" + lanUrl, Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+        LinearLayout.LayoutParams cpyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpyLp.leftMargin = Theme.dp(this, 8);
+        lanRow.addView(copyLanBtn, cpyLp);
+
         LinearLayout.LayoutParams lanLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lanLp.topMargin = Theme.dp(this, 8);
-        infoCard.addView(lanTv, lanLp);
+        infoCard.addView(lanRow, lanLp);
 
         TextView verTv = Theme.makeMuted(this,
                 "Dragonfly " + BuildConfig.VERSION_NAME + " · Media3 ExoPlayer 1.5.1 · TVBox JAR · Rust Core",
@@ -1429,6 +1742,152 @@ public class MainActivity extends AppCompatActivity {
 
         sv.addView(box);
         contentHost.addView(sv);
+    }
+
+    private void addCloudBadge(LinearLayout row, String name, boolean configured) {
+        TextView tv = new TextView(this);
+        tv.setText(configured ? (name + " ✓") : name);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(configured ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tv.setTextColor(configured ? Theme.ACCENT_GREEN : Theme.TEXT_MUTED);
+        tv.setBackground(Theme.roundedRect(
+                configured ? 0x2234D399 : Theme.BG_PILL_SUBTLE,
+                configured ? 0x6634D399 : Theme.BORDER_HAIRLINE,
+                0.7f,
+                12f,
+                this));
+        tv.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = Theme.dp(this, 6);
+        row.addView(tv, lp);
+    }
+
+    private void showCloudDriveEditor() {
+        CloudDriveStore.Config cur = CloudDriveStore.get().getCached();
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setOrientation(LinearLayout.VERTICAL);
+
+        if (BuildConfig.IS_TV) {
+            LinearLayout tvTip = new LinearLayout(this);
+            tvTip.setOrientation(LinearLayout.VERTICAL);
+            tvTip.setBackground(Theme.roundedRect(Theme.BG_PILL_ACTIVE, Theme.BORDER_ACTIVE, 0.8f, 12f, this));
+            tvTip.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+            TextView tipTitle = Theme.makeTitle(this, "电视端推荐用手机推送网盘 Cookie（免遥控器输入）", 13.5f);
+            tipTitle.setTextColor(Theme.ACCENT_AMBER);
+            tvTip.addView(tipTitle);
+            String lanUrl = LocalProxyServer.getLanBaseUrl(this);
+            TextView tipSub = Theme.makeMuted(this, "同一 Wi-Fi 下手机浏览器访问：" + lanUrl + " 即可粘贴并一键同步夸克 / UC / 阿里凭据", 12f);
+            tipSub.setTextColor(Theme.TEXT_PRIMARY);
+            tvTip.addView(tipSub);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.bottomMargin = Theme.dp(this, 10);
+            wrapper.addView(tvTip, tlp);
+        }
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+
+        EditText quarkEt = addCloudField(form, "夸克网盘 Cookie（最常用，含 __pus / __kp）", cur.quarkCookie);
+        EditText ucEt = addCloudField(form, "UC 网盘 Cookie（含 __pus / kps）", cur.ucCookie);
+        EditText aliEt = addCloudField(form, "阿里云盘 32位 Refresh Token", cur.aliToken);
+        EditText aliOpenEt = addCloudField(form, "阿里云盘 Open Token（280位，选填）", cur.aliOpenToken);
+        EditText c115Et = addCloudField(form, "115 网盘 Cookie（UID / CID / SEID）", cur.cookie115);
+        EditText baiduEt = addCloudField(form, "百度网盘 Cookie（BDUSS）", cur.baiduCookie);
+        EditText tianyiEt = addCloudField(form, "天翼云盘 Cookie", cur.tianyiCookie);
+        EditText c123Et = addCloudField(form, "123 云盘 Cookie / Token", cur.cookie123);
+        EditText biliEt = addCloudField(form, "哔哩哔哩 Cookie（解锁高画质）", cur.biliCookie);
+
+        sv.addView(form);
+        wrapper.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, BuildConfig.IS_TV ? 280 : 340)));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = Theme.dp(this, 10);
+
+        Button clearBtn = Theme.makeChipButton(this, "清空全部", false);
+        clearBtn.setTextColor(Theme.ACCENT_RED);
+        Button saveBtn = Theme.makePrimaryButton(this, "保存并同步到爬虫");
+        footer.addView(clearBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f);
+        slp.leftMargin = Theme.dp(this, 10);
+        footer.addView(saveBtn, slp);
+        wrapper.addView(footer, flp);
+
+        final android.app.Dialog dialog;
+        if (BuildConfig.IS_TV) {
+            wrapper.setPadding(Theme.dp(this, 16), Theme.dp(this, 10), Theme.dp(this, 16), Theme.dp(this, 10));
+            dialog = Theme.makeDarkAlert(this)
+                    .setTitle("网盘账号预配置")
+                    .setView(wrapper)
+                    .create();
+        } else {
+            dialog = Theme.makeDarkSheet(this, "网盘账号预配置", wrapper);
+        }
+
+        clearBtn.setOnClickListener(v -> {
+            quarkEt.setText("");
+            ucEt.setText("");
+            aliEt.setText("");
+            aliOpenEt.setText("");
+            c115Et.setText("");
+            baiduEt.setText("");
+            tianyiEt.setText("");
+            c123Et.setText("");
+            biliEt.setText("");
+        });
+
+        saveBtn.setOnClickListener(v -> {
+            CloudDriveStore.Config next = new CloudDriveStore.Config();
+            next.quarkCookie = quarkEt.getText().toString().trim();
+            next.ucCookie = ucEt.getText().toString().trim();
+            next.aliToken = aliEt.getText().toString().trim();
+            next.aliOpenToken = aliOpenEt.getText().toString().trim();
+            next.cookie115 = c115Et.getText().toString().trim();
+            next.baiduCookie = baiduEt.getText().toString().trim();
+            next.tianyiCookie = tianyiEt.getText().toString().trim();
+            next.cookie123 = c123Et.getText().toString().trim();
+            next.biliCookie = biliEt.getText().toString().trim();
+            dialog.dismiss();
+            new Thread(() -> {
+                CloudDriveStore.get().save(getApplicationContext(), next);
+                JarLoader.get().clear();
+                Models.ActiveRepo active = HybridSpiderService.get().getActiveRepo();
+                if (active != null && !active.spiderJar.isEmpty()) {
+                    JarLoader.get().preload(getApplicationContext(), active.spiderJar);
+                }
+                handler.post(() -> {
+                    Toast.makeText(this, "已保存 " + next.configuredCount() + " 项网盘凭据并热同步到爬虫", Toast.LENGTH_SHORT).show();
+                    if (activeTab == TAB_CONFIG) renderActiveTab();
+                });
+            }).start();
+        });
+
+        dialog.show();
+    }
+
+    private EditText addCloudField(LinearLayout parent, String label, String initialValue) {
+        TextView lbl = Theme.makeMuted(this, label, 12f);
+        lbl.setTextColor(Theme.TEXT_SECONDARY);
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lLp.topMargin = Theme.dp(this, 8);
+        parent.addView(lbl, lLp);
+
+        EditText et = Theme.makeInput(this, "粘贴 " + label.split("（")[0]);
+        et.setSingleLine(false);
+        et.setMaxLines(3);
+        et.setText(initialValue != null ? initialValue : "");
+        LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        eLp.topMargin = Theme.dp(this, 4);
+        parent.addView(et, eLp);
+        return et;
     }
 
     private LinearLayout makeSectionCard(String title, String subtitle) {
@@ -1452,7 +1911,21 @@ public class MainActivity extends AppCompatActivity {
         row.addView(child, lp);
     }
 
+    private static String extractFirstUrl(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("https?://[^\\s\"'<>，。；]+").matcher(trimmed);
+        if (m.find()) return m.group();
+        return trimmed;
+    }
+
     private void importRepo(String url, String customName) {
+        importRepo(url, customName, true, false);
+    }
+
+    private void importRepo(String rawUrl, String customName, boolean switchToHome, boolean forceJarRefresh) {
+        String url = extractFirstUrl(rawUrl);
         statusPill.setText("导入中");
         CoreBridge.syncRepoNamed(url, customName, (ok, env, err) -> {
             if (!ok || env == null) {
@@ -1470,13 +1943,27 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             JarLoader.get().clear();
-            Toast.makeText(this, "配置导入成功，正在加载首页...", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, switchToHome ? "配置导入成功，正在加载首页..." : "配置已刷新，正在同步最新插件...", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 try {
                     HybridSpiderService.get().refreshStateSync(getApplicationContext());
+                    if (forceJarRefresh) {
+                        Models.ActiveRepo active = HybridSpiderService.get().getActiveRepo();
+                        if (active != null && !active.spiderJar.isEmpty()) {
+                            try {
+                                JarLoader.get().getLoader(getApplicationContext(), active.spiderJar, true);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
                     handler.post(() -> {
-                        switchTab(TAB_HOME);
-                        onRepoStateUpdated(true);
+                        if (switchToHome) {
+                            switchTab(TAB_HOME);
+                            onRepoStateUpdated(true);
+                        } else {
+                            onRepoStateUpdated(false);
+                            if (activeTab == TAB_CONFIG) renderActiveTab();
+                        }
                     });
                 } catch (Throwable t) {
                     handler.post(() -> Toast.makeText(this, "刷新状态失败: " + t.getMessage(), Toast.LENGTH_LONG).show());

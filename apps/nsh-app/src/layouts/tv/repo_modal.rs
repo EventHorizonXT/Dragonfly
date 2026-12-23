@@ -295,6 +295,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                     }))
                     .child(dynamic(move || {
                         let entries = store.multi_repo_entries.get();
+                        let multi_len = entries.len();
                         let saved = store.repos.get();
                         if entries.is_empty() && saved.is_empty() {
                             return None;
@@ -371,140 +372,163 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x94a3b8)),
                                             )
-                                            .children(saved.into_iter().map(move |repo| {
-                                                let rid = repo.id.clone();
-                                                let repo_edit = repo.clone();
-                                                let id_sw = rid.clone();
-                                                let id_rf = rid.clone();
-                                                let id_del = rid.clone();
-                                                let is_act = repo.is_active;
-                                                view()
-                                                    .px(px(12.0))
-                                                    .py(px(8.0))
-                                                    .rounded(px(10.0))
-                                                    .bg(if is_act {
-                                                        rgb(0x282012)
-                                                    } else {
-                                                        rgb(0x182030)
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if is_act {
-                                                        rgb(0xf5a524)
-                                                    } else {
-                                                        rgb(0x263147)
-                                                    })
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        view()
-                                                            .test_id(&format!("repo-switch-{rid}"))
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(8.0))
-                                                            .cursor_pointer()
-                                                            .on_press(move || {
-                                                                store.switch_saved_repo(
-                                                                    id_sw.clone(),
+                                            .children(saved.into_iter().enumerate().map(
+                                                move |(s_idx, repo)| {
+                                                    let rid = repo.id.clone();
+                                                    let repo_edit = repo.clone();
+                                                    let id_sw = rid.clone();
+                                                    let id_rf = rid.clone();
+                                                    let id_del = rid.clone();
+                                                    let is_act = repo.is_active;
+                                                    let focus_slot = 3 + multi_len + s_idx;
+                                                    let is_focused = move || {
+                                                        focus.is(TvZone::RepoModal, focus_slot)
+                                                    };
+                                                    let row_ref = tv_focus_ref(is_focused);
+                                                    view()
+                                                        .element_ref(&row_ref)
+                                                        .px(px(12.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(if is_act {
+                                                            rgb(0x282012)
+                                                        } else {
+                                                            rgb(0x182030)
+                                                        })
+                                                        .border_2()
+                                                        .border_color(move || {
+                                                            if is_focused() {
+                                                                AdaptiveColor::rgb(
+                                                                    0xffffff, 0xffffff,
                                                                 )
-                                                            })
-                                                            .child(is_act.then(|| {
-                                                                tv_icon(
-                                                                    TvIcon::Check,
-                                                                    15.0,
-                                                                    "#FBBF24",
+                                                            } else if is_act {
+                                                                AdaptiveColor::rgb(
+                                                                    0xf5a524, 0xf5a524,
                                                                 )
-                                                            }))
-                                                            .child(
-                                                                text(repo.name)
-                                                                    .flex_1()
-                                                                    .min_w(px(0.0))
-                                                                    .text_sm()
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .number_of_lines(1)
-                                                                    .text_color(rgb(0xf8fafc)),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        view()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .flex_shrink_0()
-                                                            .child(
-                                                                view()
-                                                                    .test_id(&format!(
-                                                                        "repo-edit-{rid}"
-                                                                    ))
-                                                                    .w(px(32.0))
-                                                                    .h(px(32.0))
-                                                                    .rounded(px(8.0))
-                                                                    .bg(rgb(0x222c42))
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .cursor_pointer()
-                                                                    .on_press(move || {
-                                                                        store.start_edit_repo(
-                                                                            repo_edit.clone(),
+                                                            } else {
+                                                                AdaptiveColor::rgb(
+                                                                    0x263147, 0x263147,
+                                                                )
+                                                            }
+                                                        })
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            view()
+                                                                .test_id(&format!(
+                                                                    "repo-switch-{rid}"
+                                                                ))
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .cursor_pointer()
+                                                                .on_press(move || {
+                                                                    store.switch_saved_repo(
+                                                                        id_sw.clone(),
+                                                                    )
+                                                                })
+                                                                .child(is_act.then(|| {
+                                                                    tv_icon(
+                                                                        TvIcon::Check,
+                                                                        15.0,
+                                                                        "#FBBF24",
+                                                                    )
+                                                                }))
+                                                                .child(
+                                                                    text(repo.name)
+                                                                        .flex_1()
+                                                                        .min_w(px(0.0))
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
                                                                         )
-                                                                    })
-                                                                    .child(tv_icon(
-                                                                        TvIcon::Edit,
-                                                                        14.0,
-                                                                        "#E2E8F0",
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                view()
-                                                                    .test_id(&format!(
-                                                                        "repo-refresh-{rid}"
-                                                                    ))
-                                                                    .w(px(32.0))
-                                                                    .h(px(32.0))
-                                                                    .rounded(px(8.0))
-                                                                    .bg(rgb(0x222c42))
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .cursor_pointer()
-                                                                    .on_press(move || {
-                                                                        store.refresh_saved_repo(
-                                                                            id_rf.clone(),
-                                                                        )
-                                                                    })
-                                                                    .child(tv_icon(
-                                                                        TvIcon::Refresh,
-                                                                        14.0,
-                                                                        "#E2E8F0",
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                view()
-                                                                    .test_id(&format!(
-                                                                        "repo-delete-{rid}"
-                                                                    ))
-                                                                    .w(px(32.0))
-                                                                    .h(px(32.0))
-                                                                    .rounded(px(8.0))
-                                                                    .bg(rgb(0x3a1c22))
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .cursor_pointer()
-                                                                    .on_press(move || {
-                                                                        store.delete_saved_repo(
-                                                                            id_del.clone(),
-                                                                        )
-                                                                    })
-                                                                    .child(tv_icon(
-                                                                        TvIcon::Trash,
-                                                                        14.0,
-                                                                        "#FB7185",
-                                                                    )),
-                                                            ),
-                                                    )
-                                            }))
+                                                                        .number_of_lines(1)
+                                                                        .text_color(rgb(0xf8fafc)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    view()
+                                                                        .test_id(&format!(
+                                                                            "repo-edit-{rid}"
+                                                                        ))
+                                                                        .w(px(32.0))
+                                                                        .h(px(32.0))
+                                                                        .rounded(px(8.0))
+                                                                        .bg(rgb(0x222c42))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .on_press(move || {
+                                                                            store.start_edit_repo(
+                                                                                repo_edit.clone(),
+                                                                            )
+                                                                        })
+                                                                        .child(tv_icon(
+                                                                            TvIcon::Edit,
+                                                                            14.0,
+                                                                            "#E2E8F0",
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .test_id(&format!(
+                                                                            "repo-refresh-{rid}"
+                                                                        ))
+                                                                        .w(px(32.0))
+                                                                        .h(px(32.0))
+                                                                        .rounded(px(8.0))
+                                                                        .bg(rgb(0x222c42))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .on_press(move || {
+                                                                            store
+                                                                                .refresh_saved_repo(
+                                                                                    id_rf.clone(),
+                                                                                )
+                                                                        })
+                                                                        .child(tv_icon(
+                                                                            TvIcon::Refresh,
+                                                                            14.0,
+                                                                            "#E2E8F0",
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .test_id(&format!(
+                                                                            "repo-delete-{rid}"
+                                                                        ))
+                                                                        .w(px(32.0))
+                                                                        .h(px(32.0))
+                                                                        .rounded(px(8.0))
+                                                                        .bg(rgb(0x3a1c22))
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .on_press(move || {
+                                                                            store.delete_saved_repo(
+                                                                                id_del.clone(),
+                                                                            )
+                                                                        })
+                                                                        .child(tv_icon(
+                                                                            TvIcon::Trash,
+                                                                            14.0,
+                                                                            "#FB7185",
+                                                                        )),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
                                     })),
                             ),
                         )

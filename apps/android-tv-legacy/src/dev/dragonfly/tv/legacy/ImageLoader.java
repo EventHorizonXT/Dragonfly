@@ -33,9 +33,10 @@ public final class ImageLoader {
         };
     }
 
-    public static void load(final ImageView view, final String url) {
+    public static void load(final ImageView view, final String rawUrl) {
+        final String url = normalizeUrl(rawUrl);
         view.setTag(url);
-        if (url == null || url.length() == 0 || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+        if (url.length() == 0) {
             view.setImageBitmap(null);
             return;
         }
@@ -65,14 +66,28 @@ public final class ImageLoader {
         });
     }
 
+    private static String normalizeUrl(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.startsWith("//")) return "https:" + t;
+        if (t.startsWith("http://") || t.startsWith("https://")) return t;
+        return "";
+    }
+
     private static Bitmap fetchDownsampled(String urlStr, int reqW, int reqH) {
         HttpURLConnection conn = null;
         InputStream in = null;
         try {
-            URL u = new URL(urlStr);
+            // Always route through Rust LocalMediaProxy over local HTTP so Android 4.4 (API 19)
+            // bypasses obsolete TLS 1.0/1.1 & expired root CAs and gains Douban/Referer handling.
+            String target = CoreBridge.proxyImageSync(urlStr);
+            if (target == null || target.length() == 0) {
+                target = urlStr;
+            }
+            URL u = new URL(target);
             conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(7000);
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
             conn.setRequestProperty("User-Agent", "DragonflyTV/26.12.23 (Android)");
             if (conn.getResponseCode() >= 400) {
                 return null;

@@ -216,11 +216,24 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                             let pos = scrub_preview_ms
                                 .get()
                                 .unwrap_or_else(|| store.player_position_ms.get());
+                            let state_label = match store.player_state.get() {
+                                PlayerState::Idle => "就绪".to_string(),
+                                PlayerState::Buffering => "缓冲中".to_string(),
+                                PlayerState::Playing => "播放中".to_string(),
+                                PlayerState::Paused => "已暂停".to_string(),
+                                PlayerState::Ended => "已播完".to_string(),
+                                PlayerState::Error(msg) => {
+                                    if msg.trim().is_empty() {
+                                        "播放异常".to_string()
+                                    } else {
+                                        format!("播放异常：{msg}")
+                                    }
+                                }
+                            };
                             format!(
-                                "进度 {} / {} · 状态 {:?}",
+                                "进度 {} / {} · 状态 {state_label}",
                                 format_duration_ms(pos),
                                 format_duration_ms(store.player_duration_ms.get()),
-                                store.player_state.get()
                             )
                         })
                         .test_id("player-progress-label")

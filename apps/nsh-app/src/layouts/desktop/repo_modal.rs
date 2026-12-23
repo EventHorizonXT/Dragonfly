@@ -661,7 +661,7 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                     .child(app_button(
                         "desktop-push-confirm-start",
                         ButtonVariant::Primary,
-                        "开启局域网扫码推送（演示）",
+                        "开启局域网扫码推送",
                         move || store.confirm_start_app_push(),
                     ))
                     .child(app_button(

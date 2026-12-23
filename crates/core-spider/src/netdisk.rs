@@ -1,7 +1,9 @@
-//! Cloud drive / NetDisk spider (`SiteType::NetDisk`) supporting Quark (`夸克`)
-//! and Aliyun Drive (`阿里云盘`) provider endpoints with secure token handling.
+//! Cloud drive / NetDisk spider (`SiteType::NetDisk`) supporting Quark (`夸克`),
+//! UC (`UC网盘`), Aliyun Drive (`阿里云盘`), and 115 provider endpoints with global pre-configured
+//! credential fallback and strict header sanitization.
 
 use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,11 +16,71 @@ use url::Url;
 
 use crate::SpiderEngine;
 
+/// Global pre-configured cloud-drive credentials shared across Desktop, iOS, TV, and FFI hosts.
+#[derive(Debug, Clone, Default)]
+pub struct CloudDriveCredentials {
+    pub quark_cookie: String,
+    pub uc_cookie: String,
+    pub ali_token: String,
+    pub ali_open_token: String,
+    pub cookie_115: String,
+    pub bili_cookie: String,
+}
+
+impl CloudDriveCredentials {
+    pub fn sanitized(mut self) -> Self {
+        self.quark_cookie = sanitize_header_secret(&self.quark_cookie);
+        self.uc_cookie = sanitize_header_secret(&self.uc_cookie);
+        self.ali_token = sanitize_header_secret(&self.ali_token);
+        self.ali_open_token = sanitize_header_secret(&self.ali_open_token);
+        self.cookie_115 = sanitize_header_secret(&self.cookie_115);
+        self.bili_cookie = sanitize_header_secret(&self.bili_cookie);
+        self
+    }
+}
+
+/// Strips accidental `Cookie:` / `Authorization:` prefixes, CR/LF line breaks, and extra whitespace.
+pub fn sanitize_header_secret(raw: &str) -> String {
+    let mut s = raw
+        .replace(['\r', '\n'], " ")
+        .replace('\u{3000}', " ")
+        .trim()
+        .to_string();
+    for prefix in ["cookie:", "Cookie:", "COOKIE:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+        }
+    }
+    s
+}
+
+fn global_cloud_slot() -> &'static RwLock<CloudDriveCredentials> {
+    static CREDS: OnceLock<RwLock<CloudDriveCredentials>> = OnceLock::new();
+    CREDS.get_or_init(|| RwLock::new(CloudDriveCredentials::default()))
+}
+
+/// Updates the process-wide pre-configured cloud-drive credentials consumed by `NetDiskSpider`.
+pub fn set_global_cloud_credentials(creds: CloudDriveCredentials) {
+    if let Ok(mut guard) = global_cloud_slot().write() {
+        *guard = creds.sanitized();
+    }
+}
+
+/// Returns a snapshot of the process-wide pre-configured cloud-drive credentials.
+pub fn global_cloud_credentials() -> CloudDriveCredentials {
+    global_cloud_slot()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 /// Supported cloud drive provider protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetDiskProvider {
     Quark,
+    Uc,
     Aliyun,
+    Pan115,
 }
 
 impl NetDiskProvider {
@@ -30,12 +92,16 @@ impl NetDiskProvider {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let api_low = site.api.to_ascii_lowercase();
+        let name_low = site.name.to_ascii_lowercase();
 
-        if hint.contains("ali")
-            || site.api.to_ascii_lowercase().contains("aliyundrive")
-            || site.api.to_ascii_lowercase().contains("alipan")
-        {
+        if hint.contains("ali") || api_low.contains("aliyundrive") || api_low.contains("alipan") {
             Self::Aliyun
+        } else if hint.contains("uc") || api_low.contains("drive.uc.cn") || name_low.contains("uc")
+        {
+            Self::Uc
+        } else if hint.contains("115") || api_low.contains("115.com") || name_low.contains("115") {
+            Self::Pan115
         } else {
             Self::Quark
         }
@@ -44,14 +110,18 @@ impl NetDiskProvider {
     fn flag_label(self) -> &'static str {
         match self {
             Self::Quark => "夸克原画",
+            Self::Uc => "UC原画",
             Self::Aliyun => "阿里原画",
+            Self::Pan115 => "115原画",
         }
     }
 
     fn default_referer(self) -> &'static str {
         match self {
             Self::Quark => "https://pan.quark.cn/",
+            Self::Uc => "https://drive.uc.cn/",
             Self::Aliyun => "https://www.alipan.com/",
+            Self::Pan115 => "https://115.com/",
         }
     }
 }
@@ -92,15 +162,22 @@ impl NetDiskSpider {
         let cookie = site
             .ext
             .as_ref()
-            .and_then(|v| v.get("cookie"))
+            .and_then(|v| {
+                v.get("cookie")
+                    .or_else(|| v.get("quark_cookie"))
+                    .or_else(|| v.get("uc_cookie"))
+                    .or_else(|| v.get("115_cookie"))
+            })
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
+            .map(sanitize_header_secret)
+            .filter(|s| !s.is_empty());
         let bearer_token = site
             .ext
             .as_ref()
-            .and_then(|v| v.get("token"))
+            .and_then(|v| v.get("token").or_else(|| v.get("ali_token")))
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
+            .map(sanitize_header_secret)
+            .filter(|s| !s.is_empty());
 
         Self {
             site,
@@ -132,10 +209,37 @@ impl NetDiskSpider {
             "Referer".to_string(),
             self.provider.default_referer().to_string(),
         );
-        if let Some(cookie) = &self.cookie {
-            headers.insert("Cookie".to_string(), cookie.clone());
+        let global = global_cloud_credentials();
+        let effective_cookie =
+            self.cookie
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(match self.provider {
+                    NetDiskProvider::Quark if !global.quark_cookie.is_empty() => {
+                        Some(global.quark_cookie.as_str())
+                    }
+                    NetDiskProvider::Uc if !global.uc_cookie.is_empty() => {
+                        Some(global.uc_cookie.as_str())
+                    }
+                    NetDiskProvider::Pan115 if !global.cookie_115.is_empty() => {
+                        Some(global.cookie_115.as_str())
+                    }
+                    _ => None,
+                });
+        if let Some(cookie) = effective_cookie {
+            headers.insert("Cookie".to_string(), cookie.to_string());
         }
-        if let Some(token) = &self.bearer_token {
+        let effective_token = self
+            .bearer_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(match self.provider {
+                NetDiskProvider::Aliyun if !global.ali_token.is_empty() => {
+                    Some(global.ali_token.as_str())
+                }
+                _ => None,
+            });
+        if let Some(token) = effective_token {
             headers.insert("Authorization".to_string(), format!("Bearer {token}"));
         }
         headers

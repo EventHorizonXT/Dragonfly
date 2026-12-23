@@ -43,6 +43,7 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                 let right_col = view()
                     .w(px(col_w))
                     .gap(px(20.0))
+                    .child(cloud_drive_card(store))
                     .child(webdav_card(store))
                     .child(logs_card(store));
 
@@ -280,6 +281,154 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
                             ),
                     ),
             );
+        apply_liquid_glass(card, GlassKind::Panel, cfg)
+    })
+}
+
+fn cloud_drive_card(store: AppStore) -> impl IntoElement {
+    let reveal_secrets = signal(false);
+    dynamic(move || {
+        let cfg = GlassConfig::from_store(store);
+        let masked = !reveal_secrets.get();
+        let card = view()
+            .p(px(18.0))
+            .gap(px(10.0))
+            .rounded(px(Radius::CARD))
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        text("网盘账号预配置（夸克 / UC / 阿里 / 115 / B站）")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .number_of_lines(1)
+                            .text_color(move || theme().card_foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(app_button(
+                                "btn-toggle-cloud-reveal",
+                                ButtonVariant::Secondary,
+                                if masked {
+                                    "显示明文"
+                                } else {
+                                    "隐藏凭据"
+                                },
+                                move || reveal_secrets.update(|v| *v = !*v),
+                            ))
+                            .child(app_button(
+                                "btn-save-cloud-drive",
+                                ButtonVariant::Primary,
+                                "保存凭据",
+                                move || store.save_cloud_drive_settings(),
+                            )),
+                    ),
+            )
+            .child(
+                text(move || store.cloud_drive_status.get())
+                    .test_id("cloud-drive-status")
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(form_field(
+                "夸克网盘 Cookie",
+                input()
+                    .test_id("input-cloud-quark")
+                    .masked(masked)
+                    .value(store.cloud_quark_cookie)
+                    .on_change(move |v: &str| store.cloud_quark_cookie.set(v.to_string()))
+                    .placeholder("粘贴夸克网页端 Cookie（含 __pus / __kp）")
+                    .px_3()
+                    .py_2()
+                    .rounded(px(Radius::BADGE))
+                    .bg(move || theme().muted)
+                    .border_1()
+                    .border_color(move || theme().input)
+                    .text_sm()
+                    .text_color(move || theme().foreground),
+            ))
+            .child(form_field(
+                "UC 网盘 Cookie",
+                input()
+                    .test_id("input-cloud-uc")
+                    .masked(masked)
+                    .value(store.cloud_uc_cookie)
+                    .on_change(move |v: &str| store.cloud_uc_cookie.set(v.to_string()))
+                    .placeholder("粘贴 UC 网盘 Cookie")
+                    .px_3()
+                    .py_2()
+                    .rounded(px(Radius::BADGE))
+                    .bg(move || theme().muted)
+                    .border_1()
+                    .border_color(move || theme().input)
+                    .text_sm()
+                    .text_color(move || theme().foreground),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(form_field(
+                        "阿里云盘 Refresh Token",
+                        input()
+                            .test_id("input-cloud-ali")
+                            .masked(masked)
+                            .value(store.cloud_ali_token)
+                            .on_change(move |v: &str| store.cloud_ali_token.set(v.to_string()))
+                            .placeholder("32位 Refresh Token")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    ))
+                    .child(form_field(
+                        "115 网盘 Cookie",
+                        input()
+                            .test_id("input-cloud-115")
+                            .masked(masked)
+                            .value(store.cloud_115_cookie)
+                            .on_change(move |v: &str| store.cloud_115_cookie.set(v.to_string()))
+                            .placeholder("UID / CID / SEID")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )),
+            )
+            .child(form_field(
+                "哔哩哔哩 Cookie（SESSDATA）",
+                input()
+                    .test_id("input-cloud-bili")
+                    .masked(masked)
+                    .value(store.cloud_bili_cookie)
+                    .on_change(move |v: &str| store.cloud_bili_cookie.set(v.to_string()))
+                    .placeholder("粘贴 B站 Cookie（解锁高画质）")
+                    .px_3()
+                    .py_2()
+                    .rounded(px(Radius::BADGE))
+                    .bg(move || theme().muted)
+                    .border_1()
+                    .border_color(move || theme().input)
+                    .text_sm()
+                    .text_color(move || theme().foreground),
+            ));
         apply_liquid_glass(card, GlassKind::Panel, cfg)
     })
 }

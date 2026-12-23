@@ -46,13 +46,13 @@ test("Desktop MVP full flow: import -> switch source -> browse -> aggregate sear
 
   // 6. Verify playback, seek +30s, seamless source switch with resume, pause, and SQLite history persistence
   await app.waitFor("id:player-video-stage");
-  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 播放中");
   await app.press("id:btn-player-seek-forward");
-  await app.waitFor("进度 00:30 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:30 / 45:00 · 状态 播放中");
   await app.press("id:player-switch-source-极速M3U8");
   await app.waitFor("已切换至「极速M3U8」并续播 00:30");
   await app.press("id:btn-player-toggle");
-  await app.waitFor("进度 00:30 / 45:00 · 状态 Paused");
+  await app.waitFor("进度 00:30 / 45:00 · 状态 已暂停");
 
   // Verify persisted progress in Watch History & Favorites
   await app.press("id:nav-history");
@@ -100,13 +100,13 @@ test("Desktop shortcuts, collapsible sidebar, and layout override", async () => 
   await app.press("id:vod-card-1002");
   await app.waitFor("id:episode-btn-0");
   await app.press("id:episode-btn-0");
-  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 播放中");
 
   // Keyboard shortcuts: Right (+10s), Space (pause), F (fullscreen), Escape (exit fullscreen -> back)
   await app.keyboard.press("ArrowRight");
-  await app.waitFor("进度 00:10 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:10 / 45:00 · 状态 播放中");
   await app.keyboard.press("Space");
-  await app.waitFor("进度 00:10 / 45:00 · 状态 Paused");
+  await app.waitFor("进度 00:10 / 45:00 · 状态 已暂停");
   await app.keyboard.press("f");
   await app.waitFor("全屏");
   await app.keyboard.press("Escape");
@@ -336,7 +336,7 @@ test("Desktop & Mobile parity: friendly site names, stripped HTML synopsis, 20-e
   await app.press("id:episode-btn-20");
   await app.waitFor("id:player-video-stage");
   await app.press("id:btn-player-seek-forward");
-  await app.waitFor("进度 00:30 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:30 / 45:00 · 状态 播放中");
   // Non-first-episode source switch preserves episode 21 (HD21) & 00:30!
   await app.press("id:player-switch-source-极速M3U8");
   await app.waitFor("已切换至「极速M3U8」并续播 00:30");
@@ -373,14 +373,14 @@ test("Stage 3 regressions: paused ep-21 source switch, nested detail back, searc
   await app.waitFor("id:desktop-detail-range-1");
   await app.press("id:desktop-detail-range-1");
   await app.press("id:episode-btn-20");
-  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 播放中");
   await app.press("id:btn-player-toggle");
-  await app.waitFor("进度 00:00 / 45:00 · 状态 Paused");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 已暂停");
   await app.press("id:player-switch-source-极速M3U8");
   await app.waitFor("已切换至「极速M3U8」并续播 00:00");
-  expect(app.texts().join(" ")).toContain("状态 Paused");
+  expect(app.texts().join(" ")).toContain("状态 已暂停");
   await app.press("id:btn-player-toggle");
-  await app.waitFor("进度 00:00 / 45:00 · 状态 Playing");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 播放中");
 
   // 2. Return to detail, verify ep-20 -> Next -> Back shows ep-20 in range 21-24
   await app.keyboard.press("Escape");

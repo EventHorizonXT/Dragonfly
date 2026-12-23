@@ -28,6 +28,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -57,13 +58,19 @@ public class DetailActivity extends AppCompatActivity {
     private static final String EXTRA_VOD_ID = "vod_id";
     private static final String EXTRA_TITLE = "title";
     private static final String EXTRA_POSTER = "poster";
+    private static final String EXTRA_PLAY_FLAG = "play_flag";
+    private static final String EXTRA_EPISODE_INDEX = "episode_index";
     private static final String EXTRA_RESUME_MS = "resume_ms";
 
     private String currentSiteKey = "";
     private String currentVodId = "";
     private String initialTitle = "";
     private String initialPoster = "";
+    private String preferredPlayFlag = "";
+    private int preferredEpIndex = -1;
     private long resumeMs = 0L;
+    private boolean launchedFullscreen = false;
+    private int doubanCandidateIndex = 0;
 
     private Models.VodDetailItem detail;
     private int selectedLineIdx = 0;
@@ -73,6 +80,8 @@ public class DetailActivity extends AppCompatActivity {
     private boolean isFavorited = false;
     private int rangeIdx = 0;
     private boolean autoSwitchedFromDouban = false;
+    private Button fullscreenBtnRef;
+    private final List<Button> lineButtons = new ArrayList<>();
 
     private ExoPlayer previewPlayer;
     private PlayerView previewView;
@@ -98,11 +107,17 @@ public class DetailActivity extends AppCompatActivity {
     private final List<Models.VodItem> altSources = new ArrayList<>();
 
     public static void launch(Context ctx, String siteKey, String vodId, String title, String poster, long resumeMs) {
+        launch(ctx, siteKey, vodId, title, poster, "", -1, resumeMs);
+    }
+
+    public static void launch(Context ctx, String siteKey, String vodId, String title, String poster, String playFlag, int epIdx, long resumeMs) {
         Intent it = new Intent(ctx, DetailActivity.class);
         it.putExtra(EXTRA_SITE_KEY, siteKey);
         it.putExtra(EXTRA_VOD_ID, vodId);
         it.putExtra(EXTRA_TITLE, title);
         it.putExtra(EXTRA_POSTER, poster);
+        it.putExtra(EXTRA_PLAY_FLAG, playFlag != null ? playFlag : "");
+        it.putExtra(EXTRA_EPISODE_INDEX, epIdx);
         it.putExtra(EXTRA_RESUME_MS, resumeMs);
         ctx.startActivity(it);
     }
@@ -118,13 +133,65 @@ public class DetailActivity extends AppCompatActivity {
         currentVodId = getIntent().getStringExtra(EXTRA_VOD_ID);
         initialTitle = getIntent().getStringExtra(EXTRA_TITLE);
         initialPoster = getIntent().getStringExtra(EXTRA_POSTER);
+        preferredPlayFlag = getIntent().getStringExtra(EXTRA_PLAY_FLAG);
+        preferredEpIndex = getIntent().getIntExtra(EXTRA_EPISODE_INDEX, -1);
         resumeMs = Math.max(0L, getIntent().getLongExtra(EXTRA_RESUME_MS, 0L));
         if (currentSiteKey == null) currentSiteKey = "";
         if (currentVodId == null) currentVodId = "";
         if (initialTitle == null) initialTitle = "影片详情";
+        if (preferredPlayFlag == null) preferredPlayFlag = "";
 
         buildUi();
         loadDetailFor(currentSiteKey, currentVodId);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (launchedFullscreen && detail != null && !detail.playLines.isEmpty()) {
+            launchedFullscreen = false;
+            syncLatestHistoryAndResumePreview();
+        }
+    }
+
+    private void syncLatestHistoryAndResumePreview() {
+        CoreBridge.listHistory(40, 0, (ok, env, err) -> {
+            if (isFinishing() || detail == null) return;
+            if (ok && env != null) {
+                JSONArray arr = env.optJSONArray("data");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject h = arr.optJSONObject(i);
+                        if (h != null && detail.siteKey.equals(h.optString("site_key", ""))
+                                && detail.vodId.equals(h.optString("vod_id", ""))) {
+                            applyHistoryMatch(h.optString("play_flag", ""), h.optInt("episode_index", 0), h.optLong("position_ms", 0L));
+                            break;
+                        }
+                    }
+                }
+            }
+            renderPlayLines();
+            renderEpisodes();
+            resolveAndStartPreview();
+        });
+    }
+
+    private void applyHistoryMatch(String flag, int epIdx, long posMs) {
+        if (detail == null || detail.playLines.isEmpty()) return;
+        if (flag != null && !flag.isEmpty()) {
+            for (int i = 0; i < detail.playLines.size(); i++) {
+                if (flag.equals(detail.playLines.get(i).flag)) {
+                    selectedLineIdx = i;
+                    break;
+                }
+            }
+        }
+        Models.PlayLine line = detail.playLines.get(selectedLineIdx);
+        if (epIdx >= 0 && epIdx < line.episodes.size()) {
+            selectedEpIdx = epIdx;
+            rangeIdx = epIdx / 20;
+        }
+        if (posMs > 2000L) resumeMs = posMs;
     }
 
     private void buildUi() {
@@ -184,6 +251,7 @@ public class DetailActivity extends AppCompatActivity {
         previewBotRow.addView(previewHint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         ImageView expandBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_PRIMARY, 0x80090C12, "全屏播放");
+        if (BuildConfig.IS_TV) expandBtn.setFocusable(false);
         expandBtn.setOnClickListener(v -> openFullscreenPlayer());
         previewBotRow.addView(expandBtn, new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34)));
 
@@ -239,9 +307,11 @@ public class DetailActivity extends AppCompatActivity {
             previewFrame.addView(topSafeOverlay, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-            int stageH = Math.round(getResources().getDisplayMetrics().widthPixels * 9f / 16f) + Theme.dp(this, 24);
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int stageH = Math.min(Math.round(screenW * 9f / 16f) + Theme.dp(this, 24), Math.round(screenH * 0.42f));
             outer.addView(previewFrame, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(Theme.dp(this, 232), stageH)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(Theme.dp(this, 210), stageH)));
 
             Theme.applyBottomInsetPadding(body, 14, 16, 14, 28, false);
             body.addView(buildEditorialInfoColumn());
@@ -303,6 +373,9 @@ public class DetailActivity extends AppCompatActivity {
 
         scroll.addView(outer);
         setContentView(scroll);
+        if (BuildConfig.IS_TV && fullscreenBtnRef != null) {
+            fullscreenBtnRef.requestFocus();
+        }
     }
 
     private LinearLayout buildEditorialInfoColumn() {
@@ -324,6 +397,8 @@ public class DetailActivity extends AppCompatActivity {
         synopsisView.setMaxLines(3);
         synopsisView.setEllipsize(TextUtils.TruncateAt.END);
         synopsisView.setLineSpacing(Theme.dp(this, 3), 1f);
+        synopsisView.setFocusable(BuildConfig.IS_TV);
+        synopsisView.setClickable(true);
         synopsisView.setOnClickListener(v -> {
             synopsisExpanded = !synopsisExpanded;
             synopsisView.setMaxLines(synopsisExpanded ? 24 : 3);
@@ -341,6 +416,7 @@ public class DetailActivity extends AppCompatActivity {
         alp.topMargin = Theme.dp(this, 14);
 
         Button fullscreenBtn = Theme.makePrimaryButton(this, "全屏播放");
+        fullscreenBtnRef = fullscreenBtn;
         fullscreenBtn.setCompoundDrawablesWithIntrinsicBounds(
                 Icons.of(this, Icons.Name.PLAY, 16f, Theme.TEXT_ON_AMBER), null, null, null);
         fullscreenBtn.setCompoundDrawablePadding(Theme.dp(this, 6));
@@ -375,6 +451,21 @@ public class DetailActivity extends AppCompatActivity {
     private void loadDetailFor(String siteKey, String vodId) {
         currentSiteKey = siteKey;
         currentVodId = vodId;
+        refreshFavoriteState(siteKey, vodId);
+
+        // Synthetic Douban / List card without a real spider vod_id -> jump straight into cross-site auto-match!
+        if (vodId != null && vodId.startsWith("search:")) {
+            String searchTitle = vodId.substring("search:".length()).trim();
+            if (searchTitle.isEmpty()) searchTitle = initialTitle;
+            titleView.setText(searchTitle);
+            metaView.setText("豆瓣片单 · 自动匹配可播源");
+            synopsisView.setText("正在全站聚合搜索「" + searchTitle + "」并自动接入首个可播放源...");
+            previewLoading.setVisibility(View.VISIBLE);
+            previewHint.setText("正在全站自动匹配可播放片源...");
+            startCrossSiteSearch(searchTitle, siteKey, true);
+            return;
+        }
+
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
         Models.SiteItem site = repo != null ? repo.findSite(siteKey) : null;
         if (site == null) {
@@ -395,6 +486,27 @@ public class DetailActivity extends AppCompatActivity {
                 selectedLineIdx = 0;
                 selectedEpIdx = 0;
                 rangeIdx = 0;
+                if (preferredEpIndex >= 0 || !preferredPlayFlag.isEmpty()) {
+                    applyHistoryMatch(preferredPlayFlag, preferredEpIndex, resumeMs);
+                    preferredPlayFlag = "";
+                    preferredEpIndex = -1;
+                } else {
+                    CoreBridge.listHistory(40, 0, (hOk, hEnv, hErr) -> {
+                        if (!hOk || hEnv == null || isFinishing() || detail == null) return;
+                        JSONArray arr = hEnv.optJSONArray("data");
+                        if (arr == null) return;
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject h = arr.optJSONObject(i);
+                            if (h != null && detail.siteKey.equals(h.optString("site_key", ""))
+                                    && detail.vodId.equals(h.optString("vod_id", ""))) {
+                                applyHistoryMatch(h.optString("play_flag", ""), h.optInt("episode_index", 0), h.optLong("position_ms", 0L));
+                                updatePlayLineStylesInPlace();
+                                renderEpisodes();
+                                break;
+                            }
+                        }
+                    });
+                }
 
                 if (!detail.poster.isEmpty() && previewBackdrop != null) {
                     ImageHelper.loadPoster(previewBackdrop, detail.poster, detail.title);
@@ -429,6 +541,14 @@ public class DetailActivity extends AppCompatActivity {
             public void onError(String message) {
                 if (isFinishing()) return;
                 previewLoading.setVisibility(View.GONE);
+                // If auto-switched from Douban failed on candidate #1, automatically failover to next candidate!
+                if (autoSwitchedFromDouban && doubanCandidateIndex + 1 < altSources.size()) {
+                    doubanCandidateIndex++;
+                    Models.VodItem next = altSources.get(doubanCandidateIndex);
+                    previewHint.setText("当前源加载失败，自动尝试：" + Theme.cleanCompactSiteLabel(next.siteName));
+                    loadDetailFor(next.siteKey, next.vodId);
+                    return;
+                }
                 previewHint.setText("详情加载失败，正在自动搜索其他源");
                 if (altSources.isEmpty() && !initialTitle.isEmpty()) {
                     startCrossSiteSearch(initialTitle, siteKey, true);
@@ -446,6 +566,7 @@ public class DetailActivity extends AppCompatActivity {
             @Override
             public void onBatch(List<Models.VodItem> newItems, int doneSites, int totalSites) {
                 if (isFinishing()) return;
+                List<Models.VodItem> added = new ArrayList<>();
                 for (Models.VodItem item : newItems) {
                     boolean dup = false;
                     for (Models.VodItem ex : altSources) {
@@ -454,14 +575,21 @@ public class DetailActivity extends AppCompatActivity {
                             break;
                         }
                     }
-                    if (!dup) altSources.add(item);
+                    if (!dup) {
+                        altSources.add(item);
+                        added.add(item);
+                    }
                 }
                 altSourcesStatus.setText("全站换源 · 已匹配 " + altSources.size() + " 源");
-                renderAltSources();
+                // Append incrementally so TV D-Pad focus in episode grid is NEVER stolen!
+                for (Models.VodItem item : added) {
+                    appendAltSourceChip(item);
+                }
 
                 if (autoPickFirst && !autoSwitchedFromDouban && !altSources.isEmpty()) {
                     autoSwitchedFromDouban = true;
                     Models.VodItem best = pickBestMatch(altSources, keyword);
+                    doubanCandidateIndex = Math.max(0, altSources.indexOf(best));
                     Toast.makeText(DetailActivity.this, "已自动匹配：" + Theme.cleanCompactSiteLabel(best.siteName), Toast.LENGTH_SHORT).show();
                     loadDetailFor(best.siteKey, best.vodId);
                 }
@@ -491,26 +619,38 @@ public class DetailActivity extends AppCompatActivity {
         return list.get(0);
     }
 
+    private void appendAltSourceChip(Models.VodItem item) {
+        boolean isCurrent = item.siteKey.equals(currentSiteKey) && item.vodId.equals(currentVodId);
+        String siteShort = Theme.cleanCompactSiteLabel(item.siteName);
+        String label = siteShort + (item.remarks.isEmpty() ? "" : " · " + item.remarks);
+        Button btn = Theme.makeChipButton(this, label, isCurrent);
+        btn.setTag(item.siteKey + "::" + item.vodId);
+        btn.setOnClickListener(v -> {
+            releasePreviewPlayer();
+            loadDetailFor(item.siteKey, item.vodId);
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = Theme.dp(this, 8);
+        altSourcesRow.addView(btn, lp);
+    }
+
     private void renderAltSources() {
         altSourcesRow.removeAllViews();
         for (Models.VodItem item : altSources) {
-            boolean isCurrent = item.siteKey.equals(currentSiteKey) && item.vodId.equals(currentVodId);
-            String siteShort = Theme.cleanCompactSiteLabel(item.siteName);
-            String label = siteShort + (item.remarks.isEmpty() ? "" : " · " + item.remarks);
-            Button btn = Theme.makeChipButton(this, label, isCurrent);
-            btn.setOnClickListener(v -> {
-                releasePreviewPlayer();
-                loadDetailFor(item.siteKey, item.vodId);
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = Theme.dp(this, 8);
-            altSourcesRow.addView(btn, lp);
+            appendAltSourceChip(item);
+        }
+    }
+
+    private void updatePlayLineStylesInPlace() {
+        for (int i = 0; i < lineButtons.size(); i++) {
+            Theme.styleChip(this, lineButtons.get(i), i == selectedLineIdx);
         }
     }
 
     private void renderPlayLines() {
         linesRow.removeAllViews();
+        lineButtons.clear();
         if (detail == null) return;
         for (int i = 0; i < detail.playLines.size(); i++) {
             final int idx = i;
@@ -521,7 +661,7 @@ public class DetailActivity extends AppCompatActivity {
                 selectedLineIdx = idx;
                 if (selectedEpIdx >= line.episodes.size()) selectedEpIdx = 0;
                 rangeIdx = 0;
-                renderPlayLines();
+                updatePlayLineStylesInPlace();
                 renderEpisodes();
                 resolveAndStartPreview();
             });
@@ -529,6 +669,7 @@ public class DetailActivity extends AppCompatActivity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.rightMargin = Theme.dp(this, 8);
             linesRow.addView(btn, lp);
+            lineButtons.add(btn);
         }
     }
 
@@ -547,9 +688,12 @@ public class DetailActivity extends AppCompatActivity {
         if (rangeCount > 1) {
             for (int r = 0; r < rangeCount; r++) {
                 final int rIdx = r;
-                int start = r * pageSize + 1;
-                int end = Math.min(total, (r + 1) * pageSize);
-                Button rb = Theme.makeChipButton(this, start + "–" + end, r == rangeIdx);
+                int a = r * pageSize;
+                int b = Math.min(total, a + pageSize);
+                String rangeLabel = reverseEpisodes
+                        ? ((total - a) + "–" + (total - b + 1))
+                        : ((a + 1) + "–" + b);
+                Button rb = Theme.makeChipButton(this, rangeLabel, r == rangeIdx);
                 Theme.applyTabularNums(rb);
                 rb.setOnClickListener(v -> {
                     rangeIdx = rIdx;
@@ -675,14 +819,52 @@ public class DetailActivity extends AppCompatActivity {
             return;
         }
         long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
+        launchedFullscreen = true;
         releasePreviewPlayer();
         PlayerActivity.launch(this, detail, selectedLineIdx, selectedEpIdx, pos, previewResolvedUrl, previewHeaders);
     }
 
     private void openFullscreenForEpisode(int epIdx) {
         if (detail == null || detail.playLines.isEmpty()) return;
+        launchedFullscreen = true;
         releasePreviewPlayer();
         PlayerActivity.launch(this, detail, selectedLineIdx, epIdx, 0L, null, null);
+    }
+
+    private void refreshFavoriteState(String siteKey, String vodId) {
+        CoreBridge.listFavorites(120, 0, (ok, env, err) -> {
+            if (!ok || env == null || isFinishing()) return;
+            JSONArray arr = env.optJSONArray("data");
+            boolean matched = false;
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject f = arr.optJSONObject(i);
+                    if (f != null && siteKey.equals(f.optString("site_key", ""))
+                            && vodId.equals(f.optString("vod_id", ""))) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            applyFavoriteUi(matched);
+        });
+    }
+
+    private void applyFavoriteUi(boolean fav) {
+        isFavorited = fav;
+        if (favPill == null) return;
+        favPill.setBackground(Theme.focusableCardBg(DetailActivity.this, Theme.BG_PILL_SUBTLE, isFavorited, 20f));
+        if (favPillLabel != null) {
+            favPillLabel.setText(isFavorited ? "已收藏" : "收藏");
+            favPillLabel.setTextColor(isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY);
+        }
+        if (favPill.getChildCount() > 0 && favPill.getChildAt(0) instanceof ImageView) {
+            ((ImageView) favPill.getChildAt(0)).setImageDrawable(Icons.of(
+                    DetailActivity.this,
+                    isFavorited ? Icons.Name.STAR_FILLED : Icons.Name.STAR,
+                    16f,
+                    isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY));
+        }
     }
 
     private void toggleFavorite() {
@@ -698,19 +880,7 @@ public class DetailActivity extends AppCompatActivity {
             obj.put("created_at", System.currentTimeMillis() / 1000L);
             CoreBridge.toggleFavorite(obj.toString(), (ok, env, err) -> {
                 if (ok && env != null) {
-                    isFavorited = env.optBoolean("data", false);
-                    favPill.setBackground(Theme.focusableCardBg(DetailActivity.this, Theme.BG_PILL_SUBTLE, isFavorited, 20f));
-                    if (favPillLabel != null) {
-                        favPillLabel.setText(isFavorited ? "已收藏" : "收藏");
-                        favPillLabel.setTextColor(isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY);
-                    }
-                    if (favPill.getChildCount() > 0 && favPill.getChildAt(0) instanceof ImageView) {
-                        ((ImageView) favPill.getChildAt(0)).setImageDrawable(Icons.of(
-                                DetailActivity.this,
-                                isFavorited ? Icons.Name.STAR_FILLED : Icons.Name.STAR,
-                                16f,
-                                isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY));
-                    }
+                    applyFavoriteUi(env.optBoolean("data", false));
                     Toast.makeText(DetailActivity.this, isFavorited ? "已加入收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
                 }
             });

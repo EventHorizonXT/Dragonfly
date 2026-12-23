@@ -1185,7 +1185,7 @@ pub async fn resolve_play_via_parses(
     timeout: Duration,
 ) -> Option<PlayableStream> {
     let trimmed = page_url.trim();
-    if trimmed.is_empty() || looks_like_direct_stream(trimmed) {
+    if trimmed.is_empty() || !should_try_external_parses(trimmed) {
         return None;
     }
 
@@ -1263,6 +1263,42 @@ pub fn looks_like_direct_stream(url: &str) -> bool {
         || path.ends_with(".ts")
         || path.ends_with(".webm")
         || path.ends_with(".mpd")
+}
+
+/// Returns `true` ONLY when `url` is a known video portal HTML page that actually needs
+/// third-party TVBox `parses` extraction. Prevents leaking private cloud-drive / CDN direct
+/// download URLs (which often omit `.mp4`/`.m3u8` extensions) to third-party parse servers.
+pub fn should_try_external_parses(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    if looks_like_direct_stream(&lower)
+        || lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://localhost:")
+    {
+        return false;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    if path.ends_with(".html") || path.ends_with(".htm") || path.ends_with(".shtml") {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(&lower) {
+        if let Some(host) = parsed.host_str() {
+            return host.ends_with("v.qq.com")
+                || host.ends_with("iqiyi.com")
+                || host.ends_with("youku.com")
+                || host.ends_with("mgtv.com")
+                || host.ends_with("bilibili.com")
+                || host.ends_with("le.com")
+                || host.ends_with("sohu.com")
+                || host.ends_with("pptv.com")
+                || host.ends_with("1905.com")
+                || host.ends_with("ixigua.com")
+                || host.ends_with("acfun.cn");
+        }
+    }
+    false
 }
 
 // =============================================================================

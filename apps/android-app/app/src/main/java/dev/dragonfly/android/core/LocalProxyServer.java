@@ -40,10 +40,12 @@ public final class LocalProxyServer extends NanoHTTPD {
 
     private static final AtomicLong TOKEN_SEQ = new AtomicLong(1);
     private static final ConcurrentHashMap<String, MediaEntry> MEDIA_MAP = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Map<String, String>> IMAGE_HEADERS = new ConcurrentHashMap<>();
 
     public interface PushListener {
         void onPushConfig(String name, String url);
         void onPushSearch(String keyword);
+        default void onPushCloudDrive(CloudDriveStore.Config config) {}
     }
 
     private static final class MediaEntry {
@@ -122,10 +124,18 @@ public final class LocalProxyServer extends NanoHTTPD {
     }
 
     public static String imageProxyUrl(String rawUrl) {
+        return imageProxyUrl(rawUrl, null);
+    }
+
+    public static String imageProxyUrl(String rawUrl, Map<String, String> extraHeaders) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
         String t = rawUrl.trim();
         if (!(t.startsWith("http://") || t.startsWith("https://")) || t.startsWith(getBaseUrl())) {
             return t;
+        }
+        if (extraHeaders != null && !extraHeaders.isEmpty()) {
+            if (IMAGE_HEADERS.size() > 256) IMAGE_HEADERS.clear();
+            IMAGE_HEADERS.put(t, new HashMap<>(extraHeaders));
         }
         String enc = b64UrlEncode(t);
         return getBaseUrl() + "/img?u=" + enc;
@@ -141,6 +151,9 @@ public final class LocalProxyServer extends NanoHTTPD {
             }
             if ("/proxy".equals(uri)) {
                 return serveJarProxy(params, session.getHeaders());
+            }
+            if (uri.startsWith("/file/")) {
+                return serveLocalFile(uri.substring("/file/".length()));
             }
             if (uri.startsWith("/media/")) {
                 return serveMedia(uri, session.getHeaders());
@@ -233,6 +246,7 @@ public final class LocalProxyServer extends NanoHTTPD {
                 || finalUrl.toLowerCase(Locale.ROOT).contains(".m3u8")) {
             String raw = body.string();
             up.close();
+            if (raw.startsWith("\uFEFF")) raw = raw.substring(1);
             if (raw.trim().startsWith("#EXTM3U")) {
                 String rewritten = rewriteM3u8(raw, finalUrl, token);
                 Response r = newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", rewritten);
@@ -274,9 +288,12 @@ public final class LocalProxyServer extends NanoHTTPD {
                 return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "seg HTTP " + up.code());
             }
             byte[] raw = up.body().bytes();
-            String sample = new String(raw, 0, Math.min(raw.length, 64), StandardCharsets.UTF_8).trim();
-            if (sample.startsWith("#EXTM3U")) {
-                String rewritten = rewriteM3u8(new String(raw, StandardCharsets.UTF_8), up.request().url().toString(), token != null ? token : "");
+            String sample = new String(raw, 0, Math.min(raw.length, 64), StandardCharsets.UTF_8);
+            if (sample.startsWith("\uFEFF")) sample = sample.substring(1);
+            if (sample.trim().startsWith("#EXTM3U")) {
+                String text = new String(raw, StandardCharsets.UTF_8);
+                if (text.startsWith("\uFEFF")) text = text.substring(1);
+                String rewritten = rewriteM3u8(text, up.request().url().toString(), token != null ? token : "");
                 return newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", rewritten);
             }
             byte[] cleaned = stripFakeImageTsPrefix(raw);
@@ -287,27 +304,72 @@ public final class LocalProxyServer extends NanoHTTPD {
         }
     }
 
+    private Response serveLocalFile(String relPath) {
+        byte[] data = CloudDriveStore.get().resolveFileRequest(relPath);
+        if (data == null) {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain; charset=utf-8", "file not found");
+        }
+        String mime = relPath.toLowerCase(Locale.ROOT).endsWith(".json")
+                ? "application/json; charset=utf-8"
+                : "text/plain; charset=utf-8";
+        Response r = newFixedLengthResponse(Response.Status.OK, mime, new ByteArrayInputStream(data), data.length);
+        r.addHeader("Access-Control-Allow-Origin", "*");
+        return r;
+    }
+
     private Response serveImage(Map<String, String> params) throws Exception {
         String encUrl = params.get("u");
         if (encUrl == null) return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "missing u");
         String targetUrl = b64UrlDecode(encUrl);
-        String referer = inferImageReferer(targetUrl);
-        Request.Builder rb = new Request.Builder()
-                .url(targetUrl)
-                .header("User-Agent", HttpClients.BROWSER_UA)
-                .header("Accept", "image/*,*/*;q=0.8");
-        if (referer != null) rb.header("Referer", referer);
-
-        try (okhttp3.Response up = HttpClients.get().newCall(rb.build()).execute()) {
-            if (!up.isSuccessful() || up.body() == null) {
-                return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "img " + up.code());
+        Map<String, String> customHdrs = IMAGE_HEADERS.get(targetUrl);
+        String[] candidates = buildImageMirrorCandidates(targetUrl);
+        int lastCode = 404;
+        for (String candidate : candidates) {
+            Request.Builder rb = new Request.Builder().url(candidate);
+            boolean hasUa = false;
+            boolean hasRef = false;
+            if (customHdrs != null) {
+                for (Map.Entry<String, String> e : customHdrs.entrySet()) {
+                    if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+                    if ("referer".equalsIgnoreCase(e.getKey())) hasRef = true;
+                    rb.header(e.getKey(), e.getValue());
+                }
             }
-            byte[] data = up.body().bytes();
-            String ct = up.header("Content-Type", "image/jpeg");
-            Response r = newFixedLengthResponse(Response.Status.OK, ct, new ByteArrayInputStream(data), data.length);
-            r.addHeader("Cache-Control", "public, max-age=3600");
-            return r;
+            if (!hasUa) rb.header("User-Agent", HttpClients.BROWSER_UA);
+            rb.header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+            if (!hasRef) {
+                String referer = inferImageReferer(candidate);
+                if (referer != null) rb.header("Referer", referer);
+            }
+
+            try (okhttp3.Response up = HttpClients.get().newCall(rb.build()).execute()) {
+                lastCode = up.code();
+                if (up.isSuccessful() && up.body() != null) {
+                    byte[] data = up.body().bytes();
+                    if (data.length > 0) {
+                        String ct = up.header("Content-Type", "image/jpeg");
+                        Response r = newFixedLengthResponse(Response.Status.OK, ct, new ByteArrayInputStream(data), data.length);
+                        r.addHeader("Cache-Control", "public, max-age=3600");
+                        return r;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
+        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "img " + lastCode);
+    }
+
+    private static String[] buildImageMirrorCandidates(String url) {
+        String low = url.toLowerCase(Locale.ROOT);
+        if (low.contains("doubanio.com/")) {
+            java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+            set.add(url);
+            set.add(url.replaceFirst("(?i)https?://img\\d+\\.doubanio\\.com", "https://img1.doubanio.com"));
+            set.add(url.replaceFirst("(?i)https?://img\\d+\\.doubanio\\.com", "https://img3.doubanio.com"));
+            set.add(url.replaceFirst("(?i)https?://img\\d+\\.doubanio\\.com", "https://img9.doubanio.com"));
+            return set.toArray(new String[0]);
+        }
+        return new String[]{url};
     }
 
     private Response serveLanAction(IHTTPSession session, Map<String, String> params) {
@@ -335,24 +397,66 @@ public final class LocalProxyServer extends NanoHTTPD {
                 listener.onPushSearch(kw.trim());
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "已推送搜索词");
             }
+        } else if ("cloud".equalsIgnoreCase(doAction)) {
+            boolean replaceAll = "1".equals(params.get("replace"));
+            CloudDriveStore.Config cfg = new CloudDriveStore.Config();
+            CloudDriveStore.Config cur = CloudDriveStore.get().getCached();
+            cfg.quarkCookie = replaceAll ? trimOrEmpty(params.get("quark_cookie")) : pickOrKeep(params.get("quark_cookie"), cur.quarkCookie);
+            cfg.ucCookie = replaceAll ? trimOrEmpty(params.get("uc_cookie")) : pickOrKeep(params.get("uc_cookie"), cur.ucCookie);
+            cfg.aliToken = replaceAll ? trimOrEmpty(params.get("ali_token")) : pickOrKeep(params.get("ali_token"), cur.aliToken);
+            cfg.aliOpenToken = replaceAll ? trimOrEmpty(params.get("ali_open_token")) : pickOrKeep(params.get("ali_open_token"), cur.aliOpenToken);
+            cfg.cookie115 = replaceAll ? trimOrEmpty(params.get("cookie_115")) : pickOrKeep(params.get("cookie_115"), cur.cookie115);
+            cfg.baiduCookie = replaceAll ? trimOrEmpty(params.get("baidu_cookie")) : pickOrKeep(params.get("baidu_cookie"), cur.baiduCookie);
+            cfg.tianyiCookie = replaceAll ? trimOrEmpty(params.get("tianyi_cookie")) : pickOrKeep(params.get("tianyi_cookie"), cur.tianyiCookie);
+            cfg.cookie123 = replaceAll ? trimOrEmpty(params.get("cookie_123")) : pickOrKeep(params.get("cookie_123"), cur.cookie123);
+            cfg.biliCookie = replaceAll ? trimOrEmpty(params.get("bili_cookie")) : pickOrKeep(params.get("bili_cookie"), cur.biliCookie);
+            if (listener != null) {
+                listener.onPushCloudDrive(cfg);
+                return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8",
+                        "<html><body style='background:#090b10;color:#34d399;font-family:sans-serif;padding:24px'><h3>已推送并同步网盘凭据</h3><a href='/' style='color:#f5a524'>返回推送中心</a></body></html>");
+            }
         }
         return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "ok");
     }
 
+    private static String trimOrEmpty(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String pickOrKeep(String incoming, String existing) {
+        if (incoming == null) return existing != null ? existing : "";
+        String t = incoming.trim();
+        return t.isEmpty() ? (existing != null ? existing : "") : t;
+    }
+
     private Response serveLanPushHtml() {
         String html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                + "<title>Dragonfly 局域网推送</title><style>body{background:#0b0e14;color:#f8fafc;font-family:sans-serif;padding:20px;max-width:520px;margin:auto}"
-                + "input,button{width:100%;box-sizing:border-box;padding:12px;margin:8px 0;border-radius:10px;border:1px solid #253047;background:#141a26;color:#fff;font-size:15px}"
-                + "button{background:#f5a524;color:#0b0e14;font-weight:700;border:none}</style></head><body>"
+                + "<title>Dragonfly 局域网推送</title><style>body{background:#090b10;color:#f4f6fa;font-family:-apple-system,sans-serif;padding:20px;max-width:540px;margin:auto}"
+                + "h2,h3{margin:16px 0 8px}input,textarea,button{width:100%;box-sizing:border-box;padding:11px 12px;margin:6px 0;border-radius:10px;border:1px solid #253047;background:#141925;color:#fff;font-size:14px}"
+                + "button{background:#f5a524;color:#090b10;font-weight:700;border:none;cursor:pointer}hr{border:none;border-top:1px solid #1d2536;margin:20px 0}</style></head><body>"
                 + "<h2>Dragonfly（蜻蜓）推送中心</h2>"
+                + "<h3>1. 推送点播 / 直播配置</h3>"
                 + "<form method='post' action='/action'><input type='hidden' name='do' value='config'>"
                 + "<input name='name' placeholder='配置名称（选填，例如：饭太硬）'>"
                 + "<input name='url' placeholder='TVBox 配置地址或 M3U 直播地址' required>"
                 + "<button type='submit'>推送并导入配置</button></form>"
-                + "<hr style='border-color:#1e2638;margin:20px 0'>"
+                + "<hr><h3>2. 远程搜片</h3>"
                 + "<form method='post' action='/action'><input type='hidden' name='do' value='search'>"
                 + "<input name='word' placeholder='输入片名远程搜片' required>"
-                + "<button type='submit'>推送搜片</button></form></body></html>";
+                + "<button type='submit'>推送搜片</button></form>"
+                + "<hr><h3>3. 预配置网盘凭据（默认留空项保留原值）</h3>"
+                + "<form method='post' action='/action'><input type='hidden' name='do' value='cloud'>"
+                + "<textarea name='quark_cookie' rows='2' placeholder='夸克网盘 Cookie'></textarea>"
+                + "<textarea name='uc_cookie' rows='2' placeholder='UC 网盘 Cookie'></textarea>"
+                + "<input name='ali_token' placeholder='阿里云盘 32位 Token'>"
+                + "<input name='ali_open_token' placeholder='阿里云盘 Open Token（选填）'>"
+                + "<input name='cookie_115' placeholder='115 网盘 Cookie'>"
+                + "<input name='baidu_cookie' placeholder='百度网盘 Cookie'>"
+                + "<input name='tianyi_cookie' placeholder='天翼云盘 Cookie'>"
+                + "<input name='cookie_123' placeholder='123 云盘 Cookie / Token'>"
+                + "<input name='bili_cookie' placeholder='哔哩哔哩 Cookie'>"
+                + "<label style='display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;color:#8d99ae'><input type='checkbox' name='replace' value='1' style='width:auto'>覆盖模式（留空项将被清空）</label>"
+                + "<button type='submit'>推送网盘配置到本机</button></form></body></html>";
         return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html);
     }
 
@@ -469,21 +573,33 @@ public final class LocalProxyServer extends NanoHTTPD {
     }
 
     private static String detectLanIp(Context ctx) {
+        String fallback = null;
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
                 NetworkInterface nif = ifaces.nextElement();
                 if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName() != null ? nif.getName().toLowerCase(Locale.ROOT) : "";
+                // Skip VPN tunnels & cellular interfaces so TV/Phone LAN Push picks true Wi-Fi/Ethernet IP!
+                if (name.startsWith("tun") || name.startsWith("utun") || name.startsWith("ppp")
+                        || name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("dummy")) {
+                    continue;
+                }
                 Enumeration<InetAddress> addrs = nif.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress addr = addrs.nextElement();
                     if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
-                        return addr.getHostAddress();
+                        String ip = addr.getHostAddress();
+                        if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("en")) {
+                            return ip;
+                        }
+                        if (fallback == null) fallback = ip;
                     }
                 }
             }
         } catch (Throwable ignored) {
         }
+        if (fallback != null) return fallback;
         if (ctx != null) {
             try {
                 WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);

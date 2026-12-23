@@ -162,9 +162,14 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         })
                 })),
         )
-        // Auto-Hiding Bottom FongMi OSD Control Bar (or minimal hint when hidden)
+        // Auto-Hiding Bottom FongMi OSD Control Bar (pure distraction-free cinema when Playing + no notice)
         .child(dynamic(move || {
             if !store.tv_player_osd_visible.get() {
+                let is_playing = matches!(store.player_state.get(), PlayerState::Playing);
+                let has_notice = !store.player_notice.with(String::is_empty);
+                if is_playing && !has_notice {
+                    return view().into_element();
+                }
                 return view()
                     .px(px(36.0))
                     .py(px(18.0))

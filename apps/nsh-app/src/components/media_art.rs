@@ -37,8 +37,11 @@ pub fn resolve_cover_url(raw: &str) -> String {
 /// Returns `true` when the poster URL looks like a real fetchable cover (skipping known
 /// offline test placeholder hosts like `img.example.com` so bespoke cinema art shines cleanly).
 pub fn is_fetchable_cover(url: &str) -> bool {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    let trimmed = url.trim().split('@').next().unwrap_or("").trim();
+    if !(trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("//"))
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();

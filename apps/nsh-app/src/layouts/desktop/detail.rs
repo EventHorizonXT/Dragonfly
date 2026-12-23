@@ -406,14 +406,14 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                     .border_1()
                     .border_color(move || theme().border)
                     .bg(rgb(0x0b0e17))
-                    // Widescreen backdrop artwork
+                    // Widescreen backdrop artwork (uses real remote cover when reachable)
                     .child(view().absolute().inset_0().child(media_art_frame(
                         &title_for_art,
-                        None,
+                        Some(poster_url.as_str()),
                         content_w,
                         360.0,
                         Radius::DOCK,
-                        false,
+                        true,
                     )))
                     // Strong left-to-right dark gradient scrim for crisp legibility
                     .child(

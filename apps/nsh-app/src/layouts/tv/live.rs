@@ -88,9 +88,12 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         ),
                 ),
         )
-        // Center Channel Watermark — strictly hidden while left drawer is open (ZERO overlap!)
+        // Center Channel Watermark — strictly hidden while playing or when drawer is open (fixes P0-17)
         .child(when(
-            move || !store.tv_live_drawer_open.get(),
+            move || {
+                !store.tv_live_drawer_open.get()
+                    && !matches!(store.player_state.get(), core_player::PlayerState::Playing)
+            },
             move || {
                 view()
                     .flex_1()

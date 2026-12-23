@@ -29,8 +29,9 @@ use core_player::{
     PlayerState,
 };
 use core_spider::{
-    AggregateSearchConfig, AggregateSearcher, SearchTarget, create_spider_with_storage,
-    is_site_runnable, looks_like_direct_stream, resolve_play_via_parses,
+    AggregateSearchConfig, AggregateSearcher, CloudDriveCredentials, SearchTarget,
+    create_spider_with_storage, is_site_runnable, resolve_play_via_parses,
+    set_global_cloud_credentials, should_try_external_parses,
 };
 use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
@@ -323,6 +324,13 @@ pub struct AppStore {
     pub webdav_password: Signal<String>,
     pub webdav_remote_path: Signal<String>,
     pub webdav_sync_status: Signal<String>,
+    // Pre-configured cloud drive credentials (Quark / UC / Aliyun / 115 / Bili)
+    pub cloud_quark_cookie: Signal<String>,
+    pub cloud_uc_cookie: Signal<String>,
+    pub cloud_ali_token: Signal<String>,
+    pub cloud_115_cookie: Signal<String>,
+    pub cloud_bili_cookie: Signal<String>,
+    pub cloud_drive_status: Signal<String>,
 }
 
 impl AppStore {
@@ -485,6 +493,12 @@ impl AppStore {
             webdav_password: signal(String::new()),
             webdav_remote_path: signal("omnibox/sync_snapshot.json".to_string()),
             webdav_sync_status: signal("尚未配置 WebDAV 跨端同步".to_string()),
+            cloud_quark_cookie: signal(String::new()),
+            cloud_uc_cookie: signal(String::new()),
+            cloud_ali_token: signal(String::new()),
+            cloud_115_cookie: signal(String::new()),
+            cloud_bili_cookie: signal(String::new()),
+            cloud_drive_status: signal("可提前填写夸克 / UC / 阿里 / 115 / B站凭据".to_string()),
         };
 
         store.bootstrap();
@@ -725,6 +739,56 @@ impl AppStore {
                     .unwrap_or(false);
                 let logs = rt.logs.read_recent(40).unwrap_or_default();
                 let webdav_cfg = load_webdav_config(&rt.storage).await.ok().flatten();
+                let cloud_creds = (
+                    rt.storage
+                        .get_kv("cloud_quark_cookie")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    rt.storage
+                        .get_kv("cloud_uc_cookie")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    rt.storage
+                        .get_kv("cloud_ali_token")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    rt.storage
+                        .get_kv("cloud_115_cookie")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    rt.storage
+                        .get_kv("cloud_bili_cookie")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                );
+                // Hydrate global Rust spiders & local media proxy `/file/*` routes on boot (fixes P0-02)
+                set_global_cloud_credentials(CloudDriveCredentials {
+                    quark_cookie: cloud_creds.0.clone(),
+                    uc_cookie: cloud_creds.1.clone(),
+                    ali_token: cloud_creds.2.clone(),
+                    ali_open_token: String::new(),
+                    cookie_115: cloud_creds.3.clone(),
+                    bili_cookie: cloud_creds.4.clone(),
+                });
+                if let Some(ref proxy) = rt.media_proxy {
+                    proxy.set_cloud_credentials(
+                        &cloud_creds.0,
+                        &cloud_creds.1,
+                        &cloud_creds.2,
+                        &cloud_creds.3,
+                        &cloud_creds.4,
+                    );
+                }
 
                 let active_parsed = active_rec.and_then(|rec| {
                     let raw = rec.raw_json?;
@@ -756,6 +820,7 @@ impl AppStore {
                     reduce_transparency,
                     logs,
                     webdav_cfg,
+                    cloud_creds,
                 ));
             });
 
@@ -770,6 +835,7 @@ impl AppStore {
                 reduce_transparency,
                 logs,
                 webdav_cfg,
+                (c_quark, c_uc, c_ali, c_115, c_bili),
             )) = rx.await
             {
                 store.repos.set(repos);
@@ -791,6 +857,20 @@ impl AppStore {
                     store
                         .webdav_sync_status
                         .set("已加载加密 WebDAV 同步配置".to_string());
+                }
+                let cloud_n = [&c_quark, &c_uc, &c_ali, &c_115, &c_bili]
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .count();
+                store.cloud_quark_cookie.set(c_quark);
+                store.cloud_uc_cookie.set(c_uc);
+                store.cloud_ali_token.set(c_ali);
+                store.cloud_115_cookie.set(c_115);
+                store.cloud_bili_cookie.set(c_bili);
+                if cloud_n > 0 {
+                    store
+                        .cloud_drive_status
+                        .set(format!("已预配置 {cloud_n} 项网盘凭据（已持久化）"));
                 }
                 if let Some(repo) = active_parsed {
                     store.apply_loaded_repo(repo);
@@ -2316,7 +2396,7 @@ impl AppStore {
                         return;
                     }
                 };
-                if !looks_like_direct_stream(&stream.url)
+                if should_try_external_parses(&stream.url)
                     && !repo_parses.is_empty()
                     && let Some(parsed_stream) =
                         resolve_play_via_parses(&repo_parses, &stream.url, Duration::from_secs(8))
@@ -2411,11 +2491,15 @@ impl AppStore {
                     store.player_rate.set(rate);
                     store.mobile_long_press_2x.set(false);
                     store.history_items.set(history);
-                    store.player_notice.set(if pos > 0 {
+                    let start_notice = if pos > 0 {
                         format!("已自动续播至 {}", format_duration_ms(pos))
                     } else {
                         "开始播放 · 已记录观看历史".to_string()
-                    });
+                    };
+                    store.player_notice.set(start_notice.clone());
+                    if store.is_tv_active() {
+                        store.schedule_clear_tv_notice(start_notice);
+                    }
                     store.tv_player_osd_visible.set(false);
                     store.flash_desktop_player_hud(true);
                     store.flash_mobile_player_hud(true);
@@ -2512,10 +2596,13 @@ impl AppStore {
         let rt = self.rt();
         rt.play_seq
             .store(play_seq, std::sync::atomic::Ordering::Release);
+        let repo_parses = self
+            .active_repo
+            .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let stream = match create_spider_with_storage(
+                let mut stream = match create_spider_with_storage(
                     site,
                     Duration::from_secs(8),
                     Some(rt.storage.clone()),
@@ -2532,6 +2619,14 @@ impl AppStore {
                         return;
                     }
                 };
+                if should_try_external_parses(&stream.url)
+                    && !repo_parses.is_empty()
+                    && let Some(parsed_stream) =
+                        resolve_play_via_parses(&repo_parses, &stream.url, Duration::from_secs(8))
+                            .await
+                {
+                    stream = parsed_stream;
+                }
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
@@ -3844,9 +3939,11 @@ impl AppStore {
                 }
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
                 let state = ctrl.state();
-                let _ = tx.send((res, state, next_url));
+                drop(ctrl);
+                let proxied_url = rt.proxy_stream_url(&next_url, ch.headers.clone(), true);
+                let _ = tx.send((res, state, next_url, proxied_url));
             });
-            if let Ok((res, state, url)) = rx.await {
+            if let Ok((res, state, url, proxied_url)) = rx.await {
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.live_req_seq.get_untracked() != live_seq
                 {
@@ -3856,6 +3953,7 @@ impl AppStore {
                     Ok(()) => {
                         store.tv_live_line_index.set(next_idx);
                         store.player_stream_url.set(url);
+                        store.player_proxy_url.set(proxied_url);
                         store.player_state.set(state);
                         store.player_notice.set(format!(
                             "{} · 已切换至线路 {}/{}",
@@ -4306,6 +4404,91 @@ impl AppStore {
                     store.show_toast(format!("已导出 {count} 条日志：{fname}"));
                 }
                 Ok(Err(err)) => store.log_error("storage", &err),
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Auto-clears transient TV player notice bubbles after 2.6s so faces/subtitles stay unobstructed.
+    pub fn schedule_clear_tv_notice(&self, expected: String) {
+        let store = *self;
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(2600), move || {
+                if store.player_notice.get_untracked() == expected {
+                    store.player_notice.set(String::new());
+                }
+            });
+        });
+    }
+
+    /// Persists pre-configured cloud-drive credentials (Quark / UC / Aliyun / 115 / Bili)
+    /// in SQLite KV AND immediately hydrates Rust spiders + LocalMediaProxy `/file/*` (fixes P0-02).
+    pub fn save_cloud_drive_settings(&self) {
+        let quark = self.cloud_quark_cookie.get_untracked().trim().to_string();
+        let uc = self.cloud_uc_cookie.get_untracked().trim().to_string();
+        let ali = self.cloud_ali_token.get_untracked().trim().to_string();
+        let c115 = self.cloud_115_cookie.get_untracked().trim().to_string();
+        let bili = self.cloud_bili_cookie.get_untracked().trim().to_string();
+        let configured = [&quark, &uc, &ali, &c115, &bili]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .count();
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = async {
+                    rt.storage
+                        .set_kv("cloud_quark_cookie", &quark)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    rt.storage
+                        .set_kv("cloud_uc_cookie", &uc)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    rt.storage
+                        .set_kv("cloud_ali_token", &ali)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    rt.storage
+                        .set_kv("cloud_115_cookie", &c115)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    rt.storage
+                        .set_kv("cloud_bili_cookie", &bili)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    set_global_cloud_credentials(CloudDriveCredentials {
+                        quark_cookie: quark.clone(),
+                        uc_cookie: uc.clone(),
+                        ali_token: ali.clone(),
+                        ali_open_token: String::new(),
+                        cookie_115: c115.clone(),
+                        bili_cookie: bili.clone(),
+                    });
+                    if let Some(ref proxy) = rt.media_proxy {
+                        proxy.set_cloud_credentials(&quark, &uc, &ali, &c115, &bili);
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(())) => {
+                    let msg = if configured > 0 {
+                        format!("已保存并同步 {configured} 项网盘凭据至爬虫与本地代理")
+                    } else {
+                        "已清空预配置网盘凭据".to_string()
+                    };
+                    store.cloud_drive_status.set(msg.clone());
+                    store.show_toast(&msg);
+                }
+                Ok(Err(err)) => {
+                    store.cloud_drive_status.set(format!("保存失败：{err}"));
+                }
                 Err(_) => {}
             }
         });

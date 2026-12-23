@@ -51,11 +51,14 @@ public final class CoreBridge {
     private static native String nativeProxyStream(String url, String headersJson, boolean isLive);
     private static native String nativeGetHome(String siteKey);
     private static native String nativeGetCategory(String siteKey, String tid, int page);
+    private static native String nativeGetCategoryFiltered(String siteKey, String tid, int page, String filtersJson);
     private static native String nativeSearchJson(String keyword, int page);
     private static native String nativeGetDetail(String siteKey, String vodId);
     private static native String nativeResolvePlay(String siteKey, String flag, String url);
     private static native String nativeSaveHistory(String historyJson);
     private static native String nativeListHistory(int limit, int offset);
+    private static native String nativeDeleteHistory(String siteKey, String vodId);
+    private static native String nativeClearHistory();
     private static native String nativeListFavorites(int limit, int offset);
     private static native String nativeToggleFavorite(String favJson);
     private static native String nativeLoadLive(String url);
@@ -126,6 +129,10 @@ public final class CoreBridge {
 
     public static JSONObject getCategorySync(String siteKey, String tid, int page) throws Exception {
         return callSync(() -> nativeGetCategory(siteKey, tid, page));
+    }
+
+    public static JSONObject getCategoryFilteredSync(String siteKey, String tid, int page, String filtersJson) throws Exception {
+        return callSync(() -> nativeGetCategoryFiltered(siteKey, tid, page, filtersJson));
     }
 
     public static JSONObject searchJsonSync(String keyword, int page) throws Exception {
@@ -217,6 +224,14 @@ public final class CoreBridge {
 
     public static void listHistory(int limit, int offset, JsonCallback cb) {
         dispatch(() -> nativeListHistory(limit, offset), cb);
+    }
+
+    public static void deleteHistory(String siteKey, String vodId, JsonCallback cb) {
+        dispatch(() -> nativeDeleteHistory(siteKey, vodId), cb);
+    }
+
+    public static void clearHistory(JsonCallback cb) {
+        dispatch(CoreBridge::nativeClearHistory, cb);
     }
 
     public static void listFavorites(int limit, int offset, JsonCallback cb) {

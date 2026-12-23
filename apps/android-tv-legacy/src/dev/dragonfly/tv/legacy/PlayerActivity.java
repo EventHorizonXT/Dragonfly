@@ -104,6 +104,9 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private int liveGroupIndex = 0;
     private int liveChannelIndex = 0;
     private int liveLineIndex = 0;
+    private int liveTotalLines = 1;
+    private int liveFailedLines = 0;
+    private volatile int playReqSeq = 0;
     private final StringBuilder digitBuffer = new StringBuilder();
 
     private final Runnable hideOsdTask = new Runnable() {
@@ -358,11 +361,16 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         JSONArray urls = ch.optJSONArray("urls");
         int totalLines = urls != null ? urls.length() : 0;
         if (totalLines > 0) {
+            liveTotalLines = totalLines;
             liveLineIndex = (lineIdx % totalLines + totalLines) % totalLines;
             currentUrl = urls.optString(liveLineIndex, "");
         } else {
+            liveTotalLines = 1;
             liveLineIndex = 0;
             currentUrl = ch.optString("url", "");
+        }
+        if (lineIdx == 0) {
+            liveFailedLines = 0;
         }
         currentTitle = ch.optString("name", "直播频道");
         JSONObject hdr = ch.optJSONObject("headers");
@@ -376,19 +384,48 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             showToast("播放地址为空，无法起播");
             return;
         }
-        showToast("正在缓冲：" + currentTitle);
+        final int seq = ++playReqSeq;
+        final String rawUrl = currentUrl;
+        final boolean liveMode = isLive;
+        final String headersJson = headersToJson(currentHeaders);
+        showToast("正在通过本地 TLS 代理缓冲：" + currentTitle);
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String proxied = CoreBridge.proxyStreamSync(rawUrl, headersJson, liveMode);
+                final String targetUrl = (proxied != null && proxied.length() > 0) ? proxied : rawUrl;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (seq != playReqSeq || !surfaceReady || isFinishing()) {
+                            return;
+                        }
+                        startMediaPlayerOnUi(targetUrl, targetUrl.startsWith("http://127.0.0.1"));
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void startMediaPlayerOnUi(String playUrl, boolean viaLocalProxy) {
+        releasePlayer();
+        if (!surfaceReady || playUrl == null || playUrl.length() == 0) {
+            return;
+        }
         try {
             mediaPlayer = new MediaPlayer();
             mediaPlayer.setDisplay(surfaceHolder);
             mediaPlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
-            if (!currentHeaders.isEmpty()) {
-                mediaPlayer.setDataSource(this, Uri.parse(currentUrl), currentHeaders);
+            if (!viaLocalProxy && !currentHeaders.isEmpty()) {
+                mediaPlayer.setDataSource(this, Uri.parse(playUrl), currentHeaders);
             } else {
-                mediaPlayer.setDataSource(this, Uri.parse(currentUrl));
+                mediaPlayer.setDataSource(this, Uri.parse(playUrl));
             }
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
                 public void onPrepared(MediaPlayer mp) {
+                    liveFailedLines = 0;
                     fitVideoAspect(mp.getVideoWidth(), mp.getVideoHeight());
                     if (!isLive && resumeMs > 3000 && mp.getDuration() > 0 && resumeMs < mp.getDuration() - 5000) {
                         mp.seekTo((int) resumeMs);
@@ -415,6 +452,13 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override
                 public boolean onError(MediaPlayer mp, int what, int extra) {
+                    if (isLive && liveTotalLines > 1 && liveFailedLines < liveTotalLines - 1) {
+                        liveFailedLines++;
+                        selectLiveChannelState(liveGroupIndex, liveChannelIndex, liveLineIndex + 1);
+                        showToast("当前线路不可用，自动切换线路 #" + (liveLineIndex + 1));
+                        startPlayback();
+                        return true;
+                    }
                     showToast("解码或网络失败 (" + what + "/" + extra + ")，可按右键换线或返回换源");
                     return true;
                 }
@@ -422,6 +466,19 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             mediaPlayer.prepareAsync();
         } catch (Throwable t) {
             showToast("起播失败：" + t.getMessage());
+        }
+    }
+
+    private static String headersToJson(Map<String, String> map) {
+        if (map == null || map.isEmpty()) return "{}";
+        try {
+            JSONObject obj = new JSONObject();
+            for (Map.Entry<String, String> e : map.entrySet()) {
+                obj.put(e.getKey(), e.getValue());
+            }
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{}";
         }
     }
 
@@ -684,7 +741,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         if (mediaPlayer != null) {
             try {
                 if (!isLive) {
-                    persistWatchHistory(mediaPlayer.getCurrentPosition(), mediaPlayer.getDuration());
+                    int pos = mediaPlayer.getCurrentPosition();
+                    if (pos > 0) {
+                        resumeMs = pos;
+                    }
+                    persistWatchHistory(pos, mediaPlayer.getDuration());
                 }
                 mediaPlayer.stop();
             } catch (Throwable ignored) {}

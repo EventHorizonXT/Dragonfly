@@ -5,10 +5,12 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
+import dev.dragonfly.android.core.CloudDriveStore;
 import dev.dragonfly.android.core.JarLoader;
 import dev.dragonfly.android.core.LocalProxyServer;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
+import dev.dragonfly.android.ui.ImageHelper;
 import dev.dragonfly.android.ui.Theme;
 
 import static org.junit.Assert.*;
@@ -92,5 +94,77 @@ public class JarAndProxyUnitTest {
         assertEquals("玩偶哥哥", Theme.cleanCompactSiteLabel("👽玩偶哥哥 | 4K 弹幕"));
         assertEquals("立播", Theme.cleanCompactSiteLabel("⭐立播 | 不卡"));
         assertEquals("瓜子", Theme.cleanCompactSiteLabel("👀瓜子┃不卡"));
+    }
+
+    @Test
+    public void cloudDriveStoreResolvesVirtualFilesAndEnrichesExt() {
+        CloudDriveStore.Config cfg = new CloudDriveStore.Config();
+        cfg.quarkCookie = "__pus=quark123; __kp=abc";
+        cfg.ucCookie = "__pus=uc456";
+        cfg.aliToken = "0123456789abcdef0123456789abcdef";
+        cfg.cookie115 = "UID=1; CID=2";
+        assertEquals(4, cfg.configuredCount());
+
+        byte[] q = CloudDriveStore.resolveVirtualFile(cfg, "TV/quark_cookie.txt");
+        assertNotNull(q);
+        assertEquals("__pus=quark123; __kp=abc", new String(q, StandardCharsets.UTF_8));
+
+        byte[] u = CloudDriveStore.resolveVirtualFile(cfg, "tvbox/uc_cookie.txt");
+        assertNotNull(u);
+        assertEquals("__pus=uc456", new String(u, StandardCharsets.UTF_8));
+
+        byte[] json = CloudDriveStore.resolveVirtualFile(cfg, "tvbox/lib/tokenm.json");
+        assertNotNull(json);
+        String jsonStr = new String(json, StandardCharsets.UTF_8);
+        assertTrue(jsonStr.contains("__pus=quark123"));
+        assertTrue(jsonStr.contains("__pus=uc456"));
+        assertTrue(jsonStr.contains("0123456789abcdef0123456789abcdef"));
+
+        // Path traversal must be rejected
+        assertNull(CloudDriveStore.resolveVirtualFile(cfg, "../etc/passwd"));
+
+        String enriched = CloudDriveStore.enrichSpiderExt(cfg, "{\"quark_cookie\":\"\",\"uc_cookie\":\"file://TV/uc_cookie.txt\"}");
+        assertTrue(enriched.contains("__pus=quark123"));
+        assertTrue(enriched.contains("__pus=uc456"));
+    }
+
+    @Test
+    public void parsePosterSpecHandlesAtHeadersAndProtocolRelativeUrls() {
+        ImageHelper.ParsedPoster p1 = ImageHelper.parsePosterSpec(
+                "https://img9.doubanio.com/view/photo/s.jpg@Referer=https://movie.douban.com/@User-Agent=CustomUA");
+        assertEquals("https://img9.doubanio.com/view/photo/s.jpg", p1.url);
+        assertEquals("https://movie.douban.com/", p1.headers.get("Referer"));
+        assertEquals("CustomUA", p1.headers.get("User-Agent"));
+
+        ImageHelper.ParsedPoster p2 = ImageHelper.parsePosterSpec("//img3.doubanio.com/p123.jpg");
+        assertEquals("https://img3.doubanio.com/p123.jpg", p2.url);
+
+        ImageHelper.ParsedPoster p3 = ImageHelper.parsePosterSpec("proxy://do=pic&url=abc");
+        assertEquals("http://127.0.0.1:9978/proxy?do=pic&url=abc", p3.url);
+
+        ImageHelper.ParsedPoster p4 = ImageHelper.parsePosterSpec("data:image/png;base64,iVBORw0KGgo=");
+        assertTrue(p4.isDataUri);
+    }
+
+    @Test
+    public void verifyNeonP0FixesProxyArraySnifferQueryAndSecretSanitize() {
+        // P0-04: multi-quality JSONArray with proxy:// URLs + subtitles
+        String multiPlay = "{\"url\":[\"4K原画\",\"proxy://do=quark&type=m3u8&id=1\",\"1080P\",\"proxy://do=quark&type=m3u8&id=2\"],\"subs\":[{\"name\":\"中字\",\"url\":\"https://sub.test/zh.srt\"}]}";
+        Models.PlayResolved pr = Models.parseSpiderPlay(multiPlay);
+        assertEquals("proxy://do=quark&type=m3u8&id=1", pr.url);
+        assertEquals(2, pr.variants.size());
+        assertEquals("4K原画", pr.variants.get(0).label);
+        assertEquals(1, pr.subtitles.size());
+
+        // P0-05: HTML parse page containing `?url=...m3u8` must NOT be treated as direct video!
+        assertFalse(WebViewSniffer.looksLikeDirectVideo("https://jx.example/parse.html?url=https://a.com/v.m3u8"));
+        assertTrue(WebViewSniffer.isKnownWebPlayerPage("https://v.qq.com/x/cover/abc.html"));
+        assertFalse(WebViewSniffer.isKnownWebPlayerPage("https://dl-pc-zb.quark.cn/download/123456?auth_key=xyz"));
+
+        // P1-02: sanitize Cookie: prefix & newlines + return null (404) for empty individual files
+        assertEquals("__pus=abc; __kp=123", CloudDriveStore.sanitizeSecret("Cookie: __pus=abc;\r\n__kp=123\n"));
+        CloudDriveStore.Config emptyCfg = new CloudDriveStore.Config();
+        assertNull(CloudDriveStore.resolveVirtualFile(emptyCfg, "TV/quark_cookie.txt"));
+        assertNotNull(CloudDriveStore.resolveVirtualFile(emptyCfg, "TV/tokenm.json"));
     }
 }

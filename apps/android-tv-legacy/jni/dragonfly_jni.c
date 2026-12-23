@@ -1,11 +1,17 @@
 /*
  * JNI bridge for Dragonfly Android 4.4+ TV thin shell (`dev.dragonfly.tv.legacy.CoreBridge`).
- * Delegates all business logic to the 100% shared Rust `crates/core-ffi` C-ABI.
+ * Delegates all business logic + modern TLS 1.3 stream/image proxying to shared Rust `core-ffi`.
+ *
+ * UTF-8 Safety (fixes P0-01):
+ * Strictly converts between standard UTF-8 and UTF-16 `jchar` (`NewString` / `GetStringChars`),
+ * never calling Modified-UTF-8 `NewStringUTF` / `GetStringUTFChars` (which crash on 4-byte emojis).
  */
 
 #include <jni.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern void omnibox_free_string(char *ptr);
 extern char *omnibox_init_app(const char *data_dir);
@@ -16,6 +22,8 @@ extern char *omnibox_activate_repo(const char *repo_id);
 extern char *omnibox_rename_repo(const char *repo_id, const char *new_name);
 extern char *omnibox_delete_repo(const char *repo_id);
 extern char *omnibox_set_home_site(const char *repo_id, const char *site_key);
+extern char *omnibox_proxy_stream(const char *url, const char *headers_json, bool is_live);
+extern char *omnibox_proxy_image(const char *url);
 extern char *omnibox_get_home(const char *site_key);
 extern char *omnibox_get_category(const char *site_key, const char *tid, uint32_t page);
 extern char *omnibox_search_json(const char *keyword, uint32_t page);
@@ -28,21 +36,117 @@ extern char *omnibox_toggle_favorite(const char *favorite_json);
 extern char *omnibox_load_live(const char *url);
 extern char *omnibox_sync_webdav(const char *config_json, const char *device_id);
 
-static jstring take_rust_json(JNIEnv *env, char *raw) {
-    if (raw == NULL) {
-        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"null native response\"}");
+static jstring utf8_to_jstring(JNIEnv *env, const char *src) {
+    if (src == NULL) {
+        static const jchar kNullErr[] = {
+            '{','"','o','k','"',':','f','a','l','s','e',',',
+            '"','e','r','r','o','r','"',':','"','n','u','l','l','"','}'
+        };
+        return (*env)->NewString(env, kNullErr, (jsize)(sizeof(kNullErr) / sizeof(jchar)));
     }
-    jstring out = (*env)->NewStringUTF(env, raw);
-    omnibox_free_string(raw);
+    size_t byte_len = strlen(src);
+    jchar *buf = (jchar *)malloc((byte_len + 1) * sizeof(jchar));
+    if (buf == NULL) {
+        return (*env)->NewString(env, NULL, 0);
+    }
+    size_t i = 0;
+    jsize out_len = 0;
+    const unsigned char *s = (const unsigned char *)src;
+    while (i < byte_len) {
+        uint32_t cp = 0;
+        unsigned char c = s[i];
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < byte_len) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < byte_len) {
+            cp = ((uint32_t)(c & 0x0F) << 12)
+               | ((uint32_t)(s[i + 1] & 0x3F) << 6)
+               | (uint32_t)(s[i + 2] & 0x3F);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < byte_len) {
+            cp = ((uint32_t)(c & 0x07) << 18)
+               | ((uint32_t)(s[i + 1] & 0x3F) << 12)
+               | ((uint32_t)(s[i + 2] & 0x3F) << 6)
+               | (uint32_t)(s[i + 3] & 0x3F);
+            i += 4;
+        } else {
+            cp = 0xFFFD;
+            i += 1;
+        }
+        if (cp <= 0xFFFF) {
+            buf[out_len++] = (jchar)cp;
+        } else if (cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            buf[out_len++] = (jchar)(0xD800 + (cp >> 10));
+            buf[out_len++] = (jchar)(0xDC00 + (cp & 0x3FF));
+        } else {
+            buf[out_len++] = 0xFFFD;
+        }
+    }
+    jstring result = (*env)->NewString(env, buf, out_len);
+    free(buf);
+    return result;
+}
+
+static char *jstring_to_utf8(JNIEnv *env, jstring jstr) {
+    if (jstr == NULL) return NULL;
+    jsize len = (*env)->GetStringLength(env, jstr);
+    const jchar *chars = (*env)->GetStringChars(env, jstr, NULL);
+    if (chars == NULL) return NULL;
+
+    char *out = (char *)malloc((size_t)len * 4 + 1);
+    if (out == NULL) {
+        (*env)->ReleaseStringChars(env, jstr, chars);
+        return NULL;
+    }
+    size_t pos = 0;
+    for (jsize i = 0; i < len; i++) {
+        uint32_t cp = chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+            uint32_t lo = chars[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                i++;
+            }
+        }
+        if (cp < 0x80) {
+            out[pos++] = (char)cp;
+        } else if (cp < 0x800) {
+            out[pos++] = (char)(0xC0 | (cp >> 6));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[pos++] = (char)(0xE0 | (cp >> 12));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[pos++] = (char)(0xF0 | (cp >> 18));
+            out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[pos] = '\0';
+    (*env)->ReleaseStringChars(env, jstr, chars);
+    return out;
+}
+
+static jstring take_rust_json(JNIEnv *env, char *raw) {
+    jstring out = utf8_to_jstring(env, raw);
+    if (raw != NULL) {
+        omnibox_free_string(raw);
+    }
     return out;
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeInitApp(JNIEnv *env, jclass cls, jstring dataDir) {
     (void)cls;
-    const char *dir = dataDir ? (*env)->GetStringUTFChars(env, dataDir, NULL) : NULL;
+    char *dir = jstring_to_utf8(env, dataDir);
     char *res = omnibox_init_app(dir);
-    if (dir) (*env)->ReleaseStringUTFChars(env, dataDir, dir);
+    free(dir);
     return take_rust_json(env, res);
 }
 
@@ -55,122 +159,142 @@ Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetState(JNIEnv *env, jclass cls) 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepo(JNIEnv *env, jclass cls, jstring url) {
     (void)cls;
-    const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
+    char *u = jstring_to_utf8(env, url);
     char *res = omnibox_sync_repo(u);
-    if (u) (*env)->ReleaseStringUTFChars(env, url, u);
+    free(u);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepoNamed(JNIEnv *env, jclass cls, jstring url, jstring customName) {
     (void)cls;
-    const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
-    const char *n = customName ? (*env)->GetStringUTFChars(env, customName, NULL) : NULL;
+    char *u = jstring_to_utf8(env, url);
+    char *n = jstring_to_utf8(env, customName);
     char *res = omnibox_sync_repo_named(u, n);
-    if (u) (*env)->ReleaseStringUTFChars(env, url, u);
-    if (n) (*env)->ReleaseStringUTFChars(env, customName, n);
+    free(u);
+    free(n);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeActivateRepo(JNIEnv *env, jclass cls, jstring repoId) {
     (void)cls;
-    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    char *id = jstring_to_utf8(env, repoId);
     char *res = omnibox_activate_repo(id);
-    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
+    free(id);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeRenameRepo(JNIEnv *env, jclass cls, jstring repoId, jstring newName) {
     (void)cls;
-    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
-    const char *n = newName ? (*env)->GetStringUTFChars(env, newName, NULL) : NULL;
+    char *id = jstring_to_utf8(env, repoId);
+    char *n = jstring_to_utf8(env, newName);
     char *res = omnibox_rename_repo(id, n);
-    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
-    if (n) (*env)->ReleaseStringUTFChars(env, newName, n);
+    free(id);
+    free(n);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeDeleteRepo(JNIEnv *env, jclass cls, jstring repoId) {
     (void)cls;
-    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    char *id = jstring_to_utf8(env, repoId);
     char *res = omnibox_delete_repo(id);
-    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
+    free(id);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSetHomeSite(JNIEnv *env, jclass cls, jstring repoId, jstring siteKey) {
     (void)cls;
-    const char *rid = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
-    const char *sk = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
+    char *rid = jstring_to_utf8(env, repoId);
+    char *sk = jstring_to_utf8(env, siteKey);
     char *res = omnibox_set_home_site(rid, sk);
-    if (rid) (*env)->ReleaseStringUTFChars(env, repoId, rid);
-    if (sk) (*env)->ReleaseStringUTFChars(env, siteKey, sk);
+    free(rid);
+    free(sk);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeProxyStream(JNIEnv *env, jclass cls, jstring url, jstring headersJson, jboolean isLive) {
+    (void)cls;
+    char *u = jstring_to_utf8(env, url);
+    char *h = jstring_to_utf8(env, headersJson);
+    char *res = omnibox_proxy_stream(u, h, isLive == JNI_TRUE);
+    free(u);
+    free(h);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeProxyImage(JNIEnv *env, jclass cls, jstring url) {
+    (void)cls;
+    char *u = jstring_to_utf8(env, url);
+    char *res = omnibox_proxy_image(u);
+    free(u);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetHome(JNIEnv *env, jclass cls, jstring siteKey) {
     (void)cls;
-    const char *k = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
+    char *k = jstring_to_utf8(env, siteKey);
     char *res = omnibox_get_home(k);
-    if (k) (*env)->ReleaseStringUTFChars(env, siteKey, k);
+    free(k);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetCategory(JNIEnv *env, jclass cls, jstring siteKey, jstring tid, jint page) {
     (void)cls;
-    const char *k = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
-    const char *t = tid ? (*env)->GetStringUTFChars(env, tid, NULL) : NULL;
+    char *k = jstring_to_utf8(env, siteKey);
+    char *t = jstring_to_utf8(env, tid);
     char *res = omnibox_get_category(k, t, (uint32_t)(page > 0 ? page : 1));
-    if (k) (*env)->ReleaseStringUTFChars(env, siteKey, k);
-    if (t) (*env)->ReleaseStringUTFChars(env, tid, t);
+    free(k);
+    free(t);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSearchJson(JNIEnv *env, jclass cls, jstring keyword, jint page) {
     (void)cls;
-    const char *kw = keyword ? (*env)->GetStringUTFChars(env, keyword, NULL) : NULL;
+    char *kw = jstring_to_utf8(env, keyword);
     char *res = omnibox_search_json(kw, (uint32_t)(page > 0 ? page : 1));
-    if (kw) (*env)->ReleaseStringUTFChars(env, keyword, kw);
+    free(kw);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetDetail(JNIEnv *env, jclass cls, jstring siteKey, jstring vodId) {
     (void)cls;
-    const char *k = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
-    const char *v = vodId ? (*env)->GetStringUTFChars(env, vodId, NULL) : NULL;
+    char *k = jstring_to_utf8(env, siteKey);
+    char *v = jstring_to_utf8(env, vodId);
     char *res = omnibox_get_detail(k, v);
-    if (k) (*env)->ReleaseStringUTFChars(env, siteKey, k);
-    if (v) (*env)->ReleaseStringUTFChars(env, vodId, v);
+    free(k);
+    free(v);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeResolvePlay(JNIEnv *env, jclass cls, jstring siteKey, jstring flag, jstring url) {
     (void)cls;
-    const char *k = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
-    const char *f = flag ? (*env)->GetStringUTFChars(env, flag, NULL) : NULL;
-    const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
+    char *k = jstring_to_utf8(env, siteKey);
+    char *f = jstring_to_utf8(env, flag);
+    char *u = jstring_to_utf8(env, url);
     char *res = omnibox_resolve_play(k, f, u);
-    if (k) (*env)->ReleaseStringUTFChars(env, siteKey, k);
-    if (f) (*env)->ReleaseStringUTFChars(env, flag, f);
-    if (u) (*env)->ReleaseStringUTFChars(env, url, u);
+    free(k);
+    free(f);
+    free(u);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSaveHistory(JNIEnv *env, jclass cls, jstring historyJson) {
     (void)cls;
-    const char *j = historyJson ? (*env)->GetStringUTFChars(env, historyJson, NULL) : NULL;
+    char *j = jstring_to_utf8(env, historyJson);
     char *res = omnibox_save_history(j);
-    if (j) (*env)->ReleaseStringUTFChars(env, historyJson, j);
+    free(j);
     return take_rust_json(env, res);
 }
 
@@ -193,28 +317,28 @@ Java_dev_dragonfly_tv_legacy_CoreBridge_nativeListFavorites(JNIEnv *env, jclass 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeToggleFavorite(JNIEnv *env, jclass cls, jstring favJson) {
     (void)cls;
-    const char *j = favJson ? (*env)->GetStringUTFChars(env, favJson, NULL) : NULL;
+    char *j = jstring_to_utf8(env, favJson);
     char *res = omnibox_toggle_favorite(j);
-    if (j) (*env)->ReleaseStringUTFChars(env, favJson, j);
+    free(j);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeLoadLive(JNIEnv *env, jclass cls, jstring url) {
     (void)cls;
-    const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
+    char *u = jstring_to_utf8(env, url);
     char *res = omnibox_load_live(u);
-    if (u) (*env)->ReleaseStringUTFChars(env, url, u);
+    free(u);
     return take_rust_json(env, res);
 }
 
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncWebdav(JNIEnv *env, jclass cls, jstring cfgJson, jstring deviceId) {
     (void)cls;
-    const char *c = cfgJson ? (*env)->GetStringUTFChars(env, cfgJson, NULL) : NULL;
-    const char *d = deviceId ? (*env)->GetStringUTFChars(env, deviceId, NULL) : NULL;
+    char *c = jstring_to_utf8(env, cfgJson);
+    char *d = jstring_to_utf8(env, deviceId);
     char *res = omnibox_sync_webdav(c, d);
-    if (c) (*env)->ReleaseStringUTFChars(env, cfgJson, c);
-    if (d) (*env)->ReleaseStringUTFChars(env, deviceId, d);
+    free(c);
+    free(d);
     return take_rust_json(env, res);
 }

@@ -67,6 +67,11 @@ public class LiveActivity extends AppCompatActivity {
     private String activeStreamUrl = "";
     private final StringBuilder digitBuf = new StringBuilder();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final List<Button> groupButtons = new ArrayList<>();
+    private final List<Button> channelButtons = new ArrayList<>();
+    private boolean isLandscape = BuildConfig.IS_TV;
+    private long lastBackPressAt = 0L;
+    private boolean pausedByLifecycle = false;
 
     private final Runnable hideInfoTask = () -> infoBanner.animate()
             .alpha(0f).setDuration(200).setInterpolator(Theme.easeOut())
@@ -85,8 +90,42 @@ public class LiveActivity extends AppCompatActivity {
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
+        hideSystemBars();
         buildUi();
         loadLiveSources(0);
+    }
+
+    private void hideSystemBars() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        );
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (player != null && player.isPlaying()) {
+            pausedByLifecycle = true;
+            player.pause();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+        if (pausedByLifecycle && player != null) {
+            pausedByLifecycle = false;
+            player.play();
+        }
     }
 
     private void buildUi() {
@@ -155,6 +194,19 @@ public class LiveActivity extends AppCompatActivity {
         Button customBtn = Theme.makeChipButton(this, "直播源", false);
         customBtn.setOnClickListener(v -> showLiveSourceDialog());
         drawerTop.addView(customBtn);
+
+        if (!BuildConfig.IS_TV) {
+            ImageView rotBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "横竖屏切换");
+            rotBtn.setOnClickListener(v -> {
+                isLandscape = !isLandscape;
+                setRequestedOrientation(isLandscape
+                        ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34));
+            rlp.leftMargin = Theme.dp(this, 6);
+            drawerTop.addView(rotBtn, rlp);
+        }
 
         ImageView extBtn = Theme.makeIconButton(this, Icons.Name.EXTERNAL, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "外部播放");
         extBtn.setOnClickListener(v -> {
@@ -232,25 +284,44 @@ public class LiveActivity extends AppCompatActivity {
         });
     }
 
-    private void renderGroupsAndChannels() {
-        groupListHost.removeAllViews();
-        for (int i = 0; i < groups.size(); i++) {
-            final int gIdx = i;
-            Models.LiveGroupItem g = groups.get(i);
-            Button btn = Theme.makeChipButton(this, g.name, i == activeGroupIdx);
-            btn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, i == activeGroupIdx, 10f));
-            btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            btn.setOnClickListener(v -> {
-                activeGroupIdx = gIdx;
-                renderGroupsAndChannels();
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = Theme.dp(this, 6);
-            groupListHost.addView(btn, lp);
+    private void updateGroupHighlightsInPlace() {
+        for (int i = 0; i < groupButtons.size(); i++) {
+            boolean active = (i == activeGroupIdx);
+            groupButtons.get(i).setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, active, 10f));
+            groupButtons.get(i).setTextColor(active ? Theme.ACCENT_AMBER : Theme.TEXT_SECONDARY);
         }
+    }
 
+    private void renderGroupsAndChannels() {
+        if (groupButtons.size() != groups.size()) {
+            groupListHost.removeAllViews();
+            groupButtons.clear();
+            for (int i = 0; i < groups.size(); i++) {
+                final int gIdx = i;
+                Models.LiveGroupItem g = groups.get(i);
+                Button btn = Theme.makeChipButton(this, g.name, i == activeGroupIdx);
+                btn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, i == activeGroupIdx, 10f));
+                btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                btn.setOnClickListener(v -> {
+                    activeGroupIdx = gIdx;
+                    updateGroupHighlightsInPlace();
+                    renderChannelListOnly();
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.bottomMargin = Theme.dp(this, 6);
+                groupListHost.addView(btn, lp);
+                groupButtons.add(btn);
+            }
+        } else {
+            updateGroupHighlightsInPlace();
+        }
+        renderChannelListOnly();
+    }
+
+    private void renderChannelListOnly() {
         channelListHost.removeAllViews();
+        channelButtons.clear();
         if (activeGroupIdx < 0 || activeGroupIdx >= groups.size()) return;
         Models.LiveGroupItem curGroup = groups.get(activeGroupIdx);
         for (int j = 0; j < curGroup.channels.size(); j++) {
@@ -271,6 +342,7 @@ public class LiveActivity extends AppCompatActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.bottomMargin = Theme.dp(this, 6);
             channelListHost.addView(btn, lp);
+            channelButtons.add(btn);
         }
     }
 
@@ -407,11 +479,19 @@ public class LiveActivity extends AppCompatActivity {
 
     private void setDrawerVisible(boolean show) {
         drawerOverlay.animate().cancel();
+        if (playerView != null) {
+            playerView.setFocusable(!show);
+        }
         if (show) {
             renderGroupsAndChannels();
             drawerOverlay.setVisibility(View.VISIBLE);
             drawerOverlay.setAlpha(0f);
             drawerOverlay.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
+            if (activeChannelIdx >= 0 && activeChannelIdx < channelButtons.size()) {
+                channelButtons.get(activeChannelIdx).requestFocus();
+            } else if (!groupButtons.isEmpty()) {
+                groupButtons.get(Math.max(0, Math.min(activeGroupIdx, groupButtons.size() - 1))).requestFocus();
+            }
         } else {
             drawerOverlay.animate().alpha(0f).setDuration(140).setInterpolator(Theme.easeOut())
                     .withEndAction(() -> drawerOverlay.setVisibility(View.GONE)).start();
@@ -460,6 +540,15 @@ public class LiveActivity extends AppCompatActivity {
                 return true;
             } else if (keyCode == KeyEvent.KEYCODE_MENU) {
                 showLiveSourceDialog();
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_BACK) {
+                long now = System.currentTimeMillis();
+                if (now - lastBackPressAt < 2000L) {
+                    finish();
+                } else {
+                    lastBackPressAt = now;
+                    Toast.makeText(this, "再按一次返回退出直播", Toast.LENGTH_SHORT).show();
+                }
                 return true;
             }
         } else if (keyCode == KeyEvent.KEYCODE_BACK) {

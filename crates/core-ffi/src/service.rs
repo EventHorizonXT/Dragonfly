@@ -107,6 +107,9 @@ impl OmniBoxCore {
             player_backend_name: player_backend_name.clone(),
         };
 
+        // Restore pre-configured cloud-drive credentials into global spider store.
+        core.sync_cloud_credentials_from_storage().await;
+
         // Restore previously active repo from SQLite cache if present.
         let mut active_repo_name = None;
         let mut site_count = 0usize;
@@ -498,9 +501,73 @@ impl OmniBoxCore {
         self.storage.get_kv(key).await
     }
 
+    /// Synchronizes stored `cloud_*` KV settings into `core_spider`'s global cloud credential store.
+    pub async fn sync_cloud_credentials_from_storage(&self) {
+        let creds = core_spider::CloudDriveCredentials {
+            quark_cookie: self
+                .storage
+                .get_kv("cloud_quark_cookie")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            uc_cookie: self
+                .storage
+                .get_kv("cloud_uc_cookie")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            ali_token: self
+                .storage
+                .get_kv("cloud_ali_token")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            ali_open_token: self
+                .storage
+                .get_kv("cloud_ali_open_token")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            cookie_115: self
+                .storage
+                .get_kv("cloud_115_cookie")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            bili_cookie: self
+                .storage
+                .get_kv("cloud_bili_cookie")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        };
+        core_spider::set_global_cloud_credentials(creds);
+    }
+
     /// Persists an arbitrary setting value into SQLite `kv_settings`.
     pub async fn set_kv(&self, key: &str, value: &str) -> Result<(), AppError> {
-        self.storage.set_kv(key, value).await
+        self.storage.set_kv(key, value).await?;
+        if key.starts_with("cloud_") {
+            self.sync_cloud_credentials_from_storage().await;
+            self.spiders.write().await.clear();
+        }
+        Ok(())
+    }
+
+    /// Deletes a single watch history record for `(site_key, vod_id)`.
+    pub async fn delete_history(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
+        self.storage.delete_history(site_key, vod_id).await
+    }
+
+    /// Clears all watch history records from SQLite.
+    pub async fn clear_history(&self) -> Result<usize, AppError> {
+        self.storage.clear_history().await
     }
 
     /// Runs concurrent aggregate search across searchable sites and collects all items into

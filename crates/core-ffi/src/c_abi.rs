@@ -506,3 +506,74 @@ pub unsafe extern "C" fn omnibox_proxy_stream(
         Ok(proxy.register_stream(&u, headers, is_live))
     })
 }
+
+/// Builds a loopback anti-hotlink image proxy URL (with modern TLS & Douban mirrors, essential for Android 4.4).
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_proxy_image(url: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let u = unsafe { read_c_str(url, "url") }?;
+        let proxy = core_player::LocalMediaProxy::global_on(runtime())?;
+        Ok(proxy.image_proxy_url(&u, None))
+    })
+}
+
+/// Fetches paginated category VOD items with optional TVBox filter map JSON.
+///
+/// # Safety
+/// `site_key`, `tid`, and optional `filters_json` must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_category_filtered(
+    site_key: *const c_char,
+    tid: *const c_char,
+    page: u32,
+    filters_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let key = unsafe { read_c_str(site_key, "site_key") }?;
+        let cat = unsafe { read_c_str(tid, "tid") }?;
+        let filters: std::collections::HashMap<String, String> = if filters_json.is_null() {
+            std::collections::HashMap::new()
+        } else {
+            let raw = unsafe { read_c_str(filters_json, "filters_json") }?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        };
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_category(&key, &cat, page, &filters))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Deletes a single watch history item.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_delete_history(
+    site_key: *const c_char,
+    vod_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let sk = unsafe { read_c_str(site_key, "site_key") }?;
+        let vid = unsafe { read_c_str(vod_id, "vod_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.delete_history(&sk, &vid))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Clears all watch history entries.
+#[no_mangle]
+pub extern "C" fn omnibox_clear_history() -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.clear_history())
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}

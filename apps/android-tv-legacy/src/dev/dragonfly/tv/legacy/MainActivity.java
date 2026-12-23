@@ -45,8 +45,10 @@ public class MainActivity extends Activity {
 
     private int activeTab = TAB_DISCOVER;
     private final List<Button> navButtons = new ArrayList<Button>();
+    private LinearLayout mainShellCol;
     private FrameLayout contentHost;
     private TextView headerStatus;
+    private Button discoverMoreBtn;
 
     // Active subscription state
     private String activeRepoId = "";
@@ -77,6 +79,7 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(TvTheme.BG_CANVAS);
 
         LinearLayout col = new LinearLayout(this);
+        mainShellCol = col;
         col.setOrientation(LinearLayout.VERTICAL);
 
         // Top 10-foot TV navigation bar
@@ -362,8 +365,8 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         if (activeCategoryTid.length() > 0) {
-            Button moreBtn = makeChipButton("加载第 " + (activePage + 1) + " 页", false);
-            moreBtn.setOnClickListener(new View.OnClickListener() {
+            discoverMoreBtn = makeChipButton("加载第 " + (activePage + 1) + " 页", false);
+            discoverMoreBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     activePage += 1;
@@ -374,7 +377,9 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             mlp.topMargin = TvTheme.dp(this, 8);
             mlp.gravity = Gravity.CENTER_HORIZONTAL;
-            box.addView(moreBtn, mlp);
+            box.addView(discoverMoreBtn, mlp);
+        } else {
+            discoverMoreBtn = null;
         }
 
         contentHost.addView(box);
@@ -435,7 +440,14 @@ public class MainActivity extends Activity {
                 }
                 headerStatus.setText(activeRepoName + " · 当前 " + gridItems.size() + " 部");
                 if (activeTab == TAB_DISCOVER) {
-                    renderActiveTab();
+                    if (append && discoverAdapter != null) {
+                        discoverAdapter.notifyDataSetChanged();
+                        if (discoverMoreBtn != null) {
+                            discoverMoreBtn.setText("加载第 " + (activePage + 1) + " 页");
+                        }
+                    } else {
+                        renderActiveTab();
+                    }
                 }
             }
         });
@@ -643,6 +655,8 @@ public class MainActivity extends Activity {
                                 stub.put("vod_id", h.optString("vod_id"));
                                 stub.put("title", h.optString("title"));
                                 stub.put("poster", h.optString("poster"));
+                                stub.put("play_flag", h.optString("play_flag", ""));
+                                stub.put("episode_index", h.optInt("episode_index", 0));
                                 stub.put("resume_ms", h.optLong("position_ms", 0));
                             } catch (Throwable ignored) {}
                             openDetail(stub);
@@ -843,7 +857,11 @@ public class MainActivity extends Activity {
         envTitleLp.topMargin = TvTheme.dp(this, 18);
         TextView envTitle = makeSectionTitle("当前运行环境");
         box.addView(envTitle, envTitleLp);
-        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23_fix3 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
+        String verName = "26.12.23";
+        try {
+            verName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {}
+        box.addView(makeMutedLine("版本：Dragonfly TV v" + verName + " (Android 4.4+ 32位兼容专版 · minSdk 19)"));
         box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
         box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
 
@@ -974,6 +992,8 @@ public class MainActivity extends Activity {
         final String siteKey = summary.optString("site_key", "");
         final String vodId = summary.optString("vod_id", "");
         final long resumeMs = summary.optLong("resume_ms", 0L);
+        final String preferredFlag = summary.optString("play_flag", "");
+        final int preferredEp = summary.optInt("episode_index", -1);
         if (siteKey.length() == 0 || vodId.length() == 0) {
             toast("缺少影片标识");
             return;
@@ -988,13 +1008,21 @@ public class MainActivity extends Activity {
                 }
                 JSONObject detail = env.optJSONObject("data");
                 if (detail != null) {
-                    showDetailOverlay(detail, resumeMs);
+                    showDetailOverlay(detail, preferredFlag, preferredEp, resumeMs);
                 }
             }
         });
     }
 
-    private void showDetailOverlay(final JSONObject detail, final long resumeMs) {
+    private void closeDetailOverlay() {
+        detailOverlay.setVisibility(View.GONE);
+        if (mainShellCol != null) {
+            mainShellCol.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        }
+    }
+
+    private void showDetailOverlay(final JSONObject detail, final String preferredFlag,
+                                   final int preferredEp, final long resumeMs) {
         detailOverlay.removeAllViews();
         final JSONObject sum = detail.optJSONObject("summary");
         final String siteKey = sum != null ? sum.optString("site_key", "") : "";
@@ -1013,7 +1041,7 @@ public class MainActivity extends Activity {
         Button backBtn = makeChipButton("← 返回", false);
         backBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { detailOverlay.setVisibility(View.GONE); }
+            public void onClick(View v) { closeDetailOverlay(); }
         });
         Button favBtn = makeChipButton("★ 收藏 / 取消", false);
         favBtn.setOnClickListener(new View.OnClickListener() {
@@ -1078,7 +1106,8 @@ public class MainActivity extends Activity {
             info.addView(mView);
         }
         TextView syn = new TextView(this);
-        syn.setText(detail.optString("synopsis", "暂无剧情简介"));
+        String contentText = detail.optString("content", detail.optString("synopsis", ""));
+        syn.setText(contentText.length() > 0 ? contentText : "暂无剧情简介");
         syn.setTextColor(TvTheme.TEXT_MUTED);
         syn.setTextSize(14);
         syn.setMaxLines(5);
@@ -1088,8 +1117,12 @@ public class MainActivity extends Activity {
         hero.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         page.addView(hero);
 
-        // Sources & Episodes
-        JSONArray sources = detail.optJSONArray("sources");
+        // Sources & Episodes (Rust serializes `play_sources`; fallback `sources` for safety)
+        JSONArray sources = detail.optJSONArray("play_sources");
+        if (sources == null) {
+            sources = detail.optJSONArray("sources");
+        }
+        Button initialFocusBtn = null;
         if (sources != null && sources.length() > 0) {
             for (int sIdx = 0; sIdx < sources.length(); sIdx++) {
                 JSONObject src = sources.optJSONObject(sIdx);
@@ -1103,6 +1136,7 @@ public class MainActivity extends Activity {
                 epRowWrap.setOrientation(LinearLayout.VERTICAL);
 
                 LinearLayout curRow = null;
+                boolean flagMatches = preferredFlag.length() > 0 && preferredFlag.equals(flag);
                 for (int eIdx = 0; eIdx < eps.length(); eIdx++) {
                     if (eIdx % 6 == 0) {
                         curRow = new LinearLayout(this);
@@ -1116,14 +1150,22 @@ public class MainActivity extends Activity {
                     final JSONObject ep = eps.optJSONObject(eIdx);
                     final String epName = ep != null ? ep.optString("name", "第" + (eIdx + 1) + "集") : "播放";
                     final String epUrl = ep != null ? ep.optString("url", "") : "";
-                    Button epBtn = makeChipButton(epName, eIdx == 0);
+                    final boolean isResumeTarget = (flagMatches && epIndex == preferredEp)
+                            || (preferredFlag.length() == 0 && sIdx == 0 && preferredEp >= 0 && epIndex == preferredEp);
+                    final long epResume = isResumeTarget ? resumeMs : 0L;
+                    Button epBtn = makeChipButton(epName, isResumeTarget || (preferredEp < 0 && sIdx == 0 && eIdx == 0));
                     epBtn.setSingleLine(true);
                     epBtn.setOnClickListener(new View.OnClickListener() {
                         @Override
                         public void onClick(View v) {
-                            resolveAndPlay(siteKey, vodId, title, poster, flag, epIndex, epName, epUrl, eps, resumeMs);
+                            resolveAndPlay(siteKey, vodId, title, poster, flag, epIndex, epName, epUrl, eps, epResume);
                         }
                     });
+                    if (isResumeTarget) {
+                        initialFocusBtn = epBtn;
+                    } else if (initialFocusBtn == null) {
+                        initialFocusBtn = epBtn;
+                    }
                     LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
                     elp.rightMargin = TvTheme.dp(this, 8);
                     curRow.addView(epBtn, elp);
@@ -1135,8 +1177,15 @@ public class MainActivity extends Activity {
         }
 
         detailOverlay.addView(page);
+        if (mainShellCol != null) {
+            mainShellCol.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
         detailOverlay.setVisibility(View.VISIBLE);
-        backBtn.requestFocus();
+        if (initialFocusBtn != null) {
+            initialFocusBtn.requestFocus();
+        } else {
+            backBtn.requestFocus();
+        }
     }
 
     private void resolveAndPlay(final String siteKey, final String vodId, final String title,
@@ -1177,7 +1226,7 @@ public class MainActivity extends Activity {
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK && detailOverlay.getVisibility() == View.VISIBLE) {
-            detailOverlay.setVisibility(View.GONE);
+            closeDetailOverlay();
             return true;
         }
         return super.onKeyDown(keyCode, event);

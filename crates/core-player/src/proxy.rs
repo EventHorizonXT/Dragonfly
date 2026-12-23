@@ -90,6 +90,8 @@ struct ProxyState {
     stream_order: RwLock<VecDeque<String>>,
     images: RwLock<HashMap<String, CachedImage>>,
     image_order: RwLock<VecDeque<String>>,
+    image_headers: RwLock<HashMap<String, HashMap<String, String>>>,
+    cloud_files: RwLock<HashMap<String, String>>,
     live_hls: AsyncMutex<HashMap<String, Arc<AsyncMutex<LiveHlsRing>>>>,
     client: reqwest::Client,
     insecure_client: reqwest::Client,
@@ -150,6 +152,8 @@ impl LocalMediaProxy {
             stream_order: RwLock::new(VecDeque::new()),
             images: RwLock::new(HashMap::new()),
             image_order: RwLock::new(VecDeque::new()),
+            image_headers: RwLock::new(HashMap::new()),
+            cloud_files: RwLock::new(HashMap::new()),
             live_hls: AsyncMutex::new(HashMap::new()),
             client,
             insecure_client,
@@ -242,26 +246,115 @@ impl LocalMediaProxy {
         } else if is_live {
             "stream.m3u8"
         } else {
-            "media.mp4"
+            "media"
         };
 
         format!("{}/stream/{token}/{file_name}", self.base_url())
     }
 
-    /// Builds a localhost anti-hotlink image proxy URL for remote movie posters (e.g., Douban).
-    pub fn image_proxy_url(&self, url: &str, referer: Option<&str>) -> String {
-        let trimmed = url.trim();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-            || trimmed.starts_with(&self.base_url())
-        {
-            return trimmed.to_string();
+    /// Publishes pre-configured cloud-drive credentials on `GET /file/<name>` (including
+    /// `tokenm.json`, `tokentm.json`, `quark_cookie.txt`, `uc_cookie.txt`, `token.txt`,
+    /// `115_cookie.txt`, and `bili_cookie.txt`) with strict 404 for empty fields.
+    pub fn set_cloud_credentials(
+        &self,
+        quark_cookie: &str,
+        uc_cookie: &str,
+        ali_token: &str,
+        cookie_115: &str,
+        bili_cookie: &str,
+    ) {
+        let clean = |s: &str| {
+            let trimmed = s.replace(['\r', '\n'], " ").trim().to_string();
+            trimmed
+                .strip_prefix("Cookie:")
+                .or_else(|| trimmed.strip_prefix("cookie:"))
+                .map(|r| r.trim().to_string())
+                .unwrap_or(trimmed)
+        };
+        let q = clean(quark_cookie);
+        let u = clean(uc_cookie);
+        let a = clean(ali_token);
+        let c115 = clean(cookie_115);
+        let b = clean(bili_cookie);
+
+        let mut map = HashMap::new();
+        if !q.is_empty() {
+            for k in ["quark_cookie.txt", "quark_cookie", "quark.txt"] {
+                map.insert(k.to_string(), q.clone());
+            }
         }
-        let u_b64 = URL_SAFE_NO_PAD.encode(trimmed.as_bytes());
+        if !u.is_empty() {
+            for k in [
+                "uc_cookie.txt",
+                "uc_cookie",
+                "uc.txt",
+                "uc_token_cookie.txt",
+            ] {
+                map.insert(k.to_string(), u.clone());
+            }
+        }
+        if !a.is_empty() {
+            for k in ["token.txt", "ali_token.txt", "alitoken.txt"] {
+                map.insert(k.to_string(), a.clone());
+            }
+        }
+        if !c115.is_empty() {
+            for k in ["115_cookie.txt", "115_cookie", "115.txt", "ali2115.txt"] {
+                map.insert(k.to_string(), c115.clone());
+            }
+        }
+        if !b.is_empty() {
+            for k in ["bili_cookie.txt", "bili_cookie", "bili.txt"] {
+                map.insert(k.to_string(), b.clone());
+            }
+        }
+        let tokenm = serde_json::json!({
+            "token": a,
+            "open_token": "",
+            "quark_cookie": q,
+            "uc_cookie": u,
+            "115_cookie": c115,
+            "bili_cookie": b,
+            "thread_limit": 32,
+            "is_vip": true,
+            "quark_is_vip": !q.is_empty(),
+            "uc_is_vip": !u.is_empty(),
+            "danmu": true
+        })
+        .to_string();
+        map.insert("tokenm.json".to_string(), tokenm.clone());
+        map.insert("tokentm.json".to_string(), tokenm);
+
+        if let Ok(mut guard) = self.state.cloud_files.write() {
+            *guard = map;
+        }
+    }
+
+    /// Builds a localhost anti-hotlink image proxy URL for remote movie posters (e.g., Douban).
+    /// Automatically strips TVBox `@Referer=...`, `@User-Agent=...`, `@Cookie=...`, `@Headers={...}`
+    /// directives and normalizes `//` URLs.
+    pub fn image_proxy_url(&self, url: &str, referer: Option<&str>) -> String {
+        let (clean_url, embedded_ref, extra_headers) = split_tvbox_image_spec_full(url);
+        if !(clean_url.starts_with("http://") || clean_url.starts_with("https://"))
+            || clean_url.starts_with(&self.base_url())
+        {
+            return clean_url;
+        }
+        if !extra_headers.is_empty() {
+            if let Ok(mut hdr_map) = self.state.image_headers.write() {
+                if hdr_map.len() > 256 {
+                    hdr_map.clear();
+                }
+                hdr_map.insert(clean_url.clone(), extra_headers);
+            }
+        }
+        let u_b64 = URL_SAFE_NO_PAD.encode(clean_url.as_bytes());
         let inferred_ref = referer
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| infer_image_referer(trimmed));
+            .or(embedded_ref)
+            .or_else(|| infer_image_referer(&clean_url));
         if let Some(r) = inferred_ref {
             let r_b64 = URL_SAFE_NO_PAD.encode(r.as_bytes());
             format!("{}/img?u={u_b64}&ref={r_b64}", self.base_url())
@@ -269,6 +362,81 @@ impl LocalMediaProxy {
             format!("{}/img?u={u_b64}", self.base_url())
         }
     }
+}
+
+/// Splits TVBox `vod_pic` strings like `//img9.doubanio.com/a.jpg@Referer=https://movie.douban.com/`
+/// into a clean fetchable URL plus optional explicit `Referer`.
+pub fn split_tvbox_image_spec(raw: &str) -> (String, Option<String>) {
+    let (base, r, _) = split_tvbox_image_spec_full(raw);
+    (base, r)
+}
+
+fn split_tvbox_image_spec_full(raw: &str) -> (String, Option<String>, HashMap<String, String>) {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return (String::new(), None, HashMap::new());
+    }
+    let mut parts = trimmed.split('@');
+    let mut base = parts.next().unwrap_or("").trim().to_string();
+    let mut explicit_ref = None;
+    let mut extra = HashMap::new();
+    for seg in parts {
+        if let Some((k, v)) = seg.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("referer") {
+                explicit_ref = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("headers") && val.starts_with('{') {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(val) {
+                    for (hk, hv) in map {
+                        if let Some(vs) = hv.as_str() {
+                            if hk.eq_ignore_ascii_case("referer") {
+                                explicit_ref = Some(vs.trim().to_string());
+                            } else if !vs.trim().is_empty() {
+                                extra.insert(hk, vs.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("user-agent")
+                || key.eq_ignore_ascii_case("cookie")
+                || key.eq_ignore_ascii_case("origin")
+            {
+                extra.insert(key.to_string(), val.to_string());
+            }
+        }
+    }
+    if base.starts_with("//") {
+        base = format!("https:{base}");
+    }
+    (base, explicit_ref, extra)
+}
+
+fn build_image_mirror_candidates(url: &str) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let low = host.to_ascii_lowercase();
+            if low.ends_with(".doubanio.com") && low.starts_with("img") {
+                for mirror in [
+                    "img1.doubanio.com",
+                    "img3.doubanio.com",
+                    "img9.doubanio.com",
+                ] {
+                    if low != mirror {
+                        let mut alt = parsed.clone();
+                        if alt.set_host(Some(mirror)).is_ok() {
+                            out.push(alt.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn infer_image_referer(url: &str) -> Option<String> {
@@ -346,6 +514,10 @@ async fn handle_connection(mut socket: TcpStream, state: Arc<ProxyState>) -> Res
 
     if path == "/img" {
         return handle_image_proxy(&mut socket, &state, &query, head_only).await;
+    }
+
+    if let Some(rel) = path.strip_prefix("/file/") {
+        return handle_virtual_file(&mut socket, &state, rel, head_only).await;
     }
 
     if let Some(rest) = path.strip_prefix("/stream/") {
@@ -444,6 +616,46 @@ async fn send_upstream_request(
     }
 }
 
+async fn handle_virtual_file(
+    socket: &mut TcpStream,
+    state: &ProxyState,
+    rel_path: &str,
+    head_only: bool,
+) -> Result<(), String> {
+    let norm = rel_path.replace('\\', "/");
+    if norm.contains("..") {
+        return send_simple(socket, "400 Bad Request", "text/plain", b"bad path").await;
+    }
+    let base = norm.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let payload = state
+        .cloud_files
+        .read()
+        .ok()
+        .and_then(|m| m.get(&base).cloned());
+    let Some(content) = payload else {
+        return send_simple(socket, "404 Not Found", "text/plain", b"not found").await;
+    };
+    let mime = if base.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    let body = if head_only {
+        &[][..]
+    } else {
+        content.as_bytes()
+    };
+    send_bytes_with_cache(
+        socket,
+        "200 OK",
+        mime,
+        content.len(),
+        body,
+        Some("no-cache"),
+    )
+    .await
+}
+
 async fn handle_image_proxy(
     socket: &mut TcpStream,
     state: &ProxyState,
@@ -483,7 +695,20 @@ async fn handle_image_proxy(
     }
 
     let mut headers = HashMap::new();
-    headers.insert("Accept".to_string(), "image/*,*/*;q=0.8".to_string());
+    headers.insert(
+        "Accept".to_string(),
+        "image/avif,image/webp,image/apng,image/*,*/*;q=0.8".to_string(),
+    );
+    if let Some(extra) = state
+        .image_headers
+        .read()
+        .ok()
+        .and_then(|m| m.get(&target_url).cloned())
+    {
+        for (k, v) in extra {
+            headers.insert(k, v);
+        }
+    }
     if let Some(enc_ref) = query.get("ref") {
         if let Ok(rb) = URL_SAFE_NO_PAD.decode(enc_ref) {
             if let Ok(ref_str) = String::from_utf8(rb) {
@@ -494,21 +719,25 @@ async fn handle_image_proxy(
         }
     }
 
-    let resp = match send_upstream_request(state, &target_url, &headers, None, BROWSER_IMG_UA).await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return send_simple(
-                socket,
-                "502 Bad Gateway",
-                "text/plain",
-                format!("upstream image {}", r.status()).as_bytes(),
-            )
-            .await;
+    let candidates = build_image_mirror_candidates(&target_url);
+    let mut fetched: Option<reqwest::Response> = None;
+    let mut last_err = String::from("upstream image unavailable");
+    for candidate in candidates {
+        match send_upstream_request(state, &candidate, &headers, None, BROWSER_IMG_UA).await {
+            Ok(r) if r.status().is_success() => {
+                fetched = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_err = format!("upstream image {}", r.status());
+            }
+            Err(err) => {
+                last_err = err;
+            }
         }
-        Err(err) => {
-            return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
-        }
+    }
+    let Some(resp) = fetched else {
+        return send_simple(socket, "502 Bad Gateway", "text/plain", last_err.as_bytes()).await;
     };
 
     let content_type = resp
@@ -1079,6 +1308,7 @@ fn looks_like_m3u8_bytes(bytes: &[u8]) -> bool {
 /// an HLS `.m3u8` manifest to route through our local `/seg` proxy.
 pub fn rewrite_m3u8(manifest: &str, base_url: &str, token: &str, port: u16) -> String {
     let base = Url::parse(base_url).ok();
+    let manifest = manifest.trim_start_matches('\u{FEFF}');
     let mut out = String::with_capacity(manifest.len() + 512);
     for raw_line in manifest.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -1441,5 +1671,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(img_bytes.as_ref(), b"\xFF\xD8\xFF\xE0FAKEJPG");
+    }
+
+    #[test]
+    fn split_tvbox_image_spec_handles_at_headers_and_protocol_relative() {
+        let (u1, r1) = split_tvbox_image_spec(
+            "https://img9.doubanio.com/a.jpg@Referer=https://movie.douban.com/@User-Agent=Test",
+        );
+        assert_eq!(u1, "https://img9.doubanio.com/a.jpg");
+        assert_eq!(r1.as_deref(), Some("https://movie.douban.com/"));
+
+        let (u2, r2) = split_tvbox_image_spec("//img3.doubanio.com/b.jpg");
+        assert_eq!(u2, "https://img3.doubanio.com/b.jpg");
+        assert!(r2.is_none());
     }
 }

@@ -257,12 +257,25 @@ public final class Models {
         public List<PlayLine> playLines = new ArrayList<>();
     }
 
+    public static final class QualityVariant implements Serializable {
+        public String label = "";
+        public String url = "";
+    }
+
+    public static final class SubtitleItem implements Serializable {
+        public String name = "";
+        public String url = "";
+        public String format = "";
+    }
+
     public static final class PlayResolved implements Serializable {
         public String url = "";
         public HashMap<String, String> headers = new HashMap<>();
         public boolean needSniff;
         public boolean jx;
         public String danmaku = "";
+        public List<QualityVariant> variants = new ArrayList<>();
+        public List<SubtitleItem> subtitles = new ArrayList<>();
     }
 
     public static final class LiveChannelItem implements Serializable {
@@ -382,6 +395,9 @@ public final class Models {
             item.remarks = v.optString("vod_remarks", v.optString("remarks", "")).trim();
             item.year = v.isNull("vod_year") ? v.optString("year", "") : v.optString("vod_year", "");
             if ("null".equalsIgnoreCase(item.year)) item.year = "";
+            if (item.vodId.isEmpty() && !item.title.isEmpty()) {
+                item.vodId = "search:" + item.title;
+            }
             if (!item.vodId.isEmpty() && !item.title.isEmpty()) {
                 items.add(item);
             }
@@ -506,8 +522,20 @@ public final class Models {
         return lines;
     }
 
+    private static boolean isPlayableScheme(String s) {
+        if (s == null) return false;
+        String low = s.trim().toLowerCase();
+        return low.startsWith("http://")
+                || low.startsWith("https://")
+                || low.startsWith("proxy://")
+                || low.startsWith("rtmp://")
+                || low.startsWith("rtsp://")
+                || low.startsWith("file://");
+    }
+
     /**
-     * Parses TVBox Spider `playerContent` JSON (`{ url, header, parse, jx, danmaku }`).
+     * Parses TVBox Spider `playerContent` JSON (`{ url, header, parse, jx, danmaku, subs }`).
+     * Supports paired multi-quality JSONArrays including `proxy://` URLs used by Quark/UC/Ali 4K spiders!
      */
     public static PlayResolved parseSpiderPlay(String json) {
         PlayResolved r = new PlayResolved();
@@ -516,13 +544,17 @@ public final class Models {
             JSONObject root = new JSONObject(json);
             Object urlObj = root.opt("url");
             if (urlObj instanceof JSONArray) {
-                // Multi-resolution format: ["4K", "https://...", "1080P", "https://..."]
                 JSONArray arr = (JSONArray) urlObj;
                 for (int i = 0; i < arr.length(); i++) {
                     String s = arr.optString(i, "").trim();
-                    if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("rtmp://") || s.startsWith("rtsp://")) {
-                        r.url = s;
-                        break;
+                    if (isPlayableScheme(s)) {
+                        QualityVariant q = new QualityVariant();
+                        q.label = (i > 0 && !isPlayableScheme(arr.optString(i - 1, "").trim()))
+                                ? arr.optString(i - 1, "默认").trim()
+                                : ("画质" + (r.variants.size() + 1));
+                        q.url = s;
+                        r.variants.add(q);
+                        if (r.url.isEmpty()) r.url = s;
                     }
                 }
             } else if (urlObj != null && urlObj != JSONObject.NULL) {
@@ -532,6 +564,22 @@ public final class Models {
             r.needSniff = root.optInt("parse", 0) == 1 || "1".equals(root.optString("parse", "0"));
             r.jx = root.optInt("jx", 0) == 1 || "1".equals(root.optString("jx", "0"));
             r.danmaku = root.optString("danmaku", "");
+
+            JSONArray subsArr = root.optJSONArray("subs");
+            if (subsArr != null) {
+                for (int i = 0; i < subsArr.length(); i++) {
+                    JSONObject so = subsArr.optJSONObject(i);
+                    if (so == null) continue;
+                    String su = so.optString("url", "").trim();
+                    if (isPlayableScheme(su)) {
+                        SubtitleItem sub = new SubtitleItem();
+                        sub.name = so.optString("name", "字幕" + (i + 1));
+                        sub.url = su;
+                        sub.format = so.optString("format", "");
+                        r.subtitles.add(sub);
+                    }
+                }
+            }
 
             Object hdrObj = root.opt("header");
             if (hdrObj == null || hdrObj == JSONObject.NULL) hdrObj = root.opt("headers");

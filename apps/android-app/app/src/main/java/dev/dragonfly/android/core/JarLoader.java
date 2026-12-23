@@ -109,13 +109,17 @@ public final class JarLoader {
     public void preload(Context context, String spiderSpec) {
         if (context == null || spiderSpec == null || spiderSpec.trim().isEmpty()) return;
         try {
-            getLoader(context, spiderSpec);
+            getLoader(context, spiderSpec, false);
         } catch (Throwable t) {
             Log.w(TAG, "Preload spider jar failed: " + t.getMessage());
         }
     }
 
     public DexClassLoader getLoader(Context context, String spiderSpec) throws Exception {
+        return getLoader(context, spiderSpec, false);
+    }
+
+    public DexClassLoader getLoader(Context context, String spiderSpec, boolean forceDownload) throws Exception {
         String[] parsed = parseSpiderSpec(spiderSpec);
         String url = parsed[0];
         String expectedMd5 = parsed[1];
@@ -123,17 +127,21 @@ public final class JarLoader {
             throw new IllegalArgumentException("Empty spider JAR URL");
         }
         String cacheKey = !expectedMd5.isEmpty() ? expectedMd5 : md5Hex(url.getBytes("UTF-8"));
-        DexClassLoader existing = loaders.get(cacheKey);
-        if (existing != null) {
-            activeKey = cacheKey;
-            return existing;
-        }
-
-        synchronized (this) {
-            existing = loaders.get(cacheKey);
+        if (!forceDownload) {
+            DexClassLoader existing = loaders.get(cacheKey);
             if (existing != null) {
                 activeKey = cacheKey;
                 return existing;
+            }
+        }
+
+        synchronized (this) {
+            if (!forceDownload) {
+                DexClassLoader existing = loaders.get(cacheKey);
+                if (existing != null) {
+                    activeKey = cacheKey;
+                    return existing;
+                }
             }
 
             Context appCtx = context.getApplicationContext();
@@ -145,9 +153,8 @@ public final class JarLoader {
                 optDir.mkdirs();
 
             File jarFile = new File(jarDir, cacheKey + ".jar");
-            boolean needDownload = !jarFile.exists() || jarFile.length() < 128;
+            boolean needDownload = forceDownload || !jarFile.exists() || jarFile.length() < 128;
             if (!needDownload && !expectedMd5.isEmpty()) {
-                // Trust existing cached file if non-empty & already keyed by MD5
                 needDownload = false;
             }
 
@@ -267,32 +274,37 @@ public final class JarLoader {
         Spider cached = spiders.get(spiderCacheKey);
         if (cached != null) return cached;
 
-        DexClassLoader loader = getLoader(context, spec);
-        String api = site.api.trim();
-        String clsName = api.startsWith("csp_")
-                ? "com.github.catvod.spider." + api.substring(4)
-                : api;
+        synchronized (spiderCacheKey.intern()) {
+            cached = spiders.get(spiderCacheKey);
+            if (cached != null) return cached;
 
-        Class<?> clazz = loader.loadClass(clsName);
-        Object raw = clazz.getDeclaredConstructor().newInstance();
-        if (!(raw instanceof Spider)) {
-            return new SpiderNull();
-        }
-        Spider sp = (Spider) raw;
-        sp.siteKey = site.key;
-        Context appCtx = context.getApplicationContext();
-        String extStr = site.ext != null ? site.ext : "";
-        try {
-            sp.init(appCtx, extStr);
-        } catch (Throwable t) {
-            Log.w(TAG, "spider.init(ctx, ext) failed for " + clsName + ", retrying init(ctx): " + t.getMessage());
-            try {
-                sp.init(appCtx);
-            } catch (Throwable ignored) {
+            DexClassLoader loader = getLoader(context, spec);
+            String api = site.api.trim();
+            String clsName = api.startsWith("csp_")
+                    ? "com.github.catvod.spider." + api.substring(4)
+                    : api;
+
+            Class<?> clazz = loader.loadClass(clsName);
+            Object raw = clazz.getDeclaredConstructor().newInstance();
+            if (!(raw instanceof Spider)) {
+                return new SpiderNull();
             }
+            Spider sp = (Spider) raw;
+            sp.siteKey = site.key;
+            Context appCtx = context.getApplicationContext();
+            String extStr = CloudDriveStore.get().enrichSpiderExt(site.ext != null ? site.ext : "");
+            try {
+                sp.init(appCtx, extStr);
+            } catch (Throwable t) {
+                Log.w(TAG, "spider.init(ctx, ext) failed for " + clsName + ", retrying init(ctx): " + t.getMessage());
+                try {
+                    sp.init(appCtx);
+                } catch (Throwable ignored) {
+                }
+            }
+            spiders.put(spiderCacheKey, sp);
+            return sp;
         }
-        spiders.put(spiderCacheKey, sp);
-        return sp;
     }
 
     /**

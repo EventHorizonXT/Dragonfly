@@ -464,6 +464,130 @@ fn mine_home(
                     IconColors::muted(is_dark),
                 )),
         )
+        // Cloud-Drive Pre-Configuration (Quark / UC / Aliyun / 115 / Bili) with plaintext toggle
+        .child({
+            let reveal_secrets = signal(false);
+            dynamic(move || {
+                let masked = !reveal_secrets.get();
+                view()
+                    .p(px(14.0))
+                    .gap(px(8.0))
+                    .rounded(px(Radius::CARD))
+                    .bg(move || theme().card)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text("网盘预配置（夸克 / UC / 阿里 / 115 / B站）")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(app_button(
+                                        "btn-toggle-cloud-reveal",
+                                        ButtonVariant::Secondary,
+                                        if masked { "明文" } else { "隐藏" },
+                                        move || reveal_secrets.update(|v| *v = !*v),
+                                    ))
+                                    .child(app_button(
+                                        "btn-save-cloud-drive",
+                                        ButtonVariant::Primary,
+                                        "保存",
+                                        move || store.save_cloud_drive_settings(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        input()
+                            .test_id("input-cloud-quark")
+                            .masked(masked)
+                            .value(store.cloud_quark_cookie)
+                            .on_change(move |v: &str| store.cloud_quark_cookie.set(v.to_string()))
+                            .placeholder("夸克网盘 Cookie")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        input()
+                            .test_id("input-cloud-uc")
+                            .masked(masked)
+                            .value(store.cloud_uc_cookie)
+                            .on_change(move |v: &str| store.cloud_uc_cookie.set(v.to_string()))
+                            .placeholder("UC 网盘 Cookie")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        input()
+                            .test_id("input-cloud-ali")
+                            .masked(masked)
+                            .value(store.cloud_ali_token)
+                            .on_change(move |v: &str| store.cloud_ali_token.set(v.to_string()))
+                            .placeholder("阿里云盘 Refresh Token")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        input()
+                            .test_id("input-cloud-115")
+                            .masked(masked)
+                            .value(store.cloud_115_cookie)
+                            .on_change(move |v: &str| store.cloud_115_cookie.set(v.to_string()))
+                            .placeholder("115 网盘 Cookie")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        input()
+                            .test_id("input-cloud-bili")
+                            .masked(masked)
+                            .value(store.cloud_bili_cookie)
+                            .on_change(move |v: &str| store.cloud_bili_cookie.set(v.to_string()))
+                            .placeholder("哔哩哔哩 Cookie（SESSDATA）")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(move || store.cloud_drive_status.get())
+                            .test_id("cloud-drive-status")
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
+            })
+        })
         // WebDAV sync
         .child(
             view()
