@@ -247,6 +247,31 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                         )
                                         .child(
                                             button()
+                                                .test_id("btn-external-player")
+                                                .h(px(36.0))
+                                                .px_3()
+                                                .flex_shrink_0()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .overflow_hidden()
+                                                .rounded(px(Radius::CONTROL))
+                                                .bg(move || theme().card)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .cursor_pointer()
+                                                .on_press(move || store.open_in_external_player())
+                                                .child(
+                                                    text("外部播放")
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
+                                                        .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
                                                 .accessibility_label("展开或收起检查器")
                                                 .h(px(36.0))
                                                 .px_3()

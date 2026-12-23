@@ -47,6 +47,8 @@ pub enum SyncRepoResponse {
 pub struct AppStateSnapshot {
     pub active_repo: Option<RepoConfig>,
     pub repos: Vec<RepoRecord>,
+    #[serde(default)]
+    pub home_site_key: Option<String>,
 }
 
 /// Aggregated search payload returned by [`OmniBoxCore::search_collect`].
@@ -462,11 +464,43 @@ impl OmniBoxCore {
         self.storage.list_history(limit, offset).await
     }
 
-    /// Returns the currently active repository (with sites & live sources) and all stored repos.
+    /// Returns the currently active repository (with sites & live sources), saved home site key,
+    /// and all stored repos.
     pub async fn get_state(&self) -> Result<AppStateSnapshot, AppError> {
         let active_repo = self.active_repo.read().await.clone();
         let repos = self.storage.list_repos().await?;
-        Ok(AppStateSnapshot { active_repo, repos })
+        let home_site_key = if let Some(ref repo) = active_repo {
+            self.get_home_site(&repo.id).await.ok().flatten()
+        } else {
+            None
+        };
+        Ok(AppStateSnapshot {
+            active_repo,
+            repos,
+            home_site_key,
+        })
+    }
+
+    /// Persists the user's preferred Home Site (`site_key`) for `repo_id`.
+    pub async fn set_home_site(&self, repo_id: &str, site_key: &str) -> Result<(), AppError> {
+        let key = format!("home_site::{}", repo_id.trim());
+        self.storage.set_kv(&key, site_key.trim()).await
+    }
+
+    /// Reads the user's persisted Home Site (`site_key`) for `repo_id`, if any.
+    pub async fn get_home_site(&self, repo_id: &str) -> Result<Option<String>, AppError> {
+        let key = format!("home_site::{}", repo_id.trim());
+        self.storage.get_kv(&key).await
+    }
+
+    /// Reads an arbitrary setting value from SQLite `kv_settings`.
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>, AppError> {
+        self.storage.get_kv(key).await
+    }
+
+    /// Persists an arbitrary setting value into SQLite `kv_settings`.
+    pub async fn set_kv(&self, key: &str, value: &str) -> Result<(), AppError> {
+        self.storage.set_kv(key, value).await
     }
 
     /// Runs concurrent aggregate search across searchable sites and collects all items into

@@ -816,25 +816,49 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
 
         let reduce_tx = store.reduce_transparency.get();
         let sites = store.sites.get();
+        let has_more = store.category_has_more.get();
+        let page = store.category_page.get();
         Some(
             view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(gap_x))
-                .children(items.into_iter().map(move |vod| {
-                    let tid = format!("vod-card-{}", vod.vod_id);
-                    media_poster_card(
-                        vod,
-                        &sites,
-                        tid,
-                        card_w,
-                        Radius::CARD,
-                        false,
-                        reduce_tx,
-                        false,
-                        move |site_key, vod_id| {
-                            store.open_detail(site_key, vod_id);
-                        },
+                .gap(px(16.0))
+                .child(view().flex_row().flex_wrap().gap(px(gap_x)).children(
+                    items.into_iter().map(move |vod| {
+                        let tid = format!("vod-card-{}", vod.vod_id);
+                        media_poster_card(
+                            vod,
+                            &sites,
+                            tid,
+                            card_w,
+                            Radius::CARD,
+                            false,
+                            reduce_tx,
+                            false,
+                            move |site_key, vod_id| {
+                                store.open_detail(site_key, vod_id);
+                            },
+                        )
+                    }),
+                ))
+                .child(has_more.then(|| {
+                    view().items_center().pt_2().child(
+                        button()
+                            .test_id("btn-load-more-posters")
+                            .h(px(38.0))
+                            .px_5()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_press(move || store.load_next_category_page())
+                            .child(
+                                text(format!("加载更多（第 {} 页）", page + 1))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().secondary_foreground),
+                            ),
                     )
                 }))
                 .into_element(),

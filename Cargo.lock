@@ -830,13 +830,16 @@ dependencies = [
 name = "core-player"
 version = "26.12.23"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "core-model",
  "core-storage",
  "libloading",
+ "reqwest",
  "serde",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

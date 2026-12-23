@@ -462,6 +462,76 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                     .child(back_button(store, is_dark))
                     .child(hero_card)
                     // Play sources row
+                    .child({
+                        let has_play_sources = !detail.play_sources.is_empty();
+                        // Auto-searched cross-site playable alternatives when current site has no play lines (e.g., Douban)
+                        dynamic(move || {
+                            let alts = store.detail_alt_sources.get();
+                            let searching_alts = store.detail_alt_searching.get();
+                            if has_play_sources && alts.is_empty() {
+                                return None;
+                            }
+                            let all_sites = store.sites.get();
+                            Some(
+                                view()
+                                    .test_id("detail-alt-sources")
+                                    .p_4()
+                                    .gap(px(10.0))
+                                    .rounded(px(Radius::CARD))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        text(if searching_alts {
+                                            "正在全站自动搜索可播放片源..."
+                                        } else if !alts.is_empty() {
+                                            "自动匹配到以下可播放片源（点击一键换源）"
+                                        } else {
+                                            "当前站点无直接播放线路，且未在开放协议站点搜到同名片源（若需运行饭太硬/王二小 JAR 源请安装 Android 版）"
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child((!alts.is_empty()).then(|| {
+                                        view().flex_row().flex_wrap().gap(px(8.0)).children(
+                                            alts.into_iter().map(move |alt| {
+                                                let sk = alt.site_key.clone();
+                                                let vid = alt.vod_id.clone();
+                                                let sname = friendly_site(&all_sites, &sk);
+                                                let label = if alt.remarks.is_empty() {
+                                                    format!("{sname} · {}", alt.title)
+                                                } else {
+                                                    format!("{sname} · {}", alt.remarks)
+                                                };
+                                                button()
+                                                    .h(px(36.0))
+                                                    .px_3()
+                                                    .rounded(px(Radius::CONTROL))
+                                                    .bg(move || theme().secondary)
+                                                    .border_1()
+                                                    .border_color(move || theme().border)
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        store.open_detail(sk.clone(), vid.clone())
+                                                    })
+                                                    .child(
+                                                        text(label)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .number_of_lines(1)
+                                                            .text_color(move || {
+                                                                theme().secondary_foreground
+                                                            }),
+                                                    )
+                                            }),
+                                        )
+                                    })),
+                            )
+                        })
+                    })
                     .child(
                         view()
                             .gap(px(12.0))

@@ -108,6 +108,29 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                             .gap(px(8.0))
                             .child(
                                 button()
+                                    .test_id("btn-live-external-player")
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.open_in_external_player())
+                                    .child(
+                                        text("外部播放")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(
+                                button()
                                     .test_id("btn-toggle-live-sidebar")
                                     .h(px(36.0))
                                     .px_3()

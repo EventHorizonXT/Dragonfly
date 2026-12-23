@@ -6,10 +6,13 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 chrono = { workspace = true }
 core-model = { workspace = true }
 core-storage = { workspace = true }
 libloading = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }

@@ -29,6 +29,10 @@ pub struct RepoConfig {
     pub name: String,
     pub url: String,
     pub spider_jar: Option<String>,
+    #[serde(default)]
+    pub wallpaper: Option<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
     pub sites: Vec<SiteConfig>,
     pub lives: Vec<LiveSourceConfig>,
     pub parses: Vec<ParseConfig>,
@@ -85,6 +89,10 @@ impl SiteType {
     }
 }
 
+fn default_site_changeable() -> bool {
+    true
+}
+
 /// Single VOD site configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SiteConfig {
@@ -93,6 +101,14 @@ pub struct SiteConfig {
     pub site_type: SiteType,
     pub api: String,
     pub ext: Option<serde_json::Value>,
+    #[serde(default)]
+    pub jar: Option<String>,
+    #[serde(default)]
+    pub play_url: Option<String>,
+    #[serde(default = "default_site_changeable")]
+    pub changeable: bool,
+    #[serde(default)]
+    pub player_type: Option<i32>,
     pub searchable: bool,
     pub quick_search: bool,
     pub filterable: bool,

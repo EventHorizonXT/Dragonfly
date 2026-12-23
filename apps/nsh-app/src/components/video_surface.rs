@@ -34,7 +34,12 @@ pub fn native_video_surface(store: AppStore) -> impl IntoElement {
         if store.player_backend_name.with(|b| b == "libmpv") {
             return None;
         }
-        let url = store.player_stream_url.get();
+        let proxy_url = store.player_proxy_url.get();
+        let url = if !proxy_url.trim().is_empty() {
+            proxy_url
+        } else {
+            store.player_stream_url.get()
+        };
         if !is_real_playable_url(&url) {
             return None;
         }

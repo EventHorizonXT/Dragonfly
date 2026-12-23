@@ -1,0 +1,450 @@
+package dev.dragonfly.android.ui;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.ui.PlayerView;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import dev.dragonfly.android.BuildConfig;
+import dev.dragonfly.android.core.CoreBridge;
+import dev.dragonfly.android.core.HybridSpiderService;
+import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.player.ExoPlayerHolder;
+
+/**
+ * Fullscreen FongMi-grade Live IPTV Player backed by Media3 ExoPlayer:
+ * - Auto-failover across backup stream URLs when a line fails
+ * - Left translucent Group + Channel drawer (D-Pad & Touch)
+ * - 0-9 digit zapping, ↑/↓ channel zapping, ←/→ line switching
+ * - Standalone Custom Live URL import (persisted independently of VOD config!)
+ */
+@OptIn(markerClass = UnstableApi.class)
+public class LiveActivity extends AppCompatActivity {
+    private ExoPlayer player;
+    private PlayerView playerView;
+    private ProgressBar loadingSpinner;
+    private View drawerOverlay;
+    private LinearLayout groupListHost;
+    private LinearLayout channelListHost;
+    private TextView infoBanner;
+    private TextView digitOverlay;
+
+    private List<Models.LiveGroupItem> groups = new ArrayList<>();
+    private int activeGroupIdx = 0;
+    private int activeChannelIdx = 0;
+    private int activeLineIdx = 0;
+    private String activeStreamUrl = "";
+    private final StringBuilder digitBuf = new StringBuilder();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private final Runnable hideInfoTask = () -> infoBanner.setVisibility(View.GONE);
+    private final Runnable commitDigitsTask = this::commitDigitZap;
+
+    public static void launch(Context ctx) {
+        ctx.startActivity(new Intent(ctx, LiveActivity.class));
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (BuildConfig.IS_TV) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        }
+        buildUi();
+        loadLiveSources(0);
+    }
+
+    private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF000000);
+
+        playerView = new PlayerView(this);
+        playerView.setUseController(false);
+        playerView.setBackgroundColor(0xFF000000);
+        playerView.setOnClickListener(v -> toggleDrawer());
+        root.addView(playerView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        loadingSpinner = new ProgressBar(this);
+        root.addView(loadingSpinner, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // Bottom floating channel info banner
+        infoBanner = new TextView(this);
+        infoBanner.setTextColor(0xFFFFFFFF);
+        infoBanner.setTextSize(15f);
+        infoBanner.setBackground(Theme.roundedRect(0xD8111622, Theme.ACCENT_AMBER, 1, 12f, this));
+        infoBanner.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 10));
+        FrameLayout.LayoutParams ibLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        ibLp.bottomMargin = Theme.dp(this, 24);
+        root.addView(infoBanner, ibLp);
+
+        // Top-right digit zapping overlay
+        digitOverlay = new TextView(this);
+        digitOverlay.setTextColor(Theme.ACCENT_AMBER);
+        digitOverlay.setTextSize(34f);
+        digitOverlay.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        digitOverlay.setBackground(Theme.roundedRect(0xCC0B0E14, Theme.ACCENT_AMBER, 2, 12f, this));
+        digitOverlay.setPadding(Theme.dp(this, 18), Theme.dp(this, 8), Theme.dp(this, 18), Theme.dp(this, 8));
+        digitOverlay.setVisibility(View.GONE);
+        FrameLayout.LayoutParams digLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        digLp.topMargin = Theme.dp(this, 24);
+        digLp.rightMargin = Theme.dp(this, 24);
+        root.addView(digitOverlay, digLp);
+
+        // Left FongMi Group + Channel Drawer
+        LinearLayout drawer = new LinearLayout(this);
+        drawer.setOrientation(LinearLayout.VERTICAL);
+        drawer.setBackgroundColor(0xE80D111A);
+        drawer.setPadding(Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14));
+        drawerOverlay = drawer;
+
+        LinearLayout drawerTop = new LinearLayout(this);
+        drawerTop.setOrientation(LinearLayout.HORIZONTAL);
+        drawerTop.setGravity(Gravity.CENTER_VERTICAL);
+        TextView hdr = Theme.makeTitle(this, "电视直播", 17f);
+        drawerTop.addView(hdr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button customBtn = Theme.makeChipButton(this, "直播源", false);
+        customBtn.setOnClickListener(v -> showLiveSourceDialog());
+        drawerTop.addView(customBtn);
+
+        Button extBtn = Theme.makeChipButton(this, "外播", false);
+        extBtn.setOnClickListener(v -> {
+            Models.LiveChannelItem ch = currentChannel();
+            ExoPlayerHolder.openExternalPlayer(this, activeStreamUrl, ch != null ? ch.name : "直播");
+        });
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.leftMargin = Theme.dp(this, 6);
+        drawerTop.addView(extBtn, elp);
+
+        Button closeBtn = Theme.makeChipButton(this, "关闭", false);
+        closeBtn.setOnClickListener(v -> drawerOverlay.setVisibility(View.GONE));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = Theme.dp(this, 6);
+        drawerTop.addView(closeBtn, clp);
+
+        drawer.addView(drawerTop, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout cols = new LinearLayout(this);
+        cols.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams colsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        colsLp.topMargin = Theme.dp(this, 10);
+
+        ScrollView groupScroll = new ScrollView(this);
+        groupListHost = new LinearLayout(this);
+        groupListHost.setOrientation(LinearLayout.VERTICAL);
+        groupScroll.addView(groupListHost);
+        cols.addView(groupScroll, new LinearLayout.LayoutParams(Theme.dp(this, 132), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ScrollView chScroll = new ScrollView(this);
+        channelListHost = new LinearLayout(this);
+        channelListHost.setOrientation(LinearLayout.VERTICAL);
+        chScroll.addView(channelListHost);
+        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        chLp.leftMargin = Theme.dp(this, 10);
+        cols.addView(chScroll, chLp);
+
+        drawer.addView(cols, colsLp);
+
+        int drawerW = BuildConfig.IS_TV ? Theme.dp(this, 440) : Theme.dp(this, 340);
+        root.addView(drawer, new FrameLayout.LayoutParams(drawerW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
+        setContentView(root);
+    }
+
+    private void loadLiveSources(int startIndex) {
+        loadingSpinner.setVisibility(View.VISIBLE);
+        showInfo("正在加载直播频道...");
+        HybridSpiderService.get().loadLiveCascade(startIndex, new HybridSpiderService.ResultCallback<List<Models.LiveGroupItem>>() {
+            @Override
+            public void onSuccess(List<Models.LiveGroupItem> data) {
+                if (isFinishing()) return;
+                groups = data;
+                activeGroupIdx = 0;
+                activeChannelIdx = 0;
+                activeLineIdx = 0;
+                renderGroupsAndChannels();
+                playChannel(0, 0, 0);
+            }
+
+            @Override
+            public void onError(String message) {
+                if (isFinishing()) return;
+                loadingSpinner.setVisibility(View.GONE);
+                showInfo(message);
+                drawerOverlay.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    private void renderGroupsAndChannels() {
+        groupListHost.removeAllViews();
+        for (int i = 0; i < groups.size(); i++) {
+            final int gIdx = i;
+            Models.LiveGroupItem g = groups.get(i);
+            Button btn = Theme.makeChipButton(this, g.name + " (" + g.channels.size() + ")", i == activeGroupIdx);
+            btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            btn.setOnClickListener(v -> {
+                activeGroupIdx = gIdx;
+                renderGroupsAndChannels();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = Theme.dp(this, 6);
+            groupListHost.addView(btn, lp);
+        }
+
+        channelListHost.removeAllViews();
+        if (activeGroupIdx < 0 || activeGroupIdx >= groups.size()) return;
+        Models.LiveGroupItem curGroup = groups.get(activeGroupIdx);
+        for (int j = 0; j < curGroup.channels.size(); j++) {
+            final int cIdx = j;
+            Models.LiveChannelItem ch = curGroup.channels.get(j);
+            boolean active = (j == activeChannelIdx);
+            String label = (j + 1) + ". " + ch.name + (ch.urls.size() > 1 ? " [" + ch.urls.size() + "源]" : "");
+            Button btn = Theme.makeChipButton(this, label, active);
+            btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            btn.setOnClickListener(v -> {
+                playChannel(activeGroupIdx, cIdx, 0);
+                drawerOverlay.setVisibility(View.GONE);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = Theme.dp(this, 6);
+            channelListHost.addView(btn, lp);
+        }
+    }
+
+    private Models.LiveChannelItem currentChannel() {
+        if (activeGroupIdx < 0 || activeGroupIdx >= groups.size()) return null;
+        Models.LiveGroupItem g = groups.get(activeGroupIdx);
+        if (activeChannelIdx < 0 || activeChannelIdx >= g.channels.size()) return null;
+        return g.channels.get(activeChannelIdx);
+    }
+
+    private void playChannel(int gIdx, int cIdx, int lineIdx) {
+        if (gIdx < 0 || gIdx >= groups.size()) return;
+        Models.LiveGroupItem g = groups.get(gIdx);
+        if (cIdx < 0 || cIdx >= g.channels.size()) return;
+        Models.LiveChannelItem ch = g.channels.get(cIdx);
+        if (ch.urls.isEmpty()) return;
+
+        activeGroupIdx = gIdx;
+        activeChannelIdx = cIdx;
+        activeLineIdx = Math.max(0, Math.min(lineIdx, ch.urls.size() - 1));
+        activeStreamUrl = ch.urls.get(activeLineIdx);
+
+        showInfo("正在播放：" + ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size());
+        loadingSpinner.setVisibility(View.VISIBLE);
+
+        releasePlayer();
+        player = ExoPlayerHolder.create(this, ch.headers);
+        playerView.setPlayer(player);
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_READY) {
+                    loadingSpinner.setVisibility(View.GONE);
+                } else if (state == Player.STATE_BUFFERING) {
+                    loadingSpinner.setVisibility(View.VISIBLE);
+                }
+            }
+
+            @Override
+            public void onPlayerError(@NonNull PlaybackException error) {
+                loadingSpinner.setVisibility(View.GONE);
+                if (activeLineIdx + 1 < ch.urls.size()) {
+                    showInfo(ch.name + " 线路 " + (activeLineIdx + 1) + " 不可用，自动切线路 " + (activeLineIdx + 2) + "...");
+                    playChannel(activeGroupIdx, activeChannelIdx, activeLineIdx + 1);
+                } else {
+                    showInfo("「" + ch.name + "」全部线路不可用，按 ↑/↓ 换台");
+                }
+            }
+        });
+        player.setMediaItem(ExoPlayerHolder.buildMediaItem(activeStreamUrl, ch.headers, false));
+        player.prepare();
+        player.play();
+    }
+
+    private void stepChannel(int delta) {
+        if (groups.isEmpty()) return;
+        Models.LiveGroupItem g = groups.get(activeGroupIdx);
+        if (g.channels.isEmpty()) return;
+        int next = (activeChannelIdx + delta + g.channels.size()) % g.channels.size();
+        playChannel(activeGroupIdx, next, 0);
+    }
+
+    private void stepLine(int delta) {
+        Models.LiveChannelItem ch = currentChannel();
+        if (ch == null || ch.urls.size() <= 1) return;
+        int next = (activeLineIdx + delta + ch.urls.size()) % ch.urls.size();
+        playChannel(activeGroupIdx, activeChannelIdx, next);
+    }
+
+    private void commitDigitZap() {
+        String s = digitBuf.toString();
+        digitBuf.setLength(0);
+        digitOverlay.setVisibility(View.GONE);
+        if (s.isEmpty() || groups.isEmpty()) return;
+        try {
+            int num = Integer.parseInt(s);
+            Models.LiveGroupItem g = groups.get(activeGroupIdx);
+            if (num >= 1 && num <= g.channels.size()) {
+                playChannel(activeGroupIdx, num - 1, 0);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void showLiveSourceDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Theme.dp(this, 18), Theme.dp(this, 14), Theme.dp(this, 18), Theme.dp(this, 10));
+
+        EditText nameEt = Theme.makeInput(this, "直播源名称（选填，例如：自用高清直播）");
+        EditText urlEt = Theme.makeInput(this, "独立 M3U / TXT 直播源地址");
+        String existingUrl = CoreBridge.getKvSync("custom_live_url");
+        String existingName = CoreBridge.getKvSync("custom_live_name");
+        if (existingName != null) nameEt.setText(existingName);
+        if (existingUrl != null) urlEt.setText(existingUrl);
+        box.addView(nameEt);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ulp.topMargin = Theme.dp(this, 10);
+        box.addView(urlEt, ulp);
+
+        new AlertDialog.Builder(this)
+                .setTitle("独立直播源设置")
+                .setView(box)
+                .setPositiveButton("保存并加载", (d, w) -> {
+                    String u = urlEt.getText().toString().trim();
+                    String n = nameEt.getText().toString().trim();
+                    CoreBridge.setKvSync("custom_live_url", u);
+                    CoreBridge.setKvSync("custom_live_name", n);
+                    loadLiveSources(0);
+                })
+                .setNeutralButton("切换仓内直播源", (d, w) -> showRepoLivePicker())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showRepoLivePicker() {
+        Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
+        if (repo == null || repo.lives.isEmpty()) {
+            Toast.makeText(this, "当前订阅仓未包含内置直播源", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] names = new String[repo.lives.size()];
+        for (int i = 0; i < repo.lives.size(); i++) {
+            names[i] = repo.lives.get(i).name;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择仓库直播源")
+                .setItems(names, (d, which) -> {
+                    String customUrl = CoreBridge.getKvSync("custom_live_url");
+                    int offset = (customUrl != null && !customUrl.trim().isEmpty()) ? 1 : 0;
+                    loadLiveSources(which + offset);
+                })
+                .show();
+    }
+
+    private void toggleDrawer() {
+        boolean show = drawerOverlay.getVisibility() != View.VISIBLE;
+        drawerOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) renderGroupsAndChannels();
+    }
+
+    private void showInfo(String text) {
+        infoBanner.setText(text);
+        infoBanner.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(hideInfoTask);
+        handler.postDelayed(hideInfoTask, 4500L);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode >= KeyEvent.KEYCODE_0 && keyCode <= KeyEvent.KEYCODE_9) {
+            digitBuf.append((char) ('0' + (keyCode - KeyEvent.KEYCODE_0)));
+            digitOverlay.setText(digitBuf.toString());
+            digitOverlay.setVisibility(View.VISIBLE);
+            handler.removeCallbacks(commitDigitsTask);
+            handler.postDelayed(commitDigitsTask, 1200L);
+            return true;
+        }
+        boolean drawerOpen = drawerOverlay.getVisibility() == View.VISIBLE;
+        if (!drawerOpen) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+                toggleDrawer();
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
+                stepChannel(-1);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
+                stepChannel(1);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                stepLine(-1);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                stepLine(1);
+                return true;
+            } else if (keyCode == KeyEvent.KEYCODE_MENU) {
+                showLiveSourceDialog();
+                return true;
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_BACK) {
+            drawerOverlay.setVisibility(View.GONE);
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try {
+                player.release();
+            } catch (Throwable ignored) {
+            }
+            player = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        releasePlayer();
+        super.onDestroy();
+    }
+}

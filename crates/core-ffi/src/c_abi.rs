@@ -430,3 +430,79 @@ pub unsafe extern "C" fn omnibox_load_live(url: *const c_char) -> *mut c_char {
             .map_err(|e| e.to_string())
     })
 }
+
+/// Persists the preferred Home Site key for a repository.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_set_home_site(
+    repo_id: *const c_char,
+    site_key: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let rid = unsafe { read_c_str(repo_id, "repo_id") }?;
+        let sk = unsafe { read_c_str(site_key, "site_key") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.set_home_site(&rid, &sk))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
+/// Reads an arbitrary KV setting from SQLite.
+///
+/// # Safety
+/// `key` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_kv(key: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let k = unsafe { read_c_str(key, "key") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_kv(&k))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Persists an arbitrary KV setting into SQLite.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_set_kv(key: *const c_char, value: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let k = unsafe { read_c_str(key, "key") }?;
+        let v = unsafe { read_c_str(value, "value") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.set_kv(&k, &v))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
+/// Registers a media stream in the embedded Rust loopback proxy (injecting custom HTTP headers,
+/// rewriting HLS `.m3u8` + stripping disguised PNG TS prefixes + live HTTP-TS -> HLS).
+///
+/// # Safety
+/// `url` and `headers_json` (may be null) must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_proxy_stream(
+    url: *const c_char,
+    headers_json: *const c_char,
+    is_live: bool,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let u = unsafe { read_c_str(url, "url") }?;
+        let headers: std::collections::HashMap<String, String> = if headers_json.is_null() {
+            std::collections::HashMap::new()
+        } else {
+            let raw = unsafe { read_c_str(headers_json, "headers_json") }?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        };
+        let proxy = core_player::LocalMediaProxy::global_on(runtime())?;
+        Ok(proxy.register_stream(&u, headers, is_live))
+    })
+}

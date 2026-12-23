@@ -1,0 +1,108 @@
+plugins {
+    id 'com.android.application'
+}
+
+def releaseVerName = project.hasProperty('dragonflyVersionName') ? project.property('dragonflyVersionName') : '26.12.23_fix3'
+def releaseVerCode = project.hasProperty('dragonflyVersionCode') ? project.property('dragonflyVersionCode').toInteger() : 2612233
+def targetAbi = project.hasProperty('dragonflyAbi') ? project.property('dragonflyAbi') : 'arm64-v8a'
+
+android {
+    namespace 'dev.dragonfly.android'
+    compileSdk 35
+
+    defaultConfig {
+        minSdk 21
+        targetSdk 35
+        versionCode releaseVerCode
+        versionName releaseVerName
+        multiDexEnabled true
+
+        ndk {
+            abiFilters targetAbi
+        }
+
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "formFactor"
+    productFlavors {
+        mobile {
+            dimension "formFactor"
+            applicationId "dev.dragonfly.app"
+            resValue "string", "app_name", "Dragonfly"
+            buildConfigField "boolean", "IS_TV", "false"
+        }
+        tv {
+            dimension "formFactor"
+            applicationId "dev.dragonfly.tv"
+            resValue "string", "app_name", "Dragonfly TV"
+            buildConfigField "boolean", "IS_TV", "true"
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Required so TVBox spider JAR native guards and libdragonfly_core.so load cleanly on Android 5-15
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += ['META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/*.kotlin_module']
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            // Keep all CatVod/OkHttp/Jsoup/Gson symbols intact for dynamic DexClassLoader TVBox JAR spiders!
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.debug
+        }
+    }
+}
+
+dependencies {
+    // AndroidX core UI
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+    implementation 'androidx.cardview:cardview:1.0.0'
+    implementation 'com.google.android.material:material:1.12.0'
+
+    // Jetpack Media3 (ExoPlayer) — full protocol suite + OkHttpDataSource
+    def media3 = '1.5.1'
+    implementation "androidx.media3:media3-exoplayer:${media3}"
+    implementation "androidx.media3:media3-exoplayer-hls:${media3}"
+    implementation "androidx.media3:media3-exoplayer-dash:${media3}"
+    implementation "androidx.media3:media3-exoplayer-smoothstreaming:${media3}"
+    implementation "androidx.media3:media3-exoplayer-rtsp:${media3}"
+    implementation "androidx.media3:media3-datasource-okhttp:${media3}"
+    implementation "androidx.media3:media3-ui:${media3}"
+
+    // TVBox / CatVod Spider JAR host runtime dependencies
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.squareup.okio:okio:3.9.1'
+    implementation 'org.jsoup:jsoup:1.18.1'
+    implementation 'com.google.code.gson:gson:2.11.0'
+    implementation 'org.nanohttpd:nanohttpd:2.3.1'
+
+    // Real remote poster image loader (Glide + OkHttp integration)
+    implementation 'com.github.bumptech.glide:glide:4.16.0'
+    implementation 'com.github.bumptech.glide:okhttp3-integration:4.16.0'
+
+    // Unit testing
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

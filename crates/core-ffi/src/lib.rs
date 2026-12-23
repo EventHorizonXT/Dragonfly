@@ -10,11 +10,11 @@ pub mod service;
 
 pub use c_abi::{
     omnibox_activate_repo, omnibox_delete_repo, omnibox_free_string, omnibox_get_category,
-    omnibox_get_detail, omnibox_get_home, omnibox_get_state, omnibox_init_app,
-    omnibox_list_favorites, omnibox_list_history, omnibox_load_live, omnibox_rename_repo,
-    omnibox_resolve_play, omnibox_save_history, omnibox_search_json, omnibox_search_stream,
-    omnibox_sync_repo, omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
-    SearchEventCallback,
+    omnibox_get_detail, omnibox_get_home, omnibox_get_kv, omnibox_get_state, omnibox_init_app,
+    omnibox_list_favorites, omnibox_list_history, omnibox_load_live, omnibox_proxy_stream,
+    omnibox_rename_repo, omnibox_resolve_play, omnibox_save_history, omnibox_search_json,
+    omnibox_search_stream, omnibox_set_home_site, omnibox_set_kv, omnibox_sync_repo,
+    omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite, SearchEventCallback,
 };
 pub use service::{
     AppStateSnapshot, HomeResponse, InitResult, OmniBoxCore, SearchCollectResponse, SearchSummary,

@@ -686,7 +686,7 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
                         .justify_between()
                         .items_center()
                         .child(
-                            text("选择影片站点")
+                            text("切换首页数据源")
                                 .text_lg()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || theme().foreground),
@@ -738,7 +738,7 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
                             .opacity(if supported { 1.0 } else { 0.45 })
                             .on_press(move || {
                                 store.mobile_site_picker_open.set(false);
-                                store.select_site(key.clone());
+                                store.set_home_site(key.clone());
                             })
                             .child(
                                 view()

@@ -46,6 +46,7 @@ public final class CoreBridge {
     private static native String nativeActivateRepo(String repoId);
     private static native String nativeRenameRepo(String repoId, String newName);
     private static native String nativeDeleteRepo(String repoId);
+    private static native String nativeSetHomeSite(String repoId, String siteKey);
     private static native String nativeGetHome(String siteKey);
     private static native String nativeGetCategory(String siteKey, String tid, int page);
     private static native String nativeSearchJson(String keyword, int page);
@@ -153,6 +154,15 @@ public final class CoreBridge {
             @Override
             public String run() {
                 return nativeDeleteRepo(repoId);
+            }
+        }, cb);
+    }
+
+    public static void setHomeSite(final String repoId, final String siteKey, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeSetHomeSite(repoId, siteKey);
             }
         }, cb);
     }

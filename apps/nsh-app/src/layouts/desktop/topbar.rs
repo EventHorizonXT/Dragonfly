@@ -416,9 +416,9 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                 .top(px(80.0))
                 .left(px(left_offset))
                 .w(px(popover_w))
-                .max_h(px(400.0))
+                .max_h(px(460.0))
                 .p(px(12.0))
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .rounded(px(Radius::DOCK))
                 .on_press(|| {})
                 .child(
@@ -427,9 +427,8 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                         .justify_between()
                         .items_center()
                         .px_2()
-                        .pb_1()
                         .child(
-                            text("切换影片站点")
+                            text("切换首页数据源")
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground),
@@ -451,52 +450,86 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                                 ),
                         ),
                 )
-                .child(scroll().max_h(px(320.0)).child(view().gap_1().children(
-                    sites.clone().into_iter().map(move |site| {
-                        let key = site.key.clone();
-                        let display = friendly_site(&sites, &key);
-                        let proto = site_protocol_label(&site);
-                        let supported = is_site_playable(&site);
-                        let selected = active_key.as_deref() == Some(key.as_str());
-                        let tid = format!("desktop-site-option-{key}");
+                .child(
+                    input()
+                        .test_id("input-site-filter")
+                        .h(px(34.0))
+                        .px_3()
+                        .rounded(px(Radius::CONTROL))
+                        .bg(move || theme().muted)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .value(store.site_picker_filter)
+                        .on_change(move |v: &str| store.site_picker_filter.set(v.to_string()))
+                        .placeholder("筛选站点名称...")
+                        .text_xs()
+                        .text_color(move || theme().foreground),
+                )
+                .child(scroll().max_h(px(330.0)).child(view().gap_1().children({
+                    let q = store.site_picker_filter.get().trim().to_ascii_lowercase();
+                    let home_key = store.home_site_key.get();
+                    sites
+                        .clone()
+                        .into_iter()
+                        .filter(move |site| {
+                            if q.is_empty() {
+                                return true;
+                            }
+                            let disp = friendly_site(&sites, &site.key).to_ascii_lowercase();
+                            disp.contains(&q) || site.key.to_ascii_lowercase().contains(&q)
+                        })
+                        .map(move |site| {
+                            let key = site.key.clone();
+                            let all_s = store.sites.get_untracked();
+                            let display = friendly_site(&all_s, &key);
+                            let proto = site_protocol_label(&site);
+                            let supported = is_site_playable(&site);
+                            let selected = active_key.as_deref() == Some(key.as_str());
+                            let is_home = home_key.as_deref() == Some(key.as_str());
+                            let tid = format!("desktop-site-option-{key}");
 
-                        button()
-                            .test_id(&tid)
-                            .disabled(!supported)
-                            .h(px(48.0))
-                            .px_3()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .rounded(px(Radius::CONTROL))
-                            .border_curve(BorderCurve::Continuous)
-                            .bg(move || {
-                                if selected {
-                                    theme().accent
-                                } else {
-                                    AdaptiveColor::TRANSPARENT
-                                }
-                            })
-                            .opacity(if supported { 1.0 } else { 0.45 })
-                            .cursor_pointer()
-                            .transition_colors()
-                            .duration(Motion::DUR_FAST)
-                            .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
-                            .on_press(move || {
-                                store.desktop_site_picker_open.set(false);
-                                store.select_site(key.clone());
-                                if store.route.get_untracked() != Route::Discover {
-                                    store.navigate_root(Route::Discover);
-                                }
-                            })
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(display)
+                            button()
+                                .test_id(&tid)
+                                .disabled(!supported)
+                                .h(px(48.0))
+                                .px_3()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(Radius::CONTROL))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(move || {
+                                    if selected {
+                                        theme().accent
+                                    } else {
+                                        AdaptiveColor::TRANSPARENT
+                                    }
+                                })
+                                .opacity(if supported { 1.0 } else { 0.45 })
+                                .cursor_pointer()
+                                .transition_colors()
+                                .duration(Motion::DUR_FAST)
+                                .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+                                .on_press(move || {
+                                    store.desktop_site_picker_open.set(false);
+                                    store.site_picker_filter.set(String::new());
+                                    store.set_home_site(key.clone());
+                                    if store.route.get_untracked() != Route::Discover {
+                                        store.navigate_root(Route::Discover);
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(if is_home {
+                                                format!("{display} · 首页")
+                                            } else {
+                                                display
+                                            })
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .number_of_lines(1)
@@ -507,26 +540,26 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                                                     theme().foreground
                                                 }
                                             }),
-                                    )
-                                    .child(
-                                        text(if supported {
-                                            proto.to_string()
-                                        } else {
-                                            format!("{proto} · 暂不支持")
-                                        })
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                            .child(selected.then(|| {
-                                app_icon(
-                                    AppIcon::Shared(TvIcon::Check),
-                                    16.0,
-                                    IconColors::primary(is_dark),
+                                        )
+                                        .child(
+                                            text(if supported {
+                                                proto.to_string()
+                                            } else {
+                                                format!("{proto} · 需安卓版运行")
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                        ),
                                 )
-                            }))
-                    }),
-                )));
+                                .child(selected.then(|| {
+                                    app_icon(
+                                        AppIcon::Shared(TvIcon::Check),
+                                        16.0,
+                                        IconColors::primary(is_dark),
+                                    )
+                                }))
+                        })
+                })));
 
             apply_liquid_glass(panel, GlassKind::Modal, cfg)
         }))

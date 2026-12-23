@@ -178,6 +178,16 @@ public class MainActivity extends Activity {
                     if (sites == null) sites = new JSONArray();
                     liveSources = active.optJSONArray("lives");
                     if (liveSources == null) liveSources = new JSONArray();
+                    String savedHomeKey = data.isNull("home_site_key") ? "" : data.optString("home_site_key", "");
+                    if (savedHomeKey.length() > 0) {
+                        for (int i = 0; i < sites.length(); i++) {
+                            JSONObject s = sites.optJSONObject(i);
+                            if (s != null && savedHomeKey.equals(s.optString("key", ""))) {
+                                activeSiteIndex = i;
+                                break;
+                            }
+                        }
+                    }
                     if (activeSiteIndex >= sites.length()) activeSiteIndex = 0;
                     headerStatus.setText(activeRepoName + " · " + sites.length() + " 站点 / " + liveSources.length() + " 直播源");
                     if (loadHomeIfReady && sites.length() > 0) {
@@ -245,23 +255,33 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // Site selector row
+        // Site selector row (with full Home Site picker dialog + persistence)
         HorizontalScrollView siteScroll = new HorizontalScrollView(this);
         siteScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout siteRow = new LinearLayout(this);
         siteRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button pickAllBtn = makePrimaryButton("切换首页源(" + sites.length() + ")");
+        pickAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showAllSitesPicker();
+            }
+        });
+        LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pickLp.rightMargin = TvTheme.dp(this, 10);
+        siteRow.addView(pickAllBtn, pickLp);
+
         for (int i = 0; i < Math.min(sites.length(), 25); i++) {
             final int idx = i;
             JSONObject s = sites.optJSONObject(i);
-            String label = s != null ? s.optString("name", "源" + (i + 1)) : "源";
+            final String siteKey = s != null ? s.optString("key", "") : "";
+            final String label = s != null ? s.optString("name", "源" + (i + 1)) : "源";
             Button b = makeChipButton(label, i == activeSiteIndex);
             b.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    activeSiteIndex = idx;
-                    activeCategoryTid = "";
-                    activePage = 1;
-                    loadActiveSiteHome();
+                    selectHomeSiteByIndex(idx, siteKey, label);
                 }
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -823,12 +843,45 @@ public class MainActivity extends Activity {
         envTitleLp.topMargin = TvTheme.dp(this, 18);
         TextView envTitle = makeSectionTitle("当前运行环境");
         box.addView(envTitle, envTitleLp);
-        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23_fix2 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
+        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23_fix3 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
         box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
         box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
 
         sv.addView(box);
         contentHost.addView(sv);
+    }
+
+    private void selectHomeSiteByIndex(int idx, String siteKey, String label) {
+        activeSiteIndex = idx;
+        activeCategoryTid = "";
+        activePage = 1;
+        if (activeRepoId.length() > 0 && siteKey.length() > 0) {
+            CoreBridge.setHomeSite(activeRepoId, siteKey, null);
+        }
+        toast("已切换首页源：" + label);
+        loadActiveSiteHome();
+    }
+
+    private void showAllSitesPicker() {
+        if (sites.length() == 0) return;
+        final String[] names = new String[sites.length()];
+        for (int i = 0; i < sites.length(); i++) {
+            JSONObject s = sites.optJSONObject(i);
+            String n = s != null ? s.optString("name", "源" + (i + 1)) : "源";
+            names[i] = (i == activeSiteIndex ? "● " : "") + n;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("切换首页数据源（自动记住）")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        JSONObject s = sites.optJSONObject(which);
+                        String k = s != null ? s.optString("key", "") : "";
+                        String n = s != null ? s.optString("name", "源") : "源";
+                        selectHomeSiteByIndex(which, k, n);
+                    }
+                })
+                .show();
     }
 
     private void showRenameRepoDialog(final String repoId, final String currentName) {

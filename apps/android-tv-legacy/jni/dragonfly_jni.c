@@ -15,6 +15,7 @@ extern char *omnibox_sync_repo_named(const char *url, const char *custom_name);
 extern char *omnibox_activate_repo(const char *repo_id);
 extern char *omnibox_rename_repo(const char *repo_id, const char *new_name);
 extern char *omnibox_delete_repo(const char *repo_id);
+extern char *omnibox_set_home_site(const char *repo_id, const char *site_key);
 extern char *omnibox_get_home(const char *site_key);
 extern char *omnibox_get_category(const char *site_key, const char *tid, uint32_t page);
 extern char *omnibox_search_json(const char *keyword, uint32_t page);
@@ -97,6 +98,17 @@ Java_dev_dragonfly_tv_legacy_CoreBridge_nativeDeleteRepo(JNIEnv *env, jclass cls
     const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
     char *res = omnibox_delete_repo(id);
     if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSetHomeSite(JNIEnv *env, jclass cls, jstring repoId, jstring siteKey) {
+    (void)cls;
+    const char *rid = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    const char *sk = siteKey ? (*env)->GetStringUTFChars(env, siteKey, NULL) : NULL;
+    char *res = omnibox_set_home_site(rid, sk);
+    if (rid) (*env)->ReleaseStringUTFChars(env, repoId, rid);
+    if (sk) (*env)->ReleaseStringUTFChars(env, siteKey, sk);
     return take_rust_json(env, res);
 }
 

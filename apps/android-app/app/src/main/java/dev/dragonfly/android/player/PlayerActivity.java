@@ -1,0 +1,765 @@
+package dev.dragonfly.android.player;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.media.AudioManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.PlaybackParameters;
+import androidx.media3.common.Player;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.ui.PlayerView;
+
+import org.json.JSONObject;
+
+import java.util.HashMap;
+import java.util.Locale;
+
+import dev.dragonfly.android.BuildConfig;
+import dev.dragonfly.android.core.CoreBridge;
+import dev.dragonfly.android.core.HybridSpiderService;
+import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.ui.Theme;
+
+/**
+ * Fullscreen FongMi-grade Media3 ExoPlayer Activity for VOD playback:
+ * - Supports custom HTTP headers, HLS/DASH/MP4/MKV/FLV/TS, local `/media` proxy fallback
+ * - Mobile Touch Gestures: left brightness, right volume, horizontal seek, long-press 2.0x
+ * - TV D-Pad Controls: ←/→ seek, OK play/pause, ↓ OSD, Menu episodes/lines, Back exit
+ * - Speed (0.5x-3.0x), Aspect ratio (适应/铺满/裁剪), Episode/Line switcher, External Player
+ * - Automatic SQLite watch-history resume & periodic saving + auto next episode
+ */
+@OptIn(markerClass = UnstableApi.class)
+public class PlayerActivity extends AppCompatActivity {
+    public static final String EXTRA_DETAIL = "extra_detail";
+    public static final String EXTRA_LINE_INDEX = "extra_line_index";
+    public static final String EXTRA_EPISODE_INDEX = "extra_episode_index";
+    public static final String EXTRA_START_POS = "extra_start_pos";
+    public static final String EXTRA_PRE_URL = "extra_pre_url";
+    public static final String EXTRA_PRE_HEADERS = "extra_pre_headers";
+
+    private Models.VodDetailItem detail;
+    private int lineIndex = 0;
+    private int episodeIndex = 0;
+    private long pendingResumeMs = 0L;
+    private String currentResolvedUrl = "";
+    private HashMap<String, String> currentHeaders = new HashMap<>();
+    private boolean forceLocalProxy = false;
+    private int scalingModeIdx = 0;
+    private float currentSpeed = 1.0f;
+
+    private ExoPlayer player;
+    private PlayerView playerView;
+    private View osdRoot;
+    private TextView titleView;
+    private TextView subtitleView;
+    private TextView statusCenterView;
+    private ProgressBar loadingSpinner;
+    private SeekBar seekBar;
+    private TextView timePosView;
+    private TextView timeDurView;
+    private Button playPauseBtn;
+    private Button speedBtn;
+    private Button scaleBtn;
+    private Button proxyBtn;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean osdVisible = true;
+    private boolean userSeeking = false;
+    private long lastHistorySaveAt = 0L;
+    private long lastBackPressAt = 0L;
+
+    // Touch gesture tracking (Mobile)
+    private float touchStartX, touchStartY;
+    private int gestureMode = 0; // 0=none, 1=seek, 2=brightness, 3=volume, 4=hold2x
+    private long gestureStartPos = 0L;
+    private long gestureSeekTarget = 0L;
+    private float gestureStartBright = 0.5f;
+    private int gestureStartVol = 0;
+    private int maxAudioVol = 15;
+    private AudioManager audioManager;
+
+    private final Runnable hideOsdTask = () -> setOsdVisible(false);
+    private final Runnable hold2xTask = () -> {
+        if (gestureMode == 0 && player != null && player.isPlaying()) {
+            gestureMode = 4;
+            player.setPlaybackParameters(new PlaybackParameters(2.0f));
+            showCenterBanner("2.0x 倍速播放中");
+        }
+    };
+    private final Runnable tickTask = new Runnable() {
+        @Override
+        public void run() {
+            if (player != null) {
+                long pos = Math.max(0L, player.getCurrentPosition());
+                long dur = ExoPlayerHolder.safeDuration(player);
+                if (!userSeeking) {
+                    timePosView.setText(Models.formatDuration(pos));
+                    timeDurView.setText(Models.formatDuration(dur));
+                    if (dur > 0) {
+                        seekBar.setMax(1000);
+                        seekBar.setProgress((int) ((pos * 1000L) / dur));
+                    }
+                }
+                long now = System.currentTimeMillis();
+                if (pos > 3000L && now - lastHistorySaveAt > 10_000L) {
+                    lastHistorySaveAt = now;
+                    saveWatchHistory(pos, dur);
+                }
+            }
+            handler.postDelayed(this, 500L);
+        }
+    };
+
+    public static void launch(Context ctx, Models.VodDetailItem detail, int lineIdx, int epIdx, long startPosMs, String preUrl, HashMap<String, String> preHeaders) {
+        Intent it = new Intent(ctx, PlayerActivity.class);
+        it.putExtra(EXTRA_DETAIL, detail);
+        it.putExtra(EXTRA_LINE_INDEX, lineIdx);
+        it.putExtra(EXTRA_EPISODE_INDEX, epIdx);
+        it.putExtra(EXTRA_START_POS, startPosMs);
+        if (preUrl != null) it.putExtra(EXTRA_PRE_URL, preUrl);
+        if (preHeaders != null) it.putExtra(EXTRA_PRE_HEADERS, preHeaders);
+        ctx.startActivity(it);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        hideSystemBars();
+
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audioManager != null) {
+            maxAudioVol = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        }
+
+        detail = (Models.VodDetailItem) getIntent().getSerializableExtra(EXTRA_DETAIL);
+        lineIndex = Math.max(0, getIntent().getIntExtra(EXTRA_LINE_INDEX, 0));
+        episodeIndex = Math.max(0, getIntent().getIntExtra(EXTRA_EPISODE_INDEX, 0));
+        pendingResumeMs = Math.max(0L, getIntent().getLongExtra(EXTRA_START_POS, 0L));
+        String preUrl = getIntent().getStringExtra(EXTRA_PRE_URL);
+        HashMap<String, String> preHeaders = (HashMap<String, String>) getIntent().getSerializableExtra(EXTRA_PRE_HEADERS);
+
+        if (detail == null || detail.playLines.isEmpty()) {
+            Toast.makeText(this, "当前影片暂无可播放剧集", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+        if (lineIndex >= detail.playLines.size()) lineIndex = 0;
+        if (episodeIndex >= detail.playLines.get(lineIndex).episodes.size()) episodeIndex = 0;
+
+        buildUi();
+
+        if (preUrl != null && !preUrl.trim().isEmpty()) {
+            currentResolvedUrl = preUrl.trim();
+            currentHeaders = preHeaders != null ? preHeaders : new HashMap<>();
+            startExoPlayback(currentResolvedUrl, currentHeaders, pendingResumeMs);
+        } else {
+            resolveAndPlayCurrent(pendingResumeMs);
+        }
+    }
+
+    private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF000000);
+
+        playerView = new PlayerView(this);
+        playerView.setUseController(false);
+        playerView.setKeepScreenOn(true);
+        playerView.setBackgroundColor(0xFF000000);
+        root.addView(playerView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Gesture & tap layer
+        View gestureLayer = new View(this);
+        gestureLayer.setOnTouchListener(this::handleStageTouch);
+        root.addView(gestureLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Center loading & gesture banner
+        LinearLayout centerBox = new LinearLayout(this);
+        centerBox.setOrientation(LinearLayout.VERTICAL);
+        centerBox.setGravity(Gravity.CENTER);
+        loadingSpinner = new ProgressBar(this);
+        loadingSpinner.setVisibility(View.VISIBLE);
+        centerBox.addView(loadingSpinner);
+
+        statusCenterView = new TextView(this);
+        statusCenterView.setTextColor(0xFFFFFFFF);
+        statusCenterView.setTextSize(15f);
+        statusCenterView.setBackground(Theme.roundedRect(0xCC111622, Theme.ACCENT_AMBER, 1, 10f, this));
+        statusCenterView.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 10));
+        statusCenterView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = Theme.dp(this, 10);
+        centerBox.addView(statusCenterView, clp);
+        FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        root.addView(centerBox, centerLp);
+
+        // Full OSD overlay (Top bar + Bottom controls)
+        LinearLayout osd = new LinearLayout(this);
+        osd.setOrientation(LinearLayout.VERTICAL);
+        osdRoot = osd;
+
+        // Top Bar
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(0xCC090C14);
+        topBar.setPadding(Theme.dp(this, 18), Theme.dp(this, 12), Theme.dp(this, 18), Theme.dp(this, 12));
+
+        Button backBtn = Theme.makeChipButton(this, "← 返回", false);
+        backBtn.setOnClickListener(v -> finish());
+        topBar.addView(backBtn);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleView = Theme.makeTitle(this, detail.title, 17f);
+        titleView.setSingleLine(true);
+        subtitleView = Theme.makeMuted(this, currentEpisodeLabel(), 12f);
+        subtitleView.setSingleLine(true);
+        titleCol.addView(titleView);
+        titleCol.addView(subtitleView);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = Theme.dp(this, 14);
+        topBar.addView(titleCol, tlp);
+
+        Button extBtn = Theme.makeChipButton(this, "外部播放", false);
+        extBtn.setOnClickListener(v -> ExoPlayerHolder.openExternalPlayer(this, currentResolvedUrl, detail.title));
+        topBar.addView(extBtn);
+
+        osd.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Flexible middle spacer
+        View midSpacer = new View(this);
+        midSpacer.setClickable(false);
+        osd.addView(midSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Bottom Controls Bar
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.VERTICAL);
+        bottomBar.setBackgroundColor(0xD8090C14);
+        bottomBar.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 14));
+
+        // Timeline row
+        LinearLayout timeRow = new LinearLayout(this);
+        timeRow.setOrientation(LinearLayout.HORIZONTAL);
+        timeRow.setGravity(Gravity.CENTER_VERTICAL);
+        timePosView = Theme.makeTitle(this, "00:00", 12f);
+        timePosView.setTextColor(Theme.ACCENT_AMBER);
+        seekBar = new SeekBar(this);
+        seekBar.setMax(1000);
+        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser && player != null) {
+                    long dur = ExoPlayerHolder.safeDuration(player);
+                    if (dur > 0) {
+                        timePosView.setText(Models.formatDuration((dur * progress) / 1000L));
+                    }
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+                userSeeking = true;
+                handler.removeCallbacks(hideOsdTask);
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                userSeeking = false;
+                if (player != null) {
+                    long dur = ExoPlayerHolder.safeDuration(player);
+                    if (dur > 0) {
+                        player.seekTo((dur * sb.getProgress()) / 1000L);
+                    }
+                }
+                scheduleHideOsd();
+            }
+        });
+        timeDurView = Theme.makeMuted(this, "00:00", 12f);
+        timeRow.addView(timePosView);
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sblp.leftMargin = Theme.dp(this, 10);
+        sblp.rightMargin = Theme.dp(this, 10);
+        timeRow.addView(seekBar, sblp);
+        timeRow.addView(timeDurView);
+        bottomBar.addView(timeRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Action buttons row
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = Theme.dp(this, 8);
+
+        playPauseBtn = Theme.makePrimaryButton(this, "暂停");
+        playPauseBtn.setOnClickListener(v -> togglePlayPause());
+        addActionBtn(actions, playPauseBtn);
+
+        Button prevBtn = Theme.makeChipButton(this, "上一集", false);
+        prevBtn.setOnClickListener(v -> stepEpisode(-1));
+        addActionBtn(actions, prevBtn);
+
+        Button nextBtn = Theme.makeChipButton(this, "下一集", false);
+        nextBtn.setOnClickListener(v -> stepEpisode(1));
+        addActionBtn(actions, nextBtn);
+
+        Button epBtn = Theme.makeChipButton(this, "选集", false);
+        epBtn.setOnClickListener(v -> showEpisodePicker());
+        addActionBtn(actions, epBtn);
+
+        Button lineBtn = Theme.makeChipButton(this, "换线路", false);
+        lineBtn.setOnClickListener(v -> showLinePicker());
+        addActionBtn(actions, lineBtn);
+
+        speedBtn = Theme.makeChipButton(this, "1.0x", false);
+        speedBtn.setOnClickListener(v -> cycleSpeed());
+        addActionBtn(actions, speedBtn);
+
+        scaleBtn = Theme.makeChipButton(this, "适应", false);
+        scaleBtn.setOnClickListener(v -> cycleScaling());
+        addActionBtn(actions, scaleBtn);
+
+        proxyBtn = Theme.makeChipButton(this, "直连", false);
+        proxyBtn.setOnClickListener(v -> toggleProxyMode());
+        addActionBtn(actions, proxyBtn);
+
+        bottomBar.addView(actions, alp);
+        osd.addView(bottomBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(osd, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+        scheduleHideOsd();
+    }
+
+    private void addActionBtn(LinearLayout row, View btn) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = Theme.dp(this, 8);
+        row.addView(btn, lp);
+    }
+
+    private String currentEpisodeLabel() {
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        Models.EpisodeItem ep = line.episodes.get(episodeIndex);
+        return line.flag + " · " + ep.name + " (" + (episodeIndex + 1) + "/" + line.episodes.size() + ")";
+    }
+
+    private void resolveAndPlayCurrent(long resumePosMs) {
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        Models.EpisodeItem ep = line.episodes.get(episodeIndex);
+        subtitleView.setText(currentEpisodeLabel());
+        loadingSpinner.setVisibility(View.VISIBLE);
+        showCenterBanner("正在解析：" + ep.name);
+
+        Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
+        Models.SiteItem site = repo != null ? repo.findSite(detail.siteKey) : null;
+        HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
+            @Override
+            public void onSuccess(Models.PlayResolved data) {
+                if (isFinishing()) return;
+                currentResolvedUrl = data.url;
+                currentHeaders = data.headers != null ? data.headers : new HashMap<>();
+                startExoPlayback(currentResolvedUrl, currentHeaders, resumePosMs);
+            }
+
+            @Override
+            public void onError(String message) {
+                if (isFinishing()) return;
+                loadingSpinner.setVisibility(View.GONE);
+                showCenterBanner("解析失败：" + message);
+                Toast.makeText(PlayerActivity.this, "解析失败，可点击「换线路」尝试其他源", Toast.LENGTH_LONG).show();
+                setOsdVisible(true);
+            }
+        });
+    }
+
+    private void startExoPlayback(String url, HashMap<String, String> headers, long resumeMs) {
+        releasePlayer();
+        loadingSpinner.setVisibility(View.VISIBLE);
+        player = ExoPlayerHolder.create(this, headers);
+        playerView.setPlayer(player);
+        playerView.setResizeMode(ExoPlayerHolder.videoScalingToResizeMode(scalingModeIdx));
+        player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
+
+        player.addListener(new Player.Listener() {
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_READY) {
+                    loadingSpinner.setVisibility(View.GONE);
+                    hideCenterBanner();
+                    playPauseBtn.setText(player.isPlaying() ? "暂停" : "播放");
+                } else if (playbackState == Player.STATE_BUFFERING) {
+                    loadingSpinner.setVisibility(View.VISIBLE);
+                } else if (playbackState == Player.STATE_ENDED) {
+                    if (episodeIndex + 1 < detail.playLines.get(lineIndex).episodes.size()) {
+                        stepEpisode(1);
+                    }
+                }
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                playPauseBtn.setText(isPlaying ? "暂停" : "播放");
+            }
+
+            @Override
+            public void onPlayerError(@NonNull PlaybackException error) {
+                loadingSpinner.setVisibility(View.GONE);
+                if (!forceLocalProxy) {
+                    // Auto-retry ONCE through local `/media` proxy (strips disguised PNG TS prefixes + M3U8 rewrite!)
+                    forceLocalProxy = true;
+                    proxyBtn.setText("代理去壳");
+                    showCenterBanner("直连异常，自动启用本地代理重试...");
+                    startExoPlayback(url, headers, Math.max(0L, player != null ? player.getCurrentPosition() : resumeMs));
+                    return;
+                }
+                showCenterBanner("播放失败(" + error.errorCode + ")，请点击「换线路」或「外部播放」");
+                setOsdVisible(true);
+            }
+        });
+
+        player.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, forceLocalProxy));
+        if (resumeMs > 2000L) {
+            player.seekTo(resumeMs);
+        }
+        player.prepare();
+        player.play();
+
+        handler.removeCallbacks(tickTask);
+        handler.post(tickTask);
+        scheduleHideOsd();
+    }
+
+    private void togglePlayPause() {
+        if (player == null) return;
+        if (player.isPlaying()) {
+            player.pause();
+            showCenterBanner("已暂停");
+            saveWatchHistory(Math.max(0L, player.getCurrentPosition()), ExoPlayerHolder.safeDuration(player));
+        } else {
+            player.play();
+            hideCenterBanner();
+        }
+        scheduleHideOsd();
+    }
+
+    private void stepEpisode(int delta) {
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        int next = episodeIndex + delta;
+        if (next < 0 || next >= line.episodes.size()) {
+            Toast.makeText(this, delta > 0 ? "已是最后一集" : "已是第一集", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        episodeIndex = next;
+        forceLocalProxy = false;
+        proxyBtn.setText("直连");
+        resolveAndPlayCurrent(0L);
+    }
+
+    private void showEpisodePicker() {
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        String[] names = new String[line.episodes.size()];
+        for (int i = 0; i < line.episodes.size(); i++) {
+            names[i] = (i == episodeIndex ? "▶ " : "") + line.episodes.get(i).name;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择剧集（" + line.flag + "）")
+                .setItems(names, (d, which) -> {
+                    episodeIndex = which;
+                    forceLocalProxy = false;
+                    proxyBtn.setText("直连");
+                    resolveAndPlayCurrent(0L);
+                })
+                .show();
+    }
+
+    private void showLinePicker() {
+        String[] names = new String[detail.playLines.size()];
+        for (int i = 0; i < detail.playLines.size(); i++) {
+            Models.PlayLine l = detail.playLines.get(i);
+            names[i] = (i == lineIndex ? "● " : "") + l.flag + "（" + l.episodes.size() + "集）";
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("切换播放线路（自动续播进度）")
+                .setItems(names, (d, which) -> {
+                    long curPos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                    lineIndex = which;
+                    Models.PlayLine nextLine = detail.playLines.get(lineIndex);
+                    if (episodeIndex >= nextLine.episodes.size()) episodeIndex = 0;
+                    forceLocalProxy = false;
+                    proxyBtn.setText("直连");
+                    resolveAndPlayCurrent(curPos);
+                })
+                .show();
+    }
+
+    private void cycleSpeed() {
+        float[] speeds = new float[]{0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f};
+        int idx = 1;
+        for (int i = 0; i < speeds.length; i++) {
+            if (Math.abs(speeds[i] - currentSpeed) < 0.05f) {
+                idx = (i + 1) % speeds.length;
+                break;
+            }
+        }
+        currentSpeed = speeds[idx];
+        speedBtn.setText(String.format(Locale.US, "%.2gx", currentSpeed));
+        if (player != null) player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
+        showCenterBanner(String.format(Locale.US, "倍速 %.2gx", currentSpeed));
+        scheduleHideOsd();
+    }
+
+    private void cycleScaling() {
+        scalingModeIdx = (scalingModeIdx + 1) % 3;
+        scaleBtn.setText(ExoPlayerHolder.scalingLabel(scalingModeIdx));
+        playerView.setResizeMode(ExoPlayerHolder.videoScalingToResizeMode(scalingModeIdx));
+        showCenterBanner("画面比例：" + ExoPlayerHolder.scalingLabel(scalingModeIdx));
+        scheduleHideOsd();
+    }
+
+    private void toggleProxyMode() {
+        forceLocalProxy = !forceLocalProxy;
+        proxyBtn.setText(forceLocalProxy ? "代理去壳" : "直连");
+        long cur = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+        if (!currentResolvedUrl.isEmpty()) {
+            startExoPlayback(currentResolvedUrl, currentHeaders, cur);
+        }
+    }
+
+    private boolean handleStageTouch(View v, MotionEvent ev) {
+        if (BuildConfig.IS_TV) return false;
+        int w = Math.max(1, v.getWidth());
+        int h = Math.max(1, v.getHeight());
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                touchStartX = ev.getX();
+                touchStartY = ev.getY();
+                gestureMode = 0;
+                gestureStartPos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+                gestureSeekTarget = gestureStartPos;
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                gestureStartBright = lp.screenBrightness < 0 ? 0.5f : lp.screenBrightness;
+                gestureStartVol = audioManager != null ? audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) : 0;
+                handler.postDelayed(hold2xTask, 450L);
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                if (gestureMode == 4) return true;
+                float dx = ev.getX() - touchStartX;
+                float dy = ev.getY() - touchStartY;
+                if (gestureMode == 0) {
+                    if (Math.abs(dx) < 24 && Math.abs(dy) < 24) return true;
+                    handler.removeCallbacks(hold2xTask);
+                    if (Math.abs(dx) >= Math.abs(dy)) {
+                        gestureMode = 1;
+                    } else if (touchStartX < w * 0.5f) {
+                        gestureMode = 2;
+                    } else {
+                        gestureMode = 3;
+                    }
+                }
+                if (gestureMode == 1 && player != null) {
+                    long dur = ExoPlayerHolder.safeDuration(player);
+                    long deltaMs = (long) ((dx / w) * 120_000L);
+                    gestureSeekTarget = Math.max(0L, dur > 0 ? Math.min(dur, gestureStartPos + deltaMs) : gestureStartPos + deltaMs);
+                    showCenterBanner(Models.formatDuration(gestureSeekTarget) + " / " + Models.formatDuration(dur));
+                } else if (gestureMode == 2) {
+                    float next = Math.max(0.05f, Math.min(1.0f, gestureStartBright + (-dy / (h * 0.65f))));
+                    WindowManager.LayoutParams wlp = getWindow().getAttributes();
+                    wlp.screenBrightness = next;
+                    getWindow().setAttributes(wlp);
+                    showCenterBanner("亮度 " + Math.round(next * 100) + "%");
+                } else if (gestureMode == 3 && audioManager != null) {
+                    int delta = Math.round((-dy / (h * 0.65f)) * maxAudioVol);
+                    int next = Math.max(0, Math.min(maxAudioVol, gestureStartVol + delta));
+                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0);
+                    showCenterBanner("音量 " + Math.round((next * 100f) / maxAudioVol) + "%");
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                handler.removeCallbacks(hold2xTask);
+                if (gestureMode == 1 && player != null) {
+                    player.seekTo(gestureSeekTarget);
+                } else if (gestureMode == 4 && player != null) {
+                    player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
+                } else if (gestureMode == 0) {
+                    setOsdVisible(!osdVisible);
+                }
+                gestureMode = 0;
+                hideCenterBannerDelayed();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_SPACE) {
+            if (!osdVisible) {
+                togglePlayPause();
+                return true;
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && !osdVisible && player != null) {
+            long target = Math.max(0L, player.getCurrentPosition() - 15_000L);
+            player.seekTo(target);
+            showCenterBanner("快退 -15s (" + Models.formatDuration(target) + ")");
+            hideCenterBannerDelayed();
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && !osdVisible && player != null) {
+            long dur = ExoPlayerHolder.safeDuration(player);
+            long target = player.getCurrentPosition() + 30_000L;
+            if (dur > 0) target = Math.min(dur, target);
+            player.seekTo(target);
+            showCenterBanner("快进 +30s (" + Models.formatDuration(target) + ")");
+            hideCenterBannerDelayed();
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && !osdVisible) {
+            setOsdVisible(true);
+            playPauseBtn.requestFocus();
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP && osdVisible) {
+            setOsdVisible(false);
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_MENU) {
+            showEpisodePicker();
+            return true;
+        } else if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (osdVisible) {
+                setOsdVisible(false);
+                return true;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastBackPressAt < 2000L) {
+                finish();
+            } else {
+                lastBackPressAt = now;
+                Toast.makeText(this, "再按一次返回退出播放", Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private void setOsdVisible(boolean visible) {
+        osdVisible = visible;
+        osdRoot.setVisibility(visible ? View.VISIBLE : View.GONE);
+        handler.removeCallbacks(hideOsdTask);
+        if (visible) scheduleHideOsd();
+    }
+
+    private void scheduleHideOsd() {
+        handler.removeCallbacks(hideOsdTask);
+        handler.postDelayed(hideOsdTask, 5000L);
+    }
+
+    private void showCenterBanner(String text) {
+        statusCenterView.setText(text);
+        statusCenterView.setVisibility(View.VISIBLE);
+    }
+
+    private void hideCenterBanner() {
+        statusCenterView.setVisibility(View.GONE);
+    }
+
+    private void hideCenterBannerDelayed() {
+        handler.postDelayed(this::hideCenterBanner, 1200L);
+    }
+
+    private void saveWatchHistory(long posMs, long durMs) {
+        if (detail == null || detail.playLines.isEmpty()) return;
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        Models.EpisodeItem ep = line.episodes.get(episodeIndex);
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("id", detail.siteKey + "::" + detail.vodId);
+            obj.put("site_key", detail.siteKey);
+            obj.put("vod_id", detail.vodId);
+            obj.put("title", detail.title);
+            obj.put("poster", detail.poster);
+            obj.put("play_flag", line.flag);
+            obj.put("episode_index", episodeIndex);
+            obj.put("episode_name", ep.name);
+            obj.put("position_ms", posMs);
+            obj.put("duration_ms", durMs);
+            obj.put("intro_skip_ms", 0);
+            obj.put("outro_skip_ms", 0);
+            obj.put("updated_at", System.currentTimeMillis() / 1000L);
+            CoreBridge.saveHistory(obj.toString(), null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void hideSystemBars() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        );
+    }
+
+    private void releasePlayer() {
+        handler.removeCallbacks(tickTask);
+        if (player != null) {
+            try {
+                saveWatchHistory(Math.max(0L, player.getCurrentPosition()), ExoPlayerHolder.safeDuration(player));
+                player.release();
+            } catch (Throwable ignored) {
+            }
+            player = null;
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (player != null && player.isPlaying()) {
+            player.pause();
+            saveWatchHistory(Math.max(0L, player.getCurrentPosition()), ExoPlayerHolder.safeDuration(player));
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        releasePlayer();
+        super.onDestroy();
+    }
+}

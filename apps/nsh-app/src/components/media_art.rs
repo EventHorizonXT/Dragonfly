@@ -2,7 +2,10 @@
 //! friendly site/protocol normalization, episode range helpers, and live probe index matching.
 //! Reuses `crate::layouts::tv::poster::cinema_poster_art_svg` without modifying TV files.
 
+use std::sync::RwLock;
+
 use core_model::{EpgProgram, ProbeResult, SiteConfig, SiteType, VodSummary};
+use core_player::LocalMediaProxy;
 use nsh_base::theme;
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -10,6 +13,26 @@ use nsh_core::prelude::*;
 use crate::components::icons::{AppIcon, IconColors, app_icon};
 use crate::design::{Motion, Radius, middle_truncate};
 use crate::layouts::tv::poster::cinema_poster_art_svg;
+
+static IMAGE_PROXY: RwLock<Option<LocalMediaProxy>> = RwLock::new(None);
+
+/// Registers the process-wide loopback image proxy so anti-hotlink movie posters
+/// (e.g. Douban `img*.doubanio.com`) load cleanly with automatic `Referer` headers.
+pub fn set_image_proxy(proxy: Option<LocalMediaProxy>) {
+    if let Ok(mut guard) = IMAGE_PROXY.write() {
+        *guard = proxy;
+    }
+}
+
+/// Rewrites a remote poster URL through the loopback anti-hotlink proxy when active.
+pub fn resolve_cover_url(raw: &str) -> String {
+    if let Ok(guard) = IMAGE_PROXY.read()
+        && let Some(ref proxy) = *guard
+    {
+        return proxy.image_proxy_url(raw, None);
+    }
+    raw.to_string()
+}
 
 /// Returns `true` when the poster URL looks like a real fetchable cover (skipping known
 /// offline test placeholder hosts like `img.example.com` so bespoke cinema art shines cleanly).
@@ -485,7 +508,7 @@ pub fn media_art_frame(
     let cover_url = if use_remote_cover {
         poster_url
             .filter(|u| is_fetchable_cover(u))
-            .map(ToOwned::to_owned)
+            .map(resolve_cover_url)
     } else {
         None
     };
@@ -777,6 +800,10 @@ mod tests {
             name: "极速蓝光资源".into(),
             site_type: SiteType::Json,
             api: "http://127.0.0.1/cms".into(),
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
             searchable: true,
             quick_search: true,
             filterable: true,

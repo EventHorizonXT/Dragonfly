@@ -25,7 +25,8 @@ use core_model::{
     VodDetail, VodSummary, WatchHistory, media_record_id,
 };
 use core_player::{
-    DesktopPlayerBackend, MpvConfig, PlaybackSession, PlayerController, PlayerState,
+    DesktopPlayerBackend, LocalMediaProxy, MpvConfig, PlaybackSession, PlayerController,
+    PlayerState,
 };
 use core_spider::{
     AggregateSearchConfig, AggregateSearcher, SearchTarget, create_spider_with_storage,
@@ -60,6 +61,7 @@ struct StoreRuntime {
     logs: RollingLogStore,
     epg_cache: Arc<EpgCache>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
+    media_proxy: Option<LocalMediaProxy>,
     backend_name: String,
     demo_url: AsyncMutex<Option<String>>,
     lan_push_url: AsyncMutex<Option<String>>,
@@ -69,6 +71,19 @@ struct StoreRuntime {
 }
 
 impl StoreRuntime {
+    fn proxy_stream_url(
+        &self,
+        url: &str,
+        headers: HashMap<String, String>,
+        is_live: bool,
+    ) -> String {
+        if let Some(ref proxy) = self.media_proxy {
+            proxy.register_stream(url, headers, is_live)
+        } else {
+            url.to_string()
+        }
+    }
+
     fn new() -> Self {
         let data_root = nsh_core::data_dir();
         let is_headless = data_root.is_none()
@@ -102,11 +117,24 @@ impl StoreRuntime {
             backend.backend_name().to_string()
         };
         let controller = PlayerController::new(backend, Some(storage.clone()));
+        let media_proxy = if is_headless {
+            None
+        } else {
+            let started = LocalMediaProxy::global_on(tokio_rt()).ok();
+            crate::components::media_art::set_image_proxy(started.clone());
+            started
+        };
 
         let _ = logs.record(
             "INFO",
             "app",
-            &format!("OmniBox store initialized (player_backend={backend_name})"),
+            &format!(
+                "OmniBox store initialized (player_backend={backend_name}, media_proxy={})",
+                media_proxy
+                    .as_ref()
+                    .map(|p| p.port().to_string())
+                    .unwrap_or_else(|| "off".to_string())
+            ),
         );
 
         Self {
@@ -114,6 +142,7 @@ impl StoreRuntime {
             logs,
             epg_cache: Arc::new(EpgCache::new()),
             player: Arc::new(AsyncMutex::new(controller)),
+            media_proxy,
             backend_name,
             demo_url: AsyncMutex::new(None),
             lan_push_url: AsyncMutex::new(None),
@@ -233,8 +262,12 @@ pub struct AppStore {
     // Discover & sites
     pub sites: Signal<Vec<SiteConfig>>,
     pub active_site_key: Signal<Option<String>>,
+    pub home_site_key: Signal<Option<String>>,
+    pub site_picker_filter: Signal<String>,
     pub categories: Signal<Vec<Category>>,
     pub active_category_id: Signal<Option<String>>,
+    pub category_page: Signal<u32>,
+    pub category_has_more: Signal<bool>,
     pub poster_items: Signal<Vec<VodSummary>>,
 
     // Aggregate search
@@ -245,6 +278,8 @@ pub struct AppStore {
 
     // Detail view
     pub current_detail: Signal<Option<VodDetail>>,
+    pub detail_alt_sources: Signal<Vec<VodSummary>>,
+    pub detail_alt_searching: Signal<bool>,
     pub selected_play_flag: Signal<String>,
     pub active_episode_index: Signal<usize>,
     pub is_current_favorite: Signal<bool>,
@@ -254,6 +289,7 @@ pub struct AppStore {
     pub player_title: Signal<String>,
     pub player_subtitle: Signal<String>,
     pub player_stream_url: Signal<String>,
+    pub player_proxy_url: Signal<String>,
     pub player_is_live: Signal<bool>,
     pub player_state: Signal<PlayerState>,
     pub player_position_ms: Signal<u64>,
@@ -398,14 +434,20 @@ impl AppStore {
             multi_repo_entries: signal(Vec::new()),
             sites: signal(Vec::new()),
             active_site_key: signal(None),
+            home_site_key: signal(None),
+            site_picker_filter: signal(String::new()),
             categories: signal(Vec::new()),
             active_category_id: signal(None),
+            category_page: signal(1),
+            category_has_more: signal(false),
             poster_items: signal(Vec::new()),
             search_query: signal(String::new()),
             search_results: signal(Vec::new()),
             search_status: signal("输入关键词并按搜索，并发查询全部支持搜索的站点".to_string()),
             searching: signal(false),
             current_detail: signal(None),
+            detail_alt_sources: signal(Vec::new()),
+            detail_alt_searching: signal(false),
             selected_play_flag: signal(String::new()),
             active_episode_index: signal(0),
             is_current_favorite: signal(false),
@@ -413,6 +455,7 @@ impl AppStore {
             player_title: signal("未在播放".to_string()),
             player_subtitle: signal(String::new()),
             player_stream_url: signal(String::new()),
+            player_proxy_url: signal(String::new()),
             player_is_live: signal(false),
             player_state: signal(PlayerState::Idle),
             player_position_ms: signal(0),
@@ -1420,14 +1463,20 @@ impl AppStore {
             .iter()
             .find(|s| is_site_runnable(s))
             .map(|s| s.key.clone());
+        let repo_id = repo.id.clone();
+        let repo_sites_for_lookup = repo.sites.clone();
         let all_lives = repo.lives.clone();
 
         // Clear stale content from previous repo before populating new repo
         self.categories.set(Vec::new());
+        self.category_page.set(1);
+        self.category_has_more.set(false);
         self.poster_items.set(Vec::new());
         self.search_results.set(Vec::new());
         self.search_site_filter.set(None);
         self.current_detail.set(None);
+        self.detail_alt_sources.set(Vec::new());
+        self.detail_alt_searching.set(false);
         self.detail_load_error.set(None);
         self.live_sources.set(all_lives.clone());
         self.active_live_source_index.set(0);
@@ -1443,11 +1492,34 @@ impl AppStore {
         self.sites.set(repo.sites.clone());
         self.active_repo.set(Some(repo));
 
-        if let Some(key) = first_site_key {
-            self.select_site(key);
-        } else {
-            self.active_site_key.set(None);
-        }
+        let cur_repo_gen = self.repo_gen.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let kv_key = format!("home_site::{repo_id}");
+                let saved = rt.storage.get_kv(&kv_key).await.ok().flatten();
+                let _ = tx.send(saved);
+            });
+            let saved_home = rx.await.ok().flatten();
+            if store.repo_gen.get_untracked() != cur_repo_gen {
+                return;
+            }
+            let chosen = saved_home
+                .filter(|k| {
+                    repo_sites_for_lookup
+                        .iter()
+                        .any(|s| s.key == *k && is_site_runnable(s))
+                })
+                .or(first_site_key);
+            store.home_site_key.set(chosen.clone());
+            if let Some(key) = chosen {
+                store.select_site_internal(key, false);
+            } else {
+                store.active_site_key.set(None);
+            }
+        });
 
         if !all_lives.is_empty() {
             self.load_live_sources_cascade(all_lives, 0, false);
@@ -1458,7 +1530,20 @@ impl AppStore {
     // Site Browsing & Categories
     // -------------------------------------------------------------------------
 
+    /// Explicitly sets `site_key` as the persistent Home Site for the active repository
+    /// (just like FongMi TV's homepage source switcher) and loads it immediately.
+    pub fn set_home_site(&self, site_key: String) {
+        let display =
+            crate::components::media_art::friendly_site(&self.sites.get_untracked(), &site_key);
+        self.select_site_internal(site_key, true);
+        self.show_toast(format!("已将「{display}」设为首页数据源"));
+    }
+
     pub fn select_site(&self, site_key: String) {
+        self.select_site_internal(site_key, true);
+    }
+
+    fn select_site_internal(&self, site_key: String, persist_home: bool) {
         let Some(site) = self
             .sites
             .with(|list| list.iter().find(|s| s.key == site_key).cloned())
@@ -1468,7 +1553,22 @@ impl AppStore {
 
         self.pending_quick_play.set(None);
         self.active_site_key.set(Some(site_key.clone()));
+        if persist_home {
+            self.home_site_key.set(Some(site_key.clone()));
+            if let Some(repo_id) = self.active_repo.with(|r| r.as_ref().map(|x| x.id.clone())) {
+                let rt_kv = self.rt();
+                let sk_kv = site_key.clone();
+                tokio_rt().spawn(async move {
+                    let _ = rt_kv
+                        .storage
+                        .set_kv(&format!("home_site::{repo_id}"), &sk_kv)
+                        .await;
+                });
+            }
+        }
         self.active_category_id.set(None);
+        self.category_page.set(1);
+        self.category_has_more.set(false);
         self.categories.set(Vec::new());
         self.poster_items.set(Vec::new());
         self.loading.set(true);
@@ -1519,7 +1619,10 @@ impl AppStore {
             store.loading.set(false);
             match result {
                 Ok(Ok((cats, items))) => {
+                    let has_more = !cats.is_empty() && items.len() >= 12;
                     store.categories.set(cats);
+                    store.category_page.set(1);
+                    store.category_has_more.set(has_more);
                     store.poster_items.set(items);
                 }
                 Ok(Err(err)) => {
@@ -1538,7 +1641,7 @@ impl AppStore {
             return;
         };
         let Some(tid_val) = tid else {
-            self.select_site(site_key);
+            self.select_site_internal(site_key, false);
             return;
         };
         let Some(site) = self
@@ -1549,6 +1652,8 @@ impl AppStore {
         };
 
         self.active_category_id.set(Some(tid_val.clone()));
+        self.category_page.set(1);
+        self.category_has_more.set(false);
         self.loading.set(true);
         let cur_repo_gen = self.repo_gen.get_untracked();
         let cur_site_seq = self.site_req_seq.get_untracked();
@@ -1583,8 +1688,97 @@ impl AppStore {
             }
             store.loading.set(false);
             match result {
-                Ok(Ok(items)) => store.poster_items.set(items),
+                Ok(Ok(items)) => {
+                    store.category_has_more.set(items.len() >= 12);
+                    store.poster_items.set(items);
+                }
                 Ok(Err(err)) => store.log_error("spider", &format!("加载分类失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Loads the next paginated page for the active category (or first category when viewing All).
+    pub fn load_next_category_page(&self) {
+        if self.loading.get_untracked() {
+            return;
+        }
+        let Some(site_key) = self.active_site_key.get_untracked() else {
+            return;
+        };
+        let Some(site) = self
+            .sites
+            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
+        else {
+            return;
+        };
+        let tid_val = self.active_category_id.get_untracked().or_else(|| {
+            self.categories
+                .with(|c| c.first().map(|x| x.type_id.clone()))
+        });
+        let Some(tid_val) = tid_val else {
+            return;
+        };
+
+        let next_page = self.category_page.get_untracked().saturating_add(1).max(2);
+        self.loading.set(true);
+        let cur_repo_gen = self.repo_gen.get_untracked();
+        let cur_site_seq = self.site_req_seq.get_untracked();
+        let cur_cat_seq = self.cat_req_seq.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = match create_spider_with_storage(
+                    site,
+                    Duration::from_secs(8),
+                    Some(rt.storage.clone()),
+                ) {
+                    Ok(spider) => spider
+                        .category(&tid_val, next_page, &HashMap::new())
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(res);
+            });
+
+            let result = rx.await;
+            if store.repo_gen.get_untracked() != cur_repo_gen
+                || store.site_req_seq.get_untracked() != cur_site_seq
+                || store.cat_req_seq.get_untracked() != cur_cat_seq
+            {
+                return;
+            }
+            store.loading.set(false);
+            match result {
+                Ok(Ok(items)) => {
+                    let mut added = 0usize;
+                    store.poster_items.update(|list| {
+                        for item in items {
+                            if !list
+                                .iter()
+                                .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
+                            {
+                                list.push(item);
+                                added += 1;
+                            }
+                        }
+                    });
+                    if added > 0 {
+                        store.category_page.set(next_page);
+                        store.category_has_more.set(added >= 8);
+                    } else {
+                        store.category_has_more.set(false);
+                        store.show_toast("已加载全部内容");
+                    }
+                }
+                Ok(Err(err)) => {
+                    store.category_has_more.set(false);
+                    store.log_error("spider", &format!("加载第 {next_page} 页失败: {err}"));
+                }
                 Err(_) => {}
             }
         });
@@ -1789,6 +1983,8 @@ impl AppStore {
         self.detail_retry_target
             .set(Some((site_key.clone(), vod_id.clone())));
         self.current_detail.set(None);
+        self.detail_alt_sources.set(Vec::new());
+        self.detail_alt_searching.set(false);
         self.active_episode_index.set(0);
         self.detail_resume_hint.set(None);
         let cur_repo_gen = self.repo_gen.get_untracked();
@@ -1875,6 +2071,17 @@ impl AppStore {
                     store.detail_resume_hint.set(hint);
                     store.current_detail.set(Some(detail.clone()));
 
+                    // FongMi behavior: when a detail page has no direct play sources (e.g., Douban),
+                    // automatically search playable sites in the background so the user can switch in 1 tap!
+                    if detail.play_sources.is_empty() && !detail.summary.title.trim().is_empty() {
+                        store.search_detail_alt_sources(
+                            detail.summary.title.clone(),
+                            detail.summary.site_key.clone(),
+                            cur_repo_gen,
+                            req_seq,
+                        );
+                    }
+
                     // Consume one-shot quick-play intent ONLY if exact repo_gen, detail_req_seq, and keys match!
                     let pending = store.pending_quick_play.get_untracked();
                     if let Some((p_repo, p_seq, p_site, p_vod, p_ep)) = pending
@@ -1907,6 +2114,85 @@ impl AppStore {
                 Err(_) => {
                     store.pending_quick_play.set(None);
                 }
+            }
+        });
+    }
+
+    fn search_detail_alt_sources(
+        &self,
+        title: String,
+        exclude_site_key: String,
+        cur_repo_gen: u64,
+        cur_detail_seq: u64,
+    ) {
+        let all_sites = self.sites.get_untracked();
+        let store = *self;
+        let rt = self.rt();
+        store.detail_alt_sources.set(Vec::new());
+        store.detail_alt_searching.set(true);
+
+        self.spawn_app(async move {
+            let (rx_tx, rx_rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut targets = Vec::new();
+                for site in all_sites {
+                    if site.key == exclude_site_key || !site.searchable || !is_site_runnable(&site)
+                    {
+                        continue;
+                    }
+                    if let Ok(engine) = create_spider_with_storage(
+                        site.clone(),
+                        Duration::from_secs(5),
+                        Some(rt.storage.clone()),
+                    ) {
+                        targets.push(SearchTarget { site, engine });
+                    }
+                }
+                if targets.is_empty() {
+                    let _ = rx_tx.send(None);
+                    return;
+                }
+                let searcher = AggregateSearcher::new(targets, AggregateSearchConfig::default());
+                let _ = rx_tx.send(Some(searcher.search_stream(title, 1)));
+            });
+
+            let Ok(Some(mut event_rx)) = rx_rx.await else {
+                if store.repo_gen.get_untracked() == cur_repo_gen
+                    && store.detail_req_seq.get_untracked() == cur_detail_seq
+                {
+                    store.detail_alt_searching.set(false);
+                }
+                return;
+            };
+
+            while let Some(ev) = event_rx.recv().await {
+                if store.repo_gen.get_untracked() != cur_repo_gen
+                    || store.detail_req_seq.get_untracked() != cur_detail_seq
+                {
+                    return;
+                }
+                match ev {
+                    SearchEvent::SiteResults { items, .. } => {
+                        if !items.is_empty() {
+                            store.detail_alt_sources.update(|list| {
+                                for item in items.into_iter().take(4) {
+                                    if !list.iter().any(|x| {
+                                        x.site_key == item.site_key && x.vod_id == item.vod_id
+                                    }) {
+                                        list.push(item);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    SearchEvent::Completed { .. } => {
+                        store.detail_alt_searching.set(false);
+                    }
+                    _ => {}
+                }
+            }
+            if store.detail_req_seq.get_untracked() == cur_detail_seq {
+                store.detail_alt_searching.set(false);
             }
         });
     }
@@ -2087,11 +2373,13 @@ impl AppStore {
                 let rate = ctrl.rate();
                 drop(ctrl);
 
+                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
                 let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
                 let _ = tx.send(Ok((
                     detail.summary.title,
                     format!("{play_flag} · {}", episode.name),
                     stream.url,
+                    proxied_url,
                     state,
                     pos,
                     dur,
@@ -2108,13 +2396,14 @@ impl AppStore {
             }
             store.loading.set(false);
             match result {
-                Ok(Ok((title, subtitle, url, state, pos, dur, rate, history))) => {
+                Ok(Ok((title, subtitle, url, proxied_url, state, pos, dur, rate, history))) => {
                     store.active_episode_index.set(episode_index);
                     store.selected_play_flag.set(play_flag_store);
                     store.sync_episode_range_for_active();
                     store.player_title.set(title);
                     store.player_subtitle.set(subtitle);
                     store.player_stream_url.set(url);
+                    store.player_proxy_url.set(proxied_url);
                     store.player_is_live.set(false);
                     store.player_state.set(state);
                     store.player_position_ms.set(pos);
@@ -2260,6 +2549,7 @@ impl AppStore {
                 let confirmed_state = ctrl.state();
                 let confirmed_rate = ctrl.rate();
                 drop(ctrl);
+                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
                 let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
                 let _ = tx.send(
                     res.map(|pos| {
@@ -2268,6 +2558,7 @@ impl AppStore {
                             target_idx,
                             target_ep.name,
                             stream.url,
+                            proxied_url,
                             pos,
                             confirmed_state,
                             confirmed_rate,
@@ -2290,6 +2581,7 @@ impl AppStore {
                         idx,
                         ep_name,
                         url,
+                        proxied_url,
                         pos,
                         confirmed_state,
                         confirmed_rate,
@@ -2300,6 +2592,7 @@ impl AppStore {
                         store.sync_episode_range_for_active();
                         store.player_subtitle.set(format!("{flag} · {ep_name}"));
                         store.player_stream_url.set(url);
+                        store.player_proxy_url.set(proxied_url);
                         store.player_position_ms.set(pos);
                         store.player_state.set(confirmed_state);
                         store.player_rate.set(confirmed_rate);
@@ -2363,19 +2656,30 @@ impl AppStore {
                     .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
                     .await;
                 drop(ctrl);
+                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
                 let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
                 let _ = tx.send(
-                    res.map(|pos| (new_flag, target_ep.name, stream.url, pos, history))
-                        .map_err(|e| e.to_string()),
+                    res.map(|pos| {
+                        (
+                            new_flag,
+                            target_ep.name,
+                            stream.url,
+                            proxied_url,
+                            pos,
+                            history,
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
                 );
             });
 
             match rx.await {
-                Ok(Ok((flag, ep_name, url, pos, history))) => {
+                Ok(Ok((flag, ep_name, url, proxied_url, pos, history))) => {
                     store.selected_play_flag.set(flag.clone());
                     store.active_episode_index.set(0);
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
                     store.player_stream_url.set(url);
+                    store.player_proxy_url.set(proxied_url);
                     store.player_position_ms.set(pos);
                     store.history_items.set(history);
                     store.player_notice.set(format!(
@@ -2505,17 +2809,86 @@ impl AppStore {
         }
     }
 
-    /// Surfaces native playback decoding/network errors cleanly in the player HUD.
+    /// Surfaces native playback decoding/network errors cleanly in the player HUD,
+    /// automatically failing over to the next backup line when watching Live IPTV.
     pub fn on_native_video_error(&self, message: &str) {
+        if self.player_is_live.get_untracked()
+            && let Some(ch) = self.active_live_channel.get_untracked()
+        {
+            let cur_idx = self.tv_live_line_index.get_untracked();
+            if cur_idx + 1 < ch.urls.len() {
+                let next_idx = cur_idx + 1;
+                self.show_toast(format!(
+                    "「{}」线路 {} 异常，自动切换至线路 {}",
+                    ch.name,
+                    cur_idx + 1,
+                    next_idx + 1
+                ));
+                self.select_live_channel_at_line(ch, next_idx);
+                return;
+            }
+        }
         let trimmed = message.trim();
         let notice = if trimmed.is_empty() {
-            "视频流加载失败，可尝试切换其他线路".to_string()
+            "视频流加载失败，可尝试切换线路或使用外部播放器".to_string()
         } else {
-            format!("播放出错：{trimmed}（可尝试切换线路）")
+            format!("播放出错：{trimmed}（可切换线路或外部播放）")
         };
         self.player_state.set(PlayerState::Error(notice.clone()));
         self.player_notice.set(notice.clone());
         self.log_error("player", &notice);
+    }
+
+    /// Launches the active stream URL in a desktop external player (IINA / VLC / MPV / system default).
+    pub fn open_in_external_player(&self) {
+        let proxy = self.player_proxy_url.get_untracked();
+        let raw = self.player_stream_url.get_untracked();
+        let target = if !proxy.trim().is_empty() { proxy } else { raw };
+        if target.trim().is_empty() {
+            self.show_toast("当前没有正在播放的视频地址");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let launched = [
+                ("IINA", &["-a", "IINA", target.as_str()][..]),
+                ("VLC", &["-a", "VLC", target.as_str()][..]),
+                ("mpv", &["-a", "mpv", target.as_str()][..]),
+                ("系统默认", &[target.as_str()][..]),
+            ]
+            .into_iter()
+            .find_map(|(name, args)| {
+                std::process::Command::new("open")
+                    .args(args)
+                    .status()
+                    .ok()
+                    .filter(|s| s.success())
+                    .map(|_| name)
+            });
+            if let Some(app_name) = launched {
+                self.show_toast(format!("已调用 {app_name} 外部播放器打开"));
+            } else {
+                self.show_toast("未找到可用的外部播放器（推荐安装 IINA 或 VLC）");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &target])
+                .status()
+                .ok()
+                .is_some_and(|s| s.success());
+            self.show_toast(if ok {
+                "已调用系统外部播放器打开"
+            } else {
+                "调用外部播放器失败"
+            });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = target;
+            self.show_toast("当前平台请直接使用内置硬件播放器");
+        }
     }
 
     /// Seeks directly to an absolute millisecond timestamp (used by progress bar scrubbing).
@@ -2972,13 +3345,14 @@ impl AppStore {
                 let state = ctrl.state();
                 drop(ctrl);
 
+                let proxied_url = rt.proxy_stream_url(&stream_url, channel.headers.clone(), true);
                 let (curr, next) = rt
                     .epg_cache
                     .current_and_next(&epg_date, &query_name, epg_ts);
-                let _ = tx.send((res, state, channel, stream_url, curr, next));
+                let _ = tx.send((res, state, channel, stream_url, proxied_url, curr, next));
             });
 
-            if let Ok((res, state, ch, url, curr, next)) = rx.await {
+            if let Ok((res, state, ch, url, proxied_url, curr, next)) = rx.await {
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.live_req_seq.get_untracked() != live_seq
                 {
@@ -2997,6 +3371,7 @@ impl AppStore {
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.player_stream_url.set(url);
+                        store.player_proxy_url.set(proxied_url);
                         store.player_is_live.set(true);
                         store.player_state.set(state);
                         store.player_notice.set(format!("正在直播：{}", ch.name));
@@ -3207,7 +3582,8 @@ impl AppStore {
                 store.player_duration_ms.set(0);
                 store.player_title.set(title);
                 store.player_subtitle.set("本地文件播放".to_string());
-                store.player_stream_url.set(file_url);
+                store.player_stream_url.set(file_url.clone());
+                store.player_proxy_url.set(file_url);
                 store.player_is_live.set(false);
                 store.player_state.set(state);
                 store.navigate(Route::Player);
@@ -3993,6 +4369,7 @@ impl AppStore {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ImportOutcome {
     SingleRepo(RepoConfig, Vec<RepoRecord>),
     MultiRepo(Vec<RepoIndexEntry>),

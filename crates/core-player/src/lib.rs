@@ -4,6 +4,7 @@
 
 pub mod controller;
 pub mod mpv;
+pub mod proxy;
 
 use core_model::{AppError, PlayableStream};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub use controller::{
     PROGRESS_SAVE_INTERVAL,
 };
 pub use mpv::{DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend};
+pub use proxy::{maybe_strip_fake_image_ts_prefix, rewrite_m3u8, LocalMediaProxy};
 
 /// Normalized playback lifecycle state shared across all platform backends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

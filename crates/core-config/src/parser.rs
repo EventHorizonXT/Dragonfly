@@ -193,6 +193,18 @@ pub fn parse_subscription_bytes_with_key(
             let resolved_ext = raw_site
                 .ext
                 .map(|ext| resolve_ext_value(base_url.as_ref(), ext));
+            let resolved_jar = raw_site
+                .jar
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_spider_url(base_url.as_ref(), s));
+            let resolved_play_url = raw_site
+                .play_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_relative_url(base_url.as_ref(), s));
 
             Some(SiteConfig {
                 key,
@@ -200,6 +212,10 @@ pub fn parse_subscription_bytes_with_key(
                 site_type: SiteType::from_code(raw_site.site_type),
                 api: resolved_api,
                 ext: resolved_ext,
+                jar: resolved_jar,
+                play_url: resolved_play_url,
+                changeable: raw_site.changeable,
+                player_type: raw_site.player_type,
                 searchable: raw_site.searchable,
                 quick_search: raw_site.quick_search,
                 filterable: raw_site.filterable,
@@ -248,6 +264,13 @@ pub fn parse_subscription_bytes_with_key(
         .filter(|s| !s.is_empty())
         .map(|s| resolve_spider_url(base_url.as_ref(), s));
 
+    let wallpaper = raw_doc
+        .wallpaper
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| resolve_relative_url(base_url.as_ref(), s));
+
     let id = stable_repo_id(source_url);
     let name = repo_name
         .map(str::trim)
@@ -260,6 +283,8 @@ pub fn parse_subscription_bytes_with_key(
         name,
         url: source_url.to_string(),
         spider_jar,
+        wallpaper,
+        flags: raw_doc.flags,
         sites: filtered_sites,
         lives,
         parses,
@@ -353,6 +378,8 @@ fn try_wrap_direct_live_playlist(
         name,
         url: source_url.to_string(),
         spider_jar: None,
+        wallpaper: None,
+        flags: Vec::new(),
         sites: Vec::new(),
         lives: vec![live_cfg],
         parses: Vec::new(),
@@ -547,6 +574,10 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
 struct RawRootConfig {
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     spider: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    wallpaper: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    flags: Vec<String>,
     #[serde(
         rename = "storeHouse",
         alias = "storehouse",
@@ -611,6 +642,27 @@ struct RawSiteConfig {
     api: String,
     #[serde(default)]
     ext: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    jar: Option<String>,
+    #[serde(
+        rename = "playUrl",
+        alias = "play_url",
+        default,
+        deserialize_with = "deserialize_opt_string"
+    )]
+    play_url: Option<String>,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_flexible_bool"
+    )]
+    changeable: bool,
+    #[serde(
+        rename = "playerType",
+        alias = "player_type",
+        default,
+        deserialize_with = "deserialize_opt_i32"
+    )]
+    player_type: Option<i32>,
     #[serde(
         default = "default_true",
         deserialize_with = "deserialize_flexible_bool"
@@ -755,6 +807,21 @@ where
         serde_json::Value::String(s) => s.trim().parse::<i32>().unwrap_or(0),
         serde_json::Value::Bool(b) => i32::from(b),
         _ => 0,
+    })
+}
+
+fn deserialize_opt_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .map(|v| v as i32),
+        serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
     })
 }
 
