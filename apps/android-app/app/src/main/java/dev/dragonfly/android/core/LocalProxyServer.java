@@ -13,11 +13,12 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import fi.iki.elonen.NanoHTTPD;
@@ -37,10 +38,25 @@ public final class LocalProxyServer extends NanoHTTPD {
     private static volatile LocalProxyServer sInstance;
     private static volatile int sPort = 9978;
     private static volatile PushListener sPushListener;
+    private static volatile Context sAppContext;
+    private static volatile boolean sLanBridgeEnabled = false;
+    private static volatile String sLanBridgePin = "";
 
     private static final AtomicLong TOKEN_SEQ = new AtomicLong(1);
-    private static final ConcurrentHashMap<String, MediaEntry> MEDIA_MAP = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, Map<String, String>> IMAGE_HEADERS = new ConcurrentHashMap<>();
+    private static final Map<String, MediaEntry> MEDIA_MAP = Collections.synchronizedMap(
+            new LinkedHashMap<String, MediaEntry>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, MediaEntry> eldest) {
+                    return size() > 256;
+                }
+            });
+    private static final Map<String, Map<String, String>> IMAGE_HEADERS = Collections.synchronizedMap(
+            new LinkedHashMap<String, Map<String, String>>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Map<String, String>> eldest) {
+                    return size() > 512;
+                }
+            });
 
     public interface PushListener {
         void onPushConfig(String name, String url);
@@ -63,6 +79,9 @@ public final class LocalProxyServer extends NanoHTTPD {
     }
 
     public static synchronized void startIfNeeded(Context context) {
+        if (context != null) {
+            sAppContext = context.getApplicationContext();
+        }
         if (sInstance != null && sInstance.isAlive()) return;
         for (int p = 9978; p <= 9999; p++) {
             try {
@@ -79,6 +98,35 @@ public final class LocalProxyServer extends NanoHTTPD {
 
     public static void setPushListener(PushListener listener) {
         sPushListener = listener;
+    }
+
+    public static void setLanBridgeConfig(boolean enabled, String pin) {
+        sLanBridgeEnabled = enabled;
+        sLanBridgePin = pin != null ? pin.trim() : "";
+    }
+
+    public static boolean isLanBridgeEnabled() {
+        return sLanBridgeEnabled;
+    }
+
+    public static String getLanBridgePin() {
+        return sLanBridgePin;
+    }
+
+    public static String getLanT4Url(Context context) {
+        return getLanBaseUrl(context) + "/t4";
+    }
+
+    private static boolean isBridgeAuthorized(boolean localOnly, Map<String, String> params, Map<String, String> headers) {
+        if (localOnly) return true;
+        if (!sLanBridgeEnabled) return false;
+        String expected = sLanBridgePin;
+        if (expected == null || expected.isEmpty()) return true;
+        String provided = params != null ? params.get("pin") : null;
+        if ((provided == null || provided.isEmpty()) && headers != null) {
+            provided = headers.get("x-bridge-pin");
+        }
+        return expected.equals(provided != null ? provided.trim() : "");
     }
 
     public static int getPort() {
@@ -117,7 +165,6 @@ public final class LocalProxyServer extends NanoHTTPD {
      */
     public static String registerMedia(String url, Map<String, String> headers) {
         String token = "m" + TOKEN_SEQ.getAndIncrement();
-        if (MEDIA_MAP.size() > 128) MEDIA_MAP.clear();
         MEDIA_MAP.put(token, new MediaEntry(url, headers));
         String ext = url.toLowerCase(Locale.ROOT).contains(".m3u8") ? "index.m3u8" : "media.mp4";
         return getBaseUrl() + "/media/" + token + "/" + ext;
@@ -134,34 +181,63 @@ public final class LocalProxyServer extends NanoHTTPD {
             return t;
         }
         if (extraHeaders != null && !extraHeaders.isEmpty()) {
-            if (IMAGE_HEADERS.size() > 256) IMAGE_HEADERS.clear();
             IMAGE_HEADERS.put(t, new HashMap<>(extraHeaders));
         }
         String enc = b64UrlEncode(t);
         return getBaseUrl() + "/img?u=" + enc;
     }
 
+    public static boolean isLoopbackRemoteIp(String ip) {
+        if (ip == null || ip.isEmpty()) return false;
+        return "127.0.0.1".equals(ip)
+                || "::1".equals(ip)
+                || "0:0:0:0:0:0:0:1".equals(ip)
+                || "::ffff:127.0.0.1".equalsIgnoreCase(ip);
+    }
+
     @Override
     public Response serve(IHTTPSession session) {
         String uri = session.getUri();
         Map<String, String> params = new HashMap<>(session.getParms());
+        Map<String, String> headers = session.getHeaders();
+        String remoteIp = session.getRemoteIpAddress();
+        if ((remoteIp == null || remoteIp.isEmpty()) && headers != null) {
+            remoteIp = headers.get("remote-addr");
+        }
+        boolean localOnly = isLoopbackRemoteIp(remoteIp);
         try {
             if ("/health".equals(uri)) {
                 return newFixedLengthResponse(Response.Status.OK, "text/plain", "ok");
             }
+            if ("/t4".equals(uri) || "/t4/sites".equals(uri)) {
+                if (!isBridgeAuthorized(localOnly, params, headers)) {
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN, "application/json; charset=utf-8",
+                            "{\"error\":\"LAN Spider Bridge disabled or invalid PIN\"}");
+                }
+                return serveLanT4Bridge(uri, params, localOnly);
+            }
             if ("/proxy".equals(uri)) {
-                return serveJarProxy(params, session.getHeaders());
+                if (!localOnly && !isBridgeAuthorized(false, params, headers)) {
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "loopback only");
+                }
+                return serveJarProxy(params, headers);
             }
             if (uri.startsWith("/file/")) {
+                if (!localOnly || (headers != null && (headers.containsKey("origin") || headers.containsKey("sec-fetch-site")))) {
+                    return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "loopback only");
+                }
                 return serveLocalFile(uri.substring("/file/".length()));
             }
             if (uri.startsWith("/media/")) {
-                return serveMedia(uri, session.getHeaders());
+                if (!localOnly) return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "loopback only");
+                return serveMedia(uri, headers);
             }
             if ("/seg".equals(uri)) {
-                return serveSegment(params);
+                if (!localOnly) return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "loopback only");
+                return serveSegment(params, headers);
             }
             if ("/img".equals(uri)) {
+                if (!localOnly) return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "loopback only");
                 return serveImage(params);
             }
             if ("/action".equals(uri)) {
@@ -175,6 +251,22 @@ public final class LocalProxyServer extends NanoHTTPD {
             Log.w(TAG, "Proxy error for " + uri + ": " + t.getMessage());
             return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", String.valueOf(t.getMessage()));
         }
+    }
+
+    private Response serveLanT4Bridge(String uri, Map<String, String> params, boolean localOnly) throws Exception {
+        Context ctx = sAppContext;
+        if (ctx == null) {
+            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "application/json; charset=utf-8",
+                    "{\"error\":\"Android context not ready\"}");
+        }
+        if ("/t4/sites".equals(uri)) {
+            params.remove("site");
+        }
+        String lanBase = localOnly ? getBaseUrl() : getLanBaseUrl(ctx);
+        String json = HybridSpiderService.get().executeT4BridgeSync(ctx, params, lanBase);
+        Response r = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", json);
+        r.addHeader("Cache-Control", "no-store");
+        return r;
     }
 
     @SuppressWarnings("unchecked")
@@ -242,24 +334,29 @@ public final class LocalProxyServer extends NanoHTTPD {
         }
         String ct = up.header("Content-Type", "application/octet-stream");
         String finalUrl = up.request().url().toString();
-        if ((ct != null && ct.toLowerCase(Locale.ROOT).contains("mpegurl"))
-                || finalUrl.toLowerCase(Locale.ROOT).contains(".m3u8")) {
-            String raw = body.string();
+        long contentLen = body.contentLength();
+        if (((ct != null && ct.toLowerCase(Locale.ROOT).contains("mpegurl"))
+                || finalUrl.toLowerCase(Locale.ROOT).contains(".m3u8"))
+                && contentLen <= 8L * 1024L * 1024L) {
+            byte[] rawBytes = body.bytes();
             up.close();
-            if (raw.startsWith("\uFEFF")) raw = raw.substring(1);
-            if (raw.trim().startsWith("#EXTM3U")) {
+            String head = new String(rawBytes, 0, Math.min(rawBytes.length, 64), StandardCharsets.UTF_8);
+            if (head.startsWith("\uFEFF")) head = head.substring(1);
+            if (head.trim().startsWith("#EXTM3U")) {
+                String raw = new String(rawBytes, StandardCharsets.UTF_8);
+                if (raw.startsWith("\uFEFF")) raw = raw.substring(1);
                 String rewritten = rewriteM3u8(raw, finalUrl, token);
                 Response r = newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", rewritten);
                 r.addHeader("Cache-Control", "no-cache");
                 return r;
             }
-            byte[] b = stripFakeImageTsPrefix(raw.getBytes(StandardCharsets.ISO_8859_1));
-            return newFixedLengthResponse(Response.Status.OK, "video/mp2t", new ByteArrayInputStream(b), b.length);
+            byte[] cleaned = stripFakeImageTsPrefix(rawBytes);
+            String mime = cleaned.length != rawBytes.length ? "video/mp2t" : (ct != null ? ct : "application/octet-stream");
+            return newFixedLengthResponse(Response.Status.OK, mime, new ByteArrayInputStream(cleaned), cleaned.length);
         }
         Response.Status st = up.code() == 206 ? Response.Status.PARTIAL_CONTENT : Response.Status.OK;
-        long len = body.contentLength();
-        Response r = len >= 0
-                ? newFixedLengthResponse(st, ct, body.byteStream(), len)
+        Response r = contentLen >= 0
+                ? newFixedLengthResponse(st, ct, body.byteStream(), contentLen)
                 : newChunkedResponse(st, ct, body.byteStream());
         String cr = up.header("Content-Range");
         if (cr != null) r.addHeader("Content-Range", cr);
@@ -267,21 +364,27 @@ public final class LocalProxyServer extends NanoHTTPD {
         return r;
     }
 
-    private Response serveSegment(Map<String, String> params) throws Exception {
+    private Response serveSegment(Map<String, String> params, Map<String, String> reqHeaders) throws Exception {
         String token = params.get("t");
         String encUrl = params.get("u");
         if (encUrl == null) return newFixedLengthResponse(Response.Status.BAD_REQUEST, "text/plain", "missing u");
-        String targetUrl = b64UrlDecode(encUrl);
         MediaEntry entry = token != null ? MEDIA_MAP.get(token) : null;
+        if (entry == null) {
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "unknown stream token");
+        }
+        String targetUrl = b64UrlDecode(encUrl);
+        if (!(targetUrl.startsWith("http://") || targetUrl.startsWith("https://"))) {
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "bad target");
+        }
         Request.Builder rb = new Request.Builder().url(targetUrl);
         boolean hasUa = false;
-        if (entry != null) {
-            for (Map.Entry<String, String> e : entry.headers.entrySet()) {
-                if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
-                rb.header(e.getKey(), e.getValue());
-            }
+        for (Map.Entry<String, String> e : entry.headers.entrySet()) {
+            if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+            rb.header(e.getKey(), e.getValue());
         }
         if (!hasUa) rb.header("User-Agent", HttpClients.TVBOX_UA);
+        String range = reqHeaders != null ? reqHeaders.get("range") : null;
+        if (range != null && !range.isEmpty()) rb.header("Range", range);
 
         try (okhttp3.Response up = HttpClients.media().newCall(rb.build()).execute()) {
             if (!up.isSuccessful() || up.body() == null) {
@@ -293,14 +396,18 @@ public final class LocalProxyServer extends NanoHTTPD {
             if (sample.trim().startsWith("#EXTM3U")) {
                 String text = new String(raw, StandardCharsets.UTF_8);
                 if (text.startsWith("\uFEFF")) text = text.substring(1);
-                String rewritten = rewriteM3u8(text, up.request().url().toString(), token != null ? token : "");
+                String rewritten = rewriteM3u8(text, up.request().url().toString(), token);
                 return newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", rewritten);
             }
-            byte[] cleaned = stripFakeImageTsPrefix(raw);
+            byte[] cleaned = (up.code() == 206) ? raw : stripFakeImageTsPrefix(raw);
             String mime = cleaned.length != raw.length || targetUrl.toLowerCase(Locale.ROOT).contains(".ts")
                     ? "video/mp2t"
                     : up.header("Content-Type", "application/octet-stream");
-            return newFixedLengthResponse(Response.Status.OK, mime, new ByteArrayInputStream(cleaned), cleaned.length);
+            Response.Status st = up.code() == 206 ? Response.Status.PARTIAL_CONTENT : Response.Status.OK;
+            Response r = newFixedLengthResponse(st, mime, new ByteArrayInputStream(cleaned), cleaned.length);
+            String cr = up.header("Content-Range");
+            if (cr != null && up.code() == 206) r.addHeader("Content-Range", cr);
+            return r;
         }
     }
 
@@ -313,7 +420,7 @@ public final class LocalProxyServer extends NanoHTTPD {
                 ? "application/json; charset=utf-8"
                 : "text/plain; charset=utf-8";
         Response r = newFixedLengthResponse(Response.Status.OK, mime, new ByteArrayInputStream(data), data.length);
-        r.addHeader("Access-Control-Allow-Origin", "*");
+        r.addHeader("Cache-Control", "no-store");
         return r;
     }
 
@@ -397,6 +504,15 @@ public final class LocalProxyServer extends NanoHTTPD {
                 listener.onPushSearch(kw.trim());
                 return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "已推送搜索词");
             }
+        } else if ("bridge".equalsIgnoreCase(doAction)) {
+            boolean enabled = "1".equals(params.get("enabled")) || "on".equalsIgnoreCase(params.get("enabled"));
+            String pin = trimOrEmpty(params.get("pin"));
+            setLanBridgeConfig(enabled, pin);
+            String state = enabled ? "已开启局域网 T4 爬虫节点" : "已关闭局域网 T4 爬虫节点";
+            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8",
+                    "<html><body style='background:#090b10;color:#34d399;font-family:sans-serif;padding:24px'><h3>" + state
+                            + "</h3><p style='color:#cbd5e1'>节点地址：" + getLanBaseUrl(sAppContext) + "/t4</p>"
+                            + "<a href='/' style='color:#f5a524'>返回推送中心</a></body></html>");
         } else if ("cloud".equalsIgnoreCase(doAction)) {
             boolean replaceAll = "1".equals(params.get("replace"));
             CloudDriveStore.Config cfg = new CloudDriveStore.Config();
@@ -456,7 +572,15 @@ public final class LocalProxyServer extends NanoHTTPD {
                 + "<input name='cookie_123' placeholder='123 云盘 Cookie / Token'>"
                 + "<input name='bili_cookie' placeholder='哔哩哔哩 Cookie'>"
                 + "<label style='display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;color:#8d99ae'><input type='checkbox' name='replace' value='1' style='width:auto'>覆盖模式（留空项将被清空）</label>"
-                + "<button type='submit'>推送网盘配置到本机</button></form></body></html>";
+                + "<button type='submit'>推送网盘配置到本机</button></form>"
+                + "<hr><h3>4. 局域网 T4 爬虫节点（让 Mac / Windows / iOS 共享本机 JAR 爬虫）</h3>"
+                + "<p style='color:#94a3b8;font-size:13px'>当前状态：" + (sLanBridgeEnabled ? "已开启" : "已关闭")
+                + " · 节点地址：<code>" + getLanBaseUrl(sAppContext) + "/t4</code></p>"
+                + "<form method='post' action='/action'><input type='hidden' name='do' value='bridge'>"
+                + "<label style='display:flex;align-items:center;gap:8px;margin:8px 0;font-size:13px;color:#cbd5e1'><input type='checkbox' name='enabled' value='1' "
+                + (sLanBridgeEnabled ? "checked " : "") + "style='width:auto'>允许同局域网设备调用本机 Android JAR 爬虫</label>"
+                + "<input name='pin' value='" + (sLanBridgePin != null ? sLanBridgePin : "") + "' placeholder='访问 PIN 码（可选，推荐 4 位数字）'>"
+                + "<button type='submit'>保存局域网节点设置</button></form></body></html>";
         return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html);
     }
 
@@ -523,17 +647,18 @@ public final class LocalProxyServer extends NanoHTTPD {
     }
 
     /**
-     * Strips fake PNG/JPEG/GIF/BMP header prefixes from disguised MPEG-TS segments.
+     * Strips fake PNG/JPEG/GIF/BMP/WebP or garbage header prefixes from disguised MPEG-TS segments.
      */
     public static byte[] stripFakeImageTsPrefix(byte[] bytes) {
-        if (bytes == null || bytes.length < 376) return bytes;
+        if (bytes == null || bytes.length < 377) return bytes;
         if (bytes[0] == 0x47 && bytes[188] == 0x47) return bytes;
         boolean disguised = (bytes[0] == (byte) 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G')
                 || (bytes[0] == (byte) 0xFF && bytes[1] == (byte) 0xD8 && bytes[2] == (byte) 0xFF)
                 || (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F')
-                || (bytes[0] == 'B' && bytes[1] == 'M');
+                || (bytes[0] == 'B' && bytes[1] == 'M')
+                || (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F');
         if (!disguised) return bytes;
-        int limit = Math.min(bytes.length - 376, 65536);
+        int limit = Math.min(bytes.length - 377, 65536);
         for (int i = 1; i <= limit; i++) {
             if (bytes[i] == 0x47 && bytes[i + 188] == 0x47 && bytes[i + 376] == 0x47) {
                 byte[] out = new byte[bytes.length - i];

@@ -33,6 +33,12 @@ pub struct RepoConfig {
     pub wallpaper: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub ads: Vec<String>,
     pub sites: Vec<SiteConfig>,
     pub lives: Vec<LiveSourceConfig>,
     pub parses: Vec<ParseConfig>,
@@ -109,6 +115,14 @@ pub struct SiteConfig {
     pub changeable: bool,
     #[serde(default)]
     pub player_type: Option<i32>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub hide: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
     pub searchable: bool,
     pub quick_search: bool,
     pub filterable: bool,
@@ -121,11 +135,17 @@ pub struct LiveSourceConfig {
     pub name: String,
     pub url: String,
     #[serde(default)]
+    pub live_type: i32,
+    #[serde(default)]
     pub epg: Option<String>,
     #[serde(default)]
     pub logo: Option<String>,
     #[serde(default)]
     pub ua: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub player_type: Option<i32>,
     #[serde(default)]
     pub boot: bool,
 }
@@ -214,8 +234,11 @@ pub struct SubtitleTrack {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayableStream {
     pub url: String,
+    #[serde(default, alias = "header")]
     pub headers: HashMap<String, String>,
+    #[serde(default, alias = "subs")]
     pub subtitles: Vec<SubtitleTrack>,
+    #[serde(default)]
     pub is_live: bool,
 }
 
@@ -254,7 +277,9 @@ pub struct LiveChannel {
     pub urls: Vec<String>,
     pub tvg_id: Option<String>,
     pub tvg_name: Option<String>,
+    #[serde(default, alias = "logo")]
     pub tvg_logo: Option<String>,
+    #[serde(default)]
     pub headers: HashMap<String, String>,
 }
 
@@ -338,6 +363,104 @@ pub struct SiteRule {
 /// `watch_history` and `favorites`.
 pub fn media_record_id(site_key: &str, vod_id: &str) -> String {
     format!("{site_key}::{vod_id}")
+}
+
+/// Global TVBox `hosts` DNS/domain override registry (e.g. `sub.ottiptv.cc=cmcc.vvvv.ee`).
+pub mod hosts {
+    use std::sync::{OnceLock, RwLock};
+
+    static HOST_OVERRIDES: OnceLock<RwLock<Vec<(String, String)>>> = OnceLock::new();
+
+    fn store() -> &'static RwLock<Vec<(String, String)>> {
+        HOST_OVERRIDES.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    /// Replaces the active repository's `hosts` override entries (`"src=dst"`).
+    pub fn set_host_overrides(entries: &[String]) {
+        let parsed: Vec<(String, String)> = entries
+            .iter()
+            .filter_map(|raw| {
+                let (from, to) = raw.split_once('=')?;
+                let from = from.trim().to_ascii_lowercase();
+                let to = to.trim().to_string();
+                if from.is_empty() || to.is_empty() {
+                    None
+                } else {
+                    Some((from, to))
+                }
+            })
+            .collect();
+        if let Ok(mut guard) = store().write() {
+            *guard = parsed;
+        }
+    }
+
+    /// Rewrites `url` if its host matches an active `hosts` override.
+    /// Returns `(rewritten_url, original_host_if_ip_target)`.
+    pub fn resolve_host_override(url: &str) -> (String, Option<String>) {
+        let overrides = match store().read() {
+            Ok(g) if !g.is_empty() => g.clone(),
+            _ => return (url.to_string(), None),
+        };
+        apply_host_overrides(url, &overrides)
+    }
+
+    /// Applies explicit `(from_host, to_host)` overrides to `url`.
+    pub fn apply_host_overrides(
+        url: &str,
+        overrides: &[(String, String)],
+    ) -> (String, Option<String>) {
+        let Some(scheme_pos) = url.find("://") else {
+            return (url.to_string(), None);
+        };
+        let auth_start = scheme_pos + 3;
+        let rest = &url[auth_start..];
+        let auth_end = rest
+            .find(['/', '?', '#'])
+            .map(|i| auth_start + i)
+            .unwrap_or(url.len());
+        let authority = &url[auth_start..auth_end];
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, hp)) => (Some(u), hp),
+            None => (None, authority),
+        };
+        let (host, port) = if hostport.starts_with('[') {
+            match hostport.find(']') {
+                Some(end) => (&hostport[..=end], &hostport[end + 1..]),
+                None => (hostport, ""),
+            }
+        } else {
+            match hostport.rsplit_once(':') {
+                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, &hostport[h.len()..]),
+                _ => (hostport, ""),
+            }
+        };
+        let host_lower = host.to_ascii_lowercase();
+        for (from, to) in overrides {
+            let matched = if let Some(suffix) = from.strip_prefix("*.") {
+                host_lower == suffix || host_lower.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lower == *from
+            };
+            if matched {
+                let mut rebuilt = String::with_capacity(url.len() + to.len());
+                rebuilt.push_str(&url[..auth_start]);
+                if let Some(u) = userinfo {
+                    rebuilt.push_str(u);
+                    rebuilt.push('@');
+                }
+                rebuilt.push_str(to);
+                rebuilt.push_str(port);
+                rebuilt.push_str(&url[auth_end..]);
+                let is_ip = to
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b':');
+                let orig_host = is_ip.then(|| host.to_string());
+                return (rebuilt, orig_host);
+            }
+        }
+        (url.to_string(), None)
+    }
 }
 
 #[cfg(test)]

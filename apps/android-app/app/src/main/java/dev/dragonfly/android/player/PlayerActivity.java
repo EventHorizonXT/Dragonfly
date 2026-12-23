@@ -48,6 +48,7 @@ import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.core.WebViewSniffer;
 import dev.dragonfly.android.ui.Icons;
 import dev.dragonfly.android.ui.Theme;
 
@@ -104,7 +105,9 @@ public class PlayerActivity extends AppCompatActivity {
     private long lastBackPressAt = 0L;
     private long lastTapUpAt = 0L;
     private long playReqSeq = 0L;
+    private WebViewSniffer.CancelHandle activePlayCancel;
     private java.util.List<Models.QualityVariant> currentVariants = new java.util.ArrayList<>();
+    private java.util.List<Models.SubtitleItem> currentSubtitles = new java.util.ArrayList<>();
     private final Runnable hideCenterBannerTask = this::hideCenterBanner;
 
     // Touch gesture tracking (Mobile)
@@ -431,7 +434,15 @@ public class PlayerActivity extends AppCompatActivity {
         return line.flag + " · " + ep.name + " (" + (episodeIndex + 1) + "/" + line.episodes.size() + ")";
     }
 
+    private void cancelActivePlayResolve() {
+        if (activePlayCancel != null) {
+            activePlayCancel.cancel();
+            activePlayCancel = null;
+        }
+    }
+
     private void resolveAndPlayCurrent(long resumePosMs) {
+        cancelActivePlayResolve();
         final long mySeq = ++playReqSeq;
         Models.PlayLine line = detail.playLines.get(lineIndex);
         Models.EpisodeItem ep = line.episodes.get(episodeIndex);
@@ -441,13 +452,15 @@ public class PlayerActivity extends AppCompatActivity {
 
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
         Models.SiteItem site = repo != null ? repo.findSite(detail.siteKey) : null;
-        HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
+        activePlayCancel = HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
             @Override
             public void onSuccess(Models.PlayResolved data) {
                 if (isFinishing() || mySeq != playReqSeq) return;
+                activePlayCancel = null;
                 currentResolvedUrl = data.url;
                 currentHeaders = data.headers != null ? data.headers : new HashMap<>();
                 currentVariants = data.variants != null ? data.variants : new java.util.ArrayList<>();
+                currentSubtitles = data.subtitles != null ? data.subtitles : new java.util.ArrayList<>();
                 if (qualityBtn != null) {
                     qualityBtn.setVisibility(currentVariants.size() > 1 ? View.VISIBLE : View.GONE);
                     if (!currentVariants.isEmpty()) qualityBtn.setText(currentVariants.get(0).label);
@@ -458,6 +471,7 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public void onError(String message) {
                 if (isFinishing() || mySeq != playReqSeq) return;
+                activePlayCancel = null;
                 loadingSpinner.setVisibility(View.GONE);
                 showCenterBanner("解析失败：" + message);
                 Toast.makeText(PlayerActivity.this, "解析失败，可点击「换线路」尝试其他源", Toast.LENGTH_LONG).show();
@@ -502,8 +516,11 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    private boolean hasPreparedCurrent = false;
+
     private void startExoPlayback(String url, HashMap<String, String> headers, long resumeMs) {
         releasePlayer();
+        hasPreparedCurrent = false;
         loadingSpinner.setVisibility(View.VISIBLE);
         player = ExoPlayerHolder.create(this, headers);
         playerView.setPlayer(player);
@@ -514,6 +531,7 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public void onPlaybackStateChanged(int playbackState) {
                 if (playbackState == Player.STATE_READY) {
+                    hasPreparedCurrent = true;
                     loadingSpinner.setVisibility(View.GONE);
                     hideCenterBanner();
                     playPauseBtn.setText(player.isPlaying() ? "暂停" : "播放");
@@ -534,12 +552,15 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
-                if (!forceLocalProxy) {
+                if (!forceLocalProxy && !url.startsWith("http://127.0.0.1") && !url.startsWith("proxy://")) {
                     forceLocalProxy = true;
                     proxyBtn.setText("代理去壳");
                     Theme.styleChip(PlayerActivity.this, proxyBtn, true);
                     showCenterBanner("直连异常，自动切换本地代理重试...");
-                    startExoPlayback(url, headers, Math.max(0L, player != null ? player.getCurrentPosition() : resumeMs));
+                    long retryPos = hasPreparedCurrent && player != null ? Math.max(0L, player.getCurrentPosition()) : resumeMs;
+                    handler.post(() -> {
+                        if (!isFinishing()) startExoPlayback(url, headers, retryPos);
+                    });
                     return;
                 }
                 showCenterBanner("播放失败(" + error.errorCode + ")，请切换线路或使用外部播放");
@@ -547,7 +568,7 @@ public class PlayerActivity extends AppCompatActivity {
             }
         });
 
-        player.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, forceLocalProxy));
+        player.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, forceLocalProxy, currentSubtitles));
         if (resumeMs > 2000L) {
             player.seekTo(resumeMs);
         }
@@ -906,11 +927,16 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(tickTask);
         if (player != null) {
             try {
-                saveWatchHistory(Math.max(0L, player.getCurrentPosition()), ExoPlayerHolder.safeDuration(player));
+                long pos = Math.max(0L, player.getCurrentPosition());
+                long dur = ExoPlayerHolder.safeDuration(player);
+                if (hasPreparedCurrent && pos > 0L) {
+                    saveWatchHistory(pos, dur);
+                }
                 player.release();
             } catch (Throwable ignored) {
             }
             player = null;
+            hasPreparedCurrent = false;
         }
     }
 
@@ -926,6 +952,7 @@ public class PlayerActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        cancelActivePlayResolve();
         handler.removeCallbacksAndMessages(null);
         releasePlayer();
         super.onDestroy();

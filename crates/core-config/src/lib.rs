@@ -569,4 +569,131 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn phase_b1_handles_real_world_hash_comments_double_star_regex_gzip_clan_and_hosts() {
+        use std::io::Write;
+
+        // 1. JSON with `#` comments, `wd=**`, unescaped `\d+` XBPQ regex, `clan://localhost/`,
+        // nested `ext` relative URLs, `hosts`, `lives.ua`, and `searchable: null`!
+        let messy_real_json = r#"
+        # PG / 潇洒 style hash comment
+        {
+            "hosts": ["sub.ottiptv.cc=cmcc.vvvv.ee"],
+            "spider": "./jar/spider.jar;md5;abcdef",
+            "sites": [
+                {
+                    "key": "xbpq_regex",
+                    "name": "测试XBPQ",
+                    "type": 3,
+                    "api": "csp_XBPQ",
+                    "searchable": null,
+                    "ext": {
+                        "搜索url": "https://site.test/search?wd=**&pg={pg}",
+                        "规则": "\d+\.\d+",
+                        "子配置": "clan://localhost/lib/rule.json"
+                    }
+                },
+                {
+                    "key": "bare_js",
+                    "name": "裸路径JS",
+                    "type": 3,
+                    "api": "js/drpy2.min.js",
+                    "ext": "./js/site.js?type=url&params=./lib/cfg.json"
+                }
+            ],
+            "lives": [
+                {
+                    "name": "虎牙一起看",
+                    "type": 0,
+                    "url": "clan://localhost/live/huya.m3u",
+                    "ua": "okHttp/Mod-1.5.0.0",
+                    "header": {"Referer": "https://huya.com/"}
+                }
+            ]
+        }"#;
+
+        let parsed = parse_subscription_bytes(
+            messy_real_json.as_bytes(),
+            Some("image/jpeg"),
+            "https://cdn.example.test/dir/tv.json",
+            Some("实测配置"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("must parse messy JSON with wd=**, # comments, and \\d regex");
+
+        let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.hosts, vec!["sub.ottiptv.cc=cmcc.vvvv.ee"]);
+        assert_eq!(
+            repo.spider_jar.as_deref(),
+            Some("https://cdn.example.test/dir/jar/spider.jar;md5;abcdef")
+        );
+        assert_eq!(repo.sites.len(), 2);
+        assert!(
+            repo.sites[0].searchable,
+            "searchable: null must default true"
+        );
+        assert_eq!(
+            repo.sites[0].ext.as_ref().unwrap()["子配置"],
+            "https://cdn.example.test/dir/lib/rule.json"
+        );
+        assert_eq!(
+            repo.sites[1].api,
+            "https://cdn.example.test/dir/js/drpy2.min.js"
+        );
+        assert_eq!(
+            repo.sites[1].ext.as_ref().unwrap().as_str().unwrap(),
+            "https://cdn.example.test/dir/js/site.js?type=url&params=https://cdn.example.test/dir/lib/cfg.json"
+        );
+        assert_eq!(
+            repo.lives[0].url,
+            "https://cdn.example.test/dir/live/huya.m3u"
+        );
+        assert_eq!(repo.lives[0].ua.as_deref(), Some("okHttp/Mod-1.5.0.0"));
+        assert_eq!(
+            repo.lives[0].headers.get("Referer").map(String::as_str),
+            Some("https://huya.com/")
+        );
+
+        // 2. Raw GZIP payload without Content-Encoding header
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(messy_real_json.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let gz_parsed = parse_subscription_bytes(
+            &gz_bytes,
+            Some("application/octet-stream"),
+            "https://cdn.example.test/dir/tv.json.gz",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("must decompress raw gzip subscription");
+        assert!(matches!(
+            gz_parsed.subscription,
+            ParsedSubscription::SingleRepo(_)
+        ));
+
+        // 3. PNG image carrying raw 2423...2324 AES-CBC hex WITHOUT `**` delimiter
+        let cbc = encode_tvbox_cbc_hex(
+            r#"{"sites":[{"key":"img_cbc","name":"图隐CBC","type":1,"api":"https://a.test/vod"}]}"#,
+            "fan123",
+            "1234567890123",
+        )
+        .unwrap();
+        let mut png_cbc = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        png_cbc.extend_from_slice(cbc.as_bytes());
+        let img_parsed = parse_subscription_bytes(
+            &png_cbc,
+            Some("image/png"),
+            "https://cdn.example.test/logo.png",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("must decode PNG-embedded 2423 CBC without **");
+        let ParsedSubscription::SingleRepo(img_repo) = img_parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(img_repo.sites[0].key, "img_cbc");
+    }
 }

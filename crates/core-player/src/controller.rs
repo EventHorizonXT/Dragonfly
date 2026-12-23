@@ -68,6 +68,7 @@ pub struct PlayerController<B: PlayerBackend> {
     volume: u8,
     muted: bool,
     reconnect_attempts: u32,
+    outro_triggered: bool,
     last_saved_at: Option<Instant>,
     save_interval: Duration,
     reconnect_base_delay: Duration,
@@ -86,6 +87,7 @@ impl<B: PlayerBackend> PlayerController<B> {
             volume: 100,
             muted: false,
             reconnect_attempts: 0,
+            outro_triggered: false,
             last_saved_at: None,
             save_interval: PROGRESS_SAVE_INTERVAL,
             reconnect_base_delay: Duration::from_secs(1),
@@ -157,11 +159,14 @@ impl<B: PlayerBackend> PlayerController<B> {
         start_pos_ms: u64,
         duration_ms: u64,
     ) -> Result<(), AppError> {
-        let effective_start = if !stream.is_live && session.intro_skip_ms > 0 {
+        let mut effective_start = if !stream.is_live && session.intro_skip_ms > 0 {
             start_pos_ms.max(session.intro_skip_ms)
         } else {
             start_pos_ms
         };
+        if duration_ms > 0 {
+            effective_start = effective_start.min(duration_ms.saturating_sub(1_000));
+        }
 
         self.backend.load(&stream, effective_start)?;
         self.session = Some(session);
@@ -169,6 +174,7 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.position_ms = effective_start;
         self.duration_ms = duration_ms;
         self.reconnect_attempts = 0;
+        self.outro_triggered = false;
         self.flush_progress_to_storage().await?;
         Ok(())
     }
@@ -225,6 +231,7 @@ impl<B: PlayerBackend> PlayerController<B> {
         }
         self.current_stream = Some(new_stream);
         self.reconnect_attempts = 0;
+        self.outro_triggered = false;
         self.flush_progress_to_storage().await?;
         info!(
             target: "core_player",
@@ -300,17 +307,20 @@ impl<B: PlayerBackend> PlayerController<B> {
 
     pub fn set_volume(&mut self, volume: u8) -> u8 {
         self.volume = volume.min(100);
+        let _ = self.backend.set_volume(self.volume);
         self.volume
     }
 
     pub fn adjust_volume(&mut self, delta: i16) -> u8 {
         let next = (self.volume as i16 + delta).clamp(0, 100) as u8;
         self.volume = next;
+        let _ = self.backend.set_volume(self.volume);
         next
     }
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+        let _ = self.backend.set_muted(muted);
     }
 
     pub fn set_audio_track(&mut self, track_id: i32) -> Result<(), AppError> {
@@ -345,10 +355,12 @@ impl<B: PlayerBackend> PlayerController<B> {
         }
 
         let action = if let Some(session) = &self.session {
-            if session.outro_skip_ms > 0
+            if !self.outro_triggered
+                && session.outro_skip_ms > 0
                 && self.duration_ms > session.outro_skip_ms
                 && self.position_ms >= self.duration_ms.saturating_sub(session.outro_skip_ms)
             {
+                self.outro_triggered = true;
                 ProgressAction::SkipToNextEpisode
             } else {
                 ProgressAction::Continue

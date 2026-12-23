@@ -1,13 +1,11 @@
 /*
  * Android 4.4 (API 19) Bionic compatibility shim for Rust core-ffi (armeabi-v7a).
  *
- * Rust 1.82+ std / SQLite / QuickJS reference 8 POSIX/Bionic symbols introduced in
- * Android 5.0 (API 21) (or inlined in API 19 headers):
- *   epoll_create1, pthread_condattr_setclock, dl_iterate_phdr,
- *   open64, openat64, linkat, mkfifo, signal.
- *
- * Each shim delegates to the real Bionic symbol via dlsym(RTLD_NEXT, ...) on Android 5.0+
- * and cleanly falls back to Linux kernel syscalls / POSIX API-19 primitives on Android 4.4.
+ * Hardened in Phase B0:
+ * - Atomic lock-free `dlsym` lazy resolution (`__atomic_load_n` / `__atomic_store_n`)
+ *   eliminating weak-memory ARMv7 data races across Tokio worker threads.
+ * - `pthread_cond_timedwait` monotonic-to-realtime clock conversion on API 19 when
+ *   `pthread_condattr_setclock` is absent, eliminating 100% CPU busy-spin on `Condvar::wait_timeout`.
  */
 
 #define _GNU_SOURCE
@@ -20,9 +18,11 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #undef signal
 #undef mkfifo
@@ -39,14 +39,26 @@
 #define O_TMPFILE 020200000
 #endif
 
+static void *resolve_once(void **slot, int *state, const char *sym) {
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 0) {
+        void *fn = dlsym(RTLD_NEXT, sym);
+        __atomic_store_n(slot, fn, __ATOMIC_RELAXED);
+        __atomic_store_n(state, 1, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(slot, __ATOMIC_RELAXED);
+}
+
+static int has_native_condattr_setclock(void) {
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    return resolve_once(&fn_slot, &fn_state, "pthread_condattr_setclock") != NULL;
+}
+
 int epoll_create1(int flags) {
     typedef int (*fn_t)(int);
-    static fn_t real_fn = NULL;
-    static int resolved = 0;
-    if (!resolved) {
-        real_fn = (fn_t)dlsym(RTLD_NEXT, "epoll_create1");
-        resolved = 1;
-    }
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    fn_t real_fn = (fn_t)resolve_once(&fn_slot, &fn_state, "epoll_create1");
     if (real_fn != NULL) {
         return real_fn(flags);
     }
@@ -68,12 +80,9 @@ int epoll_create1(int flags) {
 
 int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock_id) {
     typedef int (*fn_t)(pthread_condattr_t *, clockid_t);
-    static fn_t real_fn = NULL;
-    static int resolved = 0;
-    if (!resolved) {
-        real_fn = (fn_t)dlsym(RTLD_NEXT, "pthread_condattr_setclock");
-        resolved = 1;
-    }
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    fn_t real_fn = (fn_t)resolve_once(&fn_slot, &fn_state, "pthread_condattr_setclock");
     if (real_fn != NULL) {
         return real_fn(attr, clock_id);
     }
@@ -82,14 +91,56 @@ int pthread_condattr_setclock(pthread_condattr_t *attr, clockid_t clock_id) {
     return 0;
 }
 
+/*
+ * On Android 4.4 (API 19), `pthread_condattr_setclock` does not exist so Bionic condvars always
+ * wait on `CLOCK_REALTIME`. Rust's `Condvar::wait_timeout` passes `CLOCK_MONOTONIC` timestamps
+ * (small uptime seconds << 1e9). Detect API 19 + monotonic timestamp and either delegate to
+ * Bionic's `pthread_cond_timedwait_monotonic_np` or translate monotonic -> realtime cleanly.
+ */
+int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime) {
+    typedef int (*wait_fn_t)(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+    static void *real_slot = NULL;
+    static int real_state = 0;
+    wait_fn_t real_wait = (wait_fn_t)resolve_once(&real_slot, &real_state, "pthread_cond_timedwait");
+    if (real_wait == NULL) {
+        return ENOSYS;
+    }
+    if (abstime != NULL && !has_native_condattr_setclock() && abstime->tv_sec < 1000000000L) {
+        static void *mono_slot = NULL;
+        static int mono_state = 0;
+        wait_fn_t mono_wait = (wait_fn_t)resolve_once(
+            &mono_slot, &mono_state, "pthread_cond_timedwait_monotonic_np");
+        if (mono_wait != NULL) {
+            return mono_wait(cond, mutex, abstime);
+        }
+        struct timespec mono_now;
+        struct timespec real_now;
+        if (clock_gettime(CLOCK_MONOTONIC, &mono_now) == 0 &&
+            clock_gettime(CLOCK_REALTIME, &real_now) == 0) {
+            int64_t dsec = (int64_t)abstime->tv_sec - (int64_t)mono_now.tv_sec;
+            int64_t dnsec = (int64_t)abstime->tv_nsec - (int64_t)mono_now.tv_nsec;
+            if (dnsec < 0) {
+                dsec -= 1;
+                dnsec += 1000000000LL;
+            }
+            if (dsec < 0) {
+                return ETIMEDOUT;
+            }
+            struct timespec rt_target;
+            int64_t sum_nsec = (int64_t)real_now.tv_nsec + dnsec;
+            rt_target.tv_sec = (time_t)((int64_t)real_now.tv_sec + dsec + (sum_nsec / 1000000000LL));
+            rt_target.tv_nsec = (long)(sum_nsec % 1000000000LL);
+            return real_wait(cond, mutex, &rt_target);
+        }
+    }
+    return real_wait(cond, mutex, abstime);
+}
+
 int dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data) {
     typedef int (*fn_t)(int (*)(void *, size_t, void *), void *);
-    static fn_t real_fn = NULL;
-    static int resolved = 0;
-    if (!resolved) {
-        real_fn = (fn_t)dlsym(RTLD_NEXT, "dl_iterate_phdr");
-        resolved = 1;
-    }
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    fn_t real_fn = (fn_t)resolve_once(&fn_slot, &fn_state, "dl_iterate_phdr");
     if (real_fn != NULL) {
         return real_fn(callback, data);
     }
@@ -122,12 +173,9 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 
 int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
     typedef int (*fn_t)(int, const char *, int, const char *, int);
-    static fn_t real_fn = NULL;
-    static int resolved = 0;
-    if (!resolved) {
-        real_fn = (fn_t)dlsym(RTLD_NEXT, "linkat");
-        resolved = 1;
-    }
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    fn_t real_fn = (fn_t)resolve_once(&fn_slot, &fn_state, "linkat");
     if (real_fn != NULL) {
         return real_fn(olddirfd, oldpath, newdirfd, newpath, flags);
     }
@@ -143,12 +191,9 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
 
 int mkfifo(const char *pathname, mode_t mode) {
     typedef int (*fn_t)(const char *, mode_t);
-    static fn_t real_fn = NULL;
-    static int resolved = 0;
-    if (!resolved) {
-        real_fn = (fn_t)dlsym(RTLD_NEXT, "mkfifo");
-        resolved = 1;
-    }
+    static void *fn_slot = NULL;
+    static int fn_state = 0;
+    fn_t real_fn = (fn_t)resolve_once(&fn_slot, &fn_state, "mkfifo");
     if (real_fn != NULL) {
         return real_fn(pathname, mode);
     }

@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
-    friendly_site, is_site_playable, site_protocol_label, site_type_short,
+    friendly_site, is_site_playable, site_protocol_label, site_protocol_short,
 };
 use crate::design::{GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, inner_radius};
 use crate::layouts::desktop::is_sidebar_collapsed;
@@ -149,7 +149,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                             let proto = active_key
                                 .as_deref()
                                 .and_then(|k| sites.iter().find(|s| s.key == k))
-                                .map(|s| site_type_short(s.site_type))
+                                .map(site_protocol_short)
                                 .unwrap_or("");
                             button()
                                 .test_id("desktop-site-picker")

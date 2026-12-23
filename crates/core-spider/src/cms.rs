@@ -1,12 +1,15 @@
 //! Apple CMS v10 JSON (`ac=list/detail/videolist`), CMS XML, and TVBox T4 HTTP spider engine.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use core_model::{
-    AppError, Category, Episode, PlaySource, PlayableStream, SiteConfig, SiteType, VodDetail,
-    VodSummary,
+    AppError, Category, Episode, FilterGroup, FilterOption, PlaySource, PlayableStream, SiteConfig,
+    SiteType, VodDetail, VodSummary,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -14,6 +17,7 @@ use serde::{Deserialize, Deserializer};
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::js::parse_js_play_response;
 use crate::SpiderEngine;
 
 const DEFAULT_USER_AGENT: &str = "okhttp/3.15";
@@ -23,11 +27,11 @@ const DEFAULT_USER_AGENT: &str = "okhttp/3.15";
 pub enum CmsFormat {
     Json,
     Xml,
-    /// TVBox `type = 4` remote HTTP JSON spider API.
+    /// TVBox `type = 4` remote HTTP JSON spider API (also used by Android LAN Spider Bridge).
     TvBoxT4,
 }
 
-/// Spider implementation supporting MacCMS v10 JSON, CMS XML, and TVBox T4 HTTP protocols.
+/// Spider implementation supporting MacCMS v10 JSON, CMS XML, legacy type=2, and TVBox T4 HTTP protocols.
 #[derive(Clone)]
 pub struct CmsSpider {
     site: SiteConfig,
@@ -40,12 +44,16 @@ impl CmsSpider {
     /// Creates a new `CmsSpider` with a default HTTP client and timeout.
     /// Automatically bypasses system proxies for loopback (`127.0.0.1` / `localhost`) endpoints.
     pub fn new(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
+        let effective_timeout = site
+            .timeout_secs
+            .map(|s| Duration::from_secs(s.clamp(3, 60) as u64))
+            .unwrap_or(timeout);
         let is_local = Url::parse(&site.api)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
         let mut builder = reqwest::Client::builder()
-            .timeout(timeout)
+            .timeout(effective_timeout)
             .redirect(reqwest::redirect::Policy::limited(10))
             .user_agent(DEFAULT_USER_AGENT);
         if is_local {
@@ -57,7 +65,7 @@ impl CmsSpider {
         })?;
         let insecure_client = if !is_local {
             reqwest::Client::builder()
-                .timeout(timeout)
+                .timeout(effective_timeout)
                 .redirect(reqwest::redirect::Policy::limited(10))
                 .danger_accept_invalid_certs(true)
                 .user_agent(DEFAULT_USER_AGENT)
@@ -75,7 +83,7 @@ impl CmsSpider {
     pub fn with_client(site: SiteConfig, client: reqwest::Client) -> Result<Self, AppError> {
         let format = match site.site_type {
             SiteType::Xml => CmsFormat::Xml,
-            SiteType::Json => CmsFormat::Json,
+            SiteType::Json | SiteType::Unknown(2) => CmsFormat::Json,
             SiteType::WebDav => CmsFormat::TvBoxT4,
             other => {
                 return Err(AppError::Spider {
@@ -92,48 +100,78 @@ impl CmsSpider {
         })
     }
 
+    /// Creates a TVBox T4 spider explicitly (used by Android LAN Spider Bridge for remote JAR sites).
+    pub fn new_t4(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
+        let mut cloned = site;
+        cloned.site_type = SiteType::WebDav;
+        Self::new(cloned, timeout)
+    }
+
     /// Returns the underlying site configuration.
     pub fn site(&self) -> &SiteConfig {
         &self.site
     }
 
-    fn build_url(&self, params: &[(&str, String)]) -> Result<Url, AppError> {
-        let mut url = Url::parse(&self.site.api).map_err(|e| AppError::Spider {
+    /// Builds a clean URL with deduplicated query parameters (never producing `?ac=videolist&ac=detail`).
+    fn build_url(&self, params: &[(&str, String)]) -> Result<(Url, Option<String>), AppError> {
+        let (rewritten_api, orig_host) = core_model::hosts::resolve_host_override(&self.site.api);
+        let mut url = Url::parse(&rewritten_api).map_err(|e| AppError::Spider {
             site_key: self.site.key.clone(),
             message: format!("Invalid CMS API URL '{}': {e}", self.site.api),
         })?;
+
+        let existing_pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        let override_keys: Vec<&str> = params.iter().map(|(k, _)| *k).collect();
+        let mut final_pairs: Vec<(String, String)> = existing_pairs
+            .into_iter()
+            .filter(|(k, _)| !override_keys.iter().any(|ok| ok.eq_ignore_ascii_case(k)))
+            .collect();
+
+        for (k, v) in params {
+            final_pairs.push(((*k).to_string(), v.clone()));
+        }
+
         // TVBox T4 servers accept an optional `ext` parameter from the site config
-        let ext_param = if self.format == CmsFormat::TvBoxT4 {
-            self.site.ext.as_ref().and_then(|v| match v {
+        if self.format == CmsFormat::TvBoxT4
+            && !final_pairs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("ext"))
+        {
+            let ext_param = self.site.ext.as_ref().and_then(|v| match v {
                 serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
                 serde_json::Value::Object(m) if !m.is_empty() => Some(v.to_string()),
                 _ => None,
-            })
-        } else {
-            None
-        };
-        if !params.is_empty() || ext_param.is_some() {
-            let has_ext = url.query().unwrap_or("").contains("ext=");
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in params {
-                pairs.append_pair(k, v);
-            }
+            });
             if let Some(ext) = ext_param {
-                if !has_ext {
-                    pairs.append_pair("ext", &ext);
-                }
+                final_pairs.push(("ext".to_string(), ext));
             }
         }
-        Ok(url)
+
+        if final_pairs.is_empty() {
+            url.set_query(None);
+        } else {
+            let mut pairs = url.query_pairs_mut();
+            pairs.clear();
+            for (k, v) in &final_pairs {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok((url, orig_host))
     }
 
     fn extract_site_headers(&self) -> HashMap<String, String> {
-        let mut headers = HashMap::new();
+        let mut headers = self.site.headers.clone();
         if let Some(serde_json::Value::Object(map)) = &self.site.ext {
-            if let Some(serde_json::Value::Object(hdrs)) = map.get("headers") {
+            if let Some(serde_json::Value::Object(hdrs)) =
+                map.get("headers").or_else(|| map.get("header"))
+            {
                 for (k, v) in hdrs {
                     if let Some(val) = v.as_str() {
-                        headers.insert(k.clone(), val.to_string());
+                        headers.entry(k.clone()).or_insert_with(|| val.to_string());
                     }
                 }
             }
@@ -155,15 +193,23 @@ impl CmsSpider {
         &self,
         client: &reqwest::Client,
         url: &Url,
+        orig_host: Option<&str>,
     ) -> Result<String, AppError> {
         let mut req = client.get(url.clone());
+        if let Some(host) = orig_host {
+            req = req.header("Host", host);
+        }
         for (k, v) in self.extract_site_headers() {
             req = req.header(k, v);
         }
 
         let resp = req.send().await.map_err(|e| {
-            warn!(target: "core_spider", site = %self.site.key, error = %e, "CMS network failure");
-            AppError::Network(format!("CMS request for '{}' failed: {e}", self.site.key))
+            let chain = format_err_chain(&e);
+            warn!(target: "core_spider", site = %self.site.key, error = %chain, "CMS network failure");
+            AppError::Network(format!(
+                "CMS request for '{}' failed: {chain}",
+                self.site.key
+            ))
         })?;
 
         let status = resp.status();
@@ -174,29 +220,41 @@ impl CmsSpider {
             });
         }
 
-        resp.text().await.map_err(|e| {
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = resp.bytes().await.map_err(|e| {
             AppError::Network(format!(
-                "Failed to read CMS response body for '{}': {e}",
-                self.site.key
+                "Failed to read CMS response body for '{}': {}",
+                self.site.key,
+                format_err_chain(&e)
             ))
-        })
+        })?;
+        Ok(crate::js::crypto::decode_response_bytes(
+            &bytes,
+            None,
+            ct.as_deref(),
+        ))
     }
 
     async fn fetch_text(&self, params: &[(&str, String)]) -> Result<String, AppError> {
-        let url = self.build_url(params)?;
+        let (url, orig_host) = self.build_url(params)?;
         debug!(target: "core_spider", site = %self.site.key, url = %url, "Sending CMS request");
 
-        match self.fetch_text_with_client(&self.client, &url).await {
+        match self
+            .fetch_text_with_client(&self.client, &url, orig_host.as_deref())
+            .await
+        {
             Ok(text) => Ok(text),
             Err(first_err) => {
-                let msg = first_err.to_string().to_ascii_lowercase();
-                let is_tls = msg.contains("tls")
-                    || msg.contains("ssl")
-                    || msg.contains("cert")
-                    || msg.contains("handshake");
-                if is_tls {
+                if is_tls_error_msg(&first_err.to_string()) {
                     if let Some(ref insecure) = self.insecure_client {
-                        if let Ok(text) = self.fetch_text_with_client(insecure, &url).await {
+                        if let Ok(text) = self
+                            .fetch_text_with_client(insecure, &url, orig_host.as_deref())
+                            .await
+                        {
                             return Ok(text);
                         }
                     }
@@ -205,6 +263,37 @@ impl CmsSpider {
             }
         }
     }
+}
+
+pub(crate) fn format_err_chain(err: &dyn Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    let mut depth = 0;
+    while let Some(src) = cur {
+        if depth >= 6 {
+            break;
+        }
+        let s = src.to_string();
+        if !parts.last().is_some_and(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    parts.join(" -> ")
+}
+
+pub(crate) fn is_tls_error_msg(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("tls")
+        || low.contains("ssl")
+        || low.contains("cert")
+        || low.contains("handshake")
+        || low.contains("invalidpeer")
+        || low.contains("unknownissuer")
+        || low.contains("expired")
+        || low.contains("notvalidforname")
+        || low.contains("rustls")
 }
 
 #[async_trait]
@@ -277,9 +366,17 @@ impl SpiderEngine for CmsSpider {
             ("t", tid.to_string()),
             ("pg", page.to_string()),
         ];
-        for (k, v) in filters {
-            if !v.is_empty() {
-                params.push((k.as_str(), v.clone()));
+        if self.format == CmsFormat::TvBoxT4 {
+            if !filters.is_empty() {
+                if let Ok(json) = serde_json::to_string(filters) {
+                    params.push(("extend", URL_SAFE_NO_PAD.encode(json.as_bytes())));
+                }
+            }
+        } else {
+            for (k, v) in filters {
+                if !v.is_empty() {
+                    params.push((k.as_str(), v.clone()));
+                }
             }
         }
         let body = self.fetch_text(&params).await?;
@@ -336,27 +433,52 @@ impl SpiderEngine for CmsSpider {
             });
         }
 
-        if self.format == CmsFormat::TvBoxT4 && !looks_like_direct_media_url(trimmed) {
+        // For TVBox T4 servers, ALWAYS call `?play=...&flag=...` first so signed URLs,
+        // per-stream headers, multi-quality arrays, and subtitles are returned cleanly.
+        if self.format == CmsFormat::TvBoxT4 {
             if let Ok(body) = self
                 .fetch_text(&[("play", trimmed.to_string()), ("flag", flag.to_string())])
                 .await
             {
-                if let Ok(parsed) =
-                    serde_json::from_str::<T4PlayResponse>(extract_json_slice(&body))
+                if let Ok(mut stream) =
+                    parse_js_play_response(&self.site.key, extract_json_slice(&body))
                 {
-                    let resolved = parsed.url.trim().to_string();
-                    if !resolved.is_empty() {
-                        let mut headers = self.extract_site_headers();
-                        if let Some(h) = parsed.header.or(parsed.headers) {
-                            headers.extend(h);
-                        }
-                        return Ok(PlayableStream {
-                            url: resolved,
-                            headers,
-                            subtitles: Vec::new(),
-                            is_live: false,
-                        });
+                    let mut merged = self.extract_site_headers();
+                    merged.extend(stream.headers);
+                    stream.headers = merged;
+                    return Ok(stream);
+                }
+            }
+        }
+
+        // Respect site-level `playUrl` prefix for CMS sites when episode URL is not direct media.
+        if let Some(ref play_prefix) = self.site.play_url {
+            let p = play_prefix.trim();
+            if !p.is_empty() && !looks_like_direct_media_url(trimmed) && !trimmed.starts_with(p) {
+                let target = format!("{p}{trimmed}");
+                if p.starts_with("http://") || p.starts_with("https://") {
+                    // Check if the play_url endpoint returns JSON `{ url: "..." }`
+                    let parse_cfg = core_model::ParseConfig {
+                        name: self.site.name.clone(),
+                        parse_type: 1,
+                        url: p.to_string(),
+                        ext: None,
+                    };
+                    if let Some(resolved) = crate::tvbox_native::resolve_play_via_parses(
+                        &[parse_cfg],
+                        trimmed,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                    {
+                        return Ok(resolved);
                     }
+                    return Ok(PlayableStream {
+                        url: target,
+                        headers: self.extract_site_headers(),
+                        subtitles: Vec::new(),
+                        is_live: false,
+                    });
                 }
             }
         }
@@ -408,18 +530,8 @@ fn extract_xml_slice(raw: &str) -> &str {
     trimmed
 }
 
-#[derive(Debug, Deserialize)]
-struct T4PlayResponse {
-    #[serde(default, deserialize_with = "deserialize_string_lossy")]
-    url: String,
-    #[serde(default)]
-    header: Option<HashMap<String, String>>,
-    #[serde(default)]
-    headers: Option<HashMap<String, String>>,
-}
-
-/// Parses a MacCMS v10 JSON response (`ac=list`, `ac=videolist`, `ac=detail`)
-/// into categories and `VodSummary` items.
+/// Parses a MacCMS v10 / TVBox T4 / CatVod JSON response (`ac=list`, `ac=videolist`, `ac=detail`)
+/// into categories (with T4/CatVod `filters`!) and `VodSummary` items.
 pub fn parse_cms_json_list(
     site_key: &str,
     body: &str,
@@ -430,6 +542,8 @@ pub fn parse_cms_json_list(
             message: format!("Failed to parse CMS JSON list: {e}"),
         })?;
 
+    let filters_map = parse_filters_map(&parsed.filters);
+
     let categories = parsed
         .class
         .into_iter()
@@ -439,10 +553,11 @@ pub fn parse_cms_json_list(
             if id.is_empty() || name.is_empty() {
                 return None;
             }
+            let cat_filters = filters_map.get(&id).cloned().unwrap_or_default();
             Some(Category {
                 type_id: id,
                 type_name: name,
-                filters: Vec::new(),
+                filters: cat_filters,
             })
         })
         .collect();
@@ -454,6 +569,75 @@ pub fn parse_cms_json_list(
         .collect();
 
     Ok((categories, items))
+}
+
+fn parse_filters_map(raw: &serde_json::Value) -> HashMap<String, Vec<FilterGroup>> {
+    let mut out = HashMap::new();
+    let Some(obj) = raw.as_object() else {
+        return out;
+    };
+    for (tid, group_val) in obj {
+        let Some(arr) = group_val.as_array() else {
+            continue;
+        };
+        let mut groups = Vec::new();
+        for g in arr {
+            let Some(g_obj) = g.as_object() else {
+                continue;
+            };
+            let key = g_obj
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = g_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&key)
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let values: Vec<FilterOption> = g_obj
+                .get("value")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|opt| {
+                    let o = opt.as_object()?;
+                    let n = o
+                        .get("n")
+                        .or_else(|| o.get("name"))
+                        .and_then(|v| v.as_str())?
+                        .trim()
+                        .to_string();
+                    let v = o
+                        .get("v")
+                        .or_else(|| o.get("value"))
+                        .map(|val| match val {
+                            serde_json::Value::String(s) => s.trim().to_string(),
+                            serde_json::Value::Number(num) => num.to_string(),
+                            _ => String::new(),
+                        })
+                        .unwrap_or_default();
+                    if n.is_empty() {
+                        None
+                    } else {
+                        Some(FilterOption { name: n, value: v })
+                    }
+                })
+                .collect();
+            if !values.is_empty() {
+                groups.push(FilterGroup { key, name, values });
+            }
+        }
+        if !groups.is_empty() {
+            out.insert(tid.clone(), groups);
+        }
+    }
+    out
 }
 
 /// Parses a MacCMS v10 JSON detail response (`ac=detail&ids=...`) into `VodDetail`.
@@ -706,6 +890,8 @@ struct CmsJsonResponse {
     class: Vec<CmsJsonClass>,
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     list: Vec<CmsJsonVod>,
+    #[serde(default)]
+    filters: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -791,8 +977,48 @@ impl XmlVideo {
     }
 }
 
+/// Escapes bare `&` outside CDATA sections so messy MacCMS XML feeds with unescaped query
+/// strings (`http://host/play?a=1&b=2`) never fail strict XML entity parsing.
+fn sanitize_bare_xml_ampersands(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() + 64);
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if xml[i..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[i + 9..].find("]]>") {
+                let end_idx = i + 9 + end + 3;
+                out.push_str(&xml[i..end_idx]);
+                i = end_idx;
+                continue;
+            }
+        }
+        if bytes[i] == b'&' {
+            let rest = &xml[i + 1..];
+            let is_entity = rest.starts_with("amp;")
+                || rest.starts_with("lt;")
+                || rest.starts_with("gt;")
+                || rest.starts_with("quot;")
+                || rest.starts_with("apos;")
+                || (rest.starts_with('#')
+                    && rest.find(';').is_some_and(|semi| (2..=8).contains(&semi)));
+            if is_entity {
+                out.push('&');
+            } else {
+                out.push_str("&amp;");
+            }
+            i += 1;
+            continue;
+        }
+        let ch = xml[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppError> {
-    let mut reader = Reader::from_str(body.trim());
+    let sanitized = sanitize_bare_xml_ampersands(body.trim());
+    let mut reader = Reader::from_str(&sanitized);
     reader.config_mut().trim_text(false);
 
     let mut categories = Vec::new();
@@ -803,12 +1029,17 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
     let mut current_video: Option<XmlVideo> = None;
     let mut current_tag: Option<String> = None;
     let mut current_dd_flag: Option<String> = None;
+    let mut in_des = false;
     let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if in_des {
+                    // Ignore nested HTML tags inside `<des>` (e.g. `<p>`, `<br>`) instead of resetting!
+                    continue;
+                }
                 text_buf.clear();
                 match tag.as_str() {
                     "class" => in_class = true,
@@ -841,6 +1072,10 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
                         current_dd_flag = Some(flag);
                         current_tag = Some("dd".to_string());
                     }
+                    "des" if current_video.is_some() => {
+                        in_des = true;
+                        current_tag = Some("des".to_string());
+                    }
                     _ if current_video.is_some() => {
                         current_tag = Some(tag);
                     }
@@ -848,10 +1083,10 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
                 }
             }
             Ok(Event::Text(e)) => {
-                let s = e.unescape().map_err(|err| AppError::Spider {
-                    site_key: site_key.to_string(),
-                    message: format!("XML text decode error: {err}"),
-                })?;
+                let s = e
+                    .unescape()
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
                 text_buf.push_str(&s);
             }
             Ok(Event::CData(e)) => {
@@ -859,6 +1094,9 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
             }
             Ok(Event::End(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if in_des && tag != "des" {
+                    continue;
+                }
                 let val = text_buf.trim().to_string();
                 match tag.as_str() {
                     "class" => in_class = false,
@@ -879,6 +1117,7 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
                             videos.push(video);
                         }
                         current_tag = None;
+                        in_des = false;
                     }
                     "dd" => {
                         if let (Some(video), Some(flag)) =
@@ -887,6 +1126,13 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
                             if !val.is_empty() {
                                 video.play_dds.push((flag, val));
                             }
+                        }
+                        current_tag = None;
+                    }
+                    "des" => {
+                        in_des = false;
+                        if let Some(video) = current_video.as_mut() {
+                            video.des = non_empty(Some(&val));
                         }
                         current_tag = None;
                     }
@@ -904,7 +1150,6 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
                                     "area" => video.area = non_empty(Some(&val)),
                                     "director" => video.director = non_empty(Some(&val)),
                                     "actor" => video.actor = non_empty(Some(&val)),
-                                    "des" => video.des = non_empty(Some(&val)),
                                     _ => {}
                                 }
                             }

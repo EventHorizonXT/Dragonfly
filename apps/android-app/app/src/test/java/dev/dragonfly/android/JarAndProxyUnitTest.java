@@ -166,5 +166,16 @@ public class JarAndProxyUnitTest {
         CloudDriveStore.Config emptyCfg = new CloudDriveStore.Config();
         assertNull(CloudDriveStore.resolveVirtualFile(emptyCfg, "TV/quark_cookie.txt"));
         assertNotNull(CloudDriveStore.resolveVirtualFile(emptyCfg, "TV/tokenm.json"));
+
+        // Phase B0: exact boundary 376 & 377 byte fake PNG without TS sync must NOT throw OOB!
+        byte[] boundary377 = new byte[377];
+        boundary377[0] = (byte) 0x89;
+        boundary377[1] = 'P';
+        boundary377[2] = 'N';
+        boundary377[3] = 'G';
+        assertEquals(377, LocalProxyServer.stripFakeImageTsPrefix(boundary377).length);
+        assertTrue(LocalProxyServer.isLoopbackRemoteIp("127.0.0.1"));
+        assertTrue(LocalProxyServer.isLoopbackRemoteIp("::1"));
+        assertFalse(LocalProxyServer.isLoopbackRemoteIp("192.168.1.55"));
     }
 }

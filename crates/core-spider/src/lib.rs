@@ -15,7 +15,7 @@ pub mod tvbox_native;
 pub mod webdav;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,16 +28,68 @@ pub use cms::{
 };
 pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
 pub use netdisk::{
-    global_cloud_credentials, sanitize_header_secret, set_global_cloud_credentials,
-    CloudDriveCredentials, NetDiskProvider, NetDiskSpider,
+    global_cloud_credentials, resolve_quark_uc_share_detail, sanitize_header_secret,
+    set_global_cloud_credentials, CloudDriveCredentials, NetDiskProvider, NetDiskSpider,
 };
 pub use search::{AggregateSearchConfig, AggregateSearcher, SearchTarget};
 pub use tvbox_native::{
-    detect_native_csp, looks_like_direct_stream, resolve_play_via_parses,
-    should_try_external_parses, AlistSpider, AppYsV2Spider, DoubanSpider, NativeCspKind,
-    XbpqSpider,
+    detect_native_csp, extract_player_aaaa_or_media_url, looks_like_direct_stream,
+    resolve_play_via_parses, should_try_external_parses, AlistSpider, AppGetSpider, AppYsV2Spider,
+    BiliSpider, DoubanSpider, NativeCspKind, XbpqSpider, XyqHikerSpider,
 };
-pub use webdav::{parse_propfind_xml, DavEntry, WebDavSpider};
+pub use webdav::{normalize_dav_scheme, parse_propfind_xml, DavEntry, WebDavSpider};
+
+/// Optional LAN Android T4 Spider Bridge URL (`http://<android-lan-ip>:9978/t4`) so non-Android
+/// hosts (macOS / Windows / Linux / iOS) can transparently execute Android-only `csp_*Guard` JAR sites
+/// hosted by a Dragonfly Android phone/TV on the same Wi-Fi network.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteJarBridgeConfig {
+    pub base_url: String,
+    pub pin: String,
+}
+
+fn remote_bridge_slot() -> &'static RwLock<Option<RemoteJarBridgeConfig>> {
+    static SLOT: OnceLock<RwLock<Option<RemoteJarBridgeConfig>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Configures (or clears when empty) the LAN Android T4 Spider Bridge endpoint.
+pub fn set_remote_jar_bridge(base_url: Option<String>, pin: Option<String>) {
+    let parsed = base_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|u| RemoteJarBridgeConfig {
+            base_url: u,
+            pin: pin.unwrap_or_default().trim().to_string(),
+        });
+    if let Ok(mut guard) = remote_bridge_slot().write() {
+        *guard = parsed;
+    }
+}
+
+/// Returns the currently configured LAN Android T4 Spider Bridge, if any.
+pub fn remote_jar_bridge() -> Option<RemoteJarBridgeConfig> {
+    remote_bridge_slot().read().ok().and_then(|g| g.clone())
+}
+
+fn build_bridged_t4_site(site: &SiteConfig, bridge: &RemoteJarBridgeConfig) -> SiteConfig {
+    let mut bridged = site.clone();
+    let sep = if bridge.base_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let enc_key: String = url::form_urlencoded::byte_serialize(site.key.as_bytes()).collect();
+    bridged.api = format!("{}{sep}site={enc_key}", bridge.base_url);
+    bridged.site_type = SiteType::WebDav;
+    bridged.ext = None;
+    if !bridge.pin.is_empty() {
+        bridged
+            .headers
+            .insert("X-Bridge-Pin".to_string(), bridge.pin.clone());
+    }
+    bridged
+}
 
 /// Unified spider engine contract shared across CMS, QuickJS, WebDAV, and NetDisk sources.
 #[async_trait]
@@ -62,7 +114,9 @@ pub fn is_webdav_site(site: &SiteConfig) -> bool {
     }
     let api_lower = site.api.trim().to_ascii_lowercase();
     if api_lower.starts_with("dav://")
+        || api_lower.starts_with("davs://")
         || api_lower.starts_with("webdav://")
+        || api_lower.starts_with("webdavs://")
         || api_lower.contains("/dav")
     {
         return true;
@@ -78,49 +132,80 @@ pub fn is_webdav_site(site: &SiteConfig) -> bool {
     false
 }
 
-/// Returns `true` if Dragonfly's native Rust / QuickJS engine can execute this site directly
-/// (including native implementations of `csp_Douban`, `csp_AppYsV2`, `csp_XBPQ`, `csp_XYQ`,
-/// `csp_Alist`, `csp_WebDAV`, plus CatVod JS / drpy2 / CMS JSON / CMS XML / TVBox T4 / WebDAV / NetDisk).
+/// Returns `true` if `site` is an Android-only DEX/JAR spider (`csp_*` without a native Rust engine).
+pub fn is_android_only_jar_site(site: &SiteConfig) -> bool {
+    if site.site_type != SiteType::Js {
+        return false;
+    }
+    if detect_native_csp(site).is_some() {
+        return false;
+    }
+    let api_lower = site.api.trim().to_ascii_lowercase();
+    api_lower.starts_with("csp_") || api_lower.contains(".jar")
+}
+
+/// Returns `true` if `site` should participate in aggregate search (skips catalog-only Douban sites).
+pub fn is_searchable_for_aggregate(site: &SiteConfig) -> bool {
+    if !site.searchable || !is_site_runnable(site) {
+        return false;
+    }
+    if matches!(detect_native_csp(site), Some(NativeCspKind::Douban)) {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if Dragonfly's native Rust / QuickJS engine (or configured LAN Android T4 Bridge)
+/// can execute this site directly.
 pub fn is_site_runnable(site: &SiteConfig) -> bool {
     let api = site.api.trim();
     if api.is_empty() {
         return false;
     }
     let api_lower = api.to_ascii_lowercase();
+    let api_path = api_lower
+        .split(['?', '#', ';'])
+        .next()
+        .unwrap_or(&api_lower);
+
     match site.site_type {
-        SiteType::Xml | SiteType::Json => {
+        SiteType::Xml | SiteType::Json | SiteType::Unknown(2) => {
             api_lower.starts_with("http://") || api_lower.starts_with("https://")
         }
         SiteType::Js => {
             if detect_native_csp(site).is_some() {
                 return true;
             }
-            if api_lower.starts_with("csp_") || api_lower.ends_with(".jar") {
+            // Reject Python scripts, JAR bundles, and Android `assets://` scripts (except drpy with HTTP/file ext)
+            if api_path.ends_with(".py") {
                 return false;
             }
-            if api_lower.starts_with("http://")
+            if api_lower.starts_with("csp_") || api_path.ends_with(".jar") {
+                return remote_jar_bridge().is_some();
+            }
+            if api_lower.starts_with("assets://") {
+                if api_lower.contains("drpy") {
+                    if let Some(ext_s) = site.ext.as_ref().and_then(|v| v.as_str()) {
+                        let ext_l = ext_s.trim().to_ascii_lowercase();
+                        return ext_l.starts_with("http://")
+                            || ext_l.starts_with("https://")
+                            || ext_l.starts_with("file://");
+                    }
+                }
+                return false;
+            }
+            api_lower.starts_with("http://")
                 || api_lower.starts_with("https://")
                 || api_lower.starts_with("file://")
                 || api_lower.starts_with("inline://")
-                || api_lower.ends_with(".js")
-            {
-                return true;
-            }
-            if api_lower.contains("drpy") {
-                if let Some(ext_s) = site.ext.as_ref().and_then(|v| v.as_str()) {
-                    let ext_l = ext_s.trim().to_ascii_lowercase();
-                    return ext_l.starts_with("http://")
-                        || ext_l.starts_with("https://")
-                        || ext_l.starts_with("file://");
-                }
-            }
-            false
         }
         SiteType::WebDav => {
             api_lower.starts_with("http://")
                 || api_lower.starts_with("https://")
                 || api_lower.starts_with("dav://")
+                || api_lower.starts_with("davs://")
                 || api_lower.starts_with("webdav://")
+                || api_lower.starts_with("webdavs://")
         }
         SiteType::NetDisk => api_lower.starts_with("http://") || api_lower.starts_with("https://"),
         SiteType::Unknown(_) => false,
@@ -136,16 +221,24 @@ pub fn create_spider(
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
-                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），当前非安卓 JVM 环境暂无法直接执行",
+                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），请在设置中连接局域网 Android 爬虫节点或切换至原生/JS/T4 站点",
                 site.name, site.api
             ),
         });
     }
     match site.site_type {
-        SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::with_client(site, client)?)),
+        SiteType::Xml | SiteType::Json | SiteType::Unknown(2) => {
+            Ok(Arc::new(CmsSpider::with_client(site, client)?))
+        }
         SiteType::Js => {
             if let Some(kind) = detect_native_csp(&site) {
                 return create_native_csp_spider(kind, site, Duration::from_secs(10));
+            }
+            if is_android_only_jar_site(&site) {
+                if let Some(bridge) = remote_jar_bridge() {
+                    let bridged = build_bridged_t4_site(&site, &bridge);
+                    return Ok(Arc::new(CmsSpider::with_client(bridged, client)?));
+                }
             }
             Ok(Arc::new(JsSpider::new(
                 site,
@@ -176,10 +269,12 @@ fn create_native_csp_spider(
     match kind {
         NativeCspKind::Douban => Ok(Arc::new(DoubanSpider::new(site, timeout)?)),
         NativeCspKind::AppYsV2 => Ok(Arc::new(AppYsV2Spider::new(site, timeout)?)),
+        NativeCspKind::AppGet => Ok(Arc::new(AppGetSpider::new(site, timeout)?)),
         NativeCspKind::Xbpq => Ok(Arc::new(XbpqSpider::new(site, timeout)?)),
+        NativeCspKind::XyqHiker => Ok(Arc::new(XyqHikerSpider::new(site, timeout)?)),
+        NativeCspKind::Bili => Ok(Arc::new(BiliSpider::new(site, timeout)?)),
         NativeCspKind::Alist => Ok(Arc::new(AlistSpider::new(site, timeout)?)),
         NativeCspKind::WebDav => {
-            // Promote `ext` URL into `site.api` when `csp_WebDAV` specifies server inside `ext`
             if let Some(url) = site.ext.as_ref().and_then(|v| {
                 v.as_str().map(ToOwned::to_owned).or_else(|| {
                     v.get("url")
@@ -214,16 +309,24 @@ pub fn create_spider_with_storage(
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
-                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），当前非安卓 JVM 环境暂无法直接执行",
+                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），请在设置中连接局域网 Android 爬虫节点或切换至原生/JS/T4 站点",
                 site.name, site.api
             ),
         });
     }
     match site.site_type {
-        SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::new(site, timeout)?)),
+        SiteType::Xml | SiteType::Json | SiteType::Unknown(2) => {
+            Ok(Arc::new(CmsSpider::new(site, timeout)?))
+        }
         SiteType::Js => {
             if let Some(kind) = detect_native_csp(&site) {
                 return create_native_csp_spider(kind, site, timeout);
+            }
+            if is_android_only_jar_site(&site) {
+                if let Some(bridge) = remote_jar_bridge() {
+                    let bridged = build_bridged_t4_site(&site, &bridge);
+                    return Ok(Arc::new(CmsSpider::new_t4(bridged, timeout)?));
+                }
             }
             Ok(Arc::new(JsSpider::new(
                 site,
@@ -286,6 +389,10 @@ mod tests {
             play_url: None,
             changeable: true,
             player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers: HashMap::new(),
             searchable,
             quick_search: searchable,
             filterable: true,
@@ -1264,6 +1371,356 @@ mod tests {
         let (ccats, citems) = cat_spider.home().await.expect("CatVod JS with ES import");
         assert_eq!(ccats[0].type_name, "科幻");
         assert_eq!(citems[0].title, "三体");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_b2_async_catvodopen_cheerio_cryptojs_and_drpy2_templates_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (ct, body) = if path.starts_with("/cat/home") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<html><body><ul class="cards"><li class="card" data-id="m42"><a href="/play/42" title="奥本海默"><img data-original="https://img.test/opp.jpg" src="/fallback.jpg"/></a><h1 class="t">奥本海默<span>HD</span></h1></li></ul></body></html>"#,
+                    )
+                } else if path.starts_with("/drpy/detail/101") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<html><body><h1>沙丘2</h1><img class="lazyload" data-original="https://img.test/dune2.jpg"/><div class="module-info-introduction">史诗科幻</div><div class="module-tab-item">极速线</div><div class="module-tab-item">4K线</div><div class="module-play-list"><a href="/p/101-1">第01集</a><a href="/p/101-2">第02集</a></div><div class="module-play-list"><a href="/p/101-4k">4K正片</a></div></body></html>"#,
+                    )
+                } else if path.starts_with("/drpy/api/list") {
+                    (
+                        "application/json",
+                        r#"{"data":{"items":[{"id":"101","name":"沙丘2","pic":"https://img.test/dune2.jpg","note":"4K"}]}}"#,
+                    )
+                } else {
+                    ("application/json", r#"{"ok":true,"echo":"form-received"}"#)
+                };
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. Modern async CatVodOpen spider using `export function __jsEvalReturn()`,
+        //    `import * as CryptoJS`, `import cheerio`, `async home()`, `$(el).attr()`,
+        //    AES-ECB + Hex + SHA256 + HMAC-SHA256 + multi-Set-Cookie + play() array + JSON-string header!
+        let async_cat_script = format!(
+            r#"
+            import * as CryptoJS from 'assets://js/lib/crypto-js.js';
+            import cheerio from 'assets://js/lib/cheerio.min.js';
+            import dayjs from 'assets://js/lib/dayjs.min.js';
+
+            let siteExt = '';
+            async function init(cfg) {{
+                siteExt = typeof cfg === 'object' ? cfg.ext : String(cfg);
+            }}
+            async function home(filter) {{
+                const res = await req('http://{addr}/cat/home', {{ method: 'GET' }});
+                const cookies = res.headers['Set-Cookie'];
+                if (!Array.isArray(cookies) || cookies.length !== 2) {{
+                    throw new Error('multi Set-Cookie lost: ' + JSON.stringify(cookies));
+                }}
+                const $ = cheerio.load(res.content);
+                const items = [];
+                $('li.card').each((i, el) => {{
+                    const id = $(el).attr('data-id');
+                    const a = $(el).find('a');
+                    const title = a.attr('title');
+                    const pic = jsp.pdfh(el.html, 'img&&data-original||src');
+                    const cleanTitle = jsp.pdfh(el.html, 'h1.t--span&&Text');
+                    items.push({{ vod_id: id, vod_name: cleanTitle || title, vod_pic: pic, vod_remarks: siteExt + '|' + dayjs().format('YYYY') }});
+                }});
+                return JSON.stringify({{ class: [{{ type_id: '1', type_name: '电影' }}], list: items }});
+            }}
+            async function play(flag, id) {{
+                const key = CryptoJS.enc.Utf8.parse('1234567890abcdef');
+                const enc = CryptoJS.AES.encrypt('https://stream.test/opp.m3u8', key, {{ mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }});
+                const hexCt = enc.ciphertext.toString(CryptoJS.enc.Hex);
+                const dec = CryptoJS.AES.decrypt({{ ciphertext: CryptoJS.enc.Hex.parse(hexCt) }}, key, {{ mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.Pkcs7 }}).toString(CryptoJS.enc.Utf8);
+                const sig = CryptoJS.HmacSHA256(dec, 'secret').toString(CryptoJS.enc.Hex);
+                const sha = CryptoJS.SHA256('ok').toString(CryptoJS.enc.Hex);
+                return JSON.stringify({{
+                    url: ['4K', dec, '1080P', 'https://stream.test/720.m3u8'],
+                    header: JSON.stringify({{ 'X-Sig': sig.slice(0, 8), 'X-Sha': sha.slice(0, 8) }}),
+                    subs: [{{ url: 'https://sub.test/zh.srt', name: '中文字幕' }}]
+                }});
+            }}
+            export function __jsEvalReturn() {{
+                return {{ init, home, play }};
+            }}
+        "#
+        );
+
+        let mut async_site = test_site("cat_async", SiteType::Js, "inline://cat_async.js", true);
+        async_site.ext = Some(serde_json::Value::String("ext_ok".into()));
+        let async_spider = JsSpider::from_source(
+            async_site,
+            async_cat_script,
+            JsSandboxConfig::default(),
+            None,
+        );
+        let (cats, items) = async_spider.home().await.expect("async CatVodOpen home()");
+        assert_eq!(cats[0].type_name, "电影");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].vod_id, "m42");
+        assert_eq!(items[0].title, "奥本海默");
+        assert_eq!(items[0].poster, "https://img.test/opp.jpg");
+        assert!(items[0].remarks.starts_with("ext_ok|"));
+
+        let stream = async_spider
+            .resolve_play_url("4K", "m42")
+            .await
+            .expect("async CatVodOpen play()");
+        assert_eq!(stream.url, "https://stream.test/opp.m3u8");
+        assert_eq!(stream.headers.get("X-Sig").map(String::len), Some(8));
+        assert_eq!(stream.headers.get("X-Sha").map(String::len), Some(8));
+        assert_eq!(stream.subtitles.len(), 1);
+        assert_eq!(stream.subtitles[0].url, "https://sub.test/zh.srt");
+
+        // 2. DrPy2 spider using `模板: 'mxpro'`, `json:` list rule, `:eq(#id)` tab-indexed detail,
+        //    and `$js.toString()` `lazy` playback resolver!
+        let drpy2_script = format!(
+            r#"
+            var rule = {{
+                title: 'DrPy2实测',
+                模板: 'mxpro',
+                host: 'http://{addr}',
+                class_name: '科幻',
+                class_url: 'scifi',
+                url: '/drpy/api/list?c=fyclass&p=fypage',
+                detailUrl: '/drpy/detail/fyid',
+                一级: 'json:data.items;name;pic;note;id',
+                lazy: $js.toString(() => {{
+                    input = {{ url: 'https://cdn.test/resolved' + input + '.m3u8', header: {{ 'Referer': HOST }} }};
+                }}),
+            }};
+        "#
+        );
+        let drpy2_site = test_site("drpy2_tpl", SiteType::Js, "inline://drpy2_tpl.js", true);
+        let drpy2_spider =
+            JsSpider::from_source(drpy2_site, drpy2_script, JsSandboxConfig::default(), None);
+
+        let cat_items = drpy2_spider
+            .category("scifi", 1, &HashMap::new())
+            .await
+            .expect("DrPy2 json: category()");
+        assert_eq!(cat_items.len(), 1);
+        assert_eq!(cat_items[0].vod_id, "101");
+        assert_eq!(cat_items[0].title, "沙丘2");
+
+        let detail = drpy2_spider
+            .detail("101")
+            .await
+            .expect("DrPy2 mxpro template :eq(#id) detail()");
+        assert_eq!(detail.summary.title, "沙丘2");
+        assert_eq!(detail.play_sources.len(), 2);
+        assert_eq!(detail.play_sources[0].flag, "极速线");
+        assert_eq!(detail.play_sources[0].episodes.len(), 2);
+        assert_eq!(detail.play_sources[1].flag, "4K线");
+        assert_eq!(detail.play_sources[1].episodes.len(), 1);
+
+        let lazy_stream = drpy2_spider
+            .resolve_play_url("4K线", "/p/101-4k")
+            .await
+            .expect("DrPy2 $js.toString lazy play()");
+        assert_eq!(lazy_stream.url, "https://cdn.test/resolved/p/101-4k.m3u8");
+        assert_eq!(
+            lazy_stream.headers.get("Referer").map(String::as_str),
+            Some(format!("http://{addr}").as_str())
+        );
+
+        // 3. url_decode preserves `+` and empty query values
+        assert_eq!(
+            crate::js::crypto::url_decode("a=1+2&b=&c=%E4%B8%AD%E6%96%87"),
+            "a=1+2&b=&c=中文"
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase_b3_native_spiders_xyq_xbpq_player_aaaa_appget_webdav_netdisk_and_bridge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let aes_key = "1234567890abcdef";
+        let appget_plain = r#"{"type_list":[{"type_id":"1","type_name":"4K电影"}],"recommend_list":[{"vod_id":"9","vod_name":"星际穿越","vod_pic":"https://img.test/9.jpg","vod_remarks":"4K"}]}"#;
+        let appget_enc =
+            crate::js::crypto::aes_cbc_encrypt_b64(appget_plain, aes_key, aes_key).unwrap();
+        let appget_body = serde_json::json!({ "data": appget_enc }).to_string();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (ct, body) = if path.starts_with("/xbpq/play/1") {
+                    // Encrypt=2 (Base64 + URL encoded m3u8 inside player_aaaa!)
+                    let url_enc = crate::js::crypto::url_encode("https://cdn.test/secret.m3u8");
+                    let b64 = crate::js::crypto::base64_encode(&url_enc);
+                    (
+                        "text/html; charset=utf-8",
+                        format!(
+                            r#"<html><script>var player_aaaa={{"flag":"play","encrypt":2,"url":"{b64}"}}</script></html>"#
+                        ),
+                    )
+                } else if path.starts_with("/xyq/home") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<html><body><ul class="xyq-list"><li><a href="/xyq/vod/88" title="盗梦空间"><img data-original="https://img.test/88.jpg"/></a><span class="rem">蓝光</span></li></ul></body></html>"#
+                            .to_string(),
+                    )
+                } else if path.starts_with("/api.php/getappapi/initV119") {
+                    ("application/json", appget_body.clone())
+                } else if path.starts_with("/t4") && path.contains("site=csp_TestGuard") {
+                    (
+                        "application/json",
+                        r#"{"class":[{"type_id":"1","type_name":"桥接电影"}],"filters":{"1":[{"key":"year","name":"年份","value":[{"n":"2026","v":"2026"}]}]},"list":[{"vod_id":"b1","vod_name":"局域网桥接片","vod_pic":"https://img.test/b1.jpg","vod_remarks":"4K"}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        "application/xml",
+                        r#"<?xml version="1.0" encoding="utf-8"?><rss><list><video><id>1</id><name>Fast & Furious</name><pic>https://a.test/1.jpg?a=1&b=2</pic><des><p>Action <b>movie</b></p></des></video></list></rss>"#
+                            .to_string(),
+                    )
+                };
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. Strict `detect_native_csp`: JS URL containing "douban" must NOT be hijacked into DoubanSpider!
+        let js_douban_site = test_site(
+            "js_db",
+            SiteType::Js,
+            "https://cdn.test/js/douban_custom.js",
+            true,
+        );
+        assert_eq!(detect_native_csp(&js_douban_site), None);
+        assert!(is_site_runnable(&js_douban_site));
+
+        // 2. Python script `.py` is NOT runnable
+        let py_site = test_site("py_1", SiteType::Js, "https://cdn.test/spider.py", true);
+        assert!(!is_site_runnable(&py_site));
+
+        // 3. XBPQ `resolve_play_url` extracts `var player_aaaa` with `encrypt=2` (Base64 + URL encoded)
+        let mut xbpq_site = test_site("xbpq_p", SiteType::Js, "csp_XBPQ", true);
+        xbpq_site.ext = Some(serde_json::json!({ "主页url": format!("http://{addr}/xbpq") }));
+        let xbpq = create_spider_with_timeout(xbpq_site, Duration::from_secs(5)).unwrap();
+        let xstream = xbpq
+            .resolve_play_url("线路1", &format!("http://{addr}/xbpq/play/1"))
+            .await
+            .unwrap();
+        assert_eq!(xstream.url, "https://cdn.test/secret.m3u8");
+
+        // 4. Dedicated XyqHikerSpider (CSS/Jsoup engine)
+        let mut xyq_site = test_site("xyq_1", SiteType::Js, "csp_XYQHiker", true);
+        xyq_site.ext = Some(serde_json::json!({
+            "首页推荐链接": format!("http://{addr}/xyq/home"),
+            "分类名称": "电影&剧集",
+            "分类名称替换词": "1&2",
+            "分类列表数组规则": "ul.xyq-list&&li",
+            "分类片单标题": "a&&title",
+            "分类片单图片": "img&&data-original||src",
+            "分类片单副标题": ".rem&&Text",
+            "分类片单链接": "a&&href"
+        }));
+        assert_eq!(detect_native_csp(&xyq_site), Some(NativeCspKind::XyqHiker));
+        let xyq = create_spider_with_timeout(xyq_site, Duration::from_secs(5)).unwrap();
+        let (xyq_cats, xyq_items) = xyq.home().await.unwrap();
+        assert_eq!(xyq_cats.len(), 2);
+        assert_eq!(xyq_items[0].title, "盗梦空间");
+        assert_eq!(xyq_items[0].poster, "https://img.test/88.jpg");
+
+        // 5. AppGetSpider AES-128-CBC envelope decryption
+        let mut appget_site = test_site("appget_1", SiteType::Js, "csp_AppGet", true);
+        appget_site.ext = Some(serde_json::json!({
+            "url": format!("http://{addr}"),
+            "dataKey": aes_key,
+            "dataIv": aes_key
+        }));
+        let appget = create_spider_with_timeout(appget_site, Duration::from_secs(5)).unwrap();
+        let (ag_cats, ag_items) = appget.home().await.unwrap();
+        assert_eq!(ag_cats[0].type_name, "4K电影");
+        assert_eq!(ag_items[0].title, "星际穿越");
+
+        // 6. Android LAN T4 Spider Bridge transparently executes `csp_TestGuard` + parses T4 `filters`!
+        let guard_site = test_site("csp_TestGuard", SiteType::Js, "csp_TestGuard", true);
+        assert!(is_android_only_jar_site(&guard_site));
+        assert!(!is_site_runnable(&guard_site));
+        set_remote_jar_bridge(Some(format!("http://{addr}/t4")), Some("1234".into()));
+        assert!(is_site_runnable(&guard_site));
+        let bridged = create_spider_with_timeout(guard_site, Duration::from_secs(5)).unwrap();
+        let (b_cats, b_items) = bridged.home().await.unwrap();
+        set_remote_jar_bridge(None, None);
+        assert_eq!(b_cats[0].type_name, "桥接电影");
+        assert_eq!(b_cats[0].filters.len(), 1);
+        assert_eq!(b_cats[0].filters[0].key, "year");
+        assert_eq!(b_items[0].title, "局域网桥接片");
+
+        // 7. CMS XML with bare `&` and nested `<p><b>` inside `<des>` + query param dedup
+        let xml_site = test_site(
+            "xml_bare_amp",
+            SiteType::Xml,
+            &format!("http://{addr}/xml?ac=videolist"),
+            true,
+        );
+        let xml_sp = create_spider_with_timeout(xml_site, Duration::from_secs(5)).unwrap();
+        let det = xml_sp.detail("1").await.unwrap();
+        assert_eq!(det.summary.title, "Fast & Furious");
+        assert_eq!(det.summary.poster, "https://a.test/1.jpg?a=1&b=2");
+        assert_eq!(det.content.as_deref(), Some("Action movie"));
+
+        // 8. WebDAV `dav://` normalization & `&amp;` multi-chunk XML parsing
+        assert_eq!(
+            normalize_dav_scheme("davs://user:pass@nas.local/dav"),
+            "https://user:pass@nas.local/dav"
+        );
+        let dav_xml = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Fast%20%26%20Furious.mkv</d:href><d:propstat><d:prop><d:displayname>Fast &amp; Furious.mkv</d:displayname><d:getcontentlength>1024</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let entries = parse_propfind_xml("dav", dav_xml).unwrap();
+        assert_eq!(entries[0].display_name, "Fast & Furious.mkv");
+
+        // 9. NetDisk `sanitize_header_secret` strips Authorization: Bearer
+        assert_eq!(
+            sanitize_header_secret("Authorization: Bearer tok_abc123\n"),
+            "tok_abc123"
+        );
 
         server.await.unwrap();
     }

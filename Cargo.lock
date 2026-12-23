@@ -712,6 +712,7 @@ version = "0.4.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367"
 dependencies = [
+ "brotli",
  "compression-core",
  "flate2",
  "memchr",
@@ -757,13 +758,14 @@ dependencies = [
  "chrono",
  "core-model",
  "encoding_rs",
+ "flate2",
  "json5",
  "md-5",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "tracing",
  "url",
@@ -780,6 +782,7 @@ dependencies = [
  "core-player",
  "core-spider",
  "core-storage",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -809,6 +812,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "core-model",
+ "encoding_rs",
+ "flate2",
  "quick-xml",
  "reqwest",
  "serde",
@@ -853,6 +858,8 @@ dependencies = [
  "cbc",
  "core-model",
  "core-storage",
+ "encoding_rs",
+ "hmac",
  "md-5",
  "quick-xml",
  "quickjs-jit",
@@ -860,6 +867,8 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
+ "sha2",
  "tokio",
  "tracing",
  "url",
@@ -878,7 +887,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "tracing",
  "url",
@@ -1251,7 +1260,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "subtle",
  "zeroize",
@@ -3026,7 +3035,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "simplecss",
  "skrifa",
  "taffy",
@@ -3118,7 +3127,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
 ]
 
@@ -3249,7 +3258,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tar",
  "thiserror",
  "zip",
@@ -3520,7 +3529,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3534,7 +3543,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3548,7 +3557,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -4493,7 +4502,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "spki",
  "zeroize",
@@ -4915,17 +4924,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]

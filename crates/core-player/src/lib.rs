@@ -37,6 +37,12 @@ pub trait PlayerBackend: Send + Sync {
     fn set_rate(&mut self, rate: f32) -> Result<(), AppError>;
     fn set_audio_track(&mut self, track_id: i32) -> Result<(), AppError>;
     fn set_subtitle_track(&mut self, track_id: i32) -> Result<(), AppError>;
+    fn set_volume(&mut self, _volume: u8) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_muted(&mut self, _muted: bool) -> Result<(), AppError> {
+        Ok(())
+    }
     fn state(&self) -> PlayerState;
 }
 

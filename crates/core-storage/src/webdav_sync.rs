@@ -1,7 +1,9 @@
-//! WebDAV cross-device incremental sync using timestamped JSON snapshots and
-//! Last-Write-Wins (LWW by `updated_at`) conflict resolution (SPEC Section 4 & Phase 3).
+//! WebDAV cross-device incremental sync using timestamped JSON snapshots,
+//! Last-Write-Wins (LWW by `updated_at`) conflict resolution, deletion tombstones,
+//! `ETag`/`If-Match` optimistic concurrency, recursive `MKCOL`, and LAN TLS fallback.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::fmt;
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;
 use core_model::{AppError, FavoriteItem, RepoRecord, SiteRule, WatchHistory};
+use reqwest::header::{ETAG, IF_MATCH};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -62,6 +65,15 @@ pub struct SyncSiteRule {
     pub updated_at: i64,
 }
 
+/// Deletion tombstone propagated across devices so deleted items do not resurrect on sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncTombstone {
+    /// One of `"repo"`, `"history"`, `"favorite"`, `"site_rule"`.
+    pub kind: String,
+    pub id: String,
+    pub deleted_at: i64,
+}
+
 /// Portable JSON snapshot uploaded to and downloaded from WebDAV.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSnapshot {
@@ -76,6 +88,8 @@ pub struct SyncSnapshot {
     pub favorites: Vec<FavoriteItem>,
     #[serde(default)]
     pub site_rules: Vec<SyncSiteRule>,
+    #[serde(default)]
+    pub tombstones: Vec<SyncTombstone>,
 }
 
 /// Summary returned after a bidirectional WebDAV sync run.
@@ -132,9 +146,11 @@ pub async fn load_webdav_config(storage: &Storage) -> Result<Option<WebDavSyncCo
     }))
 }
 
-/// Pure Last-Write-Wins merge of a `local` and `remote` [`SyncSnapshot`].
+/// Pure Last-Write-Wins merge of a `local` and `remote` [`SyncSnapshot`] with tombstone support.
 ///
 /// Conflict resolution rules:
+/// - `tombstones` (by `(kind, id)`): highest `deleted_at` wins.
+/// - Any record whose matching tombstone has `deleted_at > record_ts` is suppressed.
 /// - `repos` (by `id`): higher `updated_at` wins; ties keep `local`. At most one
 ///   repo remains `is_active = true` (the active repo with the highest `updated_at`).
 /// - `watch_history` (by `id`): higher `updated_at` wins; ties keep `local`.
@@ -145,6 +161,25 @@ pub fn merge_snapshots(
     remote: &SyncSnapshot,
     device_id: impl Into<String>,
 ) -> SyncSnapshot {
+    // 0. Merge tombstones (max deleted_at per (kind, id))
+    let mut tomb_map: HashMap<(String, String), i64> = HashMap::new();
+    for t in local.tombstones.iter().chain(remote.tombstones.iter()) {
+        let key = (t.kind.clone(), t.id.clone());
+        tomb_map
+            .entry(key)
+            .and_modify(|ts| {
+                if t.deleted_at > *ts {
+                    *ts = t.deleted_at;
+                }
+            })
+            .or_insert(t.deleted_at);
+    }
+    let is_deleted = |kind: &str, id: &str, item_ts: i64| -> bool {
+        tomb_map
+            .get(&(kind.to_string(), id.to_string()))
+            .is_some_and(|&del_ts| del_ts > item_ts)
+    };
+
     // 1. Repos (LWW by updated_at)
     let mut repos_map: HashMap<String, SyncRepoMeta> = HashMap::new();
     for r in &local.repos {
@@ -158,7 +193,10 @@ pub fn merge_snapshots(
             }
         }
     }
-    let mut repos: Vec<SyncRepoMeta> = repos_map.into_values().collect();
+    let mut repos: Vec<SyncRepoMeta> = repos_map
+        .into_values()
+        .filter(|r| !is_deleted("repo", &r.id, r.updated_at))
+        .collect();
     // Enforce single active repo invariant: keep the active repo with newest updated_at.
     if let Some(winning_active_id) = repos
         .iter()
@@ -189,7 +227,10 @@ pub fn merge_snapshots(
             }
         }
     }
-    let mut watch_history: Vec<WatchHistory> = history_map.into_values().collect();
+    let mut watch_history: Vec<WatchHistory> = history_map
+        .into_values()
+        .filter(|h| !is_deleted("history", &h.id, h.updated_at))
+        .collect();
     watch_history.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -209,7 +250,10 @@ pub fn merge_snapshots(
             }
         }
     }
-    let mut favorites: Vec<FavoriteItem> = fav_map.into_values().collect();
+    let mut favorites: Vec<FavoriteItem> = fav_map
+        .into_values()
+        .filter(|f| !is_deleted("favorite", &f.id, f.created_at))
+        .collect();
     favorites.sort_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
@@ -229,8 +273,21 @@ pub fn merge_snapshots(
             }
         }
     }
-    let mut site_rules: Vec<SyncSiteRule> = rule_map.into_values().collect();
+    let mut site_rules: Vec<SyncSiteRule> = rule_map
+        .into_values()
+        .filter(|r| !is_deleted("site_rule", &r.site_key, r.updated_at))
+        .collect();
     site_rules.sort_by(|a, b| a.site_key.cmp(&b.site_key));
+
+    let mut tombstones: Vec<SyncTombstone> = tomb_map
+        .into_iter()
+        .map(|((kind, id), deleted_at)| SyncTombstone {
+            kind,
+            id,
+            deleted_at,
+        })
+        .collect();
+    tombstones.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.id.cmp(&b.id)));
 
     SyncSnapshot {
         schema_version: SYNC_SCHEMA_VERSION,
@@ -240,6 +297,7 @@ pub fn merge_snapshots(
         watch_history,
         favorites,
         site_rules,
+        tombstones,
     }
 }
 
@@ -260,7 +318,7 @@ impl WebDavSyncClient {
         Self { timeout }
     }
 
-    fn build_client(&self, target_url: &str) -> Result<reqwest::Client, AppError> {
+    fn build_client(&self, target_url: &str, insecure: bool) -> Result<reqwest::Client, AppError> {
         let is_local = Url::parse(target_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -271,12 +329,15 @@ impl WebDavSyncClient {
         if is_local {
             builder = builder.no_proxy();
         }
+        if insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
         builder
             .build()
             .map_err(|e| AppError::Network(format!("WebDAV sync client build error: {e}")))
     }
 
-    fn target_url(&self, cfg: &WebDavSyncConfig) -> Result<Url, AppError> {
+    fn base_and_target_url(&self, cfg: &WebDavSyncConfig) -> Result<(Url, Url), AppError> {
         let mut base_str = cfg.endpoint_url.trim().to_string();
         if !base_str.ends_with('/') {
             base_str.push('/');
@@ -289,8 +350,10 @@ impl WebDavSyncClient {
                 "WebDAV remote_path cannot be empty".into(),
             ));
         }
-        base.join(rel)
-            .map_err(|e| AppError::Storage(format!("Invalid WebDAV remote_path '{rel}': {e}")))
+        let target = base
+            .join(rel)
+            .map_err(|e| AppError::Storage(format!("Invalid WebDAV remote_path '{rel}': {e}")))?;
+        Ok((base, target))
     }
 
     fn auth_header(cfg: &WebDavSyncConfig) -> String {
@@ -303,19 +366,41 @@ impl WebDavSyncClient {
         &self,
         cfg: &WebDavSyncConfig,
     ) -> Result<Option<SyncSnapshot>, AppError> {
-        let url = self.target_url(cfg)?;
-        let client = self.build_client(url.as_str())?;
+        let (snap, _) = self.download_snapshot_with_etag(cfg).await?;
+        Ok(snap)
+    }
+
+    /// Downloads the remote JSON snapshot along with its `ETag` header (if present).
+    pub async fn download_snapshot_with_etag(
+        &self,
+        cfg: &WebDavSyncConfig,
+    ) -> Result<(Option<SyncSnapshot>, Option<String>), AppError> {
+        let (_, url) = self.base_and_target_url(cfg)?;
+        let auth = Self::auth_header(cfg);
         debug!(target: "core_storage", path = %url.path(), "Downloading WebDAV sync snapshot");
 
-        let resp = client
+        let client = self.build_client(url.as_str(), false)?;
+        let resp = match client
             .get(url.clone())
-            .header("Authorization", Self::auth_header(cfg))
+            .header("Authorization", &auth)
             .send()
             .await
-            .map_err(|e| AppError::Network(format!("WebDAV GET failed: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(first_err) if is_tls_error(&first_err) => {
+                let insecure = self.build_client(url.as_str(), true)?;
+                insecure
+                    .get(url.clone())
+                    .header("Authorization", &auth)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::Network(format!("WebDAV GET failed: {e}")))?
+            }
+            Err(e) => return Err(AppError::Network(format!("WebDAV GET failed: {e}"))),
+        };
 
         if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+            return Ok((None, None));
         }
         if !resp.status().is_success() {
             return Err(AppError::Network(format!(
@@ -324,36 +409,71 @@ impl WebDavSyncClient {
             )));
         }
 
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let snapshot = resp
             .json::<SyncSnapshot>()
             .await
             .map_err(|e| AppError::Storage(format!("Corrupted remote WebDAV snapshot: {e}")))?;
-        Ok(Some(snapshot))
+        Ok((Some(snapshot), etag))
     }
 
-    /// Uploads a JSON snapshot to WebDAV (`MKCOL` parent folder best-effort, then `PUT`).
+    /// Ensures every nested parent collection in `remote_path` exists via recursive `MKCOL`.
+    async fn ensure_parent_collections(
+        &self,
+        client: &reqwest::Client,
+        base: &Url,
+        remote_path: &str,
+        auth: &str,
+    ) {
+        let rel = remote_path.trim().trim_start_matches('/');
+        let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() <= 1 {
+            return;
+        }
+        let Ok(mkcol) = Method::from_bytes(b"MKCOL") else {
+            return;
+        };
+        let mut prefix = String::new();
+        for dir in &segments[..segments.len() - 1] {
+            prefix.push_str(dir);
+            prefix.push('/');
+            if let Ok(dir_url) = base.join(&prefix) {
+                let _ = client
+                    .request(mkcol.clone(), dir_url)
+                    .header("Authorization", auth)
+                    .send()
+                    .await;
+            }
+        }
+    }
+
+    /// Uploads a JSON snapshot to WebDAV (recursive `MKCOL` parents, then `PUT`).
     pub async fn upload_snapshot(
         &self,
         cfg: &WebDavSyncConfig,
         snapshot: &SyncSnapshot,
     ) -> Result<(), AppError> {
-        let url = self.target_url(cfg)?;
-        let client = self.build_client(url.as_str())?;
+        let _ = self.upload_snapshot_if_match(cfg, snapshot, None).await?;
+        Ok(())
+    }
+
+    /// Uploads a JSON snapshot with optional `If-Match` optimistic concurrency check.
+    /// Returns `Ok(true)` on 2xx success, `Ok(false)` on `412 Precondition Failed`,
+    /// or `Err(...)` on network / HTTP errors.
+    pub async fn upload_snapshot_if_match(
+        &self,
+        cfg: &WebDavSyncConfig,
+        snapshot: &SyncSnapshot,
+        if_match_etag: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let (base, url) = self.base_and_target_url(cfg)?;
         let auth = Self::auth_header(cfg);
-
-        // Best-effort MKCOL on parent collection if remote_path has a subdirectory.
-        if cfg.remote_path.trim().trim_start_matches('/').contains('/') {
-            if let Ok(parent_url) = url.join("./") {
-                if let Ok(mkcol) = Method::from_bytes(b"MKCOL") {
-                    let _ = client
-                        .request(mkcol, parent_url)
-                        .header("Authorization", &auth)
-                        .send()
-                        .await;
-                }
-            }
-        }
-
         let payload = serde_json::to_vec_pretty(snapshot)
             .map_err(|e| AppError::Storage(format!("Failed serializing sync snapshot: {e}")))?;
 
@@ -364,29 +484,54 @@ impl WebDavSyncClient {
             "Uploading WebDAV sync snapshot"
         );
 
-        let resp = client
-            .put(url)
-            .header("Authorization", auth)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .body(payload)
-            .send()
-            .await
-            .map_err(|e| {
-                warn!(target: "core_storage", error = %e, "WebDAV PUT failed");
-                AppError::Network(format!("WebDAV PUT failed: {e}"))
-            })?;
+        let send_put = |client: &reqwest::Client| {
+            let mut req = client
+                .put(url.clone())
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(payload.clone());
+            if let Some(etag) = if_match_etag {
+                req = req.header(IF_MATCH, etag);
+            }
+            req.send()
+        };
 
+        let client = self.build_client(url.as_str(), false)?;
+        self.ensure_parent_collections(&client, &base, &cfg.remote_path, &auth)
+            .await;
+
+        let resp = match send_put(&client).await {
+            Ok(r) => r,
+            Err(first_err) if is_tls_error(&first_err) => {
+                let insecure = self.build_client(url.as_str(), true)?;
+                self.ensure_parent_collections(&insecure, &base, &cfg.remote_path, &auth)
+                    .await;
+                send_put(&insecure).await.map_err(|e| {
+                    warn!(target: "core_storage", error = %e, "WebDAV PUT failed");
+                    AppError::Network(format!("WebDAV PUT failed: {e}"))
+                })?
+            }
+            Err(e) => {
+                warn!(target: "core_storage", error = %e, "WebDAV PUT failed");
+                return Err(AppError::Network(format!("WebDAV PUT failed: {e}")));
+            }
+        };
+
+        if resp.status() == StatusCode::PRECONDITION_FAILED {
+            return Ok(false);
+        }
         if !resp.status().is_success() {
             return Err(AppError::Network(format!(
                 "WebDAV PUT returned HTTP {}",
                 resp.status()
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Executes full bidirectional sync:
-    /// export local -> download remote -> LWW merge -> apply to local SQLite -> upload merged snapshot.
+    /// Executes full bidirectional sync with optimistic `ETag` / `If-Match` retry:
+    /// export local -> download remote (+ETag) -> LWW + tombstone merge -> conditional PUT
+    /// (re-downloading and re-merging once on HTTP 412 conflict) -> apply merged snapshot locally.
     pub async fn sync_bidirectional(
         &self,
         storage: &Storage,
@@ -395,29 +540,54 @@ impl WebDavSyncClient {
     ) -> Result<SyncReport, AppError> {
         let device_id = device_id.into();
         let local = storage.export_sync_snapshot(&device_id).await?;
-        let remote = self.download_snapshot(cfg).await?;
-        let remote_found = remote.is_some();
 
-        let merged = match remote {
-            Some(rem) => merge_snapshots(&local, &rem, &device_id),
-            None => local,
-        };
+        let mut last_remote_found = false;
+        let mut final_merged: Option<SyncSnapshot> = None;
+
+        for attempt in 0..2 {
+            let (remote, etag) = self.download_snapshot_with_etag(cfg).await?;
+            last_remote_found = remote.is_some();
+
+            let merged = match remote {
+                Some(rem) => merge_snapshots(&local, &rem, &device_id),
+                None => local.clone(),
+            };
+
+            let accepted = self
+                .upload_snapshot_if_match(cfg, &merged, etag.as_deref())
+                .await?;
+            if accepted {
+                final_merged = Some(merged);
+                break;
+            }
+            debug!(
+                target: "core_storage",
+                attempt,
+                "WebDAV ETag conflict (HTTP 412); re-downloading and re-merging"
+            );
+        }
+
+        let merged = final_merged.ok_or_else(|| {
+            AppError::Network(
+                "WebDAV sync conflict (HTTP 412 Precondition Failed) persisted after retry".into(),
+            )
+        })?;
 
         storage.apply_sync_snapshot(&merged).await?;
-        self.upload_snapshot(cfg, &merged).await?;
 
         info!(
             target: "core_storage",
-            remote_found,
+            remote_found = last_remote_found,
             repos = merged.repos.len(),
             history = merged.watch_history.len(),
             favorites = merged.favorites.len(),
             rules = merged.site_rules.len(),
+            tombstones = merged.tombstones.len(),
             "WebDAV bidirectional sync completed"
         );
 
         Ok(SyncReport {
-            remote_found,
+            remote_found: last_remote_found,
             uploaded: true,
             merged_repos: merged.repos.len(),
             merged_history: merged.watch_history.len(),
@@ -426,6 +596,24 @@ impl WebDavSyncClient {
             synced_at: merged.exported_at,
         })
     }
+}
+
+fn is_tls_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("tls")
+            || msg.contains("ssl")
+            || msg.contains("cert")
+            || msg.contains("handshake")
+            || msg.contains("unknown issuer")
+            || msg.contains("bad certificate")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 /// Helper converting [`RepoRecord`] into [`SyncRepoMeta`] (stripping `raw_json`).

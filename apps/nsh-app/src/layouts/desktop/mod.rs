@@ -23,6 +23,7 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::native_video_surface;
 use crate::design::{
     GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer, inner_radius,
 };
@@ -281,9 +282,25 @@ fn mini_player_pip(store: AppStore) -> impl IntoElement {
             .w(px(320.0))
             .h(px(180.0))
             .z_index(45)
+            .overflow_hidden()
+            .bg(rgb(0x000000))
             .p_3()
             .justify_between()
             .rounded(px(Radius::CARD))
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .child(native_video_surface(store)),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+                    .bg(rgba(0x090b1080)),
+            )
             .child(
                 view()
                     .flex_row()

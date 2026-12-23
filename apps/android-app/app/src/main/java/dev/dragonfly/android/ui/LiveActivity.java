@@ -434,10 +434,16 @@ public class LiveActivity extends AppCompatActivity {
 
         EditText nameEt = Theme.makeInput(this, "直播源名称（选填）");
         EditText urlEt = Theme.makeInput(this, "独立 M3U / TXT 直播源地址");
-        String existingUrl = CoreBridge.getKvSync("custom_live_url");
-        String existingName = CoreBridge.getKvSync("custom_live_name");
-        if (existingName != null) nameEt.setText(existingName);
-        if (existingUrl != null) urlEt.setText(existingUrl);
+        CoreBridge.getKv("custom_live_name", (ok, env, err) -> {
+            if (ok && env != null && !env.isNull("data") && !isFinishing()) {
+                nameEt.setText(env.optString("data", ""));
+            }
+        });
+        CoreBridge.getKv("custom_live_url", (ok, env, err) -> {
+            if (ok && env != null && !env.isNull("data") && !isFinishing()) {
+                urlEt.setText(env.optString("data", ""));
+            }
+        });
         box.addView(nameEt);
         LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -448,9 +454,12 @@ public class LiveActivity extends AppCompatActivity {
                 .setTitle("独立直播源设置")
                 .setView(box)
                 .setPositiveButton("保存并加载", (d, w) -> {
-                    CoreBridge.setKvSync("custom_live_url", urlEt.getText().toString().trim());
-                    CoreBridge.setKvSync("custom_live_name", nameEt.getText().toString().trim());
-                    loadLiveSources(0);
+                    String newUrl = urlEt.getText().toString().trim();
+                    String newName = nameEt.getText().toString().trim();
+                    CoreBridge.setKv("custom_live_name", newName, (ok1, e1, er1) ->
+                            CoreBridge.setKv("custom_live_url", newUrl, (ok2, e2, er2) -> {
+                                if (!isFinishing()) loadLiveSources(0);
+                            }));
                 })
                 .setNeutralButton("切换仓内直播源", (d, w) -> showRepoLivePicker())
                 .setNegativeButton("取消", null)
@@ -469,11 +478,12 @@ public class LiveActivity extends AppCompatActivity {
         }
         Theme.makeDarkAlert(this)
                 .setTitle("选择仓库直播源")
-                .setItems(names, (d, which) -> {
-                    String customUrl = CoreBridge.getKvSync("custom_live_url");
-                    int offset = (customUrl != null && !customUrl.trim().isEmpty()) ? 1 : 0;
+                .setItems(names, (d, which) -> CoreBridge.getKv("custom_live_url", (ok, env, err) -> {
+                    if (isFinishing()) return;
+                    String customUrl = (ok && env != null && !env.isNull("data")) ? env.optString("data", "") : "";
+                    int offset = !customUrl.trim().isEmpty() ? 1 : 0;
                     loadLiveSources(which + offset);
-                })
+                }))
                 .show();
     }
 

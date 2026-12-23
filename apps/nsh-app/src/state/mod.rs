@@ -16,8 +16,9 @@ use core_config::{
     parse_subscription_bytes,
 };
 use core_live::{
-    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, fetch_playlist, fetch_xmltv_epg,
-    parse_playlist, probe_channels,
+    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, fetch_epg_for_channel,
+    fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url, parse_playlist,
+    probe_channels_with_headers,
 };
 use core_model::{
     Category, EpgProgram, Episode, FavoriteItem, LiveChannel, LiveGroup, LiveSourceConfig,
@@ -30,8 +31,8 @@ use core_player::{
 };
 use core_spider::{
     AggregateSearchConfig, AggregateSearcher, CloudDriveCredentials, SearchTarget,
-    create_spider_with_storage, is_site_runnable, resolve_play_via_parses,
-    set_global_cloud_credentials, should_try_external_parses,
+    create_spider_with_storage, is_searchable_for_aggregate, is_site_runnable,
+    resolve_play_via_parses, set_global_cloud_credentials, should_try_external_parses,
 };
 use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
@@ -61,17 +62,174 @@ struct StoreRuntime {
     storage: Storage,
     logs: RollingLogStore,
     epg_cache: Arc<EpgCache>,
+    epg_templates: std::sync::Mutex<Vec<String>>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     media_proxy: Option<LocalMediaProxy>,
     backend_name: String,
     demo_url: AsyncMutex<Option<String>>,
-    lan_push_url: AsyncMutex<Option<String>>,
+    lan_push_handle: AsyncMutex<Option<lan_push::LanPushHandle>>,
+    spider_pool: std::sync::Mutex<HashMap<String, Arc<dyn core_spider::SpiderEngine>>>,
+    storage_open_warning: Option<String>,
     repo_gen: std::sync::atomic::AtomicU64,
     play_seq: std::sync::atomic::AtomicU64,
     live_seq: std::sync::atomic::AtomicU64,
 }
 
 impl StoreRuntime {
+    fn get_or_create_spider(
+        &self,
+        site: SiteConfig,
+        timeout: Duration,
+    ) -> Result<Arc<dyn core_spider::SpiderEngine>, core_model::AppError> {
+        let key = site.key.clone();
+        if let Ok(guard) = self.spider_pool.lock()
+            && let Some(existing) = guard.get(&key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let engine = create_spider_with_storage(site, timeout, Some(self.storage.clone()))?;
+        if let Ok(mut guard) = self.spider_pool.lock() {
+            guard.insert(key, Arc::clone(&engine));
+        }
+        Ok(engine)
+    }
+
+    fn clear_spider_pool(&self) {
+        if let Ok(mut guard) = self.spider_pool.lock() {
+            guard.clear();
+        }
+    }
+
+    fn set_epg_templates(&self, templates: Vec<String>) {
+        if let Ok(mut guard) = self.epg_templates.lock() {
+            *guard = templates;
+        }
+    }
+
+    fn get_epg_templates(&self) -> Vec<String> {
+        self.epg_templates
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    async fn load_epg_sources(
+        &self,
+        src_epg: Option<&str>,
+        parsed_epg_urls: &[String],
+        is_demo: bool,
+        epg_date: &str,
+    ) {
+        let mut all_urls: Vec<String> = Vec::new();
+        if let Some(raw) = src_epg {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !all_urls.iter().any(|u| u == part) {
+                    all_urls.push(part.to_string());
+                }
+            }
+        }
+        for u in parsed_epg_urls {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !all_urls.iter().any(|existing| existing == trimmed) {
+                all_urls.push(trimmed.to_string());
+            }
+        }
+
+        let mut templates = Vec::new();
+        let mut bulk_urls = Vec::new();
+        for u in all_urls {
+            if is_per_channel_epg_url(&u) {
+                templates.push(u);
+            } else {
+                bulk_urls.push(u);
+            }
+        }
+        self.set_epg_templates(templates);
+
+        let tz_offset_secs = Local::now().offset().local_minus_utc();
+        let today = Local::now().date_naive();
+        let keep_dates: Vec<String> = (-1i64..=1i64)
+            .filter_map(|delta| {
+                today
+                    .checked_add_signed(chrono::Duration::days(delta))
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+            })
+            .collect();
+
+        for epg_u in bulk_urls {
+            if let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(10)).await
+                && !xmltv.programs.is_empty()
+            {
+                if is_demo {
+                    self.epg_cache.insert_xmltv(epg_date, xmltv);
+                } else {
+                    self.epg_cache
+                        .insert_xmltv_by_program_date(xmltv, tz_offset_secs);
+                    self.epg_cache.retain_dates(&keep_dates);
+                }
+                break;
+            }
+        }
+    }
+
+    async fn query_channel_epg(
+        &self,
+        ch: &LiveChannel,
+        is_demo: bool,
+        epg_date: &str,
+        epg_ts: i64,
+    ) -> (Option<EpgProgram>, Option<EpgProgram>) {
+        let mut candidates: Vec<&str> = Vec::with_capacity(3);
+        if let Some(ref id) = ch.tvg_id
+            && !id.trim().is_empty()
+        {
+            candidates.push(id.trim());
+        }
+        if let Some(ref tn) = ch.tvg_name
+            && !tn.trim().is_empty()
+            && !candidates.contains(&tn.trim())
+        {
+            candidates.push(tn.trim());
+        }
+        if !ch.name.trim().is_empty() && !candidates.contains(&ch.name.trim()) {
+            candidates.push(ch.name.trim());
+        }
+
+        for name in &candidates {
+            let (curr, next) = self.epg_cache.current_and_next(epg_date, name, epg_ts);
+            if curr.is_some() || next.is_some() {
+                return (curr, next);
+            }
+        }
+
+        if !is_demo {
+            let templates = self.get_epg_templates();
+            let tz_offset_secs = Local::now().offset().local_minus_utc();
+            for tpl in templates {
+                for name in &candidates {
+                    if let Ok(progs) = fetch_epg_for_channel(
+                        &tpl,
+                        name,
+                        epg_date,
+                        tz_offset_secs,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                        && !progs.is_empty()
+                    {
+                        self.epg_cache.insert_programs(epg_date, progs);
+                        let (curr, next) = self.epg_cache.current_and_next(epg_date, name, epg_ts);
+                        if curr.is_some() || next.is_some() {
+                            return (curr, next);
+                        }
+                    }
+                }
+            }
+        }
+
+        (None, None)
+    }
+
     fn proxy_stream_url(
         &self,
         url: &str,
@@ -92,9 +250,17 @@ impl StoreRuntime {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
+        let mut storage_open_warning: Option<String> = None;
         let storage = match &data_root {
-            Some(dir) => Storage::open(dir.join("omnibox.db"))
-                .unwrap_or_else(|_| Storage::open_in_memory().expect("in-memory sqlite")),
+            Some(dir) => match Storage::open(dir.join("omnibox.db")) {
+                Ok(s) => s,
+                Err(e) => {
+                    storage_open_warning = Some(format!(
+                        "本地数据库打开失败（{e}），当前降级为临时内存模式，退出后数据不会保存！"
+                    ));
+                    Storage::open_in_memory().expect("in-memory sqlite")
+                }
+            },
             None => Storage::open_in_memory().expect("in-memory sqlite"),
         };
 
@@ -106,12 +272,18 @@ impl StoreRuntime {
         };
         let logs = RollingLogStore::open(&log_file).expect("open rolling log store");
 
-        let mpv_cfg = if is_headless {
-            MpvConfig::headless()
+        let force_mpv = std::env::var("OMNIBOX_USE_LIBMPV")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let backend = if is_headless {
+            DesktopPlayerBackend::headless_controller()
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) && !force_mpv {
+            // On Apple platforms, nsh's embedded AVPlayer `<video>` surface + LocalMediaProxy
+            // renders directly inside the app window (avoiding detached libmpv windows).
+            DesktopPlayerBackend::headless_controller()
         } else {
-            MpvConfig::default()
+            DesktopPlayerBackend::auto(MpvConfig::default())
         };
-        let backend = DesktopPlayerBackend::auto(mpv_cfg);
         let backend_name = if !is_headless && backend.backend_name() == "headless" {
             "native-av".to_string()
         } else {
@@ -142,11 +314,14 @@ impl StoreRuntime {
             storage,
             logs,
             epg_cache: Arc::new(EpgCache::new()),
+            epg_templates: std::sync::Mutex::new(Vec::new()),
             player: Arc::new(AsyncMutex::new(controller)),
             media_proxy,
             backend_name,
             demo_url: AsyncMutex::new(None),
-            lan_push_url: AsyncMutex::new(None),
+            lan_push_handle: AsyncMutex::new(None),
+            spider_pool: std::sync::Mutex::new(HashMap::new()),
+            storage_open_warning,
             repo_gen: std::sync::atomic::AtomicU64::new(0),
             play_seq: std::sync::atomic::AtomicU64::new(0),
             live_seq: std::sync::atomic::AtomicU64::new(0),
@@ -741,31 +916,31 @@ impl AppStore {
                 let webdav_cfg = load_webdav_config(&rt.storage).await.ok().flatten();
                 let cloud_creds = (
                     rt.storage
-                        .get_kv("cloud_quark_cookie")
+                        .get_secret_or_migrate_plain_kv("cloud_quark_cookie")
                         .await
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
                     rt.storage
-                        .get_kv("cloud_uc_cookie")
+                        .get_secret_or_migrate_plain_kv("cloud_uc_cookie")
                         .await
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
                     rt.storage
-                        .get_kv("cloud_ali_token")
+                        .get_secret_or_migrate_plain_kv("cloud_ali_token")
                         .await
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
                     rt.storage
-                        .get_kv("cloud_115_cookie")
+                        .get_secret_or_migrate_plain_kv("cloud_115_cookie")
                         .await
                         .ok()
                         .flatten()
                         .unwrap_or_default(),
                     rt.storage
-                        .get_kv("cloud_bili_cookie")
+                        .get_secret_or_migrate_plain_kv("cloud_bili_cookie")
                         .await
                         .ok()
                         .flatten()
@@ -789,9 +964,42 @@ impl AppStore {
                         &cloud_creds.4,
                     );
                 }
+                let bridge_url = rt
+                    .storage
+                    .get_kv("remote_jar_bridge_url")
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let bridge_pin = rt
+                    .storage
+                    .get_secret_or_migrate_plain_kv("remote_jar_bridge_pin")
+                    .await
+                    .ok()
+                    .flatten();
+                if !bridge_url.trim().is_empty() {
+                    core_spider::set_remote_jar_bridge(
+                        Some(bridge_url.trim().to_string()),
+                        bridge_pin,
+                    );
+                }
+
+                let synced_active_id_needing_fetch = active_rec
+                    .as_ref()
+                    .filter(|rec| {
+                        rec.raw_json
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                    })
+                    .map(|rec| rec.id.clone());
 
                 let active_parsed = active_rec.and_then(|rec| {
                     let raw = rec.raw_json?;
+                    if raw.trim().is_empty() {
+                        return None;
+                    }
                     let parsed = parse_subscription_bytes(
                         raw.as_bytes(),
                         Some("application/json"),
@@ -812,6 +1020,7 @@ impl AppStore {
                 let _ = tx.send((
                     repos,
                     active_parsed,
+                    synced_active_id_needing_fetch,
                     history,
                     favorites,
                     layout,
@@ -827,6 +1036,7 @@ impl AppStore {
             if let Ok((
                 repos,
                 active_parsed,
+                synced_active_id_needing_fetch,
                 history,
                 favorites,
                 layout,
@@ -872,8 +1082,13 @@ impl AppStore {
                         .cloud_drive_status
                         .set(format!("已预配置 {cloud_n} 项网盘凭据（已持久化）"));
                 }
+                if let Some(ref warn) = store.rt().storage_open_warning {
+                    store.log_error("storage", warn);
+                }
                 if let Some(repo) = active_parsed {
                     store.apply_loaded_repo(repo);
+                } else if let Some(refetch_id) = synced_active_id_needing_fetch {
+                    store.switch_saved_repo(refetch_id);
                 }
             }
         });
@@ -1421,6 +1636,8 @@ impl AppStore {
             self.repo_gen.get_untracked(),
             std::sync::atomic::Ordering::Release,
         );
+        self.rt().clear_spider_pool();
+        core_model::hosts::set_host_overrides(&[]);
         self.active_repo.set(None);
         self.sites.set(Vec::new());
         self.active_site_key.set(None);
@@ -1467,7 +1684,7 @@ impl AppStore {
                     let _ = tx.send(Err("未找到已激活的仓库".to_string()));
                     return;
                 };
-                if let Some(raw) = rec.raw_json {
+                if let Some(raw) = rec.raw_json.filter(|r| !r.trim().is_empty()) {
                     match parse_subscription_bytes(
                         raw.as_bytes(),
                         Some("application/json"),
@@ -1477,6 +1694,8 @@ impl AppStore {
                     ) {
                         Ok(parsed) => {
                             if let ParsedSubscription::SingleRepo(mut repo) = parsed.subscription {
+                                repo.id = rec.id.clone();
+                                repo.name = rec.name.clone();
                                 repo.sites = apply_site_rules(repo.sites, &rules);
                                 let _ = tx.send(Ok((repo, repos)));
                                 return;
@@ -1488,7 +1707,45 @@ impl AppStore {
                         }
                     }
                 }
-                let _ = tx.send(Err("该仓库缺少缓存 JSON，请重新拉取".to_string()));
+                // Synced repo with `raw_json: None` -> automatically refetch & cache cleanly!
+                let fetcher = match ConfigFetcher::new(Duration::from_secs(12)) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                match fetcher
+                    .fetch_subscription(&rec.url, Some(&rec.name), &ConfigFilterOptions::default())
+                    .await
+                {
+                    Ok(fetched) => {
+                        if let ParsedSubscription::SingleRepo(mut repo) = fetched.subscription {
+                            repo.id = rec.id.clone();
+                            repo.name = rec.name.clone();
+                            repo.sites = apply_site_rules(repo.sites, &rules);
+                            let _ = rt
+                                .storage
+                                .upsert_repo(RepoRecord {
+                                    id: rec.id.clone(),
+                                    name: rec.name.clone(),
+                                    url: rec.url.clone(),
+                                    raw_json: Some(fetched.decoded_json),
+                                    is_active: true,
+                                    updated_at: Utc::now().timestamp(),
+                                })
+                                .await;
+                            let updated_repos = rt.storage.list_repos().await.unwrap_or(repos);
+                            let _ = tx.send(Ok((repo, updated_repos)));
+                        } else {
+                            let _ = tx
+                                .send(Err("该仓库为多仓索引，请通过导入界面选择子仓".to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("自动拉取同步仓库失败：{e}")));
+                    }
+                }
             });
 
             store.loading.set(false);
@@ -1569,6 +1826,8 @@ impl AppStore {
         self.live_probe_results.set(Vec::new());
         self.live_probe_pending.set(false);
 
+        self.rt().clear_spider_pool();
+        core_model::hosts::set_host_overrides(&repo.hosts);
         self.sites.set(repo.sites.clone());
         self.active_repo.set(Some(repo));
 
@@ -1664,11 +1923,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(10),
-                    Some(rt.storage.clone()),
-                ) {
+                let res = match rt.get_or_create_spider(site, Duration::from_secs(10)) {
                     Ok(spider) => match spider.home().await {
                         Ok((cats, mut items)) => {
                             // Just like FongMi TV: if a site's home() only returns categories
@@ -1745,11 +2000,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(8),
-                    Some(rt.storage.clone()),
-                ) {
+                let res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                     Ok(spider) => spider
                         .category(&tid_val, 1, &HashMap::new())
                         .await
@@ -1811,11 +2062,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(8),
-                    Some(rt.storage.clone()),
-                ) {
+                let res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                     Ok(spider) => spider
                         .category(&tid_val, next_page, &HashMap::new())
                         .await
@@ -1896,14 +2143,12 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let mut targets = Vec::new();
                 for site in all_sites {
-                    if !site.searchable || !is_site_runnable(&site) {
+                    if !is_searchable_for_aggregate(&site) {
                         continue;
                     }
-                    if let Ok(engine) = create_spider_with_storage(
-                        site.clone(),
-                        Duration::from_secs(5),
-                        Some(rt.storage.clone()),
-                    ) {
+                    if let Ok(engine) =
+                        rt.get_or_create_spider(site.clone(), Duration::from_secs(5))
+                    {
                         targets.push(SearchTarget { site, engine });
                     }
                 }
@@ -2084,11 +2329,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let detail_res = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(8),
-                    Some(rt.storage.clone()),
-                ) {
+                let detail_res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                     Ok(spider) => spider.detail(&vod_id).await.map_err(|e| e.to_string()),
                     Err(e) => Err(e.to_string()),
                 };
@@ -2216,15 +2457,12 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let mut targets = Vec::new();
                 for site in all_sites {
-                    if site.key == exclude_site_key || !site.searchable || !is_site_runnable(&site)
-                    {
+                    if site.key == exclude_site_key || !is_searchable_for_aggregate(&site) {
                         continue;
                     }
-                    if let Ok(engine) = create_spider_with_storage(
-                        site.clone(),
-                        Duration::from_secs(5),
-                        Some(rt.storage.clone()),
-                    ) {
+                    if let Ok(engine) =
+                        rt.get_or_create_spider(site.clone(), Duration::from_secs(5))
+                    {
                         targets.push(SearchTarget { site, engine });
                     }
                 }
@@ -2379,11 +2617,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let mut stream = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(10),
-                    Some(rt.storage.clone()),
-                ) {
+                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(10)) {
                     Ok(spider) => match spider.resolve_play_url(&play_flag, &episode.url).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -2602,11 +2836,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let mut stream = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(8),
-                    Some(rt.storage.clone()),
-                ) {
+                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                     Ok(spider) => match spider.resolve_play_url(&new_flag, &target_ep.url).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -2724,16 +2954,20 @@ impl AppStore {
             return;
         };
 
+        let cur_repo_gen = self.repo_gen.get_untracked();
+        let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
+        self.play_req_seq.set(play_seq);
         let store = *self;
         let rt = self.rt();
+        rt.play_seq
+            .store(play_seq, std::sync::atomic::Ordering::Release);
+        let repo_parses = self
+            .active_repo
+            .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let stream = match create_spider_with_storage(
-                    site,
-                    Duration::from_secs(8),
-                    Some(rt.storage.clone()),
-                ) {
+                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                     Ok(spider) => match spider.resolve_play_url(&new_flag, &target_ep.url).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -2746,7 +2980,20 @@ impl AppStore {
                         return;
                     }
                 };
+                if should_try_external_parses(&stream.url)
+                    && !repo_parses.is_empty()
+                    && let Some(parsed_stream) =
+                        resolve_play_via_parses(&repo_parses, &stream.url, Duration::from_secs(8))
+                            .await
+                {
+                    stream = parsed_stream;
+                }
                 let mut ctrl = rt.player.lock().await;
+                if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
+                    || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                {
+                    return;
+                }
                 let res = ctrl
                     .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
                     .await;
@@ -2770,6 +3017,11 @@ impl AppStore {
 
             match rx.await {
                 Ok(Ok((flag, ep_name, url, proxied_url, pos, history))) => {
+                    if store.repo_gen.get_untracked() != cur_repo_gen
+                        || store.play_req_seq.get_untracked() != play_seq
+                    {
+                        return;
+                    }
                     store.selected_play_flag.set(flag.clone());
                     store.active_episode_index.set(0);
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
@@ -2861,7 +3113,9 @@ impl AppStore {
         {
             el.seek(resume_ms as f64 / 1000.0);
         }
-        self.player_state.set(PlayerState::Playing);
+        if !matches!(self.player_state.get_untracked(), PlayerState::Paused) {
+            self.player_state.set(PlayerState::Playing);
+        }
     }
 
     /// Handles periodic progress callbacks from the native hardware `<video>` element.
@@ -2979,7 +3233,28 @@ impl AppStore {
                 "调用外部播放器失败"
             });
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        {
+            let launched = [
+                ("mpv", "mpv", &[target.as_str()][..]),
+                ("VLC", "vlc", &[target.as_str()][..]),
+                ("系统默认", "xdg-open", &[target.as_str()][..]),
+            ]
+            .into_iter()
+            .find_map(|(name, bin, args)| {
+                std::process::Command::new(bin)
+                    .args(args)
+                    .spawn()
+                    .ok()
+                    .map(|_| name)
+            });
+            if let Some(app_name) = launched {
+                self.show_toast(format!("已调用 {app_name} 外部播放器打开"));
+            } else {
+                self.show_toast("未找到外部播放器（推荐安装 mpv 或 VLC）");
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = target;
             self.show_toast("当前平台请直接使用内置硬件播放器");
@@ -3028,9 +3303,6 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let mut ctrl = rt.player.lock().await;
                 let vol = ctrl.adjust_volume(delta);
-                if let DesktopPlayerBackend::Mpv(mpv) = ctrl.backend_mut() {
-                    let _ = mpv.set_volume(vol);
-                }
                 let _ = tx.send(vol);
             });
             if let Ok(vol) = rx.await {
@@ -3048,9 +3320,6 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let mut ctrl = rt.player.lock().await;
                 ctrl.set_muted(next);
-                if let DesktopPlayerBackend::Mpv(mpv) = ctrl.backend_mut() {
-                    let _ = mpv.set_muted(next);
-                }
             });
             store.player_muted.set(next);
             store
@@ -3111,17 +3380,22 @@ impl AppStore {
                     } else {
                         Utc::now().timestamp()
                     };
-                    match fetch_playlist(&src.url, src.ua.as_deref(), Duration::from_secs(8)).await
+                    match fetch_playlist_with_headers(
+                        &src.url,
+                        src.ua.as_deref(),
+                        &src.headers,
+                        Duration::from_secs(10),
+                    )
+                    .await
                     {
                         Ok(parsed) if !parsed.groups.is_empty() => {
-                            let epg_url =
-                                src.epg.clone().or_else(|| parsed.epg_urls.first().cloned());
-                            if let Some(epg_u) = epg_url
-                                && let Ok(xmltv) =
-                                    fetch_xmltv_epg(&epg_u, Duration::from_secs(6)).await
-                            {
-                                rt.epg_cache.insert_xmltv(&epg_date, xmltv);
-                            }
+                            rt.load_epg_sources(
+                                src.epg.as_deref(),
+                                &parsed.epg_urls,
+                                is_demo,
+                                &epg_date,
+                            )
+                            .await;
                             let _ = tx.send(Ok((offset, parsed.groups, is_demo, epg_date, epg_ts)));
                             return;
                         }
@@ -3159,17 +3433,13 @@ impl AppStore {
                             store.active_live_channel.set(Some(ch.clone()));
                             store.tv_live_line_index.set(0);
                             store.live_probe_results.set(Vec::new());
-                            let qn = ch
-                                .tvg_id
-                                .clone()
-                                .or_else(|| ch.tvg_name.clone())
-                                .unwrap_or_else(|| ch.name.clone());
                             let rt_epg = store.rt();
                             store.spawn_app(async move {
                                 let (etx, erx) = oneshot::channel();
                                 tokio_rt().spawn(async move {
-                                    let pair =
-                                        rt_epg.epg_cache.current_and_next(&epg_date, &qn, epg_ts);
+                                    let pair = rt_epg
+                                        .query_channel_epg(&ch, is_demo, &epg_date, epg_ts)
+                                        .await;
                                     let _ = etx.send(pair);
                                 });
                                 if let Ok((curr, next)) = erx.await
@@ -3213,26 +3483,28 @@ impl AppStore {
             let (tx, rx) = oneshot::channel();
             let epg_date_bg = epg_date.clone();
             tokio_rt().spawn(async move {
-                let parsed =
-                    match fetch_playlist(&source.url, source.ua.as_deref(), Duration::from_secs(8))
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                            return;
-                        }
-                    };
-
-                let epg_url = source
-                    .epg
-                    .clone()
-                    .or_else(|| parsed.epg_urls.first().cloned());
-                if let Some(epg_u) = epg_url
-                    && let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(8)).await
+                let parsed = match fetch_playlist_with_headers(
+                    &source.url,
+                    source.ua.as_deref(),
+                    &source.headers,
+                    Duration::from_secs(10),
+                )
+                .await
                 {
-                    rt.epg_cache.insert_xmltv(&epg_date_bg, xmltv);
-                }
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+
+                rt.load_epg_sources(
+                    source.epg.as_deref(),
+                    &parsed.epg_urls,
+                    is_demo,
+                    &epg_date_bg,
+                )
+                .await;
 
                 let _ = tx.send(Ok(parsed.groups));
             });
@@ -3264,18 +3536,14 @@ impl AppStore {
                             store.active_live_channel.set(Some(ch.clone()));
                             store.tv_live_line_index.set(0);
                             store.live_probe_results.set(Vec::new());
-                            let qn = ch
-                                .tvg_id
-                                .clone()
-                                .or_else(|| ch.tvg_name.clone())
-                                .unwrap_or_else(|| ch.name.clone());
                             let rt_epg = store.rt();
                             let epg_d = epg_date.clone();
                             store.spawn_app(async move {
                                 let (etx, erx) = oneshot::channel();
                                 tokio_rt().spawn(async move {
-                                    let pair =
-                                        rt_epg.epg_cache.current_and_next(&epg_d, &qn, epg_ts);
+                                    let pair = rt_epg
+                                        .query_channel_epg(&ch, is_demo, &epg_d, epg_ts)
+                                        .await;
                                     let _ = etx.send(pair);
                                 });
                                 if let Ok((curr, next)) = erx.await
@@ -3415,11 +3683,6 @@ impl AppStore {
 
         let store = *self;
         let rt = self.rt();
-        let query_name = channel
-            .tvg_id
-            .clone()
-            .or_else(|| channel.tvg_name.clone())
-            .unwrap_or_else(|| channel.name.clone());
 
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
@@ -3442,8 +3705,8 @@ impl AppStore {
 
                 let proxied_url = rt.proxy_stream_url(&stream_url, channel.headers.clone(), true);
                 let (curr, next) = rt
-                    .epg_cache
-                    .current_and_next(&epg_date, &query_name, epg_ts);
+                    .query_channel_epg(&channel, is_demo, &epg_date, epg_ts)
+                    .await;
                 let _ = tx.send((res, state, channel, stream_url, proxied_url, curr, next));
             });
 
@@ -3518,6 +3781,7 @@ impl AppStore {
         let target_group = ch.group.clone();
         let target_name = ch.name.clone();
         let urls = ch.urls;
+        let headers = ch.headers;
         let urls_check = urls.clone();
         let cur_repo_gen = self.repo_gen.get_untracked();
         let probe_seq = self.probe_req_seq.get_untracked().wrapping_add(1);
@@ -3527,8 +3791,13 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let results =
-                    probe_channels(&urls, DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT).await;
+                let results = probe_channels_with_headers(
+                    &urls,
+                    &headers,
+                    DEFAULT_PROBE_CONCURRENCY,
+                    DEFAULT_PROBE_TIMEOUT,
+                )
+                .await;
                 let _ = tx.send(results);
             });
             let result = rx.await;
@@ -3803,7 +4072,7 @@ impl AppStore {
         }
     }
 
-    /// Starts the local LAN HTTP Push server once and wires incoming phone commands to the TV.
+    /// Starts the local LAN HTTP Push server once and wires incoming phone commands to the app.
     pub fn ensure_lan_push_server(&self) {
         if self.tv_lan_push_url.with(Option::is_some) {
             return;
@@ -3814,16 +4083,15 @@ impl AppStore {
             let (url_tx, url_rx) = oneshot::channel();
             let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
             tokio_rt().spawn(async move {
-                let mut guard = rt.lan_push_url.lock().await;
+                let mut guard = rt.lan_push_handle.lock().await;
                 if let Some(existing) = guard.as_ref() {
-                    let _ = url_tx.send(Some(existing.clone()));
+                    let _ = url_tx.send(Some(existing.url.clone()));
                     return;
                 }
                 let started = lan_push::start_lan_push_server(cmd_tx).await;
-                if let Some(ref url) = started {
-                    *guard = Some(url.clone());
-                }
-                let _ = url_tx.send(started);
+                let url = started.as_ref().map(|h| h.url.clone());
+                *guard = started;
+                let _ = url_tx.send(url);
             });
 
             if let Ok(Some(url)) = url_rx.await {
@@ -3855,9 +4123,12 @@ impl AppStore {
                             LiveSourceConfig {
                                 name: "手机推送直播源".to_string(),
                                 url,
+                                live_type: 0,
                                 epg: None,
                                 logo: None,
                                 ua: None,
+                                headers: HashMap::new(),
+                                player_type: None,
                                 boot: false,
                             },
                             true,
@@ -4330,9 +4601,24 @@ impl AppStore {
         });
     }
 
-    /// Closes the Desktop/Mobile LAN QR push view cleanly.
+    /// Closes the Desktop/Mobile LAN QR push view and cleanly shuts down the TCP listener.
     pub fn close_app_push_modal(&self) {
         self.app_push_modal_open.set(false);
+    }
+
+    /// Stops the LAN push HTTP server, releases its bound TCP port, and resets modal state.
+    pub fn stop_lan_push_server(&self) {
+        self.app_push_modal_open.set(false);
+        self.app_push_consent_given.set(false);
+        self.app_push_error.set(None);
+        self.tv_lan_push_url.set(None);
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let mut guard = rt.lan_push_handle.lock().await;
+            if let Some(handle) = guard.take() {
+                handle.stop();
+            }
+        });
     }
 
     /// Toggles mobile Picture-in-Picture mode (uses honest capability message outside demo/headless).
@@ -4441,23 +4727,23 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let res = async {
                     rt.storage
-                        .set_kv("cloud_quark_cookie", &quark)
+                        .set_secret_kv("cloud_quark_cookie", &quark)
                         .await
                         .map_err(|e| e.to_string())?;
                     rt.storage
-                        .set_kv("cloud_uc_cookie", &uc)
+                        .set_secret_kv("cloud_uc_cookie", &uc)
                         .await
                         .map_err(|e| e.to_string())?;
                     rt.storage
-                        .set_kv("cloud_ali_token", &ali)
+                        .set_secret_kv("cloud_ali_token", &ali)
                         .await
                         .map_err(|e| e.to_string())?;
                     rt.storage
-                        .set_kv("cloud_115_cookie", &c115)
+                        .set_secret_kv("cloud_115_cookie", &c115)
                         .await
                         .map_err(|e| e.to_string())?;
                     rt.storage
-                        .set_kv("cloud_bili_cookie", &bili)
+                        .set_secret_kv("cloud_bili_cookie", &bili)
                         .await
                         .map_err(|e| e.to_string())?;
                     set_global_cloud_credentials(CloudDriveCredentials {

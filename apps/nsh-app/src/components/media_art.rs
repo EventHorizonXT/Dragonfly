@@ -111,13 +111,23 @@ pub fn site_protocol_label(site: &SiteConfig) -> &'static str {
             return match kind {
                 core_spider::NativeCspKind::Douban => "豆瓣片单",
                 core_spider::NativeCspKind::AppYsV2 => "AppYsV2",
+                core_spider::NativeCspKind::AppGet => "AppGet",
                 core_spider::NativeCspKind::Xbpq => "XBPQ",
+                core_spider::NativeCspKind::XyqHiker => "XYQ",
+                core_spider::NativeCspKind::Bili => "B站",
                 core_spider::NativeCspKind::Alist => "Alist",
                 core_spider::NativeCspKind::WebDav => "WebDAV",
             };
         }
+        if core_spider::is_android_only_jar_site(site) {
+            return if core_spider::remote_jar_bridge().is_some() {
+                "局域网 JAR"
+            } else {
+                "安卓 JAR"
+            };
+        }
         if !core_spider::is_site_runnable(site) {
-            return "安卓 JAR";
+            return "暂不支持";
         }
         return "QuickJS";
     }
@@ -128,7 +138,44 @@ pub fn site_protocol_label(site: &SiteConfig) -> &'static str {
             "TVBox T4"
         };
     }
+    if site.site_type == SiteType::Unknown(2) {
+        return "CMS";
+    }
     site_type_label(site.site_type)
+}
+
+/// Returns an honest, compact protocol badge for a concrete `SiteConfig` (never mislabeling Douban or Android JAR as `JS`).
+pub fn site_protocol_short(site: &SiteConfig) -> &'static str {
+    if site.site_type == SiteType::Js {
+        if let Some(kind) = core_spider::detect_native_csp(site) {
+            return match kind {
+                core_spider::NativeCspKind::Douban => "豆瓣",
+                core_spider::NativeCspKind::AppYsV2 => "AppYs",
+                core_spider::NativeCspKind::AppGet => "App",
+                core_spider::NativeCspKind::Xbpq => "XBPQ",
+                core_spider::NativeCspKind::XyqHiker => "XYQ",
+                core_spider::NativeCspKind::Bili => "B站",
+                core_spider::NativeCspKind::Alist => "Alist",
+                core_spider::NativeCspKind::WebDav => "DAV",
+            };
+        }
+        if core_spider::is_android_only_jar_site(site) {
+            return if core_spider::remote_jar_bridge().is_some() {
+                "桥接"
+            } else {
+                "JAR"
+            };
+        }
+        return "JS";
+    }
+    if site.site_type == SiteType::WebDav {
+        return if core_spider::is_webdav_site(site) {
+            "DAV"
+        } else {
+            "T4"
+        };
+    }
+    site_type_short(site.site_type)
 }
 
 /// Returns a compact protocol tag suitable for horizontal site strips and badges.
@@ -807,6 +854,10 @@ mod tests {
             play_url: None,
             changeable: true,
             player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers: std::collections::HashMap::new(),
             searchable: true,
             quick_search: true,
             filterable: true,

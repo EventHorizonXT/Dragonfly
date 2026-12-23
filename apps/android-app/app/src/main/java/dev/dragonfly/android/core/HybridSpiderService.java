@@ -40,6 +40,7 @@ public final class HybridSpiderService {
     private final ExecutorService searchPool = Executors.newFixedThreadPool(8);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.atomic.AtomicLong searchSeq = new java.util.concurrent.atomic.AtomicLong(0);
+    private final java.util.concurrent.atomic.AtomicLong detailSearchSeq = new java.util.concurrent.atomic.AtomicLong(0);
 
     private volatile Models.ActiveRepo activeRepo;
     private volatile List<Models.RepoRecordItem> savedRepos = new ArrayList<>();
@@ -72,6 +73,122 @@ public final class HybridSpiderService {
 
     public int getActiveLiveSourceIndex() {
         return activeLiveSourceIndex;
+    }
+
+    /**
+     * Executes a standard TVBox T4 HTTP Spider Bridge request (`GET /t4?site=<key>&...`) so
+     * macOS / Windows / Linux / iOS Dragonfly clients on the same LAN can transparently run
+     * Android-only `csp_*Guard` JAR spiders hosted on this Android device!
+     */
+    public String executeT4BridgeSync(Context ctx, java.util.Map<String, String> params, String lanBaseUrl) throws Exception {
+        Context appCtx = ctx.getApplicationContext();
+        Models.ActiveRepo repo = activeRepo;
+        if (repo == null) {
+            return new JSONObject().put("error", "Android 节点尚未激活订阅仓").toString();
+        }
+        String siteKey = params.get("site");
+        if (siteKey == null || siteKey.trim().isEmpty()) {
+            JSONArray arr = new JSONArray();
+            for (Models.SiteItem s : repo.sites) {
+                JSONObject o = new JSONObject();
+                o.put("key", s.key);
+                o.put("name", s.name);
+                o.put("api", s.api);
+                o.put("searchable", s.searchable);
+                o.put("quick_search", s.quickSearch);
+                o.put("is_jar", s.isJarSpider());
+                arr.put(o);
+            }
+            return new JSONObject()
+                    .put("repo_name", repo.name)
+                    .put("sites", arr)
+                    .toString();
+        }
+
+        Models.SiteItem site = repo.findSite(siteKey.trim());
+        if (site == null) {
+            return new JSONObject().put("error", "未找到站点: " + siteKey).toString();
+        }
+
+        String play = params.get("play");
+        String ids = params.get("ids");
+        String wd = params.get("wd");
+        String t = params.get("t");
+        String pg = params.get("pg");
+        if (pg == null || pg.trim().isEmpty()) pg = "1";
+        String flag = params.get("flag");
+        if (flag == null) flag = "";
+
+        String rawJson;
+        if (site.isJarSpider()) {
+            Spider sp = JarLoader.get().getSpider(appCtx, site, repo.spiderJar);
+            if (play != null && !play.trim().isEmpty()) {
+                rawJson = sp.playerContent(flag, play.trim(), repo.flags);
+            } else if (ids != null && !ids.trim().isEmpty()) {
+                List<String> idList = java.util.Arrays.asList(ids.trim().split(","));
+                rawJson = sp.detailContent(idList);
+            } else if (wd != null && !wd.trim().isEmpty()) {
+                rawJson = sp.searchContent(wd.trim(), false);
+            } else if (t != null && !t.trim().isEmpty()) {
+                HashMap<String, String> extMap = new HashMap<>();
+                String extB64 = params.get("extend");
+                if (extB64 != null && !extB64.trim().isEmpty()) {
+                    try {
+                        byte[] dec = android.util.Base64.decode(extB64.trim(), android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+                        JSONObject extObj = new JSONObject(new String(dec, java.nio.charset.StandardCharsets.UTF_8));
+                        java.util.Iterator<String> it = extObj.keys();
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            extMap.put(k, extObj.optString(k, ""));
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                rawJson = sp.categoryContent(t.trim(), pg.trim(), !extMap.isEmpty(), extMap);
+            } else {
+                rawJson = sp.homeContent(true);
+                try {
+                    JSONObject obj = new JSONObject(rawJson != null ? rawJson : "{}");
+                    JSONArray list = obj.optJSONArray("list");
+                    if (list == null || list.length() == 0) {
+                        String hv = sp.homeVideoContent();
+                        if (hv != null && !hv.trim().isEmpty()) {
+                            JSONObject hvObj = new JSONObject(hv);
+                            if (hvObj.has("list")) {
+                                obj.put("list", hvObj.optJSONArray("list"));
+                                rawJson = obj.toString();
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } else {
+            // Non-JAR sites can also be bridged via Rust CoreBridge
+            JSONObject env;
+            if (play != null && !play.trim().isEmpty()) {
+                env = CoreBridge.resolvePlaySync(site.key, flag, play.trim());
+            } else if (ids != null && !ids.trim().isEmpty()) {
+                env = CoreBridge.getDetailSync(site.key, ids.trim());
+            } else if (t != null && !t.trim().isEmpty()) {
+                env = CoreBridge.getCategorySync(site.key, t.trim(), Integer.parseInt(pg.trim()));
+            } else {
+                env = CoreBridge.getHomeSync(site.key);
+            }
+            rawJson = env.opt("data") != null ? env.opt("data").toString() : "{}";
+        }
+
+        if (rawJson == null || rawJson.trim().isEmpty()) {
+            rawJson = "{}";
+        }
+        // Rewrite loopback proxy URLs to this Android device's LAN IP so Mac/iOS/Win players can stream them!
+        if (lanBaseUrl != null && !lanBaseUrl.isEmpty()) {
+            String localPrefix = LocalProxyServer.getBaseUrl() + "/proxy";
+            String lanPrefix = lanBaseUrl + "/proxy";
+            rawJson = rawJson.replace(localPrefix, lanPrefix)
+                    .replace("proxy://", lanPrefix + "?");
+        }
+        return rawJson;
     }
 
     public interface ResultCallback<T> {
@@ -295,14 +412,27 @@ public final class HybridSpiderService {
      * 3. If `parse == 1` or `jx == 1` or non-direct URL -> tries `repo.parses` JSON (`type=1`) first
      * 4. If still a webpage -> runs `WebViewSniffer` to capture the real `.m3u8` / `.mp4` + headers!
      */
-    public void resolvePlay(Context ctx, Models.SiteItem site, String flag, String epUrl, ResultCallback<Models.PlayResolved> cb) {
+    public WebViewSniffer.CancelHandle resolvePlay(Context ctx, Models.SiteItem site, String flag, String epUrl, ResultCallback<Models.PlayResolved> cb) {
         Context appCtx = ctx.getApplicationContext();
         Models.ActiveRepo repo = activeRepo;
+        java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.atomic.AtomicReference<WebViewSniffer.CancelHandle> sniffRef =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        WebViewSniffer.CancelHandle handle = () -> {
+            cancelled.set(true);
+            WebViewSniffer.CancelHandle h = sniffRef.getAndSet(null);
+            if (h != null) h.cancel();
+        };
+
         ioPool.execute(() -> {
+            if (cancelled.get()) return;
             try {
                 Models.PlayResolved resolved = resolvePlayRawSync(appCtx, site, repo, flag, epUrl);
+                if (cancelled.get()) return;
                 if (resolved.url == null || resolved.url.trim().isEmpty()) {
-                    main.post(() -> cb.onError("未能解析出播放地址，请尝试切换线路或换源"));
+                    main.post(() -> {
+                        if (!cancelled.get()) cb.onError("未能解析出播放地址，请尝试切换线路或换源");
+                    });
                     return;
                 }
                 resolved.url = LocalProxyServer.normalizeProxyScheme(resolved.url);
@@ -312,7 +442,9 @@ public final class HybridSpiderService {
 
                 // Localhost JAR proxy (/proxy?...) or local media proxy (/media/...) is always directly playable!
                 if (WebViewSniffer.isLocalProxyUrl(resolved.url)) {
-                    main.post(() -> cb.onSuccess(resolved));
+                    main.post(() -> {
+                        if (!cancelled.get()) cb.onSuccess(resolved);
+                    });
                     return;
                 }
 
@@ -323,21 +455,27 @@ public final class HybridSpiderService {
                         || resolved.jx
                         || WebViewSniffer.isKnownWebPlayerPage(resolved.url);
                 if (!needsExternalParse) {
-                    main.post(() -> cb.onSuccess(resolved));
+                    main.post(() -> {
+                        if (!cancelled.get()) cb.onSuccess(resolved);
+                    });
                     return;
                 }
 
                 // Try TVBox JSON parses (type == 1) first!
                 if (repo != null && !repo.parses.isEmpty()) {
                     Models.PlayResolved fromParse = tryJsonParses(repo.parses, resolved.url);
+                    if (cancelled.get()) return;
                     if (fromParse != null && !fromParse.url.isEmpty()) {
-                        main.post(() -> cb.onSuccess(fromParse));
+                        main.post(() -> {
+                            if (!cancelled.get()) cb.onSuccess(fromParse);
+                        });
                         return;
                     }
                 }
 
                 // Fall back to hidden WebViewSniffer!
                 if (needsExternalParse) {
+                    if (cancelled.get()) return;
                     String sniffTarget = resolved.url;
                     if (resolved.jx && repo != null) {
                         // Prefer first type=0 web parse if jx=1
@@ -349,9 +487,11 @@ public final class HybridSpiderService {
                         }
                     }
                     String finalTarget = sniffTarget;
-                    WebViewSniffer.sniff(appCtx, finalTarget, resolved.headers, 12_000L, new WebViewSniffer.Callback() {
+                    WebViewSniffer.CancelHandle sh = WebViewSniffer.sniff(appCtx, finalTarget, resolved.headers, 12_000L, new WebViewSniffer.Callback() {
                         @Override
                         public void onFound(String streamUrl, HashMap<String, String> headers) {
+                            sniffRef.set(null);
+                            if (cancelled.get()) return;
                             Models.PlayResolved out = new Models.PlayResolved();
                             out.url = streamUrl;
                             out.headers = headers;
@@ -360,6 +500,8 @@ public final class HybridSpiderService {
 
                         @Override
                         public void onFailed(String reason) {
+                            sniffRef.set(null);
+                            if (cancelled.get()) return;
                             // Fall back to trying the original URL directly in ExoPlayer just in case
                             if (!resolved.url.isEmpty()) {
                                 cb.onSuccess(resolved);
@@ -368,14 +510,26 @@ public final class HybridSpiderService {
                             }
                         }
                     });
+                    sniffRef.set(sh);
+                    if (cancelled.get()) {
+                        WebViewSniffer.CancelHandle h = sniffRef.getAndSet(null);
+                        if (h != null) h.cancel();
+                    }
                     return;
                 }
 
-                main.post(() -> cb.onSuccess(resolved));
+                main.post(() -> {
+                    if (!cancelled.get()) cb.onSuccess(resolved);
+                });
             } catch (Throwable t) {
-                main.post(() -> cb.onError(t.getMessage() != null ? t.getMessage() : t.toString()));
+                if (!cancelled.get()) {
+                    main.post(() -> {
+                        if (!cancelled.get()) cb.onError(t.getMessage() != null ? t.getMessage() : t.toString());
+                    });
+                }
             }
         });
+        return handle;
     }
 
     private Models.PlayResolved resolvePlayRawSync(Context appCtx, Models.SiteItem site, Models.ActiveRepo repo, String flag, String epUrl) throws Exception {
@@ -485,14 +639,16 @@ public final class HybridSpiderService {
         AtomicInteger done = new AtomicInteger(0);
         AtomicInteger totalFound = new AtomicInteger(0);
         String kw = keyword.trim();
-        long mySeq = searchSeq.incrementAndGet();
+        final boolean isDetailScope = excludeSiteKey != null && !excludeSiteKey.isEmpty();
+        final java.util.concurrent.atomic.AtomicLong activeSeq = isDetailScope ? detailSearchSeq : searchSeq;
+        long mySeq = activeSeq.incrementAndGet();
 
         ioPool.execute(() -> {
             long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(9);
             List<Future<?>> futures = new ArrayList<>();
             for (Models.SiteItem site : jarTargets) {
                 futures.add(searchPool.submit(() -> {
-                    if (searchSeq.get() != mySeq) return;
+                    if (activeSeq.get() != mySeq) return;
                     List<Models.VodItem> hits = new ArrayList<>();
                     try {
                         Spider sp = JarLoader.get().getSpider(appCtx, site, repo.spiderJar);
@@ -500,13 +656,13 @@ public final class HybridSpiderService {
                         hits.addAll(Models.parseSpiderVodList(json, site));
                     } catch (Throwable ignored) {
                     }
-                    if (searchSeq.get() != mySeq) return;
+                    if (activeSeq.get() != mySeq) return;
                     int d = done.incrementAndGet();
                     if (!hits.isEmpty()) {
                         totalFound.addAndGet(hits.size());
                         List<Models.VodItem> copy = new CopyOnWriteArrayList<>(hits);
                         main.post(() -> {
-                            if (searchSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
+                            if (activeSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
                         });
                     }
                 }));
@@ -514,7 +670,7 @@ public final class HybridSpiderService {
 
             if (!rustTargets.isEmpty()) {
                 futures.add(searchPool.submit(() -> {
-                    if (searchSeq.get() != mySeq) return;
+                    if (activeSeq.get() != mySeq) return;
                     List<Models.VodItem> hits = new ArrayList<>();
                     try {
                         JSONObject env = CoreBridge.searchJsonSync(kw, 1);
@@ -530,13 +686,13 @@ public final class HybridSpiderService {
                         }
                     } catch (Throwable ignored) {
                     }
-                    if (searchSeq.get() != mySeq) return;
+                    if (activeSeq.get() != mySeq) return;
                     int d = done.incrementAndGet();
                     if (!hits.isEmpty()) {
                         totalFound.addAndGet(hits.size());
                         List<Models.VodItem> copy = new CopyOnWriteArrayList<>(hits);
                         main.post(() -> {
-                            if (searchSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
+                            if (activeSeq.get() == mySeq) cb.onBatch(copy, d, totalTasks);
                         });
                     }
                 }));
@@ -544,7 +700,7 @@ public final class HybridSpiderService {
 
             for (Future<?> f : futures) {
                 long remaining = deadlineNanos - System.nanoTime();
-                if (remaining <= 0 || searchSeq.get() != mySeq) {
+                if (remaining <= 0 || activeSeq.get() != mySeq) {
                     f.cancel(true);
                     continue;
                 }
@@ -554,9 +710,9 @@ public final class HybridSpiderService {
                     f.cancel(true);
                 }
             }
-            if (searchSeq.get() == mySeq) {
+            if (activeSeq.get() == mySeq) {
                 main.post(() -> {
-                    if (searchSeq.get() == mySeq) cb.onComplete(totalFound.get(), totalTasks, totalTasks);
+                    if (activeSeq.get() == mySeq) cb.onComplete(totalFound.get(), totalTasks, totalTasks);
                 });
             }
         });

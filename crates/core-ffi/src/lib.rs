@@ -9,12 +9,16 @@ pub mod c_abi;
 pub mod service;
 
 pub use c_abi::{
-    omnibox_activate_repo, omnibox_delete_repo, omnibox_free_string, omnibox_get_category,
-    omnibox_get_detail, omnibox_get_home, omnibox_get_kv, omnibox_get_state, omnibox_init_app,
-    omnibox_list_favorites, omnibox_list_history, omnibox_load_live, omnibox_proxy_stream,
-    omnibox_rename_repo, omnibox_resolve_play, omnibox_save_history, omnibox_search_json,
-    omnibox_search_stream, omnibox_set_home_site, omnibox_set_kv, omnibox_sync_repo,
-    omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite, SearchEventCallback,
+    omnibox_activate_repo, omnibox_clear_history, omnibox_delete_history, omnibox_delete_repo,
+    omnibox_export_logs, omnibox_free_string, omnibox_get_category, omnibox_get_category_filtered,
+    omnibox_get_detail, omnibox_get_epg_current_next, omnibox_get_history, omnibox_get_home,
+    omnibox_get_kv, omnibox_get_state, omnibox_init_app, omnibox_is_favorite,
+    omnibox_list_favorites, omnibox_list_history, omnibox_list_site_rules, omnibox_load_live,
+    omnibox_probe_live_urls, omnibox_proxy_image, omnibox_proxy_stream, omnibox_rename_repo,
+    omnibox_resolve_play, omnibox_save_history, omnibox_search_json, omnibox_search_stream,
+    omnibox_set_home_site, omnibox_set_kv, omnibox_set_remote_jar_bridge, omnibox_sync_repo,
+    omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
+    omnibox_upsert_site_rule, SearchEventCallback,
 };
 pub use service::{
     AppStateSnapshot, HomeResponse, InitResult, OmniBoxCore, SearchCollectResponse, SearchSummary,
@@ -207,7 +211,11 @@ mod tests {
         assert_eq!(list_res["ok"], true);
         assert_eq!(list_res["data"][0]["position_ms"], 180000);
 
-        // 6b. get_state, search_json, toggle_favorite & list_favorites
+        let one_hist = take_c_json(unsafe { omnibox_get_history(c_site.as_ptr(), c_vid.as_ptr()) });
+        assert_eq!(one_hist["ok"], true);
+        assert_eq!(one_hist["data"]["position_ms"], 180000);
+
+        // 6b. get_state, search_json, toggle_favorite, is_favorite & list_favorites
         let state_res = take_c_json(omnibox_get_state());
         assert_eq!(state_res["ok"], true);
         assert_eq!(
@@ -235,11 +243,38 @@ mod tests {
         let fav_on = take_c_json(unsafe { omnibox_toggle_favorite(c_fav.as_ptr()) });
         assert_eq!(fav_on["ok"], true);
         assert_eq!(fav_on["data"], true);
+        let is_fav = take_c_json(unsafe { omnibox_is_favorite(c_site.as_ptr(), c_vid.as_ptr()) });
+        assert_eq!(is_fav["ok"], true);
+        assert_eq!(is_fav["data"], true);
         let favs = take_c_json(omnibox_list_favorites(10, 0));
         assert_eq!(favs["ok"], true);
         assert_eq!(favs["data"].as_array().unwrap().len(), 1);
         let fav_off = take_c_json(unsafe { omnibox_toggle_favorite(c_fav.as_ptr()) });
         assert_eq!(fav_off["data"], false);
+
+        // Site rules, remote JAR bridge & diagnostics logs via C-ABI
+        let c_rule =
+            CString::new(r#"{"site_key":"cms_hd","is_hidden":false,"custom_weight":99}"#).unwrap();
+        let rule_res = take_c_json(unsafe { omnibox_upsert_site_rule(c_rule.as_ptr()) });
+        assert_eq!(rule_res["ok"], true);
+        let rules_list = take_c_json(omnibox_list_site_rules());
+        assert_eq!(rules_list["ok"], true);
+        assert_eq!(rules_list["data"][0]["custom_weight"], 99);
+
+        let c_bridge = CString::new("http://192.168.1.99:9978").unwrap();
+        let c_pin = CString::new("123456").unwrap();
+        let bridge_on = take_c_json(unsafe {
+            omnibox_set_remote_jar_bridge(c_bridge.as_ptr(), c_pin.as_ptr())
+        });
+        assert_eq!(bridge_on["ok"], true);
+        let bridge_off = take_c_json(unsafe {
+            omnibox_set_remote_jar_bridge(std::ptr::null(), std::ptr::null())
+        });
+        assert_eq!(bridge_off["ok"], true);
+
+        let logs_res = take_c_json(omnibox_export_logs(20));
+        assert_eq!(logs_res["ok"], true);
+        assert!(!logs_res["data"].as_array().unwrap().is_empty());
 
         // 6c. Custom-name sync, rename, and delete repo via C-ABI
         let c_custom = CString::new("自建影视主仓").unwrap();

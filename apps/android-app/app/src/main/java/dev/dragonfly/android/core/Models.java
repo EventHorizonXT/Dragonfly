@@ -566,6 +566,7 @@ public final class Models {
             r.danmaku = root.optString("danmaku", "");
 
             JSONArray subsArr = root.optJSONArray("subs");
+            if (subsArr == null) subsArr = root.optJSONArray("subtitles");
             if (subsArr != null) {
                 for (int i = 0; i < subsArr.length(); i++) {
                     JSONObject so = subsArr.optJSONObject(i);
@@ -647,7 +648,9 @@ public final class Models {
                     LiveChannelItem ch = new LiveChannelItem();
                     ch.group = grp.name;
                     ch.name = c.optString("name", "频道");
-                    ch.logo = c.isNull("logo") ? "" : c.optString("logo", "");
+                    ch.logo = !c.isNull("tvg_logo")
+                            ? c.optString("tvg_logo", "")
+                            : (c.isNull("logo") ? "" : c.optString("logo", ""));
                     JSONArray urls = c.optJSONArray("urls");
                     if (urls != null) {
                         for (int k = 0; k < urls.length(); k++) {

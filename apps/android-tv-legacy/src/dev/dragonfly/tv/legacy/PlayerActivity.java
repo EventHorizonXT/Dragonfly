@@ -98,6 +98,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private long resumeMs = 0;
     private JSONArray episodes = new JSONArray();
     private long lastSavedMs = 0;
+    private boolean hasPreparedCurrent = false;
 
     // Live state
     private JSONArray liveGroups = new JSONArray();
@@ -425,6 +426,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override
                 public void onPrepared(MediaPlayer mp) {
+                    hasPreparedCurrent = true;
                     liveFailedLines = 0;
                     fitVideoAspect(mp.getVideoWidth(), mp.getVideoHeight());
                     if (!isLive && resumeMs > 3000 && mp.getDuration() > 0 && resumeMs < mp.getDuration() - 5000) {
@@ -523,6 +525,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 episodeIndex = nextIdx;
                 episodeName = epName;
                 resumeMs = 0;
+                lastSavedMs = 0;
+                hasPreparedCurrent = false;
                 currentUrl = data.optString("url", epUrl);
                 JSONObject hdr = data.optJSONObject("headers");
                 currentHeaders = hdr != null ? parseHeadersObj(hdr) : new HashMap<String, String>();
@@ -740,17 +744,18 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private void releasePlayer() {
         if (mediaPlayer != null) {
             try {
-                if (!isLive) {
+                if (!isLive && hasPreparedCurrent) {
                     int pos = mediaPlayer.getCurrentPosition();
                     if (pos > 0) {
                         resumeMs = pos;
+                        persistWatchHistory(pos, mediaPlayer.getDuration());
                     }
-                    persistWatchHistory(pos, mediaPlayer.getDuration());
                 }
                 mediaPlayer.stop();
             } catch (Throwable ignored) {}
             try { mediaPlayer.release(); } catch (Throwable ignored) {}
             mediaPlayer = null;
+            hasPreparedCurrent = false;
         }
     }
 

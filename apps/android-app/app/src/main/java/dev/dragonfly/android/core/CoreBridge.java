@@ -245,4 +245,12 @@ public final class CoreBridge {
     public static void loadLive(String url, JsonCallback cb) {
         dispatch(() -> nativeLoadLive(url), cb);
     }
+
+    public static void getKv(String key, JsonCallback cb) {
+        dispatch(() -> nativeGetKv(key), cb);
+    }
+
+    public static void setKv(String key, String value, JsonCallback cb) {
+        dispatch(() -> nativeSetKv(key, value), cb);
+    }
 }

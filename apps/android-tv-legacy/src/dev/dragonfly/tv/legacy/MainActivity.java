@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
     // Active subscription state
     private String activeRepoId = "";
     private String activeRepoName = "未导入订阅仓";
+    private String activeSpiderJar = "";
     private JSONArray savedRepos = new JSONArray();
     private JSONArray sites = new JSONArray();
     private JSONArray liveSources = new JSONArray();
@@ -70,6 +71,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LegacyProxyServer.startIfNeeded();
         buildShell();
         bootstrapCore();
     }
@@ -177,6 +179,10 @@ public class MainActivity extends Activity {
                 if (active != null) {
                     activeRepoId = active.optString("id", "");
                     activeRepoName = active.optString("name", "已激活订阅仓");
+                    activeSpiderJar = active.isNull("spider_jar") ? "" : active.optString("spider_jar", "");
+                    if (activeSpiderJar.length() > 0) {
+                        LegacyJarLoader.get().preload(MainActivity.this, activeSpiderJar);
+                    }
                     sites = active.optJSONArray("sites");
                     if (sites == null) sites = new JSONArray();
                     liveSources = active.optJSONArray("lives");
@@ -385,11 +391,120 @@ public class MainActivity extends Activity {
         contentHost.addView(box);
     }
 
+    private JSONObject findSiteByKey(String siteKey) {
+        if (siteKey == null) return null;
+        for (int i = 0; i < sites.length(); i++) {
+            JSONObject s = sites.optJSONObject(i);
+            if (s != null && siteKey.equals(s.optString("key", ""))) return s;
+        }
+        return null;
+    }
+
+    private boolean isLegacyJarSite(JSONObject s) {
+        if (s == null) return false;
+        String api = s.optString("api", "").trim();
+        if (!api.startsWith("csp_")) return false;
+        String jar = s.isNull("jar") ? "" : s.optString("jar", "").trim();
+        return jar.length() > 0 || activeSpiderJar.length() > 0;
+    }
+
+    private static String extractExtString(JSONObject s) {
+        Object ext = s.opt("ext");
+        if (ext == null || ext == JSONObject.NULL) return "";
+        return String.valueOf(ext);
+    }
+
+    private static JSONArray parseJarVodList(String rawJson, String siteKey) {
+        JSONArray out = new JSONArray();
+        try {
+            JSONObject obj = new JSONObject(rawJson != null ? rawJson : "{}");
+            JSONArray list = obj.optJSONArray("list");
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    JSONObject it = list.optJSONObject(i);
+                    if (it == null) continue;
+                    JSONObject norm = new JSONObject();
+                    norm.put("site_key", siteKey);
+                    norm.put("vod_id", it.optString("vod_id", ""));
+                    norm.put("title", it.optString("vod_name", ""));
+                    norm.put("poster", it.optString("vod_pic", ""));
+                    norm.put("remarks", it.optString("vod_remarks", ""));
+                    norm.put("year", it.optString("vod_year", ""));
+                    out.put(norm);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
     private void loadActiveSiteHome() {
-        JSONObject s = sites.optJSONObject(activeSiteIndex);
+        final JSONObject s = sites.optJSONObject(activeSiteIndex);
         if (s == null) return;
         final String siteKey = s.optString("key", "");
         headerStatus.setText("正在加载 " + s.optString("name", siteKey) + "...");
+
+        if (isLegacyJarSite(s)) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        com.github.catvod.crawler.Spider sp = LegacyJarLoader.get().getSpider(
+                                MainActivity.this, siteKey, s.optString("api", ""),
+                                extractExtString(s),
+                                s.isNull("jar") ? "" : s.optString("jar", ""),
+                                activeSpiderJar);
+                        String raw = sp.homeContent(true);
+                        JSONObject parsed = new JSONObject(raw != null && raw.trim().startsWith("{") ? raw : "{}");
+                        final JSONArray cats = parsed.optJSONArray("class") != null ? parsed.optJSONArray("class") : new JSONArray();
+                        JSONArray items = parseJarVodList(raw, siteKey);
+                        if (items.length() == 0) {
+                            try {
+                                String hv = sp.homeVideoContent();
+                                items = parseJarVodList(hv, siteKey);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (items.length() == 0 && cats.length() > 0) {
+                            JSONObject firstCat = cats.optJSONObject(0);
+                            if (firstCat != null) {
+                                String catRaw = sp.categoryContent(firstCat.optString("type_id", ""), "1", false, new java.util.HashMap<String, String>());
+                                items = parseJarVodList(catRaw, siteKey);
+                            }
+                        }
+                        final JSONArray finalItems = items;
+                        if (cats.length() > 0 || finalItems.length() > 0) {
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    homeCategories = cats;
+                                    gridItems.clear();
+                                    for (int i = 0; i < finalItems.length(); i++) {
+                                        JSONObject it = finalItems.optJSONObject(i);
+                                        if (it != null) gridItems.add(it);
+                                    }
+                                    headerStatus.setText(activeRepoName + " · " + gridItems.size() + " 部影片 (JAR)");
+                                    if (activeTab == TAB_DISCOVER) renderActiveTab();
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            loadActiveSiteHomeViaRust(siteKey);
+                        }
+                    });
+                }
+            }, "legacy-jar-home").start();
+            return;
+        }
+        loadActiveSiteHomeViaRust(siteKey);
+    }
+
+    private void loadActiveSiteHomeViaRust(String siteKey) {
         CoreBridge.getHome(siteKey, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
@@ -419,10 +534,60 @@ public class MainActivity extends Activity {
     }
 
     private void loadCategoryPage(final boolean append) {
-        JSONObject s = sites.optJSONObject(activeSiteIndex);
+        final JSONObject s = sites.optJSONObject(activeSiteIndex);
         if (s == null) return;
-        String siteKey = s.optString("key", "");
+        final String siteKey = s.optString("key", "");
         headerStatus.setText("正在加载分类第 " + activePage + " 页...");
+        if (isLegacyJarSite(s)) {
+            final int reqPage = activePage;
+            final String reqTid = activeCategoryTid;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        com.github.catvod.crawler.Spider sp = LegacyJarLoader.get().getSpider(
+                                MainActivity.this, siteKey, s.optString("api", ""),
+                                extractExtString(s),
+                                s.isNull("jar") ? "" : s.optString("jar", ""),
+                                activeSpiderJar);
+                        String raw = sp.categoryContent(reqTid, String.valueOf(reqPage), false, new java.util.HashMap<String, String>());
+                        final JSONArray arr = parseJarVodList(raw, siteKey);
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!append) gridItems.clear();
+                                for (int i = 0; i < arr.length(); i++) {
+                                    JSONObject it = arr.optJSONObject(i);
+                                    if (it != null) gridItems.add(it);
+                                }
+                                headerStatus.setText(activeRepoName + " · 当前 " + gridItems.size() + " 部");
+                                if (activeTab == TAB_DISCOVER) {
+                                    if (append && discoverAdapter != null) {
+                                        discoverAdapter.notifyDataSetChanged();
+                                        if (discoverMoreBtn != null) discoverMoreBtn.setText("加载第 " + (activePage + 1) + " 页");
+                                    } else {
+                                        renderActiveTab();
+                                    }
+                                }
+                            }
+                        });
+                        return;
+                    } catch (Throwable ignored) {
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            loadCategoryPageViaRust(siteKey, append);
+                        }
+                    });
+                }
+            }, "legacy-jar-cat").start();
+            return;
+        }
+        loadCategoryPageViaRust(siteKey, append);
+    }
+
+    private void loadCategoryPageViaRust(String siteKey, final boolean append) {
         CoreBridge.getCategory(siteKey, activeCategoryTid, activePage, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
@@ -999,6 +1164,97 @@ public class MainActivity extends Activity {
             return;
         }
         headerStatus.setText("正在获取影片详情...");
+        final JSONObject siteObj = findSiteByKey(siteKey);
+        if (isLegacyJarSite(siteObj)) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        com.github.catvod.crawler.Spider sp = LegacyJarLoader.get().getSpider(
+                                MainActivity.this, siteKey, siteObj.optString("api", ""),
+                                extractExtString(siteObj),
+                                siteObj.isNull("jar") ? "" : siteObj.optString("jar", ""),
+                                activeSpiderJar);
+                        String raw = sp.detailContent(java.util.Collections.singletonList(vodId));
+                        JSONObject root = new JSONObject(raw != null ? raw : "{}");
+                        JSONArray list = root.optJSONArray("list");
+                        if (list != null && list.length() > 0) {
+                            JSONObject item = list.optJSONObject(0);
+                            final JSONObject norm = normalizeJarDetail(siteKey, vodId, item);
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    showDetailOverlay(norm, preferredFlag, preferredEp, resumeMs);
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            openDetailViaRust(siteKey, vodId, preferredFlag, preferredEp, resumeMs);
+                        }
+                    });
+                }
+            }, "legacy-jar-detail").start();
+            return;
+        }
+        openDetailViaRust(siteKey, vodId, preferredFlag, preferredEp, resumeMs);
+    }
+
+    private static JSONObject normalizeJarDetail(String siteKey, String vodId, JSONObject item) throws Exception {
+        JSONObject sum = new JSONObject();
+        sum.put("site_key", siteKey);
+        sum.put("vod_id", item.optString("vod_id", vodId));
+        sum.put("title", item.optString("vod_name", ""));
+        sum.put("poster", item.optString("vod_pic", ""));
+        sum.put("remarks", item.optString("vod_remarks", ""));
+        sum.put("year", item.optString("vod_year", ""));
+
+        JSONArray playSources = new JSONArray();
+        String[] froms = item.optString("vod_play_from", "").split("\\$\\$\\$");
+        String[] groups = item.optString("vod_play_url", "").split("\\$\\$\\$");
+        for (int i = 0; i < groups.length; i++) {
+            String grp = groups[i].trim();
+            if (grp.isEmpty()) continue;
+            String flag = (i < froms.length && !froms[i].trim().isEmpty()) ? froms[i].trim() : ("线路" + (i + 1));
+            JSONArray eps = new JSONArray();
+            for (String seg : grp.split("#")) {
+                String t = seg.trim();
+                if (t.isEmpty()) continue;
+                int dollar = t.indexOf('$');
+                JSONObject ep = new JSONObject();
+                if (dollar > 0) {
+                    ep.put("name", t.substring(0, dollar).trim());
+                    ep.put("url", t.substring(dollar + 1).trim());
+                } else {
+                    ep.put("name", "第" + (eps.length() + 1) + "集");
+                    ep.put("url", t);
+                }
+                eps.put(ep);
+            }
+            if (eps.length() > 0) {
+                JSONObject ps = new JSONObject();
+                ps.put("flag", flag);
+                ps.put("episodes", eps);
+                playSources.put(ps);
+            }
+        }
+        JSONObject det = new JSONObject();
+        det.put("summary", sum);
+        det.put("area", item.optString("vod_area", ""));
+        det.put("director", item.optString("vod_director", ""));
+        det.put("actors", item.optString("vod_actor", ""));
+        det.put("content", item.optString("vod_content", ""));
+        det.put("play_sources", playSources);
+        return det;
+    }
+
+    private void openDetailViaRust(final String siteKey, final String vodId,
+                                   final String preferredFlag, final int preferredEp,
+                                   final long resumeMs) {
         CoreBridge.getDetail(siteKey, vodId, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
@@ -1095,7 +1351,8 @@ public class MainActivity extends Activity {
         tView.setTypeface(Typeface.DEFAULT_BOLD);
         info.addView(tView);
 
-        String metaText = joinNonEmpty(" · ", detail.optString("year", ""), detail.optString("area", ""),
+        String yearVal = (sum != null && !sum.isNull("year")) ? sum.optString("year", "") : detail.optString("year", "");
+        String metaText = joinNonEmpty(" · ", yearVal, detail.optString("area", ""),
                 sum != null ? sum.optString("remarks", "") : "");
         if (metaText.length() > 0) {
             TextView mView = new TextView(this);
@@ -1106,7 +1363,10 @@ public class MainActivity extends Activity {
             info.addView(mView);
         }
         TextView syn = new TextView(this);
-        String contentText = detail.optString("content", detail.optString("synopsis", ""));
+        String rawContent = detail.optString("content", detail.optString("synopsis", ""));
+        String contentText = rawContent.length() > 0
+                ? android.text.Html.fromHtml(rawContent).toString().replace('\u00A0', ' ').trim()
+                : "";
         syn.setText(contentText.length() > 0 ? contentText : "暂无剧情简介");
         syn.setTextColor(TvTheme.TEXT_MUTED);
         syn.setTextSize(14);
@@ -1193,6 +1453,53 @@ public class MainActivity extends Activity {
                                 final String epName, final String epUrl, final JSONArray eps,
                                 final long resumeMs) {
         toast("正在解析播放地址...");
+        final JSONObject siteObj = findSiteByKey(siteKey);
+        if (isLegacyJarSite(siteObj)) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        com.github.catvod.crawler.Spider sp = LegacyJarLoader.get().getSpider(
+                                MainActivity.this, siteKey, siteObj.optString("api", ""),
+                                extractExtString(siteObj),
+                                siteObj.isNull("jar") ? "" : siteObj.optString("jar", ""),
+                                activeSpiderJar);
+                        String raw = sp.playerContent(flag, epUrl, java.util.Collections.<String>emptyList());
+                        JSONObject obj = new JSONObject(raw != null ? raw : "{}");
+                        String playUrl = LegacyProxyServer.normalizeProxyScheme(obj.optString("url", ""));
+                        Object hdrObj = obj.opt("header");
+                        if (hdrObj == null) hdrObj = obj.opt("headers");
+                        final String hdrJson = hdrObj instanceof JSONObject ? hdrObj.toString()
+                                : (hdrObj instanceof String && ((String) hdrObj).trim().startsWith("{") ? ((String) hdrObj).trim() : null);
+                        if (playUrl.length() > 0) {
+                            final String finalPlayUrl = playUrl;
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    launchLegacyPlayer(siteKey, vodId, title, poster, flag, epIndex, epName, finalPlayUrl, hdrJson, eps, resumeMs);
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            resolveAndPlayViaRust(siteKey, vodId, title, poster, flag, epIndex, epName, epUrl, eps, resumeMs);
+                        }
+                    });
+                }
+            }, "legacy-jar-play").start();
+            return;
+        }
+        resolveAndPlayViaRust(siteKey, vodId, title, poster, flag, epIndex, epName, epUrl, eps, resumeMs);
+    }
+
+    private void resolveAndPlayViaRust(final String siteKey, final String vodId, final String title,
+                                       final String poster, final String flag, final int epIndex,
+                                       final String epName, final String epUrl, final JSONArray eps,
+                                       final long resumeMs) {
         CoreBridge.resolvePlay(siteKey, flag, epUrl, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
@@ -1202,25 +1509,31 @@ public class MainActivity extends Activity {
                 }
                 JSONObject data = env.optJSONObject("data");
                 if (data == null) return;
-                String playUrl = data.optString("url", epUrl);
+                String playUrl = LegacyProxyServer.normalizeProxyScheme(data.optString("url", epUrl));
                 JSONObject hdr = data.optJSONObject("headers");
-
-                Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
-                intent.putExtra(PlayerActivity.EXTRA_MODE, "vod");
-                intent.putExtra(PlayerActivity.EXTRA_TITLE, title);
-                intent.putExtra(PlayerActivity.EXTRA_URL, playUrl);
-                if (hdr != null) intent.putExtra(PlayerActivity.EXTRA_HEADERS_JSON, hdr.toString());
-                intent.putExtra(PlayerActivity.EXTRA_SITE_KEY, siteKey);
-                intent.putExtra(PlayerActivity.EXTRA_VOD_ID, vodId);
-                intent.putExtra(PlayerActivity.EXTRA_POSTER, poster);
-                intent.putExtra(PlayerActivity.EXTRA_PLAY_FLAG, flag);
-                intent.putExtra(PlayerActivity.EXTRA_EPISODE_INDEX, epIndex);
-                intent.putExtra(PlayerActivity.EXTRA_EPISODE_NAME, epName);
-                intent.putExtra(PlayerActivity.EXTRA_EPISODES_JSON, eps.toString());
-                intent.putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs);
-                startActivity(intent);
+                launchLegacyPlayer(siteKey, vodId, title, poster, flag, epIndex, epName, playUrl,
+                        hdr != null ? hdr.toString() : null, eps, resumeMs);
             }
         });
+    }
+
+    private void launchLegacyPlayer(String siteKey, String vodId, String title, String poster,
+                                    String flag, int epIndex, String epName, String playUrl,
+                                    String hdrJson, JSONArray eps, long resumeMs) {
+        Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
+        intent.putExtra(PlayerActivity.EXTRA_MODE, "vod");
+        intent.putExtra(PlayerActivity.EXTRA_TITLE, title);
+        intent.putExtra(PlayerActivity.EXTRA_URL, playUrl);
+        if (hdrJson != null) intent.putExtra(PlayerActivity.EXTRA_HEADERS_JSON, hdrJson);
+        intent.putExtra(PlayerActivity.EXTRA_SITE_KEY, siteKey);
+        intent.putExtra(PlayerActivity.EXTRA_VOD_ID, vodId);
+        intent.putExtra(PlayerActivity.EXTRA_POSTER, poster);
+        intent.putExtra(PlayerActivity.EXTRA_PLAY_FLAG, flag);
+        intent.putExtra(PlayerActivity.EXTRA_EPISODE_INDEX, epIndex);
+        intent.putExtra(PlayerActivity.EXTRA_EPISODE_NAME, epName);
+        intent.putExtra(PlayerActivity.EXTRA_EPISODES_JSON, eps.toString());
+        intent.putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs);
+        startActivity(intent);
     }
 
     @Override

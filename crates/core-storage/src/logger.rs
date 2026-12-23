@@ -95,15 +95,32 @@ impl RollingLogStore {
         Ok(())
     }
 
-    /// Reads up to the last `max_lines` entries from the active log file.
+    /// Reads up to the last `max_lines` entries chronologically across rotated + active logs
+    /// while holding the log lock so rotation cannot race with reads.
     pub fn read_recent(&self, max_lines: usize) -> Result<Vec<String>, AppError> {
-        let path = self.log_path();
-        if !path.exists() {
+        if max_lines == 0 {
             return Ok(Vec::new());
         }
-        let content = fs::read_to_string(&path)
-            .map_err(|e| AppError::Storage(format!("Failed to read log file: {e}")))?;
-        let lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Storage("Log store mutex poisoned".into()))?;
+        let mut lines: Vec<String> = Vec::new();
+        if guard.path.exists() {
+            if let Ok(content) = fs::read_to_string(&guard.path) {
+                lines.extend(content.lines().map(ToOwned::to_owned));
+            }
+        }
+        if lines.len() < max_lines {
+            let prev = rotated_path(&guard.path, 1);
+            if prev.exists() {
+                if let Ok(content) = fs::read_to_string(&prev) {
+                    let mut older: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
+                    older.extend(lines);
+                    lines = older;
+                }
+            }
+        }
         let start = lines.len().saturating_sub(max_lines);
         Ok(lines[start..].to_vec())
     }
@@ -157,12 +174,15 @@ fn rotate_if_needed(inner: &RollingLogInner, incoming_bytes: u64) -> Result<(), 
         let src = rotated_path(&inner.path, idx);
         let dst = rotated_path(&inner.path, idx + 1);
         if src.exists() {
+            let _ = fs::remove_file(&dst);
             let _ = fs::rename(src, dst);
         }
     }
 
     if inner.path.exists() {
-        let _ = fs::rename(&inner.path, rotated_path(&inner.path, 1));
+        let first = rotated_path(&inner.path, 1);
+        let _ = fs::remove_file(&first);
+        let _ = fs::rename(&inner.path, first);
     }
     Ok(())
 }
@@ -171,19 +191,156 @@ fn rotated_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.{index}", base.display()))
 }
 
-/// Best-effort redaction for common credential patterns in error messages.
-fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_string();
-    for needle in ["password=", "token=", "authorization:", "passwd="] {
-        let lower = out.to_ascii_lowercase();
-        if let Some(pos) = lower.find(needle) {
-            let val_start = pos + needle.len();
+/// Comprehensive multi-occurrence redaction for credentials in logs and error strings.
+/// Covers query params, HTTP headers (`Cookie:`, `Authorization:`, `Bearer`, `Basic`),
+/// JSON secret keys (`quark_cookie`, `uc_cookie`, `ali_token`, `password`, `token`, etc.),
+/// and embedded URL credentials (`https://user:pass@host`).
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = redact_url_userinfo(input);
+
+    // 1. Key-value / header patterns (loop across ALL occurrences!)
+    for needle in [
+        "password=",
+        "passwd=",
+        "token=",
+        "cookie=",
+        "secret=",
+        "auth=",
+        "apikey=",
+        "api_key=",
+        "authorization:",
+        "cookie:",
+        "bearer ",
+        "basic ",
+    ] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower.find(needle) else {
+                break;
+            };
+            let pos = search_from + rel;
+            let mut val_start = pos + needle.len();
+            while val_start < out.len() && out.as_bytes()[val_start] == b' ' {
+                val_start += 1;
+            }
             let val_end = out[val_start..]
-                .find(|c: char| c.is_whitespace() || c == '&' || c == ';')
+                .find(|c: char| {
+                    c == '\r'
+                        || c == '\n'
+                        || c == '&'
+                        || c == '"'
+                        || c == '\''
+                        || c == '}'
+                        || ((needle.ends_with('=') || needle.ends_with(' '))
+                            && (c.is_whitespace() || c == ';'))
+                })
                 .map(|off| val_start + off)
                 .unwrap_or(out.len());
-            out.replace_range(val_start..val_end, "***");
+            if val_start < val_end && &out[val_start..val_end] != "***" {
+                out.replace_range(val_start..val_end, "***");
+                search_from = val_start + 3;
+            } else {
+                search_from = val_end.max(pos + needle.len());
+            }
         }
     }
+
+    // 2. JSON string fields ("password":"...", "quark_cookie":"...", etc.)
+    for field in [
+        "\"password\"",
+        "\"passwd\"",
+        "\"token\"",
+        "\"refresh_token\"",
+        "\"access_token\"",
+        "\"cookie\"",
+        "\"quark_cookie\"",
+        "\"uc_cookie\"",
+        "\"ali_token\"",
+        "\"ali_open_token\"",
+        "\"cookie_115\"",
+        "\"bili_cookie\"",
+        "\"baidu_cookie\"",
+        "\"tianyi_cookie\"",
+        "\"cookie_123\"",
+    ] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower.find(field) else {
+                break;
+            };
+            let after_key = search_from + rel + field.len();
+            let rest = &out[after_key..];
+            let Some(colon_rel) = rest.find(':') else {
+                break;
+            };
+            let after_colon = &rest[colon_rel + 1..];
+            let ws_len = after_colon.len() - after_colon.trim_start().len();
+            let val_pos = after_key + colon_rel + 1 + ws_len;
+            if out.as_bytes().get(val_pos) == Some(&b'"') {
+                let content_start = val_pos + 1;
+                if let Some(end_quote_rel) = out[content_start..].find('"') {
+                    let content_end = content_start + end_quote_rel;
+                    if content_end > content_start && &out[content_start..content_end] != "***" {
+                        out.replace_range(content_start..content_end, "***");
+                        search_from = content_start + 4;
+                        continue;
+                    }
+                    search_from = content_end + 1;
+                    continue;
+                }
+            }
+            search_from = val_pos.max(after_key);
+        }
+    }
+
     out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let Some(rel) = out[search_from..].find("://") else {
+            break;
+        };
+        let auth_start = search_from + rel + 3;
+        let rest = &out[auth_start..];
+        let seg_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || c == '/' || c == '?' || c == '#' || c == '"' || c == '\''
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..seg_end];
+        if let Some(at_rel) = authority.rfind('@') {
+            if authority[..at_rel].contains(':') {
+                let end = auth_start + at_rel;
+                out.replace_range(auth_start..end, "***");
+                search_from = auth_start + 4;
+                continue;
+            }
+        }
+        search_from = auth_start + seg_end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_covers_multiple_occurrences_headers_json_and_urls() {
+        let raw = "GET https://alice:s3cr3t@nas.local/dav?token=abc&token=def Authorization: Bearer xyz123 Cookie: __pus=111; __kp=222 {\"quark_cookie\":\"q999\",\"password\":\"p888\"}";
+        let clean = redact_secrets(raw);
+        assert!(!clean.contains("s3cr3t"));
+        assert!(!clean.contains("abc"));
+        assert!(!clean.contains("def"));
+        assert!(!clean.contains("xyz123"));
+        assert!(!clean.contains("__pus=111"));
+        assert!(!clean.contains("q999"));
+        assert!(!clean.contains("p888"));
+        assert!(clean.contains("***@nas.local"));
+    }
 }

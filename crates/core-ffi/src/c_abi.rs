@@ -577,3 +577,156 @@ pub extern "C" fn omnibox_clear_history() -> *mut c_char {
         Ok(true)
     })
 }
+
+/// Fetches a single watch history record by `(site_key, vod_id)`.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_history(
+    site_key: *const c_char,
+    vod_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let sk = unsafe { read_c_str(site_key, "site_key") }?;
+        let vid = unsafe { read_c_str(vod_id, "vod_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_history(&sk, &vid))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Checks whether `(site_key, vod_id)` is currently favorited.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_is_favorite(
+    site_key: *const c_char,
+    vod_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let sk = unsafe { read_c_str(site_key, "site_key") }?;
+        let vid = unsafe { read_c_str(vod_id, "vod_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.is_favorite(&sk, &vid))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Returns `{"current": ..., "next": ...}` EPG programmes for a live channel.
+///
+/// # Safety
+/// `channel_name` must be valid UTF-8; `date_ymd` may be null (defaults to today).
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_get_epg_current_next(
+    channel_name: *const c_char,
+    date_ymd: *const c_char,
+    now_ts: i64,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ch = unsafe { read_c_str(channel_name, "channel_name") }?;
+        let date = if date_ymd.is_null() {
+            None
+        } else {
+            Some(unsafe { read_c_str(date_ymd, "date_ymd") }?)
+        };
+        let ts_opt = (now_ts > 0).then_some(now_ts);
+        let core = get_core()?;
+        let (current, next) =
+            runtime().block_on(core.get_epg_current_next(&ch, date.as_deref(), ts_opt));
+        Ok(serde_json::json!({ "current": current, "next": next }))
+    })
+}
+
+/// Probes a JSON array of live stream URLs with optional HTTP headers JSON.
+///
+/// # Safety
+/// `urls_json` must be a valid UTF-8 JSON string array; `headers_json` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_probe_live_urls(
+    urls_json: *const c_char,
+    headers_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let urls_raw = unsafe { read_c_str(urls_json, "urls_json") }?;
+        let urls: Vec<String> =
+            serde_json::from_str(&urls_raw).map_err(|e| format!("Invalid urls_json array: {e}"))?;
+        let headers: std::collections::HashMap<String, String> = if headers_json.is_null() {
+            std::collections::HashMap::new()
+        } else {
+            let raw = unsafe { read_c_str(headers_json, "headers_json") }?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        };
+        let core = get_core()?;
+        Ok(runtime().block_on(core.probe_live_urls(&urls, &headers)))
+    })
+}
+
+/// Configures or clears the Android LAN T4 Spider Bridge URL + optional PIN.
+///
+/// # Safety
+/// `url` and `pin` may be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_set_remote_jar_bridge(
+    url: *const c_char,
+    pin: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let url_opt = if url.is_null() {
+            None
+        } else {
+            Some(unsafe { read_c_str(url, "url") }?)
+        };
+        let pin_opt = if pin.is_null() {
+            None
+        } else {
+            Some(unsafe { read_c_str(pin, "pin") }?)
+        };
+        let core = get_core()?;
+        runtime()
+            .block_on(core.set_remote_jar_bridge(url_opt.as_deref(), pin_opt.as_deref()))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
+/// Lists all per-site visibility/weight rules.
+#[no_mangle]
+pub extern "C" fn omnibox_list_site_rules() -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.list_site_rules())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Upserts a `SiteRule` JSON record.
+///
+/// # Safety
+/// `rule_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_upsert_site_rule(rule_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let raw = unsafe { read_c_str(rule_json, "rule_json") }?;
+        let rule: core_model::SiteRule =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid SiteRule JSON: {e}"))?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.upsert_site_rule(rule))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
+/// Returns recent redacted log lines for diagnostics export.
+#[no_mangle]
+pub extern "C" fn omnibox_export_logs(limit: u32) -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        core.export_logs(limit as usize).map_err(|e| e.to_string())
+    })
+}

@@ -90,6 +90,8 @@ public class DetailActivity extends AppCompatActivity {
     private HashMap<String, String> previewHeaders = new HashMap<>();
     private TextView previewHint;
     private ProgressBar previewLoading;
+    private long playReqSeq = 0L;
+    private WebViewSniffer.CancelHandle activePlayCancel;
 
     private TextView titleView;
     private TextView metaView;
@@ -747,22 +749,32 @@ public class DetailActivity extends AppCompatActivity {
         }
     }
 
+    private void cancelActivePreviewResolve() {
+        if (activePlayCancel != null) {
+            activePlayCancel.cancel();
+            activePlayCancel = null;
+        }
+    }
+
     private void resolveAndStartPreview() {
         if (detail == null || detail.playLines.isEmpty()) return;
         Models.PlayLine line = detail.playLines.get(selectedLineIdx);
         if (selectedEpIdx >= line.episodes.size()) selectedEpIdx = 0;
         Models.EpisodeItem ep = line.episodes.get(selectedEpIdx);
 
+        cancelActivePreviewResolve();
+        final long mySeq = ++playReqSeq;
         previewLoading.setVisibility(View.VISIBLE);
         previewHint.setText("正在解析：" + line.flag + " · " + ep.name);
         previewResolvedUrl = "";
 
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
         Models.SiteItem site = repo != null ? repo.findSite(detail.siteKey) : null;
-        HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
+        activePlayCancel = HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
             @Override
             public void onSuccess(Models.PlayResolved data) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != playReqSeq) return;
+                activePlayCancel = null;
                 previewResolvedUrl = data.url;
                 previewHeaders = data.headers != null ? data.headers : new HashMap<>();
                 startPreviewExo(previewResolvedUrl, previewHeaders, false);
@@ -770,7 +782,8 @@ public class DetailActivity extends AppCompatActivity {
 
             @Override
             public void onError(String message) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != playReqSeq) return;
+                activePlayCancel = null;
                 previewLoading.setVisibility(View.GONE);
                 previewHint.setText("解析失败，可切换线路或全站换源");
             }
@@ -908,6 +921,7 @@ public class DetailActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        cancelActivePreviewResolve();
         releasePreviewPlayer();
         super.onDestroy();
     }

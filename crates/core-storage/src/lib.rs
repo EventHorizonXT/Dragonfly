@@ -21,22 +21,54 @@ pub use crypto::SecretCipher;
 pub use logger::RollingLogStore;
 pub use webdav_sync::{
     load_webdav_config, merge_snapshots, save_webdav_config, SyncRepoMeta, SyncReport,
-    SyncSiteRule, SyncSnapshot, WebDavSyncClient, WebDavSyncConfig, SYNC_SCHEMA_VERSION,
+    SyncSiteRule, SyncSnapshot, SyncTombstone, WebDavSyncClient, WebDavSyncConfig,
+    SYNC_SCHEMA_VERSION,
 };
 
 const DEFAULT_FALLBACK_SECRET: &[u8] = b"omnibox-default-local-key-change-on-host";
+const SECRET_PREFIX: &str = "enc:v1:";
+
+/// Loads or generates a per-installation 32-byte random master key stored beside the database
+/// (`<db_dir>/.omnibox.key`, mode `0600` on Unix). Falls back to `DEFAULT_FALLBACK_SECRET` only
+/// if the key file cannot be persisted.
+fn load_or_create_host_secret(db_path: &Path) -> Vec<u8> {
+    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return DEFAULT_FALLBACK_SECRET.to_vec();
+    };
+    let key_path = parent.join(".omnibox.key");
+    if let Ok(existing) = std::fs::read(&key_path) {
+        if existing.len() >= 32 {
+            return existing;
+        }
+    }
+    let mut key = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+    if std::fs::create_dir_all(parent).is_ok() && std::fs::write(&key_path, key).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        return key.to_vec();
+    }
+    DEFAULT_FALLBACK_SECRET.to_vec()
+}
 
 /// Asynchronous SQLite storage handle safe to clone and share across tasks.
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
     cipher: SecretCipher,
+    legacy_cipher: SecretCipher,
 }
 
 impl Storage {
-    /// Opens (or creates) a file-backed SQLite database in WAL mode.
+    /// Opens (or creates) a file-backed SQLite database in WAL mode using a per-installation
+    /// randomly generated master secret stored alongside the database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
-        Self::open_with_secret(path, DEFAULT_FALLBACK_SECRET)
+        let path = path.as_ref();
+        let secret = load_or_create_host_secret(path);
+        Self::open_with_secret(path, &secret)
     }
 
     /// Opens a file-backed SQLite database with a custom master secret for `kv_settings` encryption.
@@ -65,6 +97,7 @@ impl Storage {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cipher: SecretCipher::from_secret(master_secret),
+            legacy_cipher: SecretCipher::from_secret(DEFAULT_FALLBACK_SECRET),
         })
     }
 
@@ -81,6 +114,7 @@ impl Storage {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cipher: SecretCipher::from_secret(master_secret),
+            legacy_cipher: SecretCipher::from_secret(DEFAULT_FALLBACK_SECRET),
         })
     }
 
@@ -145,6 +179,11 @@ impl Storage {
                     i32::from(repo.is_active),
                     repo.updated_at,
                 ],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM sync_tombstones WHERE kind = 'repo' AND record_id = ?1;",
+                params![repo.id],
             )
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
@@ -222,13 +261,26 @@ impl Storage {
         .await
     }
 
-    /// Deletes a repository by ID. Returns `true` if a row was removed.
+    /// Deletes a repository by ID and records a sync tombstone. Returns `true` if a row was removed.
     pub async fn delete_repo(&self, repo_id: impl Into<String>) -> Result<bool, AppError> {
         let repo_id = repo_id.into();
+        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let affected = conn
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let affected = tx
                 .execute("DELETE FROM repos WHERE id = ?1;", params![repo_id])
                 .map_err(map_sql_err)?;
+            if affected > 0 {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES ('repo', ?1, ?2)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![repo_id, now],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected > 0)
         })
         .await
@@ -272,8 +324,17 @@ impl Storage {
                     .map_err(map_sql_err)?;
             }
             if old_repo_id != replacement.id {
+                let now = Utc::now().timestamp();
                 tx.execute("DELETE FROM repos WHERE id = ?1;", params![old_repo_id])
                     .map_err(map_sql_err)?;
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES ('repo', ?1, ?2)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![old_repo_id, now],
+                )
+                .map_err(map_sql_err)?;
             }
             tx.execute(
                 "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
@@ -292,6 +353,11 @@ impl Storage {
                     i32::from(replacement.is_active),
                     replacement.updated_at,
                 ],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "DELETE FROM sync_tombstones WHERE kind = 'repo' AND record_id = ?1;",
+                params![replacement.id],
             )
             .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
@@ -342,6 +408,11 @@ impl Storage {
                     item.outro_skip_ms,
                     item.updated_at,
                 ],
+            )
+            .map_err(map_sql_err)?;
+            conn.execute(
+                "DELETE FROM sync_tombstones WHERE kind = 'history' AND record_id = ?1;",
+                params![item.id],
             )
             .map_err(map_sql_err)?;
             Ok(())
@@ -399,24 +470,48 @@ impl Storage {
         .await
     }
 
-    /// Deletes a single watch history item by `(site_key, vod_id)`.
+    /// Deletes a single watch history item by `(site_key, vod_id)` and records a sync tombstone.
     pub async fn delete_history(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
         let id = media_record_id(site_key, vod_id);
+        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let affected = conn
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let affected = tx
                 .execute("DELETE FROM watch_history WHERE id = ?1;", params![id])
                 .map_err(map_sql_err)?;
+            if affected > 0 {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES ('history', ?1, ?2)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![id, now],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected > 0)
         })
         .await
     }
 
-    /// Clears all watch history entries and returns the number of deleted rows.
+    /// Clears all watch history entries (recording sync tombstones) and returns the number of deleted rows.
     pub async fn clear_history(&self) -> Result<usize, AppError> {
-        self.run_blocking(|conn| {
-            let affected = conn
+        let now = Utc::now().timestamp();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                 SELECT 'history', id, ?1 FROM watch_history WHERE true
+                 ON CONFLICT(kind, record_id) DO UPDATE SET
+                    deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                params![now],
+            )
+            .map_err(map_sql_err)?;
+            let affected = tx
                 .execute("DELETE FROM watch_history;", [])
                 .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected)
         })
         .await
@@ -451,18 +546,36 @@ impl Storage {
                 ],
             )
             .map_err(map_sql_err)?;
+            conn.execute(
+                "DELETE FROM sync_tombstones WHERE kind = 'favorite' AND record_id = ?1;",
+                params![item.id],
+            )
+            .map_err(map_sql_err)?;
             Ok(())
         })
         .await
     }
 
-    /// Removes a favorite item by `(site_key, vod_id)`. Returns `true` if removed.
+    /// Removes a favorite item by `(site_key, vod_id)` and records a sync tombstone. Returns `true` if removed.
     pub async fn remove_favorite(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
         let id = media_record_id(site_key, vod_id);
+        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let affected = conn
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let affected = tx
                 .execute("DELETE FROM favorites WHERE id = ?1;", params![id])
                 .map_err(map_sql_err)?;
+            if affected > 0 {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES ('favorite', ?1, ?2)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![id, now],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected > 0)
         })
         .await
@@ -538,6 +651,11 @@ impl Storage {
                 ],
             )
             .map_err(map_sql_err)?;
+            conn.execute(
+                "DELETE FROM sync_tombstones WHERE kind = 'site_rule' AND record_id = ?1;",
+                params![rule.site_key],
+            )
+            .map_err(map_sql_err)?;
             Ok(())
         })
         .await
@@ -580,13 +698,26 @@ impl Storage {
         .await
     }
 
-    /// Deletes a site rule by `site_key`.
+    /// Deletes a site rule by `site_key` and records a sync tombstone.
     pub async fn delete_site_rule(&self, site_key: &str) -> Result<bool, AppError> {
         let key = site_key.to_string();
+        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let affected = conn
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let affected = tx
                 .execute("DELETE FROM site_rules WHERE site_key = ?1;", params![key])
                 .map_err(map_sql_err)?;
+            if affected > 0 {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES ('site_rule', ?1, ?2)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![key, now],
+                )
+                .map_err(map_sql_err)?;
+            }
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected > 0)
         })
         .await
@@ -651,16 +782,52 @@ impl Storage {
         key: impl Into<String>,
         plaintext: &str,
     ) -> Result<(), AppError> {
-        let encrypted = self.cipher.encrypt(plaintext)?;
+        let encrypted = format!("{SECRET_PREFIX}{}", self.cipher.encrypt(plaintext)?);
         self.set_kv(key, encrypted).await
     }
 
     /// Reads and decrypts a secret previously stored with [`Self::set_secret_kv`].
+    /// Transparently supports legacy records encrypted with the pre-v2 fallback key.
     pub async fn get_secret_kv(&self, key: &str) -> Result<Option<String>, AppError> {
-        match self.get_kv(key).await? {
-            Some(raw) => self.cipher.decrypt(&raw).map(Some),
-            None => Ok(None),
+        let Some(raw) = self.get_kv(key).await? else {
+            return Ok(None);
+        };
+        let payload = raw.strip_prefix(SECRET_PREFIX).unwrap_or(&raw);
+        if let Ok(plain) = self.cipher.decrypt(payload) {
+            return Ok(Some(plain));
         }
+        if let Ok(plain) = self.legacy_cipher.decrypt(payload) {
+            let _ = self.set_secret_kv(key, &plain).await;
+            return Ok(Some(plain));
+        }
+        Err(AppError::Storage(format!(
+            "Failed to decrypt secret kv '{key}'"
+        )))
+    }
+
+    /// Reads a secret KV value and transparently migrates legacy plaintext values (e.g. pre-B0
+    /// `cloud_*` cookies stored via `set_kv`) to encrypted storage on read.
+    pub async fn get_secret_or_migrate_plain_kv(
+        &self,
+        key: &str,
+    ) -> Result<Option<String>, AppError> {
+        let Some(raw) = self.get_kv(key).await? else {
+            return Ok(None);
+        };
+        if let Some(payload) = raw.strip_prefix(SECRET_PREFIX) {
+            if let Ok(plain) = self.cipher.decrypt(payload) {
+                return Ok(Some(plain));
+            }
+            if let Ok(plain) = self.legacy_cipher.decrypt(payload) {
+                let _ = self.set_secret_kv(key, &plain).await;
+                return Ok(Some(plain));
+            }
+            return Ok(None);
+        }
+        if !raw.is_empty() {
+            let _ = self.set_secret_kv(key, &raw).await;
+        }
+        Ok(Some(raw))
     }
 
     // -------------------------------------------------------------------------
@@ -756,6 +923,28 @@ impl Storage {
                 rows
             };
 
+            let tombstones = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT kind, record_id, deleted_at
+                         FROM sync_tombstones
+                         ORDER BY kind ASC, record_id ASC;",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok(SyncTombstone {
+                            kind: row.get(0)?,
+                            id: row.get(1)?,
+                            deleted_at: row.get(2)?,
+                        })
+                    })
+                    .map_err(map_sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sql_err)?;
+                rows
+            };
+
             Ok(SyncSnapshot {
                 schema_version: SYNC_SCHEMA_VERSION,
                 exported_at: Utc::now().timestamp(),
@@ -764,17 +953,62 @@ impl Storage {
                 watch_history,
                 favorites,
                 site_rules,
+                tombstones,
             })
         })
         .await
     }
 
     /// Atomically applies a merged [`SyncSnapshot`] to local SQLite tables,
-    /// preserving any existing cached `repos.raw_json` when only metadata changed.
+    /// applying deletion tombstones and preserving any existing cached `repos.raw_json`
+    /// when only metadata changed.
     pub async fn apply_sync_snapshot(&self, snapshot: &SyncSnapshot) -> Result<(), AppError> {
         let snapshot = snapshot.clone();
         self.run_blocking(move |conn| {
             let tx = conn.transaction().map_err(map_sql_err)?;
+
+            for tomb in &snapshot.tombstones {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(kind, record_id) DO UPDATE SET
+                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
+                    params![tomb.kind, tomb.id, tomb.deleted_at],
+                )
+                .map_err(map_sql_err)?;
+
+                match tomb.kind.as_str() {
+                    "repo" => {
+                        tx.execute(
+                            "DELETE FROM repos WHERE id = ?1 AND updated_at < ?2;",
+                            params![tomb.id, tomb.deleted_at],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    "history" => {
+                        tx.execute(
+                            "DELETE FROM watch_history WHERE id = ?1 AND updated_at < ?2;",
+                            params![tomb.id, tomb.deleted_at],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    "favorite" => {
+                        tx.execute(
+                            "DELETE FROM favorites WHERE id = ?1 AND created_at < ?2;",
+                            params![tomb.id, tomb.deleted_at],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    "site_rule" => {
+                        tx.execute(
+                            "DELETE FROM site_rules WHERE site_key = ?1 AND updated_at < ?2;",
+                            params![tomb.id, tomb.deleted_at],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
+                    _ => {}
+                }
+            }
 
             if snapshot.repos.iter().any(|r| r.is_active) {
                 tx.execute("UPDATE repos SET is_active = 0;", [])
@@ -1277,6 +1511,7 @@ mod tests {
                 custom_weight: -10,
                 updated_at: 400,
             }],
+            tombstones: Vec::new(),
         };
 
         let remote = SyncSnapshot {
@@ -1346,6 +1581,7 @@ mod tests {
                 custom_weight: 5,
                 updated_at: 950, // newer -> wins!
             }],
+            tombstones: Vec::new(),
         };
 
         let merged = merge_snapshots(&local, &remote, "mac");
@@ -1598,6 +1834,178 @@ mod tests {
         assert_eq!(h_a.episode_index, 1);
         assert_eq!(h_a.play_flag, "极速");
         assert_eq!(h_a.position_ms, 650_000);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn phase_b6_webdav_tombstones_etag_retry_and_recursive_mkcol() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let remote_store: Arc<Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mkcol_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let inject_412_once = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let store_ref = Arc::clone(&remote_store);
+        let mkcol_ref = Arc::clone(&mkcol_paths);
+        let conflict_ref = Arc::clone(&inject_412_once);
+        let server = tokio::spawn(async move {
+            let mut version = 1u64;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let store_ref = Arc::clone(&store_ref);
+                let mkcol_ref = Arc::clone(&mkcol_ref);
+                let conflict_ref = Arc::clone(&conflict_ref);
+                version += 1;
+                let etag_val = format!("\"v{version}\"");
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_len].to_vec();
+                    let mut first = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = first.next().unwrap_or("GET");
+                    let path = first.next().unwrap_or("/").to_string();
+
+                    match method {
+                        "MKCOL" => {
+                            mkcol_ref.lock().unwrap().push(path);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        "PUT" => {
+                            if conflict_ref.swap(false, Ordering::SeqCst) {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                                return;
+                            }
+                            store_ref.lock().unwrap().insert(path, body);
+                            let resp = format!(
+                                "HTTP/1.1 201 Created\r\nETag: {etag_val}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "GET" => {
+                            let found = store_ref.lock().unwrap().get(&path).cloned();
+                            match found {
+                                Some(data) => {
+                                    let hdr = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: {etag_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    );
+                                    let _ = stream.write_all(hdr.as_bytes()).await;
+                                    let _ = stream.write_all(&data).await;
+                                }
+                                None => {
+                                    let _ = stream
+                                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let cfg = WebDavSyncConfig {
+            endpoint_url: format!("http://{addr}/dav"),
+            username: "u".into(),
+            password: "p".into(),
+            remote_path: "nested/dragonfly/sync.json".into(),
+        };
+
+        let dev_a = Storage::open_in_memory().unwrap();
+        let dev_b = Storage::open_in_memory().unwrap();
+        let client = WebDavSyncClient::default();
+
+        // Both devices start with favorite "cms::42" (created_at = 1000)
+        dev_a
+            .add_favorite(FavoriteItem {
+                id: media_record_id("cms", "42"),
+                site_key: "cms".into(),
+                vod_id: "42".into(),
+                title: "沙丘2".into(),
+                poster: None,
+                remarks: None,
+                created_at: 1_000,
+            })
+            .await
+            .unwrap();
+        client
+            .sync_bidirectional(&dev_a, &cfg, "mac")
+            .await
+            .unwrap();
+        client
+            .sync_bidirectional(&dev_b, &cfg, "ios")
+            .await
+            .unwrap();
+        assert!(dev_b.is_favorite("cms", "42").await.unwrap());
+
+        // Verify recursive MKCOL created both intermediate directories
+        let dirs = mkcol_paths.lock().unwrap().clone();
+        assert!(dirs.iter().any(|p| p == "/dav/nested/"));
+        assert!(dirs.iter().any(|p| p == "/dav/nested/dragonfly/"));
+
+        // Device A deletes favorite "cms::42" -> tombstone recorded with current timestamp (> 1000)
+        assert!(dev_a.remove_favorite("cms", "42").await.unwrap());
+        // Inject a 412 Precondition Failed conflict on first PUT to verify ETag retry works!
+        inject_412_once.store(true, Ordering::SeqCst);
+        let r_del = client
+            .sync_bidirectional(&dev_a, &cfg, "mac")
+            .await
+            .unwrap();
+        assert_eq!(r_del.merged_favorites, 0);
+
+        // Device B syncs -> favorite is deleted on Device B (never resurrected!)
+        let r_b = client
+            .sync_bidirectional(&dev_b, &cfg, "ios")
+            .await
+            .unwrap();
+        assert_eq!(r_b.merged_favorites, 0);
+        assert!(!dev_b.is_favorite("cms", "42").await.unwrap());
 
         server.abort();
     }

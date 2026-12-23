@@ -1,14 +1,24 @@
 //! Lightweight zero-dependency LAN HTTP Push server (`http://<lan_ip>:9978`) modeled after
-//! FongMi TV's Connect / Push workflow: scan the TV's QR code with a phone to push a TVBox
-//! subscription URL, search keyword, or live IPTV playlist URL directly to the TV.
+//! FongMi TV's Connect / Push workflow: scan the QR code with a phone to push a TVBox
+//! subscription URL, search keyword, or live IPTV playlist URL directly to the device.
+//!
+//! Hardened against multi-packet POST truncation (reads full `Content-Length` with timeout),
+//! VPN/fake-IP interface leakage (`198.18.*` / `100.64.*`), and provides an explicit shutdown
+//! handle so "停止并返回" cleanly closes port 9978.
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
-/// Commands pushed from a phone/computer browser on the same LAN to the running TV app.
+const MAX_LAN_BODY_BYTES: usize = 64 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Commands pushed from a phone/computer browser on the same LAN to the running app.
 #[derive(Debug, Clone)]
 pub enum LanPushCommand {
     ImportRepo(String),
@@ -16,22 +26,58 @@ pub enum LanPushCommand {
     LoadLive(String),
 }
 
-/// Detects the machine's primary non-loopback LAN IPv4 address for the QR code URL.
+/// Active LAN push server handle allowing clean shutdown and port release.
+pub struct LanPushHandle {
+    pub url: String,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl LanPushHandle {
+    /// Signals the accept loop to stop and release its bound TCP port.
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    let o = ip.octets();
+    // Skip Clash/Surge fake-IP benchmark range (198.18.0.0/15) & Tailscale/CGNAT (100.64.0.0/10)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return false;
+    }
+    true
+}
+
+/// Detects a real private RFC1918 LAN IPv4 address (avoiding VPN TUN/fake-IP interfaces).
 pub fn detect_lan_ip() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("8.8.8.8:80").is_ok()
-        && let Ok(local) = sock.local_addr()
-        && let IpAddr::V4(v4) = local.ip()
-        && !v4.is_loopback()
-    {
-        return v4.to_string();
+    // Probe private LAN gateways first so offline LANs and split-tunnel VPNs resolve cleanly.
+    for target in [
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "1.1.1.1:80",
+    ] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && is_usable_lan_ipv4(v4)
+        {
+            return v4.to_string();
+        }
     }
     "127.0.0.1".to_string()
 }
 
 /// Starts the LAN push HTTP server on port `9978` (falling back through `9979..=9988` or `:0`).
-/// Returns the full user-facing URL (e.g. `http://192.168.1.20:9978`).
-pub async fn start_lan_push_server(tx: UnboundedSender<LanPushCommand>) -> Option<String> {
+/// Returns a [`LanPushHandle`] carrying the URL and shutdown signal.
+pub async fn start_lan_push_server(tx: UnboundedSender<LanPushCommand>) -> Option<LanPushHandle> {
     let mut listener = None;
     for port in 9978..=9988 {
         if let Ok(l) = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port))).await {
@@ -46,79 +92,213 @@ pub async fn start_lan_push_server(tx: UnboundedSender<LanPushCommand>) -> Optio
     let port = listener.local_addr().ok()?.port();
     let ip = detect_lan_ip();
     let url = format!("http://{ip}:{port}");
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let tx_conn = tx.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let Ok(n) = stream.read(&mut buf).await else {
-                    return;
-                };
-                if n == 0 {
-                    return;
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-                let target = parts.next().unwrap_or("/");
-
-                let (status, content_type, body) =
-                    if method == "POST" && target.starts_with("/push") {
-                        let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                        let mut kind = String::new();
-                        let mut value = String::new();
-                        for pair in raw_body.split('&') {
-                            if let Some((k, v)) = pair.split_once('=') {
-                                let decoded = percent_decode(v);
-                                if k == "type" {
-                                    kind = decoded;
-                                } else if k == "value" {
-                                    value = decoded.trim().to_string();
-                                }
-                            }
-                        }
-                        if value.is_empty() {
-                            (
-                                "400 Bad Request",
-                                "text/plain; charset=utf-8",
-                                "推送内容不能为空".to_string(),
-                            )
-                        } else {
-                            let cmd = match kind.as_str() {
-                                "search" => LanPushCommand::Search(value.clone()),
-                                "live" => LanPushCommand::LoadLive(value.clone()),
-                                _ => LanPushCommand::ImportRepo(value.clone()),
-                            };
-                            let _ = tx_conn.send(cmd);
-                            (
-                                "200 OK",
-                                "text/plain; charset=utf-8",
-                                format!("已成功推送至 Dragonfly TV：{value}"),
-                            )
-                        }
-                    } else {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            MOBILE_PUSH_HTML.to_string(),
-                        )
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
                     };
-
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
+                    let tx_conn = tx.clone();
+                    tokio::spawn(async move {
+                        handle_lan_connection(stream, tx_conn).await;
+                    });
+                }
+            }
         }
     });
 
-    Some(url)
+    Some(LanPushHandle { url, shutdown_tx })
+}
+
+async fn handle_lan_connection(
+    mut stream: tokio::net::TcpStream,
+    tx_conn: UnboundedSender<LanPushCommand>,
+) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+
+    // 1. Read HTTP request headers with timeout
+    while header_end.is_none() {
+        let Ok(Ok(n)) = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp)).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = Some(pos);
+            break;
+        }
+        if buf.len() > 16 * 1024 {
+            let _ = write_http(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                "headers too large",
+            )
+            .await;
+            return;
+        }
+    }
+
+    let hdr_end = header_end.unwrap_or(buf.len());
+    let header_text = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+    let mut lines = header_text.lines();
+    let first_line = lines.next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    if content_length > MAX_LAN_BODY_BYTES {
+        let _ = write_http(
+            &mut stream,
+            "413 Payload Too Large",
+            "text/plain; charset=utf-8",
+            "推送内容过大",
+        )
+        .await;
+        return;
+    }
+
+    // 2. Loop until full Content-Length body has arrived across TCP packets
+    let body_start = (hdr_end + 4).min(buf.len());
+    while buf.len().saturating_sub(body_start) < content_length {
+        let Ok(Ok(n)) = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len().saturating_sub(body_start) > MAX_LAN_BODY_BYTES {
+            break;
+        }
+    }
+
+    let body_slice_end = (body_start + content_length).min(buf.len());
+    let raw_body = String::from_utf8_lossy(&buf[body_start..body_slice_end]).into_owned();
+    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+
+    let mut params = parse_form_pairs(query_str);
+    if method == "POST" {
+        for (k, v) in parse_form_pairs(&raw_body) {
+            params.insert(k, v);
+        }
+    }
+
+    let (status, content_type, body) = if method == "POST" && path == "/push" {
+        let kind = params.get("type").map(String::as_str).unwrap_or("repo");
+        let value = params
+            .get("value")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        dispatch_push(&tx_conn, kind, value)
+    } else if path == "/action" {
+        let do_act = params.get("do").map(String::as_str).unwrap_or("");
+        match do_act {
+            "config" | "api" => {
+                let url = params
+                    .get("url")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                dispatch_push(&tx_conn, "repo", url)
+            }
+            "search" => {
+                let kw = params
+                    .get("word")
+                    .or_else(|| params.get("keyword"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                dispatch_push(&tx_conn, "search", kw)
+            }
+            "live" => {
+                let url = params
+                    .get("url")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                dispatch_push(&tx_conn, "live", url)
+            }
+            _ => ("200 OK", "text/plain; charset=utf-8", "ok".to_string()),
+        }
+    } else {
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            MOBILE_PUSH_HTML.to_string(),
+        )
+    };
+
+    let _ = write_http(&mut stream, status, content_type, &body).await;
+}
+
+fn dispatch_push(
+    tx_conn: &UnboundedSender<LanPushCommand>,
+    kind: &str,
+    value: String,
+) -> (&'static str, &'static str, String) {
+    if value.is_empty() {
+        return (
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "推送内容不能为空".to_string(),
+        );
+    }
+    let cmd = match kind {
+        "search" => LanPushCommand::Search(value.clone()),
+        "live" => LanPushCommand::LoadLive(value.clone()),
+        _ => LanPushCommand::ImportRepo(value.clone()),
+    };
+    let _ = tx_conn.send(cmd);
+    (
+        "200 OK",
+        "text/plain; charset=utf-8",
+        format!("已成功推送至 Dragonfly：{value}"),
+    )
+}
+
+async fn write_http(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_form_pairs(input: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in input.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
 }
 
 fn percent_decode(input: &str) -> String {
@@ -163,7 +343,7 @@ const MOBILE_PUSH_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Dragonfly TV · 手机扫码推送</title>
+<title>Dragonfly · 手机扫码推送</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:24px 18px;background:#0e1117;color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
@@ -180,23 +360,23 @@ button.send{width:100%;margin-top:12px;padding:13px;border-radius:12px;border:no
 </head>
 <body>
 <div class="card">
-  <h1>Dragonfly TV 手机推送</h1>
-  <p>无需电视遥控器打字，一键向电视推送订阅接口、搜索词或直播源。</p>
+  <h1>Dragonfly 手机推送</h1>
+  <p>一键向本机推送订阅接口、搜索词或直播源。</p>
   <div class="tabs">
     <button class="tab active" onclick="pick('repo',this)">订阅配置</button>
     <button class="tab" onclick="pick('search',this)">远程搜片</button>
     <button class="tab" onclick="pick('live',this)">直播源</button>
   </div>
   <textarea id="val" placeholder="粘贴 TVBox / CatVod 配置地址 (https://.../config.json)"></textarea>
-  <button class="send" onclick="pushNow()">一键推送到电视</button>
+  <button class="send" onclick="pushNow()">一键推送</button>
   <div id="msg"></div>
 </div>
 <script>
 let mode='repo';
 const hints={
   repo:'粘贴 TVBox / CatVod 配置地址 (https://.../config.json)',
-  search:'输入想看的影片名称，电视将立即发起聚合搜索',
-  live:'粘贴 M3U 或 TXT 直播源地址，电视将立即进入直播'
+  search:'输入想看的影片名称，立即发起聚合搜索',
+  live:'粘贴 M3U 或 TXT 直播源地址，立即进入直播'
 };
 function pick(m,el){
   mode=m;

@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS kv_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- 6. WebDAV 同步墓碑表（防止跨端删除后在下次同步时“复活”）
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, record_id)
+);
 "#;
 
 /// Applies WAL journal mode, foreign key enforcement, busy timeout, and creates tables.

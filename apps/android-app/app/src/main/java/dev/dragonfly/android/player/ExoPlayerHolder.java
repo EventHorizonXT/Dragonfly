@@ -16,12 +16,15 @@ import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 import dev.dragonfly.android.core.HttpClients;
 import dev.dragonfly.android.core.LocalProxyServer;
+import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
 
 /**
@@ -72,6 +75,14 @@ public final class ExoPlayerHolder {
     }
 
     public static MediaItem buildMediaItem(String rawUrl, Map<String, String> headers, boolean forceLocalProxy) {
+        return buildMediaItem(rawUrl, headers, forceLocalProxy, null);
+    }
+
+    public static MediaItem buildMediaItem(
+            String rawUrl,
+            Map<String, String> headers,
+            boolean forceLocalProxy,
+            List<Models.SubtitleItem> subtitles) {
         String playUrl = (forceLocalProxy && !WebViewSniffer.isLocalProxyUrl(rawUrl))
                 ? LocalProxyServer.registerMedia(rawUrl, headers)
                 : rawUrl;
@@ -86,7 +97,37 @@ public final class ExoPlayerHolder {
         } else if (low.startsWith("rtsp://")) {
             mb.setMimeType(MimeTypes.APPLICATION_RTSP);
         }
+        if (subtitles != null && !subtitles.isEmpty()) {
+            List<MediaItem.SubtitleConfiguration> configs = new ArrayList<>();
+            for (int i = 0; i < subtitles.size(); i++) {
+                Models.SubtitleItem sub = subtitles.get(i);
+                if (sub == null || sub.url == null || sub.url.trim().isEmpty()) continue;
+                String subUrl = LocalProxyServer.normalizeProxyScheme(sub.url.trim());
+                String mime = detectSubtitleMime(subUrl, sub.format);
+                MediaItem.SubtitleConfiguration.Builder sb =
+                        new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
+                                .setMimeType(mime)
+                                .setLabel(sub.name != null && !sub.name.isEmpty() ? sub.name : ("字幕 " + (i + 1)));
+                if (i == 0) {
+                    sb.setSelectionFlags(C.SELECTION_FLAG_DEFAULT);
+                }
+                configs.add(sb.build());
+            }
+            if (!configs.isEmpty()) {
+                mb.setSubtitleConfigurations(configs);
+            }
+        }
         return mb.build();
+    }
+
+    private static String detectSubtitleMime(String url, String format) {
+        String fmt = (format != null ? format : "").toLowerCase(Locale.ROOT);
+        String low = url.toLowerCase(Locale.ROOT).split("[?#]", 2)[0];
+        if (fmt.contains("vtt") || low.endsWith(".vtt")) return MimeTypes.TEXT_VTT;
+        if (fmt.contains("ass") || fmt.contains("ssa") || low.endsWith(".ass") || low.endsWith(".ssa")) {
+            return MimeTypes.TEXT_SSA;
+        }
+        return MimeTypes.APPLICATION_SUBRIP;
     }
 
     public static int videoScalingToResizeMode(int index) {

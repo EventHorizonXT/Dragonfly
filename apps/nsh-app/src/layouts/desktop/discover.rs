@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{
     content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card,
-    site_type_short,
+    site_protocol_short,
 };
 use crate::design::{Motion, Radius};
 use crate::layouts::desktop::desktop_content_width;
@@ -153,7 +153,7 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                         sites.into_iter().filter(is_site_playable).map(move |site| {
                             let key = site.key.clone();
                             let display = friendly_site(&all_sites, &key);
-                            let proto = site_type_short(site.site_type);
+                            let proto = site_protocol_short(&site);
                             let is_active = active_key.as_deref() == Some(key.as_str());
                             let tid = format!("site-chip-{key}");
                             button()

@@ -6,20 +6,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use core_config::{
     apply_site_rules, parse_subscription_bytes, ConfigFetcher, ConfigFilterOptions,
     ParsedSubscription,
 };
-use core_live::{fetch_playlist, EpgCache};
-use core_model::{
-    AppError, Category, FavoriteItem, LiveGroup, PlayableStream, RepoConfig, RepoIndexEntry,
-    RepoRecord, SearchEvent, SiteConfig, VodDetail, VodSummary, WatchHistory,
+use core_live::{
+    fetch_epg_for_channel, fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url,
+    probe_channels_with_headers, EpgCache, DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT,
 };
-use core_player::{DesktopPlayerBackend, MpvConfig};
+use core_model::{
+    AppError, Category, EpgProgram, FavoriteItem, LiveGroup, PlayableStream, ProbeResult,
+    RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig, SiteRule, VodDetail,
+    VodSummary, WatchHistory,
+};
 use core_spider::{
-    create_spider_with_storage, resolve_play_via_parses, AggregateSearchConfig, AggregateSearcher,
-    SearchTarget, SpiderEngine,
+    create_spider_with_storage, is_searchable_for_aggregate, resolve_play_via_parses,
+    set_remote_jar_bridge, AggregateSearchConfig, AggregateSearcher, SearchTarget, SpiderEngine,
 };
 use core_storage::{RollingLogStore, Storage, SyncReport, WebDavSyncClient, WebDavSyncConfig};
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,7 @@ pub struct InitResult {
 }
 
 /// Response payload returned by [`OmniBoxCore::sync_repo`].
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncRepoResponse {
@@ -81,6 +85,7 @@ pub struct OmniBoxCore {
     storage: Storage,
     logs: RollingLogStore,
     epg_cache: Arc<EpgCache>,
+    epg_templates: RwLock<Vec<String>>,
     active_repo: RwLock<Option<RepoConfig>>,
     spiders: RwLock<HashMap<String, Arc<dyn SpiderEngine>>>,
     player_backend_name: String,
@@ -93,22 +98,22 @@ impl OmniBoxCore {
         let data_dir = data_dir.into();
         let storage = Storage::open(data_dir.join("omnibox.db"))?;
         let logs = RollingLogStore::open(data_dir.join("logs").join("omnibox.log"))?;
-        let player_backend_name = DesktopPlayerBackend::auto(MpvConfig::headless())
-            .backend_name()
-            .to_string();
+        let player_backend_name = "native".to_string();
 
         let core = Self {
             data_dir: data_dir.clone(),
             storage,
             logs,
             epg_cache: Arc::new(EpgCache::new()),
+            epg_templates: RwLock::new(Vec::new()),
             active_repo: RwLock::new(None),
             spiders: RwLock::new(HashMap::new()),
             player_backend_name: player_backend_name.clone(),
         };
 
-        // Restore pre-configured cloud-drive credentials into global spider store.
+        // Restore pre-configured cloud-drive credentials & optional Android LAN T4 Spider Bridge.
         core.sync_cloud_credentials_from_storage().await;
+        core.sync_remote_jar_bridge_from_storage().await;
 
         // Restore previously active repo from SQLite cache if present.
         let mut active_repo_name = None;
@@ -244,8 +249,8 @@ impl OmniBoxCore {
             .find(|r| r.id == repo_id)
             .ok_or_else(|| AppError::ConfigParse(format!("Repository '{repo_id}' not found")))?;
 
-        let raw_json = match target.raw_json.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => raw.to_string(),
+        let (raw_json, was_refetched) = match target.raw_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => (raw.to_string(), false),
             _ => {
                 let fetcher = ConfigFetcher::new(Duration::from_secs(12))?;
                 let fetched = fetcher
@@ -255,7 +260,7 @@ impl OmniBoxCore {
                         &ConfigFilterOptions::default(),
                     )
                     .await?;
-                fetched.decoded_json
+                (fetched.decoded_json, true)
             }
         };
 
@@ -275,7 +280,20 @@ impl OmniBoxCore {
         repo.name = target.name.clone();
         let rules = self.storage.list_site_rules().await.unwrap_or_default();
         repo.sites = apply_site_rules(repo.sites, &rules);
-        self.storage.set_active_repo(&target.id).await?;
+        if was_refetched {
+            self.storage
+                .upsert_repo(RepoRecord {
+                    id: target.id.clone(),
+                    name: target.name.clone(),
+                    url: target.url.clone(),
+                    raw_json: Some(raw_json),
+                    is_active: true,
+                    updated_at: Utc::now().timestamp(),
+                })
+                .await?;
+        } else {
+            self.storage.set_active_repo(&target.id).await?;
+        }
         self.install_repo(repo.clone()).await;
         Ok(repo)
     }
@@ -375,7 +393,7 @@ impl OmniBoxCore {
 
         let mut targets = Vec::new();
         for site in sites {
-            if !site.searchable {
+            if !is_searchable_for_aggregate(&site) {
                 continue;
             }
             if let Ok(engine) = self.get_or_build_spider_from_config(site.clone()).await {
@@ -496,68 +514,193 @@ impl OmniBoxCore {
         self.storage.get_kv(&key).await
     }
 
-    /// Reads an arbitrary setting value from SQLite `kv_settings`.
-    pub async fn get_kv(&self, key: &str) -> Result<Option<String>, AppError> {
-        self.storage.get_kv(key).await
-    }
-
-    /// Synchronizes stored `cloud_*` KV settings into `core_spider`'s global cloud credential store.
+    /// Synchronizes stored `cloud_*` KV settings (decrypted transparently) into `core_spider`'s
+    /// global cloud credential store and `LocalMediaProxy`'s `/file/*` virtual files.
     pub async fn sync_cloud_credentials_from_storage(&self) {
         let creds = core_spider::CloudDriveCredentials {
             quark_cookie: self
                 .storage
-                .get_kv("cloud_quark_cookie")
+                .get_secret_or_migrate_plain_kv("cloud_quark_cookie")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
             uc_cookie: self
                 .storage
-                .get_kv("cloud_uc_cookie")
+                .get_secret_or_migrate_plain_kv("cloud_uc_cookie")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
             ali_token: self
                 .storage
-                .get_kv("cloud_ali_token")
+                .get_secret_or_migrate_plain_kv("cloud_ali_token")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
             ali_open_token: self
                 .storage
-                .get_kv("cloud_ali_open_token")
+                .get_secret_or_migrate_plain_kv("cloud_ali_open_token")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
             cookie_115: self
                 .storage
-                .get_kv("cloud_115_cookie")
+                .get_secret_or_migrate_plain_kv("cloud_115_cookie")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
             bili_cookie: self
                 .storage
-                .get_kv("cloud_bili_cookie")
+                .get_secret_or_migrate_plain_kv("cloud_bili_cookie")
                 .await
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
         };
+        let pikpak_token = self
+            .storage
+            .get_secret_or_migrate_plain_kv("cloud_pikpak_token")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let token_123 = self
+            .storage
+            .get_secret_or_migrate_plain_kv("cloud_123_token")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let pan189_cookie = self
+            .storage
+            .get_secret_or_migrate_plain_kv("cloud_pan189_cookie")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some(proxy) = core_player::LocalMediaProxy::global_if_started() {
+            proxy.set_cloud_credentials_full(
+                &creds.quark_cookie,
+                &creds.uc_cookie,
+                &creds.ali_token,
+                &creds.ali_open_token,
+                &creds.cookie_115,
+                &creds.bili_cookie,
+                &pikpak_token,
+                &token_123,
+                &pan189_cookie,
+            );
+        }
         core_spider::set_global_cloud_credentials(creds);
     }
 
-    /// Persists an arbitrary setting value into SQLite `kv_settings`.
-    pub async fn set_kv(&self, key: &str, value: &str) -> Result<(), AppError> {
-        self.storage.set_kv(key, value).await?;
-        if key.starts_with("cloud_") {
-            self.sync_cloud_credentials_from_storage().await;
-            self.spiders.write().await.clear();
+    async fn sync_remote_jar_bridge_from_storage(&self) {
+        let url = self
+            .storage
+            .get_kv("remote_jar_bridge_url")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let pin = self
+            .storage
+            .get_secret_or_migrate_plain_kv("remote_jar_bridge_pin")
+            .await
+            .ok()
+            .flatten();
+        if !url.trim().is_empty() {
+            set_remote_jar_bridge(Some(url.trim().to_string()), pin);
+        } else {
+            set_remote_jar_bridge(None, None);
+        }
+    }
+
+    /// Configures and persists an optional Android LAN T4 Spider Bridge (`http://<ip>:9978`).
+    pub async fn set_remote_jar_bridge(
+        &self,
+        url: Option<&str>,
+        pin: Option<&str>,
+    ) -> Result<(), AppError> {
+        let clean_url = url.map(str::trim).filter(|s| !s.is_empty());
+        let clean_pin = pin.map(str::trim).filter(|s| !s.is_empty());
+        match clean_url {
+            Some(u) => {
+                self.storage.set_kv("remote_jar_bridge_url", u).await?;
+                if let Some(p) = clean_pin {
+                    self.storage
+                        .set_secret_kv("remote_jar_bridge_pin", p)
+                        .await?;
+                } else {
+                    let _ = self.storage.delete_kv("remote_jar_bridge_pin").await;
+                }
+                set_remote_jar_bridge(Some(u.to_string()), clean_pin.map(ToOwned::to_owned));
+            }
+            None => {
+                let _ = self.storage.delete_kv("remote_jar_bridge_url").await;
+                let _ = self.storage.delete_kv("remote_jar_bridge_pin").await;
+                set_remote_jar_bridge(None, None);
+            }
+        }
+        self.spiders.write().await.clear();
+        Ok(())
+    }
+
+    /// Fetches a single watch history record for `(site_key, vod_id)`.
+    pub async fn get_history(
+        &self,
+        site_key: &str,
+        vod_id: &str,
+    ) -> Result<Option<WatchHistory>, AppError> {
+        self.storage.get_history(site_key, vod_id).await
+    }
+
+    /// Checks whether `(site_key, vod_id)` is currently favorited.
+    pub async fn is_favorite(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
+        self.storage.is_favorite(site_key, vod_id).await
+    }
+
+    /// Lists all configured per-site visibility/weight rules.
+    pub async fn list_site_rules(&self) -> Result<Vec<SiteRule>, AppError> {
+        self.storage.list_site_rules().await
+    }
+
+    /// Inserts or updates a per-site visibility/weight rule and re-applies rules to active repo.
+    pub async fn upsert_site_rule(&self, rule: SiteRule) -> Result<(), AppError> {
+        self.storage.upsert_site_rule(rule).await?;
+        let rules = self.storage.list_site_rules().await.unwrap_or_default();
+        let mut active = self.active_repo.write().await;
+        if let Some(repo) = active.as_mut() {
+            repo.sites = apply_site_rules(std::mem::take(&mut repo.sites), &rules);
         }
         Ok(())
+    }
+
+    /// Reads the most recent redacted rolling log lines (for diagnostics export).
+    pub fn export_logs(&self, limit: usize) -> Result<Vec<String>, AppError> {
+        self.logs.read_recent(limit.clamp(1, 2000))
+    }
+
+    /// Reads an arbitrary setting value from SQLite `kv_settings` (auto-decrypting `cloud_*` secrets).
+    pub async fn get_kv(&self, key: &str) -> Result<Option<String>, AppError> {
+        if key.starts_with("cloud_") {
+            return self.storage.get_secret_or_migrate_plain_kv(key).await;
+        }
+        self.storage.get_kv(key).await
+    }
+
+    /// Persists an arbitrary setting value into SQLite `kv_settings` (encrypting `cloud_*` secrets at rest).
+    pub async fn set_kv(&self, key: &str, value: &str) -> Result<(), AppError> {
+        if key.starts_with("cloud_") {
+            self.storage.set_secret_kv(key, value).await?;
+            self.sync_cloud_credentials_from_storage().await;
+            self.spiders.write().await.clear();
+            return Ok(());
+        }
+        self.storage.set_kv(key, value).await
     }
 
     /// Deletes a single watch history record for `(site_key, vod_id)`.
@@ -628,10 +771,118 @@ impl OmniBoxCore {
         self.storage.add_favorite(item).await
     }
 
-    /// Fetches and parses a remote IPTV M3U/TXT playlist.
+    /// Fetches and parses a remote IPTV M3U/TXT/JSON playlist, hydrating EPG if declared.
     pub async fn load_live_playlist(&self, url: &str) -> Result<Vec<LiveGroup>, AppError> {
-        let parsed = fetch_playlist(url, None, Duration::from_secs(10)).await?;
+        let (ua, epg_url, headers) = self
+            .active_repo
+            .read()
+            .await
+            .as_ref()
+            .and_then(|repo| {
+                repo.lives
+                    .iter()
+                    .find(|l| l.url.trim() == url.trim())
+                    .map(|l| (l.ua.clone(), l.epg.clone(), l.headers.clone()))
+            })
+            .unwrap_or_default();
+        let parsed =
+            fetch_playlist_with_headers(url, ua.as_deref(), &headers, Duration::from_secs(10))
+                .await?;
+
+        let mut all_epg: Vec<String> = Vec::new();
+        if let Some(raw) = epg_url {
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                all_epg.push(part.to_string());
+            }
+        }
+        for u in &parsed.epg_urls {
+            if !all_epg.iter().any(|e| e == u) {
+                all_epg.push(u.clone());
+            }
+        }
+
+        let mut templates = Vec::new();
+        let mut bulk_urls = Vec::new();
+        for u in all_epg {
+            if is_per_channel_epg_url(&u) {
+                templates.push(u);
+            } else {
+                bulk_urls.push(u);
+            }
+        }
+        *self.epg_templates.write().await = templates;
+
+        let tz_offset_secs = Local::now().offset().local_minus_utc();
+        for epg_u in bulk_urls {
+            if let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(10)).await {
+                if !xmltv.programs.is_empty() {
+                    self.epg_cache
+                        .insert_xmltv_by_program_date(xmltv, tz_offset_secs);
+                    break;
+                }
+            }
+        }
+
         Ok(parsed.groups)
+    }
+
+    /// Returns `(current_program, next_program)` for a live channel, falling back to
+    /// DIYP per-channel EPG templates if configured.
+    pub async fn get_epg_current_next(
+        &self,
+        channel_name: &str,
+        date_yyyy_mm_dd: Option<&str>,
+        now_ts: Option<i64>,
+    ) -> (Option<EpgProgram>, Option<EpgProgram>) {
+        let date = date_yyyy_mm_dd
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+        let ts = now_ts.unwrap_or_else(|| Utc::now().timestamp());
+
+        let (curr, next) = self.epg_cache.current_and_next(&date, channel_name, ts);
+        if curr.is_some() || next.is_some() {
+            return (curr, next);
+        }
+
+        let templates = self.epg_templates.read().await.clone();
+        let tz_offset_secs = Local::now().offset().local_minus_utc();
+        for tpl in templates {
+            if let Ok(progs) = fetch_epg_for_channel(
+                &tpl,
+                channel_name,
+                &date,
+                tz_offset_secs,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                if !progs.is_empty() {
+                    self.epg_cache.insert_programs(&date, progs);
+                    let pair = self.epg_cache.current_and_next(&date, channel_name, ts);
+                    if pair.0.is_some() || pair.1.is_some() {
+                        return pair;
+                    }
+                }
+            }
+        }
+        (None, None)
+    }
+
+    /// Probes live stream URLs concurrently with optional HTTP headers.
+    pub async fn probe_live_urls(
+        &self,
+        urls: &[String],
+        headers: &HashMap<String, String>,
+    ) -> Vec<ProbeResult> {
+        probe_channels_with_headers(
+            urls,
+            headers,
+            DEFAULT_PROBE_CONCURRENCY,
+            DEFAULT_PROBE_TIMEOUT,
+        )
+        .await
     }
 
     /// Executes bidirectional WebDAV Last-Write-Wins sync using the JSON config.
@@ -650,6 +901,7 @@ impl OmniBoxCore {
     }
 
     async fn install_repo(&self, repo: RepoConfig) {
+        core_model::hosts::set_host_overrides(&repo.hosts);
         *self.active_repo.write().await = Some(repo);
         self.spiders.write().await.clear();
     }

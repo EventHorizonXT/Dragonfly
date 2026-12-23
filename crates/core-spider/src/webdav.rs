@@ -1,5 +1,7 @@
-//! WebDAV media library spider (`SiteType::WebDav`) implementing `SpiderEngine`
-//! via standard `PROPFIND` (Depth: 1), Basic Auth, and automatic sibling subtitle discovery.
+//! WebDAV media library spider (`SiteType::WebDav` / `csp_WebDAV`) implementing `SpiderEngine`
+//! via standard `PROPFIND` (Depth: 1), Basic Auth (from `ext` OR URL `user:pass@`),
+//! `dav://`/`davs://`/`webdav://`/`webdavs://` normalization, relaxed LAN self-signed TLS,
+//! recursive folder playback, and automatic sibling subtitle discovery.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,14 +19,15 @@ use reqwest::Method;
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::cms::{format_err_chain, is_tls_error_msg};
 use crate::SpiderEngine;
 
 const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "mov", "avi", "flv", "ts", "m3u8", "webm", "m4v",
+    "mp4", "mkv", "mov", "avi", "flv", "ts", "m3u8", "webm", "m4v", "rmvb", "wmv",
 ];
 const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
-/// WebDAV credentials extracted from `SiteConfig.ext` (never logged in plaintext).
+/// WebDAV credentials extracted from `SiteConfig.ext` or URL `user:pass@` (never logged in plaintext).
 #[derive(Clone, Default)]
 struct WebDavAuth {
     username: Option<String>,
@@ -54,6 +57,18 @@ impl WebDavAuth {
                 auth.root_path = root.trim().to_string();
             }
         }
+        // Fallback: extract embedded URL credentials (`dav://user:pass@nas.local/dav/`)
+        if auth.username.is_none() {
+            let norm = normalize_dav_scheme(&site.api);
+            if let Ok(parsed) = Url::parse(&norm) {
+                if !parsed.username().is_empty() {
+                    auth.username = Some(percent_decode_lossy(parsed.username()));
+                    if let Some(pw) = parsed.password() {
+                        auth.password = Some(percent_decode_lossy(pw));
+                    }
+                }
+            }
+        }
         auth
     }
 
@@ -80,11 +95,13 @@ pub struct WebDavSpider {
     site: SiteConfig,
     auth: WebDavAuth,
     client: reqwest::Client,
+    insecure_client: Option<reqwest::Client>,
 }
 
 impl WebDavSpider {
     pub fn new(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
-        let is_local = Url::parse(&site.api)
+        let norm_api = normalize_dav_scheme(&site.api);
+        let is_local = Url::parse(&norm_api)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
@@ -98,16 +115,33 @@ impl WebDavSpider {
             site_key: site.key.clone(),
             message: format!("Failed to build WebDAV HTTP client: {e}"),
         })?;
-        Ok(Self::with_client(site, client))
+        let insecure_client = if !is_local {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .danger_accept_invalid_certs(true)
+                .user_agent("OmniBox/0.1 (WebDAV-Spider)")
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let mut spider = Self::with_client(site, client);
+        spider.insecure_client = insecure_client;
+        Ok(spider)
     }
 
     pub fn with_client(site: SiteConfig, client: reqwest::Client) -> Self {
         let auth = WebDavAuth::from_site(&site);
-        Self { site, auth, client }
+        Self {
+            site,
+            auth,
+            client,
+            insecure_client: None,
+        }
     }
 
     fn base_url(&self) -> Result<Url, AppError> {
-        let mut raw = self.site.api.trim().to_string();
+        let mut raw = normalize_dav_scheme(&self.site.api);
         if !raw.ends_with('/') {
             raw.push('/');
         }
@@ -115,6 +149,9 @@ impl WebDavSpider {
             site_key: self.site.key.clone(),
             message: format!("Invalid WebDAV base URL '{}': {e}", self.site.api),
         })?;
+        // Strip embedded credentials from URL once extracted into Authorization header
+        let _ = base.set_username("");
+        let _ = base.set_password(None);
         if !self.auth.root_path.is_empty() {
             let trimmed = self.auth.root_path.trim_start_matches('/');
             if let Ok(joined) = base.join(trimmed) {
@@ -126,11 +163,15 @@ impl WebDavSpider {
 
     fn resolve_target_url(&self, href_or_rel: &str) -> Result<Url, AppError> {
         let trimmed = href_or_rel.trim();
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            return Url::parse(trimmed).map_err(|e| AppError::Spider {
+        let norm = normalize_dav_scheme(trimmed);
+        if norm.starts_with("http://") || norm.starts_with("https://") {
+            let mut u = Url::parse(&norm).map_err(|e| AppError::Spider {
                 site_key: self.site.key.clone(),
                 message: format!("Invalid WebDAV URL '{trimmed}': {e}"),
-            });
+            })?;
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            return Ok(u);
         }
         let base = self.base_url()?;
         if trimmed.is_empty() || trimmed == "/" {
@@ -142,30 +183,39 @@ impl WebDavSpider {
         })
     }
 
-    async fn propfind(&self, target: &Url) -> Result<Vec<DavEntry>, AppError> {
+    async fn propfind_with_client(
+        &self,
+        client: &reqwest::Client,
+        target: &Url,
+        depth: &str,
+    ) -> Result<Vec<DavEntry>, AppError> {
         let method = Method::from_bytes(b"PROPFIND").map_err(|e| AppError::Spider {
             site_key: self.site.key.clone(),
             message: format!("Invalid PROPFIND method: {e}"),
         })?;
 
+        let (rewritten, orig_host) = core_model::hosts::resolve_host_override(target.as_str());
         debug!(target: "core_spider", site = %self.site.key, path = %target.path(), "WebDAV PROPFIND");
 
-        let mut req = self
-            .client
-            .request(method, target.clone())
-            .header("Depth", "1")
+        let mut req = client
+            .request(method, &rewritten)
+            .header("Depth", depth)
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(
                 r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"#,
             );
 
+        if let Some(host) = orig_host {
+            req = req.header("Host", host);
+        }
         if let Some(auth_val) = self.auth.auth_header_value() {
             req = req.header("Authorization", auth_val);
         }
 
         let resp = req.send().await.map_err(|e| {
-            warn!(target: "core_spider", site = %self.site.key, error = %e, "WebDAV PROPFIND failed");
-            AppError::Network(format!("WebDAV request failed: {e}"))
+            let chain = format_err_chain(&e);
+            warn!(target: "core_spider", site = %self.site.key, error = %chain, "WebDAV PROPFIND failed");
+            AppError::Network(format!("WebDAV request failed: {chain}"))
         })?;
 
         if !resp.status().is_success() && resp.status().as_u16() != 207 {
@@ -181,10 +231,35 @@ impl WebDavSpider {
             .map_err(|e| AppError::Network(format!("Failed reading WebDAV XML: {e}")))?;
 
         let mut entries = parse_propfind_xml(&self.site.key, &xml)?;
-        let req_path = target.path().trim_end_matches('/');
-        // Filter out the directory self-entry returned by PROPFIND Depth: 1.
-        entries.retain(|entry| entry.href.trim_end_matches('/') != req_path);
+        if depth != "0" {
+            let req_path = percent_decode_lossy(target.path())
+                .trim_end_matches('/')
+                .to_string();
+            entries.retain(|entry| {
+                let ep = percent_decode_lossy(&entry.href)
+                    .trim_end_matches('/')
+                    .to_string();
+                ep != req_path
+            });
+        }
         Ok(entries)
+    }
+
+    async fn propfind(&self, target: &Url) -> Result<Vec<DavEntry>, AppError> {
+        match self.propfind_with_client(&self.client, target, "1").await {
+            Ok(entries) => Ok(entries),
+            Err(first_err) => {
+                if is_tls_error_msg(&first_err.to_string()) {
+                    if let Some(ref insecure) = self.insecure_client {
+                        if let Ok(entries) = self.propfind_with_client(insecure, target, "1").await
+                        {
+                            return Ok(entries);
+                        }
+                    }
+                }
+                Err(first_err)
+            }
+        }
     }
 
     fn entries_to_vods(&self, entries: &[DavEntry]) -> Vec<VodSummary> {
@@ -192,6 +267,12 @@ impl WebDavSpider {
             .iter()
             .filter(|e| e.is_collection || is_video_file(&e.display_name, &e.href))
             .map(|e| {
+                // Ensure folder vod_id always carries trailing `/` so detail() detects folders cleanly
+                let vod_id = if e.is_collection && !e.href.ends_with('/') {
+                    format!("{}/", e.href)
+                } else {
+                    e.href.clone()
+                };
                 let remarks = if e.is_collection {
                     "文件夹".to_string()
                 } else {
@@ -199,7 +280,7 @@ impl WebDavSpider {
                 };
                 VodSummary {
                     site_key: self.site.key.clone(),
-                    vod_id: e.href.clone(),
+                    vod_id,
                     title: e.display_name.clone(),
                     poster: String::new(),
                     remarks,
@@ -220,7 +301,11 @@ impl SpiderEngine for WebDavSpider {
             .iter()
             .filter(|e| e.is_collection)
             .map(|e| Category {
-                type_id: e.href.clone(),
+                type_id: if e.href.ends_with('/') {
+                    e.href.clone()
+                } else {
+                    format!("{}/", e.href)
+                },
                 type_name: e.display_name.clone(),
                 filters: Vec::new(),
             })
@@ -243,24 +328,52 @@ impl SpiderEngine for WebDavSpider {
 
     async fn detail(&self, vod_id: &str) -> Result<VodDetail, AppError> {
         let target = self.resolve_target_url(vod_id)?;
-        let is_dir = vod_id.ends_with('/');
+        let mut is_dir = vod_id.ends_with('/');
+        if !is_dir && !is_video_file(&file_name_from_href(vod_id), vod_id) {
+            // Confirm via PROPFIND Depth: 0 if server omits trailing slashes on collections
+            if let Ok(meta) = self.propfind_with_client(&self.client, &target, "0").await {
+                if meta.first().is_some_and(|e| e.is_collection) {
+                    is_dir = true;
+                }
+            }
+        }
 
         let (title, episodes) = if is_dir {
             let entries = self.propfind(&target).await?;
-            let mut eps: Vec<Episode> = entries
-                .iter()
-                .filter(|e| !e.is_collection && is_video_file(&e.display_name, &e.href))
-                .map(|e| {
+            let mut eps: Vec<Episode> = Vec::new();
+            for e in &entries {
+                if !e.is_collection && is_video_file(&e.display_name, &e.href) {
                     let ep_url = self
                         .resolve_target_url(&e.href)
                         .map(|u| u.to_string())
                         .unwrap_or_else(|_| e.href.clone());
-                    Episode {
+                    eps.push(Episode {
                         name: e.display_name.clone(),
                         url: ep_url,
+                    });
+                }
+            }
+            // If folder only contains season subfolders, descend 1 level to collect episodes!
+            if eps.is_empty() {
+                for sub in entries.iter().filter(|e| e.is_collection).take(8) {
+                    if let Ok(sub_url) = self.resolve_target_url(&sub.href) {
+                        if let Ok(sub_entries) = self.propfind(&sub_url).await {
+                            for se in sub_entries {
+                                if !se.is_collection && is_video_file(&se.display_name, &se.href) {
+                                    let ep_url = self
+                                        .resolve_target_url(&se.href)
+                                        .map(|u| u.to_string())
+                                        .unwrap_or_else(|_| se.href.clone());
+                                    eps.push(Episode {
+                                        name: format!("{} / {}", sub.display_name, se.display_name),
+                                        url: ep_url,
+                                    });
+                                }
+                            }
+                        }
                     }
-                })
-                .collect();
+                }
+            }
             eps.sort_by(|a, b| a.name.cmp(&b.name));
             (file_name_from_href(vod_id), eps)
         } else {
@@ -286,7 +399,10 @@ impl SpiderEngine for WebDavSpider {
             director: None,
             actors: None,
             area: Some("WebDAV".into()),
-            content: Some(format!("WebDAV 路径：{}", target.path())),
+            content: Some(format!(
+                "WebDAV 路径：{}",
+                percent_decode_lossy(target.path())
+            )),
             play_sources: vec![PlaySource {
                 flag: "WebDAV直连".into(),
                 episodes,
@@ -362,15 +478,40 @@ impl SpiderEngine for WebDavSpider {
     }
 }
 
+/// Normalizes `dav://`, `webdav://` -> `http://` and `davs://`, `webdavs://` -> `https://`.
+pub fn normalize_dav_scheme(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t
+        .strip_prefix("davs://")
+        .or_else(|| t.strip_prefix("DAVS://"))
+        .or_else(|| t.strip_prefix("webdavs://"))
+        .or_else(|| t.strip_prefix("WEBDAVS://"))
+    {
+        return format!("https://{rest}");
+    }
+    if let Some(rest) = t
+        .strip_prefix("dav://")
+        .or_else(|| t.strip_prefix("DAV://"))
+        .or_else(|| t.strip_prefix("webdav://"))
+        .or_else(|| t.strip_prefix("WEBDAV://"))
+    {
+        return format!("http://{rest}");
+    }
+    t.to_string()
+}
+
 /// Parses a WebDAV `<multistatus>` XML response into a vector of [`DavEntry`].
+/// Accumulates all text/entity chunks inside `<href>` and `<displayname>` so filenames
+/// containing `&amp;` (e.g. `Fast & Furious.mkv`) are never truncated!
 pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, AppError> {
     let mut reader = Reader::from_str(xml.trim());
-    reader.config_mut().trim_text(true);
+    reader.config_mut().trim_text(false);
 
     let mut entries = Vec::new();
     let mut current: Option<DavEntry> = None;
     let mut active_tag: Option<String> = None;
     let mut in_resourcetype = false;
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
@@ -393,6 +534,7 @@ pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, Ap
                     }
                     _ if current.is_some() => {
                         active_tag = Some(local);
+                        text_buf.clear();
                     }
                     _ => {}
                 }
@@ -406,21 +548,17 @@ pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, Ap
                 }
             }
             Ok(Event::Text(e)) => {
-                if let (Some(entry), Some(tag)) = (current.as_mut(), active_tag.as_deref()) {
+                if active_tag.is_some() {
                     let val = e
                         .unescape()
-                        .map_err(|err| AppError::Spider {
-                            site_key: site_key.to_string(),
-                            message: format!("WebDAV XML text error: {err}"),
-                        })?
-                        .trim()
-                        .to_string();
-                    match tag {
-                        "href" => entry.href = val,
-                        "displayname" => entry.display_name = val,
-                        "getcontentlength" => entry.content_length = val.parse::<u64>().ok(),
-                        _ => {}
-                    }
+                        .map(|v| v.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    text_buf.push_str(&val);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if active_tag.is_some() {
+                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -437,7 +575,24 @@ pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, Ap
                             }
                         }
                     }
-                    _ => active_tag = None,
+                    _ => {
+                        if let (Some(entry), Some(tag)) = (current.as_mut(), active_tag.as_deref())
+                        {
+                            if tag == local {
+                                let val = text_buf.trim().to_string();
+                                match tag {
+                                    "href" => entry.href = val,
+                                    "displayname" => entry.display_name = val,
+                                    "getcontentlength" => {
+                                        entry.content_length = val.parse::<u64>().ok()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        active_tag = None;
+                        text_buf.clear();
+                    }
                 }
             }
             Ok(Event::Eof) => break,

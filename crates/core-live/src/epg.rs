@@ -1,6 +1,7 @@
 //! EPG (XMLTV & JSON) parsing and thread-safe daily programme cache.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
@@ -17,8 +18,12 @@ pub struct ParsedXmltv {
 }
 
 /// Parses an XMLTV EPG payload (`<tv><channel>...</channel><programme>...</programme></tv>`).
+///
+/// Sanitizes bare `&` characters outside XML entities and CDATA sections so real-world
+/// feeds with titles like `R&B` or `Tom & Jerry` parse reliably.
 pub fn parse_xmltv(xml: &str) -> Result<ParsedXmltv, AppError> {
-    let mut reader = Reader::from_str(xml.trim());
+    let cleaned = sanitize_xml_ampersands(xml.trim());
+    let mut reader = Reader::from_str(cleaned.as_ref());
     reader.config_mut().trim_text(false);
 
     let mut aliases: HashMap<String, String> = HashMap::new();
@@ -166,6 +171,74 @@ pub fn parse_xmltv(xml: &str) -> Result<ParsedXmltv, AppError> {
     Ok(ParsedXmltv { aliases, programs })
 }
 
+/// Escapes bare `&` outside valid XML entity references and `<![CDATA[...]]>` blocks.
+fn sanitize_xml_ampersands(xml: &str) -> Cow<'_, str> {
+    if !xml.contains('&') {
+        return Cow::Borrowed(xml);
+    }
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len() + 32);
+    let mut i = 0;
+    let mut modified = false;
+
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel_end) = xml[i + 9..].find("]]>") {
+                let end = i + 9 + rel_end + 3;
+                out.push_str(&xml[i..end]);
+                i = end;
+                continue;
+            } else {
+                out.push_str(&xml[i..]);
+                break;
+            }
+        }
+        if bytes[i] == b'&' {
+            if is_valid_xml_entity(&xml[i..]) {
+                out.push('&');
+                i += 1;
+            } else {
+                out.push_str("&amp;");
+                modified = true;
+                i += 1;
+            }
+        } else {
+            let ch = xml[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if modified {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(xml)
+    }
+}
+
+fn is_valid_xml_entity(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('&') else {
+        return false;
+    };
+    let Some(semi) = rest.find(';') else {
+        return false;
+    };
+    if semi == 0 || semi > 12 {
+        return false;
+    }
+    let entity = &rest[..semi];
+    if matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
+        return true;
+    }
+    if let Some(num) = entity.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        return !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 /// Parses a JSON EPG response (DIYP-style `{ channel_name, date, epg_data }`).
 ///
 /// Uses `tz_offset_secs` (e.g. `8 * 3600` for CST/UTC+8) when `start`/`end` are
@@ -232,7 +305,7 @@ pub struct EpgCache {
 
 #[derive(Debug, Default)]
 struct EpgCacheState {
-    /// `date ("YYYY-MM-DD") -> normalized_channel_id -> sorted programs`
+    /// `date ("YYYY-MM-DD") -> normalized_channel_id -> sorted deduplicated programs`
     days: HashMap<String, HashMap<String, Vec<EpgProgram>>>,
     /// `normalized_alias -> normalized_channel_id`
     aliases: HashMap<String, String>,
@@ -243,7 +316,7 @@ impl EpgCache {
         Self::default()
     }
 
-    /// Inserts parsed XMLTV programmes and channel display-name aliases for `date`.
+    /// Inserts parsed XMLTV programmes and channel display-name aliases into a fixed `date` bucket.
     pub fn insert_xmltv(&self, date: &str, parsed: ParsedXmltv) {
         if let Ok(mut guard) = self.inner.write() {
             for (alias_key, ch_id) in parsed.aliases {
@@ -252,6 +325,32 @@ impl EpgCache {
                     .insert(alias_key, normalize_channel_key(&ch_id));
             }
             insert_programs_locked(&mut guard, date, parsed.programs);
+        }
+    }
+
+    /// Inserts multi-day XMLTV programmes bucketed by each programme's actual local date
+    /// (`YYYY-MM-DD` in `tz_offset_secs`), preventing 7-day feeds from crowding one day's bucket.
+    pub fn insert_xmltv_by_program_date(&self, parsed: ParsedXmltv, tz_offset_secs: i32) {
+        let offset = FixedOffset::east_opt(tz_offset_secs)
+            .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset"));
+        if let Ok(mut guard) = self.inner.write() {
+            for (alias_key, ch_id) in parsed.aliases {
+                guard
+                    .aliases
+                    .insert(alias_key, normalize_channel_key(&ch_id));
+            }
+            let mut by_date: HashMap<String, Vec<EpgProgram>> = HashMap::new();
+            for prog in parsed.programs {
+                let date_key = offset
+                    .timestamp_opt(prog.start_ts, 0)
+                    .single()
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| "1970-01-01".to_string());
+                by_date.entry(date_key).or_default().push(prog);
+            }
+            for (date_key, progs) in by_date {
+                insert_programs_locked(&mut guard, &date_key, progs);
+            }
         }
     }
 
@@ -267,15 +366,24 @@ impl EpgCache {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
-        let norm = normalize_channel_key(channel);
-        let canonical = guard.aliases.get(&norm).unwrap_or(&norm);
+        let Some(day) = guard.days.get(date) else {
+            return Vec::new();
+        };
 
-        guard
-            .days
-            .get(date)
-            .and_then(|day| day.get(canonical).or_else(|| day.get(&norm)))
-            .cloned()
-            .unwrap_or_default()
+        let norm = normalize_channel_key(channel);
+        if let Some(found) = lookup_channel_in_day(day, &guard.aliases, &norm) {
+            return found;
+        }
+
+        // Fallback for CCTV descriptive channel names (e.g. "CCTV-1 综合" -> "cctv1",
+        // "CCTV-5+ 体育赛事" -> "cctv5+") when XMLTV only declares `<channel id="CCTV1">`.
+        if let Some(cctv_stem) = strip_cctv_descriptive_suffix(&norm) {
+            if let Some(found) = lookup_channel_in_day(day, &guard.aliases, cctv_stem) {
+                return found;
+            }
+        }
+
+        Vec::new()
     }
 
     /// Returns `(currently_airing, next_up)` for `channel` at Unix timestamp `now_ts`.
@@ -310,26 +418,180 @@ impl EpgCache {
             guard.days.retain(|date, _| date == keep_date);
         }
     }
+
+    /// Evicts cached schedules for all dates not present in `keep_dates`.
+    pub fn retain_dates(&self, keep_dates: &[String]) {
+        if let Ok(mut guard) = self.inner.write() {
+            let keep: HashSet<&str> = keep_dates.iter().map(String::as_str).collect();
+            guard.days.retain(|date, _| keep.contains(date.as_str()));
+        }
+    }
+}
+
+fn lookup_channel_in_day(
+    day: &HashMap<String, Vec<EpgProgram>>,
+    aliases: &HashMap<String, String>,
+    norm: &str,
+) -> Option<Vec<EpgProgram>> {
+    if let Some(canonical) = aliases.get(norm) {
+        if let Some(list) = day.get(canonical) {
+            return Some(list.clone());
+        }
+    }
+    day.get(norm).cloned()
 }
 
 fn insert_programs_locked(state: &mut EpgCacheState, date: &str, programs: Vec<EpgProgram>) {
     let day_map = state.days.entry(date.to_string()).or_default();
+    let mut touched_keys: HashSet<String> = HashSet::new();
+
     for prog in programs {
         let key = normalize_channel_key(&prog.channel);
-        let entry = day_map.entry(key).or_default();
-        entry.push(prog);
+        let entry = day_map.entry(key.clone()).or_default();
+        if let Some(existing) = entry
+            .iter_mut()
+            .find(|p| p.start_ts == prog.start_ts && p.title == prog.title)
+        {
+            if existing.description.is_none() && prog.description.is_some() {
+                existing.description = prog.description;
+            }
+            if prog.end_ts > existing.end_ts {
+                existing.end_ts = prog.end_ts;
+            }
+        } else {
+            entry.push(prog);
+            touched_keys.insert(key);
+        }
     }
-    for list in day_map.values_mut() {
-        list.sort_by_key(|p| p.start_ts);
+
+    for key in touched_keys {
+        if let Some(list) = day_map.get_mut(&key) {
+            list.sort_by_key(|p| p.start_ts);
+        }
     }
 }
 
-/// Normalizes channel names/IDs so `"CCTV-1"`, `"cctv1"`, and `"CCTV 1"` match reliably.
+/// Normalizes channel names/IDs so `"CCTV-1"`, `"CCTV-01 高清"`, `"CCTV1 [HD]"`,
+/// and `"cctv 1"` match reliably while preserving distinct channels like `"CCTV5+"`
+/// and `"CCTV4K"`.
 pub fn normalize_channel_key(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+    let stripped_brackets = strip_bracketed_tags(raw);
+    let mut norm: String = stripped_brackets
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(*c, '-' | '_' | '·' | '—' | '/' | '｜' | '|'))
         .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+
+    // Normalize leading zero on CCTV01..CCTV09 -> CCTV1..CCTV9
+    if let Some(rest) = norm.strip_prefix("cctv0") {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            norm = format!("cctv{rest}");
+        }
+    }
+
+    const QUALITY_SUFFIXES: &[&str] = &[
+        "超高清",
+        "蓝光",
+        "超清",
+        "高清",
+        "标清",
+        "流畅",
+        "测试",
+        "备用",
+        "主线",
+        "官方",
+        "uhd",
+        "fhd",
+        "1080p",
+        "720p",
+        "50fps",
+        "25fps",
+        "h265",
+        "hevc",
+        "ipv6",
+        "ipv4",
+        "hd",
+        "sd",
+        "4k",
+        "8k",
+    ];
+
+    loop {
+        let mut changed = false;
+        for suffix in QUALITY_SUFFIXES {
+            if let Some(stem) = norm.strip_suffix(suffix) {
+                if stem.is_empty() {
+                    continue;
+                }
+                // Preserve dedicated UHD channels like "CCTV-4K" / "CCTV-8K" / "CCTV-HD"
+                if stem == "cctv" && matches!(*suffix, "4k" | "8k" | "hd" | "uhd") {
+                    continue;
+                }
+                norm = stem.to_string();
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    norm
+}
+
+fn strip_bracketed_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '[' | '(' | '（' | '【' => depth += 1,
+            ']' | ')' | '）' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    if out.trim().is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
+fn strip_cctv_descriptive_suffix(norm: &str) -> Option<&str> {
+    if !norm.starts_with("cctv") {
+        return None;
+    }
+    const DESCRIPTIVE: &[&str] = &[
+        "综合",
+        "财经",
+        "综艺",
+        "中文国际",
+        "国际",
+        "体育赛事",
+        "体育",
+        "电影",
+        "国防军事",
+        "军事",
+        "电视剧",
+        "纪录",
+        "科教",
+        "戏曲",
+        "社会与法",
+        "新闻",
+        "少儿",
+        "音乐",
+        "农业农村",
+        "奥林匹克",
+    ];
+    for suffix in DESCRIPTIVE {
+        if let Some(stem) = norm.strip_suffix(suffix) {
+            if stem.len() > 4 {
+                return Some(stem);
+            }
+        }
+    }
+    None
 }
 
 /// Parses XMLTV timestamp formats such as `"20261221190000 +0800"` or `"20261221190000"`.

@@ -1,21 +1,23 @@
 //! Embedded local HTTP/1.1 media & anti-hotlink poster proxy (`127.0.0.1`).
 //!
-//! Solves the cross-platform playback gaps faced by Apple `AVPlayer` (macOS/iOS),
-//! Windows Media Foundation, and Android `MediaPlayer` / `ExoPlayer`:
-//! 1. Injects custom `User-Agent`, `Referer`, `Cookie`, `Origin`, and `Authorization`
-//!    headers that native `<video>` surfaces cannot attach directly.
-//! 2. Exempts plain `http://` media streams from Apple ATS blocks via loopback proxying.
-//! 3. Rewrites HLS (`.m3u8`) manifests (including nested master playlists, `#EXT-X-KEY`,
-//!    and `#EXT-X-MAP`) through localhost with `application/vnd.apple.mpegurl` MIME.
-//! 4. Unwraps fake PNG / JPEG / GIF / BMP disguised headers on MPEG-TS segments
-//!    (matching FongMi TV / TVBox's built-in `Proxy` behavior).
-//! 5. Repackages raw continuous HTTP MPEG-TS live IPTV streams into rolling in-memory
-//!    live HLS (`.m3u8` + aligned 188-byte `.ts` segments) in pure Rust so `AVPlayer`
-//!    and Media Foundation play raw Chinese IPTV channels with zero external dependencies.
-//! 6. Serves an anti-hotlink `/img` proxy with automatic Douban/site `Referer` injection
-//!    and bounded in-memory caching so real movie posters load crisply everywhere.
+//! Phase B4 production rebuild solving every cross-platform playback gap on
+//! Apple `AVPlayer` (macOS/iOS), Windows Media Foundation, Android 4.4 `MediaPlayer`,
+//! Android `ExoPlayer`, and desktop `libmpv`:
+//! 1. Smart extensionless stream probing: handles Apple `AVPlayer`'s `Range: bytes=0-1`
+//!    probe without misdetecting HLS `.m3u8` playlists as 2-byte binary blobs!
+//! 2. Injects custom `User-Agent`, `Referer`, `Cookie`, `Origin`, `Authorization` headers,
+//!    applies `core_model::hosts` DNS overrides, and walks full error chains for TLS fallback.
+//! 3. Rewrites HLS `.m3u8` manifests (nested master playlists, `#EXT-X-KEY`, `#EXT-X-MAP`)
+//!    with path-extension hints (`/seg/{token}/segment.ts?u=...`), skips `data:`/`skd://` URIs,
+//!    and streams segments without buffering huge files into RAM.
+//! 4. Unwraps fake PNG / JPEG / GIF / BMP / WebP / ICO / garbage prefixes on MPEG-TS segments.
+//! 5. Repackages continuous HTTP MPEG-TS live IPTV streams into keyframe-aligned rolling HLS
+//!    (parsing PAT + PMT + RAI/IDR keyframes, prepending PAT+PMT to every segment, fixed RFC 8216
+//!    `#EXT-X-TARGETDURATION`, zero double-connect handoff, and true LRU task eviction with abort).
+//! 6. Serves an SSRF-safe `/img` poster proxy + loopback-only `/file/*` cloud credential store.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -25,6 +27,7 @@ use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -34,16 +37,28 @@ const MAX_REGISTERED_STREAMS: usize = 128;
 const MAX_IMAGE_CACHE_ENTRIES: usize = 96;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LIVE_HLS_SESSIONS: usize = 8;
-const LIVE_HLS_SEGMENT_BYTES: usize = 384 * 1024; // ~1.5-2s at 1.5-2Mbps, aligned to 188 bytes
-const LIVE_HLS_MAX_SEGMENT_MS: u64 = 2_000;
+const LIVE_HLS_MIN_SEGMENT_BYTES: usize = 192 * 1024;
+const LIVE_HLS_SOFT_SEGMENT_BYTES: usize = 512 * 1024;
+const LIVE_HLS_MIN_SEGMENT_MS: u64 = 1_200;
+const LIVE_HLS_MAX_SEGMENT_MS: u64 = 4_000;
+const LIVE_HLS_TARGET_DURATION: u32 = 6;
 const LIVE_HLS_RING_SIZE: usize = 6;
 const LIVE_HLS_IDLE_SECS: u64 = 45;
+const SEG_PEEK_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedStreamKind {
+    Hls,
+    RawLiveTs,
+    DirectMedia,
+}
 
 #[derive(Debug, Clone)]
 struct RegisteredStream {
     url: String,
     headers: HashMap<String, String>,
     is_live: bool,
+    detected_kind: Option<DetectedStreamKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,12 +90,17 @@ impl LiveHlsRing {
         }
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.segments
-            .push_back((seq, data, dur_secs.clamp(0.5, 6.0)));
+        let clamped = dur_secs.clamp(0.5, LIVE_HLS_TARGET_DURATION as f32);
+        self.segments.push_back((seq, data, clamped));
         while self.segments.len() > LIVE_HLS_RING_SIZE {
             self.segments.pop_front();
         }
     }
+}
+
+struct LiveHlsSession {
+    ring: Arc<AsyncMutex<LiveHlsRing>>,
+    handle: JoinHandle<()>,
 }
 
 struct ProxyState {
@@ -90,9 +110,12 @@ struct ProxyState {
     stream_order: RwLock<VecDeque<String>>,
     images: RwLock<HashMap<String, CachedImage>>,
     image_order: RwLock<VecDeque<String>>,
+    registered_images: RwLock<HashSet<String>>,
+    registered_image_order: RwLock<VecDeque<String>>,
     image_headers: RwLock<HashMap<String, HashMap<String, String>>>,
+    image_header_order: RwLock<VecDeque<String>>,
     cloud_files: RwLock<HashMap<String, String>>,
-    live_hls: AsyncMutex<HashMap<String, Arc<AsyncMutex<LiveHlsRing>>>>,
+    live_hls: AsyncMutex<HashMap<String, LiveHlsSession>>,
     client: reqwest::Client,
     insecure_client: reqwest::Client,
     local_client: reqwest::Client,
@@ -107,6 +130,11 @@ pub struct LocalMediaProxy {
 static GLOBAL_PROXY: OnceLock<LocalMediaProxy> = OnceLock::new();
 
 impl LocalMediaProxy {
+    /// Returns the process-wide singleton proxy if it has already been started.
+    pub fn global_if_started() -> Option<Self> {
+        GLOBAL_PROXY.get().cloned()
+    }
+
     /// Returns the process-wide singleton proxy, spawning it on the given Tokio runtime if needed.
     pub fn global_on(rt: &tokio::runtime::Runtime) -> Result<Self, String> {
         if let Some(existing) = GLOBAL_PROXY.get() {
@@ -129,17 +157,20 @@ impl LocalMediaProxy {
 
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| format!("build proxy http client failed: {e}"))?;
         let insecure_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(10))
             .danger_accept_invalid_certs(true)
             .build()
             .map_err(|e| format!("build proxy insecure client failed: {e}"))?;
         let local_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(20))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
@@ -152,7 +183,10 @@ impl LocalMediaProxy {
             stream_order: RwLock::new(VecDeque::new()),
             images: RwLock::new(HashMap::new()),
             image_order: RwLock::new(VecDeque::new()),
+            registered_images: RwLock::new(HashSet::new()),
+            registered_image_order: RwLock::new(VecDeque::new()),
             image_headers: RwLock::new(HashMap::new()),
+            image_header_order: RwLock::new(VecDeque::new()),
             cloud_files: RwLock::new(HashMap::new()),
             live_hls: AsyncMutex::new(HashMap::new()),
             client,
@@ -187,7 +221,7 @@ impl LocalMediaProxy {
     }
 
     /// Registers a media stream (with optional HTTP headers & live flag) and returns a
-    /// localhost proxy URL ready for `AVPlayer` / `MediaFoundation` / `ExoPlayer`.
+    /// localhost proxy URL ready for `AVPlayer` / `MediaFoundation` / `ExoPlayer` / `libmpv`.
     pub fn register_stream(
         &self,
         url: &str,
@@ -204,6 +238,20 @@ impl LocalMediaProxy {
         }
         let id = self.state.next_token.fetch_add(1, Ordering::Relaxed);
         let token = format!("s{id}");
+
+        let path_lower = trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let initial_kind = if path_lower.ends_with(".m3u8") || path_lower.contains("m3u8") {
+            Some(DetectedStreamKind::Hls)
+        } else if is_live && (path_lower.ends_with(".ts") || path_lower.contains("/ts")) {
+            Some(DetectedStreamKind::RawLiveTs)
+        } else {
+            None
+        };
+
         if let Ok(mut map) = self.state.streams.write() {
             map.insert(
                 token.clone(),
@@ -211,6 +259,7 @@ impl LocalMediaProxy {
                     url: trimmed.to_string(),
                     headers,
                     is_live,
+                    detected_kind: initial_kind,
                 },
             );
         }
@@ -225,13 +274,7 @@ impl LocalMediaProxy {
             }
         }
 
-        // Preserve media extension hint in the path so AVPlayer recognizes HLS vs MP4 immediately!
-        let path_lower = trimmed
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let file_name = if path_lower.ends_with(".m3u8") || path_lower.contains("m3u8") {
+        let file_name = if initial_kind == Some(DetectedStreamKind::Hls) {
             "playlist.m3u8"
         } else if path_lower.ends_with(".mp4") {
             "video.mp4"
@@ -241,7 +284,7 @@ impl LocalMediaProxy {
             "video.mkv"
         } else if path_lower.ends_with(".flv") {
             "video.flv"
-        } else if is_live && (path_lower.ends_with(".ts") || path_lower.contains("/ts")) {
+        } else if initial_kind == Some(DetectedStreamKind::RawLiveTs) {
             return format!("{}/live-hls/{token}/index.m3u8", self.base_url());
         } else if is_live {
             "stream.m3u8"
@@ -252,9 +295,7 @@ impl LocalMediaProxy {
         format!("{}/stream/{token}/{file_name}", self.base_url())
     }
 
-    /// Publishes pre-configured cloud-drive credentials on `GET /file/<name>` (including
-    /// `tokenm.json`, `tokentm.json`, `quark_cookie.txt`, `uc_cookie.txt`, `token.txt`,
-    /// `115_cookie.txt`, and `bili_cookie.txt`) with strict 404 for empty fields.
+    /// Publishes pre-configured cloud-drive credentials (5 core fields, backward-compatible).
     pub fn set_cloud_credentials(
         &self,
         quark_cookie: &str,
@@ -263,18 +304,57 @@ impl LocalMediaProxy {
         cookie_115: &str,
         bili_cookie: &str,
     ) {
+        self.set_cloud_credentials_full(
+            quark_cookie,
+            uc_cookie,
+            ali_token,
+            "",
+            cookie_115,
+            "",
+            "",
+            "",
+            bili_cookie,
+        );
+    }
+
+    /// Publishes all 9 pre-configured cloud-drive credentials on loopback-only `GET /file/<name>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cloud_credentials_full(
+        &self,
+        quark_cookie: &str,
+        uc_cookie: &str,
+        ali_token: &str,
+        ali_open_token: &str,
+        cookie_115: &str,
+        baidu_cookie: &str,
+        tianyi_cookie: &str,
+        cookie_123: &str,
+        bili_cookie: &str,
+    ) {
         let clean = |s: &str| {
-            let trimmed = s.replace(['\r', '\n'], " ").trim().to_string();
+            let mut trimmed = s.replace(['\r', '\n'], " ").trim().to_string();
+            loop {
+                let low = trimmed.to_ascii_lowercase();
+                if low.starts_with("cookie:") {
+                    trimmed = trimmed[7..].trim().to_string();
+                } else if low.starts_with("authorization:") {
+                    trimmed = trimmed[14..].trim().to_string();
+                } else if low.starts_with("bearer ") {
+                    trimmed = trimmed[7..].trim().to_string();
+                } else {
+                    break;
+                }
+            }
             trimmed
-                .strip_prefix("Cookie:")
-                .or_else(|| trimmed.strip_prefix("cookie:"))
-                .map(|r| r.trim().to_string())
-                .unwrap_or(trimmed)
         };
         let q = clean(quark_cookie);
         let u = clean(uc_cookie);
         let a = clean(ali_token);
+        let ao = clean(ali_open_token);
         let c115 = clean(cookie_115);
+        let bd = clean(baidu_cookie);
+        let ty = clean(tianyi_cookie);
+        let c123 = clean(cookie_123);
         let b = clean(bili_cookie);
 
         let mut map = HashMap::new();
@@ -298,9 +378,29 @@ impl LocalMediaProxy {
                 map.insert(k.to_string(), a.clone());
             }
         }
+        if !ao.is_empty() {
+            for k in ["open_token.txt", "ali_open_token.txt", "opentoken.txt"] {
+                map.insert(k.to_string(), ao.clone());
+            }
+        }
         if !c115.is_empty() {
             for k in ["115_cookie.txt", "115_cookie", "115.txt", "ali2115.txt"] {
                 map.insert(k.to_string(), c115.clone());
+            }
+        }
+        if !bd.is_empty() {
+            for k in ["baidu_cookie.txt", "baidu.txt"] {
+                map.insert(k.to_string(), bd.clone());
+            }
+        }
+        if !ty.is_empty() {
+            for k in ["tianyi_cookie.txt", "tianyi.txt", "cloud189.txt"] {
+                map.insert(k.to_string(), ty.clone());
+            }
+        }
+        if !c123.is_empty() {
+            for k in ["123_cookie.txt", "pan123.txt"] {
+                map.insert(k.to_string(), c123.clone());
             }
         }
         if !b.is_empty() {
@@ -310,10 +410,13 @@ impl LocalMediaProxy {
         }
         let tokenm = serde_json::json!({
             "token": a,
-            "open_token": "",
+            "open_token": ao,
             "quark_cookie": q,
             "uc_cookie": u,
             "115_cookie": c115,
+            "baidu_cookie": bd,
+            "tianyi_cookie": ty,
+            "123_cookie": c123,
             "bili_cookie": b,
             "thread_limit": 32,
             "is_vip": true,
@@ -331,8 +434,6 @@ impl LocalMediaProxy {
     }
 
     /// Builds a localhost anti-hotlink image proxy URL for remote movie posters (e.g., Douban).
-    /// Automatically strips TVBox `@Referer=...`, `@User-Agent=...`, `@Cookie=...`, `@Headers={...}`
-    /// directives and normalizes `//` URLs.
     pub fn image_proxy_url(&self, url: &str, referer: Option<&str>) -> String {
         let (clean_url, embedded_ref, extra_headers) = split_tvbox_image_spec_full(url);
         if !(clean_url.starts_with("http://") || clean_url.starts_with("https://"))
@@ -340,12 +441,33 @@ impl LocalMediaProxy {
         {
             return clean_url;
         }
+        if let (Ok(mut allowed), Ok(mut order)) = (
+            self.state.registered_images.write(),
+            self.state.registered_image_order.write(),
+        ) {
+            if allowed.insert(clean_url.clone()) {
+                order.push_back(clean_url.clone());
+                while order.len() > 1024 {
+                    if let Some(old) = order.pop_front() {
+                        allowed.remove(&old);
+                    }
+                }
+            }
+        }
         if !extra_headers.is_empty() {
-            if let Ok(mut hdr_map) = self.state.image_headers.write() {
-                if hdr_map.len() > 256 {
-                    hdr_map.clear();
+            if let (Ok(mut hdr_map), Ok(mut hdr_order)) = (
+                self.state.image_headers.write(),
+                self.state.image_header_order.write(),
+            ) {
+                if !hdr_map.contains_key(&clean_url) {
+                    hdr_order.push_back(clean_url.clone());
                 }
                 hdr_map.insert(clean_url.clone(), extra_headers);
+                while hdr_order.len() > 512 {
+                    if let Some(old) = hdr_order.pop_front() {
+                        hdr_map.remove(&old);
+                    }
+                }
             }
         }
         let u_b64 = URL_SAFE_NO_PAD.encode(clean_url.as_bytes());
@@ -461,20 +583,54 @@ fn is_loopback_url(u: &str) -> bool {
         .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
 }
 
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur: Option<&(dyn Error + 'static)> = err.source();
+    let mut depth = 0;
+    while let Some(src) = cur {
+        if depth >= 6 {
+            break;
+        }
+        let s = src.to_string();
+        if !parts.last().is_some_and(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    parts.join(" -> ")
+}
+
 async fn handle_connection(mut socket: TcpStream, state: Arc<ProxyState>) -> Result<(), String> {
     let mut header_buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 1024];
     loop {
-        let n = socket
-            .read(&mut tmp)
-            .await
-            .map_err(|e| format!("read request failed: {e}"))?;
-        if n == 0 {
-            return Ok(());
-        }
+        let read_res = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut tmp)).await;
+        let n = match read_res {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(format!("read request failed: {e}")),
+            Err(_) => {
+                return send_simple(&mut socket, "408 Request Timeout", "text/plain", b"timeout")
+                    .await;
+            }
+        };
+        let scan_start = header_buf.len().saturating_sub(3);
         header_buf.extend_from_slice(&tmp[..n]);
-        if header_buf.windows(4).any(|w| w == b"\r\n\r\n") || header_buf.len() > 16_384 {
+        if header_buf[scan_start..]
+            .windows(4)
+            .any(|w| w == b"\r\n\r\n")
+        {
             break;
+        }
+        if header_buf.len() > 16_384 {
+            return send_simple(
+                &mut socket,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"headers too large",
+            )
+            .await;
         }
     }
 
@@ -517,6 +673,15 @@ async fn handle_connection(mut socket: TcpStream, state: Arc<ProxyState>) -> Res
     }
 
     if let Some(rel) = path.strip_prefix("/file/") {
+        if req_headers.contains_key("origin") || req_headers.contains_key("sec-fetch-site") {
+            return send_simple(
+                &mut socket,
+                "403 Forbidden",
+                "text/plain",
+                b"cross-origin blocked",
+            )
+            .await;
+        }
         return handle_virtual_file(&mut socket, &state, rel, head_only).await;
     }
 
@@ -525,8 +690,13 @@ async fn handle_connection(mut socket: TcpStream, state: Arc<ProxyState>) -> Res
         return handle_stream_proxy(&mut socket, &state, token, &req_headers, head_only).await;
     }
 
-    if path == "/seg" {
-        let token = query.get("token").map(String::as_str).unwrap_or("");
+    // Supports BOTH `/seg/{token}/segment.ts?u=...` (extension-hinted for AVPlayer) AND legacy `/seg?token=...&u=...`
+    if path == "/seg" || path.starts_with("/seg/") {
+        let token = if let Some(rest) = path.strip_prefix("/seg/") {
+            rest.split('/').next().unwrap_or("")
+        } else {
+            query.get("token").map(String::as_str).unwrap_or("")
+        };
         let encoded_u = query.get("u").map(String::as_str).unwrap_or("");
         let Ok(url_bytes) = URL_SAFE_NO_PAD.decode(encoded_u) else {
             return send_simple(&mut socket, "400 Bad Request", "text/plain", b"bad u").await;
@@ -568,7 +738,8 @@ async fn send_upstream_request(
     range: Option<&str>,
     default_ua: &str,
 ) -> Result<reqwest::Response, String> {
-    let is_local = is_loopback_url(url);
+    let (rewritten_url, orig_host) = core_model::hosts::resolve_host_override(url);
+    let is_local = is_loopback_url(&rewritten_url);
     let primary = if is_local {
         &state.local_client
     } else {
@@ -576,7 +747,10 @@ async fn send_upstream_request(
     };
 
     let build = |client: &reqwest::Client| {
-        let mut req = client.get(url);
+        let mut req = client.get(&rewritten_url);
+        if let Some(ref h) = orig_host {
+            req = req.header("Host", h.as_str());
+        }
         let mut has_ua = false;
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("user-agent") {
@@ -599,19 +773,23 @@ async fn send_upstream_request(
     match build(primary).send().await {
         Ok(resp) => Ok(resp),
         Err(first_err) => {
+            let chain = format_reqwest_error_chain(&first_err);
             if !is_local {
-                let low = first_err.to_string().to_ascii_lowercase();
+                let low = chain.to_ascii_lowercase();
                 if low.contains("tls")
                     || low.contains("ssl")
                     || low.contains("cert")
                     || low.contains("handshake")
+                    || low.contains("invalidpeer")
+                    || low.contains("unknownissuer")
+                    || low.contains("rustls")
                 {
                     if let Ok(resp) = build(&state.insecure_client).send().await {
                         return Ok(resp);
                     }
                 }
             }
-            Err(format!("upstream request to {url} failed: {first_err}"))
+            Err(format!("upstream request to {url} failed: {chain}"))
         }
     }
 }
@@ -671,6 +849,20 @@ async fn handle_image_proxy(
     let Ok(target_url) = String::from_utf8(url_bytes) else {
         return send_simple(socket, "400 Bad Request", "text/plain", b"invalid utf8").await;
     };
+    let is_registered = state
+        .registered_images
+        .read()
+        .ok()
+        .is_some_and(|set| set.contains(&target_url));
+    if !is_registered {
+        return send_simple(
+            socket,
+            "403 Forbidden",
+            "text/plain",
+            b"unregistered image url",
+        )
+        .await;
+    }
 
     let cached_hit = state
         .images
@@ -786,6 +978,34 @@ async fn handle_image_proxy(
     .await
 }
 
+/// Parses a `Range: bytes=START-END` header into `(start, Some(end))` when it's a small
+/// prefix probe (e.g. Apple `AVPlayer`'s `bytes=0-1`).
+fn parse_small_prefix_range(range: Option<&str>) -> Option<(usize, usize)> {
+    let r = range?.trim();
+    let rest = r
+        .strip_prefix("bytes=")
+        .or_else(|| r.strip_prefix("BYTES="))?;
+    if rest.contains(',') {
+        return None;
+    }
+    let (s, e) = rest.split_once('-')?;
+    let start = s.trim().parse::<usize>().ok()?;
+    let end = e.trim().parse::<usize>().ok()?;
+    if start == 0 && end < 512 {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn cache_detected_kind(state: &ProxyState, token: &str, kind: DetectedStreamKind) {
+    if let Ok(mut map) = state.streams.write() {
+        if let Some(entry) = map.get_mut(token) {
+            entry.detected_kind = Some(kind);
+        }
+    }
+}
+
 async fn handle_stream_proxy(
     socket: &mut TcpStream,
     state: &Arc<ProxyState>,
@@ -802,15 +1022,36 @@ async fn handle_stream_proxy(
         return send_simple(socket, "404 Not Found", "text/plain", b"unknown stream").await;
     };
 
-    let range = req_headers.get("range").map(String::as_str);
-    let mut resp =
-        match send_upstream_request(state, &reg.url, &reg.headers, range, DEFAULT_MEDIA_UA).await {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(target: "core_player::proxy", error = %err, "stream upstream error");
-                return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
-            }
-        };
+    let client_range = req_headers.get("range").map(String::as_str);
+    let small_probe = parse_small_prefix_range(client_range);
+
+    // CRITICAL FIX FOR APPLE AVPLAYER `resource unavailable`:
+    // 1. If stream is already known HLS -> NEVER forward client's `Range: bytes=0-1` to upstream!
+    // 2. If stream type is unknown AND client sent a tiny probe (`Range: bytes=0-1`), widen upstream
+    //    probe to `Range: bytes=0-511` so we always read enough bytes to detect `#EXTM3U` vs MP4/TS!
+    let upstream_range = if reg.detected_kind == Some(DetectedStreamKind::Hls) {
+        None
+    } else if reg.detected_kind.is_none() && small_probe.is_some() {
+        Some("bytes=0-511")
+    } else {
+        client_range
+    };
+
+    let mut resp = match send_upstream_request(
+        state,
+        &reg.url,
+        &reg.headers,
+        upstream_range,
+        DEFAULT_MEDIA_UA,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(target: "core_player::proxy", error = %err, "stream upstream error");
+            return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
+        }
+    };
 
     let status = resp.status();
     let final_url = resp.url().to_string();
@@ -837,7 +1078,8 @@ async fn handle_stream_proxy(
         .await;
     }
 
-    let looks_m3u8 = ct.contains("mpegurl")
+    let looks_m3u8 = reg.detected_kind == Some(DetectedStreamKind::Hls)
+        || ct.contains("mpegurl")
         || final_url
             .split(['?', '#'])
             .next()
@@ -846,11 +1088,23 @@ async fn handle_stream_proxy(
             .ends_with(".m3u8");
 
     if looks_m3u8 {
-        let body = resp
+        // If our widened `bytes=0-511` probe returned 206 partial of an M3U8, fetch full M3U8 cleanly!
+        let full_resp = if status.as_u16() == 206 {
+            match send_upstream_request(state, &final_url, &reg.headers, None, DEFAULT_MEDIA_UA)
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => resp,
+            }
+        } else {
+            resp
+        };
+        let body = full_resp
             .bytes()
             .await
             .map_err(|e| format!("read m3u8 failed: {e}"))?;
         if looks_like_m3u8_bytes(&body) {
+            cache_detected_kind(state, token, DetectedStreamKind::Hls);
             let rewritten = rewrite_m3u8(
                 &String::from_utf8_lossy(&body),
                 &final_url,
@@ -868,7 +1122,6 @@ async fn handle_stream_proxy(
             )
             .await;
         }
-        // Not actually M3U8 text (some servers mislabel TS/MP4) -> send bytes directly
         let cleaned = maybe_strip_fake_image_ts_prefix(&body);
         return send_bytes_with_cache(
             socket,
@@ -885,21 +1138,46 @@ async fn handle_stream_proxy(
         .await;
     }
 
-    // Peek first chunk to distinguish disguised M3U8 vs raw live MPEG-TS vs regular MP4/media
-    let first_chunk = match resp.chunk().await {
-        Ok(Some(c)) => c,
-        Ok(None) => return send_simple(socket, "200 OK", "application/octet-stream", b"").await,
-        Err(e) => return Err(format!("read first stream chunk failed: {e}")),
-    };
-
-    if looks_like_m3u8_bytes(&first_chunk) {
-        let mut all = first_chunk.to_vec();
-        while let Ok(Some(c)) = resp.chunk().await {
-            if all.len() + c.len() > 8 * 1024 * 1024 {
-                break;
+    // Peek initial bytes to distinguish extensionless disguised M3U8 vs raw live MPEG-TS vs direct MP4
+    let mut peek = Vec::with_capacity(512);
+    while peek.len() < 512 {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                peek.extend_from_slice(&c);
+                if peek.len() >= 189 {
+                    break;
+                }
             }
-            all.extend_from_slice(&c);
+            Ok(None) => break,
+            Err(e) => return Err(format!("read first stream chunk failed: {e}")),
         }
+    }
+    if peek.is_empty() {
+        return send_simple(socket, "200 OK", "application/octet-stream", b"").await;
+    }
+
+    if looks_like_m3u8_bytes(&peek) {
+        cache_detected_kind(state, token, DetectedStreamKind::Hls);
+        let all = if status.as_u16() == 206 {
+            // Re-fetch full manifest without Range header!
+            match send_upstream_request(state, &final_url, &reg.headers, None, DEFAULT_MEDIA_UA)
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    r.bytes().await.map(|b| b.to_vec()).unwrap_or(peek)
+                }
+                _ => peek,
+            }
+        } else {
+            let mut buf = peek;
+            while let Ok(Some(c)) = resp.chunk().await {
+                if buf.len() + c.len() > 8 * 1024 * 1024 {
+                    break;
+                }
+                buf.extend_from_slice(&c);
+            }
+            buf
+        };
         let rewritten = rewrite_m3u8(
             &String::from_utf8_lossy(&all),
             &final_url,
@@ -918,8 +1196,8 @@ async fn handle_stream_proxy(
         .await;
     }
 
-    // If this is a live raw MPEG-TS stream (e.g., Chinese IPTV HTTP-TS without M3U8),
-    // redirect AVPlayer/MediaFoundation to our live rolling HLS repackager!
+    // Raw live HTTP-TS stream -> hand off THIS exact upstream `resp` + `peek` to Live-HLS repackager
+    // so single-use 302 IPTV tokens are NEVER opened twice!
     let is_raw_ts = reg.is_live
         && (ct.contains("mp2t")
             || final_url
@@ -928,8 +1206,10 @@ async fn handle_stream_proxy(
                 .unwrap_or("")
                 .to_ascii_lowercase()
                 .ends_with(".ts")
-            || (first_chunk.len() >= 189 && first_chunk[0] == 0x47 && first_chunk[188] == 0x47));
+            || (peek.len() >= 189 && peek[0] == 0x47 && peek[188] == 0x47));
     if is_raw_ts {
+        cache_detected_kind(state, token, DetectedStreamKind::RawLiveTs);
+        let _ = ensure_live_hls_session_with_initial(state, token, reg, Some((resp, peek))).await;
         let location = format!(
             "http://127.0.0.1:{}/live-hls/{token}/index.m3u8",
             state.port
@@ -944,14 +1224,62 @@ async fn handle_stream_proxy(
         return Ok(());
     }
 
+    cache_detected_kind(state, token, DetectedStreamKind::DirectMedia);
+
+    // If we widened a client's tiny `Range: bytes=0-1` probe to `bytes=0-511`, return the EXACT
+    // requested byte slice with an accurate `Content-Range: bytes 0-1/<total>`!
+    if let Some((req_start, req_end)) = small_probe {
+        if upstream_range == Some("bytes=0-511") {
+            let total_str = content_range
+                .as_deref()
+                .and_then(|cr| cr.rsplit_once('/').map(|(_, t)| t.trim().to_string()))
+                .or_else(|| {
+                    if status.as_u16() == 200 {
+                        content_length.map(|cl| cl.to_string())
+                    } else {
+                        None
+                    }
+                });
+            let slice_end = (req_end + 1).min(peek.len());
+            let slice = &peek[req_start.min(slice_end)..slice_end];
+            let out_ct = if ct.is_empty() || ct == "application/octet-stream" {
+                guess_media_content_type_from_magic(&final_url, &peek)
+            } else {
+                ct.as_str()
+            };
+            let mut hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {out_ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n",
+                slice.len()
+            );
+            if let Some(total) = total_str {
+                let actual_end = req_start + slice.len().saturating_sub(1);
+                hdr.push_str(&format!(
+                    "Content-Range: bytes {req_start}-{actual_end}/{total}\r\n"
+                ));
+            }
+            hdr.push_str("\r\n");
+            socket
+                .write_all(hdr.as_bytes())
+                .await
+                .map_err(|e| format!("write probe header failed: {e}"))?;
+            if !head_only {
+                socket
+                    .write_all(slice)
+                    .await
+                    .map_err(|e| format!("write probe body failed: {e}"))?;
+            }
+            return Ok(());
+        }
+    }
+
     // Stream normal media (MP4 / MOV / MKV / FLV / VOD) with full Range 206 support
     let status_line = if status.as_u16() == 206 {
         "206 Partial Content"
     } else {
         "200 OK"
     };
-    let out_ct = if ct.is_empty() {
-        guess_media_content_type(&final_url)
+    let out_ct = if ct.is_empty() || ct == "application/octet-stream" {
+        guess_media_content_type_from_magic(&final_url, &peek)
     } else {
         ct.as_str()
     };
@@ -976,7 +1304,7 @@ async fn handle_stream_proxy(
     }
 
     socket
-        .write_all(&first_chunk)
+        .write_all(&peek)
         .await
         .map_err(|e| format!("write first chunk failed: {e}"))?;
     while let Ok(Some(chunk)) = resp.chunk().await {
@@ -995,15 +1323,28 @@ async fn handle_segment_proxy(
     req_headers: &HashMap<String, String>,
     head_only: bool,
 ) -> Result<(), String> {
-    let headers = state
+    if token.is_empty()
+        || !(target_url.starts_with("http://") || target_url.starts_with("https://"))
+    {
+        return send_simple(socket, "403 Forbidden", "text/plain", b"forbidden segment").await;
+    }
+    let Some(headers) = state
         .streams
         .read()
         .ok()
         .and_then(|m| m.get(token).map(|r| r.headers.clone()))
-        .unwrap_or_default();
+    else {
+        return send_simple(
+            socket,
+            "403 Forbidden",
+            "text/plain",
+            b"unknown stream token",
+        )
+        .await;
+    };
     let range = req_headers.get("range").map(String::as_str);
 
-    let resp =
+    let mut resp =
         match send_upstream_request(state, target_url, &headers, range, DEFAULT_MEDIA_UA).await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -1033,16 +1374,35 @@ async fn handle_segment_proxy(
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
+    let upstream_content_length = resp.content_length();
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read segment failed: {e}"))?;
+    // Bounded peek (up to 64 KiB) so huge fMP4 / BYTERANGE segments stream without OOM!
+    let mut peek = Vec::with_capacity(8192);
+    let mut eof = false;
+    while peek.len() < SEG_PEEK_BYTES {
+        match resp.chunk().await {
+            Ok(Some(c)) => peek.extend_from_slice(&c),
+            Ok(None) => {
+                eof = true;
+                break;
+            }
+            Err(e) => return Err(format!("read segment chunk failed: {e}")),
+        }
+    }
 
-    // Nested master->variant M3U8 playlist? Rewrite recursively!
-    if looks_like_m3u8_bytes(&bytes) {
+    // Nested master->variant M3U8 playlist? Buffer up to 8 MiB and rewrite recursively!
+    if looks_like_m3u8_bytes(&peek) {
+        let mut all = peek;
+        if !eof {
+            while let Ok(Some(c)) = resp.chunk().await {
+                if all.len() + c.len() > 8 * 1024 * 1024 {
+                    break;
+                }
+                all.extend_from_slice(&c);
+            }
+        }
         let rewritten = rewrite_m3u8(
-            &String::from_utf8_lossy(&bytes),
+            &String::from_utf8_lossy(&all),
             &final_url,
             token,
             state.port,
@@ -1059,9 +1419,16 @@ async fn handle_segment_proxy(
         .await;
     }
 
-    // Strip fake PNG/JPEG/GIF/BMP image header prefix disguised in TVBox TS segments!
-    let cleaned = maybe_strip_fake_image_ts_prefix(&bytes);
-    let was_stripped = cleaned.len() != bytes.len();
+    // Strip fake PNG/JPEG/GIF/BMP/WebP/ICO prefix only on non-partial (non-206) responses!
+    let strip_offset = if status.as_u16() == 206 {
+        0
+    } else {
+        let cleaned = maybe_strip_fake_image_ts_prefix(&peek);
+        peek.len().saturating_sub(cleaned.len())
+    };
+    let was_stripped = strip_offset > 0;
+    let first_slice = &peek[strip_offset..];
+
     let out_ct = if was_stripped
         || final_url
             .split(['?', '#'])
@@ -1082,10 +1449,18 @@ async fn handle_segment_proxy(
     } else {
         "200 OK"
     };
+    let effective_len = if eof {
+        Some(first_slice.len() as u64)
+    } else {
+        upstream_content_length.map(|cl| cl.saturating_sub(strip_offset as u64))
+    };
+
     let mut hdr = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: {out_ct}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n",
-        cleaned.len()
+        "HTTP/1.1 {status_line}\r\nContent-Type: {out_ct}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n"
     );
+    if let Some(cl) = effective_len {
+        hdr.push_str(&format!("Content-Length: {cl}\r\n"));
+    }
     if let Some(cr) = content_range {
         if !was_stripped {
             hdr.push_str(&format!("Content-Range: {cr}\r\n"));
@@ -1096,11 +1471,22 @@ async fn handle_segment_proxy(
         .write_all(hdr.as_bytes())
         .await
         .map_err(|e| format!("write seg header failed: {e}"))?;
-    if !head_only {
+
+    if head_only {
+        return Ok(());
+    }
+    if !first_slice.is_empty() {
         socket
-            .write_all(cleaned)
+            .write_all(first_slice)
             .await
-            .map_err(|e| format!("write seg body failed: {e}"))?;
+            .map_err(|e| format!("write seg first chunk failed: {e}"))?;
+    }
+    if !eof {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -1121,7 +1507,14 @@ async fn handle_live_hls(
         return send_simple(socket, "404 Not Found", "text/plain", b"unknown live token").await;
     };
 
-    let existing_ring = { state.live_hls.lock().await.get(token).cloned() };
+    let existing_ring = {
+        state
+            .live_hls
+            .lock()
+            .await
+            .get(token)
+            .map(|s| Arc::clone(&s.ring))
+    };
 
     if let Some(seq_str) = item.strip_suffix(".ts") {
         if let Ok(seq) = seq_str.parse::<u64>() {
@@ -1150,14 +1543,13 @@ async fn handle_live_hls(
         return send_simple(socket, "404 Not Found", "text/plain", b"segment expired").await;
     }
 
-    let ring = ensure_live_hls_session(state, token, reg).await;
+    let ring = ensure_live_hls_session_with_initial(state, token, reg, None).await;
     {
         let mut guard = ring.lock().await;
         guard.last_access = Instant::now();
     }
 
     if item == "index.m3u8" {
-        // Wait up to 4 seconds for at least 1 segment to arrive from upstream HTTP-TS
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             let (ready, closed) = {
@@ -1181,15 +1573,9 @@ async fn handle_live_hls(
             .await;
         }
         let media_seq = guard.segments.front().map(|(s, _, _)| *s).unwrap_or(1);
-        let max_dur = guard
-            .segments
-            .iter()
-            .map(|(_, _, d)| d.ceil() as u32)
-            .max()
-            .unwrap_or(2)
-            .max(2);
+        // Fixed RFC 8216 TARGETDURATION so AVPlayer never stalls on dynamic target duration changes!
         let mut playlist = format!(
-            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{max_dur}\n#EXT-X-MEDIA-SEQUENCE:{media_seq}\n"
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{LIVE_HLS_TARGET_DURATION}\n#EXT-X-MEDIA-SEQUENCE:{media_seq}\n"
         );
         for (seq, _, dur) in &guard.segments {
             playlist.push_str(&format!("#EXTINF:{dur:.3},\n{seq}.ts\n"));
@@ -1211,47 +1597,227 @@ async fn handle_live_hls(
     send_simple(socket, "404 Not Found", "text/plain", b"not found").await
 }
 
-async fn ensure_live_hls_session(
+/// Stateful 188-byte MPEG-TS packet analyzer for keyframe-aligned Live HLS repackaging:
+/// caches latest PAT (`PID 0x0000`) and PMT packets, detects Random Access Indicator (RAI) /
+/// H.264/HEVC IDR keyframe packet boundaries, and prepends PAT+PMT to every emitted segment!
+struct TsSegmenter {
+    pat_packet: Option<[u8; 188]>,
+    pmt_pid: Option<u16>,
+    pmt_packet: Option<[u8; 188]>,
+    current_seg: Vec<u8>,
+    seg_started: Instant,
+}
+
+impl TsSegmenter {
+    fn new() -> Self {
+        Self {
+            pat_packet: None,
+            pmt_pid: None,
+            pmt_packet: None,
+            current_seg: Vec::with_capacity(LIVE_HLS_SOFT_SEGMENT_BYTES + 32_768),
+            seg_started: Instant::now(),
+        }
+    }
+
+    fn feed_packet(&mut self, pkt: &[u8; 188]) -> Option<(Vec<u8>, f32)> {
+        if pkt[0] != 0x47 {
+            return None;
+        }
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+        let afc = (pkt[3] >> 4) & 0x03;
+
+        // Track PAT (PID 0x0000) and discover PMT PID
+        if pid == 0x0000 {
+            self.pat_packet = Some(*pkt);
+            if let Some(found_pmt) = parse_pmt_pid_from_pat(pkt) {
+                self.pmt_pid = Some(found_pmt);
+            }
+        } else if Some(pid) == self.pmt_pid {
+            self.pmt_packet = Some(*pkt);
+        }
+
+        let is_keyframe = is_ts_keyframe_packet(pkt, pusi, afc);
+        let elapsed_ms = self.seg_started.elapsed().as_millis() as u64;
+
+        let ready_on_keyframe = is_keyframe
+            && self.current_seg.len() >= LIVE_HLS_MIN_SEGMENT_BYTES
+            && elapsed_ms >= LIVE_HLS_MIN_SEGMENT_MS;
+        let force_cut = self.current_seg.len() >= LIVE_HLS_SOFT_SEGMENT_BYTES
+            || (elapsed_ms >= LIVE_HLS_MAX_SEGMENT_MS && self.current_seg.len() >= 188 * 16);
+
+        let emitted = if ready_on_keyframe || force_cut {
+            let data = self.take_current_segment();
+            let dur = (elapsed_ms as f32 / 1000.0).clamp(1.0, LIVE_HLS_TARGET_DURATION as f32);
+            self.seg_started = Instant::now();
+            Some((data, dur))
+        } else {
+            None
+        };
+
+        if self.current_seg.is_empty() {
+            // Ensure every single emitted HLS segment starts cleanly with PAT + PMT!
+            if pid != 0x0000 {
+                if let Some(ref pat) = self.pat_packet {
+                    self.current_seg.extend_from_slice(pat);
+                }
+            }
+            if Some(pid) != self.pmt_pid {
+                if let Some(ref pmt) = self.pmt_packet {
+                    self.current_seg.extend_from_slice(pmt);
+                }
+            }
+        }
+        self.current_seg.extend_from_slice(pkt);
+        emitted
+    }
+
+    fn take_current_segment(&mut self) -> Vec<u8> {
+        std::mem::replace(
+            &mut self.current_seg,
+            Vec::with_capacity(LIVE_HLS_SOFT_SEGMENT_BYTES + 32_768),
+        )
+    }
+
+    fn flush(mut self) -> Option<(Vec<u8>, f32)> {
+        if self.current_seg.len() < 188 {
+            return None;
+        }
+        let dur = (self.seg_started.elapsed().as_millis() as f32 / 1000.0)
+            .clamp(1.0, LIVE_HLS_TARGET_DURATION as f32);
+        Some((self.take_current_segment(), dur))
+    }
+}
+
+fn parse_pmt_pid_from_pat(pkt: &[u8; 188]) -> Option<u16> {
+    let afc = (pkt[3] >> 4) & 0x03;
+    let mut off = 4usize;
+    if afc == 2 || afc == 0 {
+        return None;
+    }
+    if afc == 3 {
+        let afl = pkt[4] as usize;
+        off = 5 + afl;
+    }
+    if off >= 188 {
+        return None;
+    }
+    let pointer = pkt[off] as usize;
+    let sec = off + 1 + pointer;
+    if sec + 12 >= 188 || pkt[sec] != 0x00 {
+        return None;
+    }
+    let sec_len =
+        ((((pkt[sec + 1] & 0x0F) as usize) << 8) | (pkt[sec + 2] as usize)).min(188 - sec - 3);
+    let mut i = sec + 8;
+    let end = (sec + 3 + sec_len).saturating_sub(4).min(188);
+    while i + 4 <= end {
+        let prog_num = ((pkt[i] as u16) << 8) | (pkt[i + 1] as u16);
+        let pmt_pid = (((pkt[i + 2] & 0x1F) as u16) << 8) | (pkt[i + 3] as u16);
+        if prog_num != 0 {
+            return Some(pmt_pid);
+        }
+        i += 4;
+    }
+    None
+}
+
+fn is_ts_keyframe_packet(pkt: &[u8; 188], pusi: bool, afc: u8) -> bool {
+    // 1. Check MPEG-TS Adaptation Field Random Access Indicator (RAI, bit 0x40 of flags byte)
+    if afc == 2 || afc == 3 {
+        let afl = pkt[4] as usize;
+        if afl >= 1 && (pkt[5] & 0x40) != 0 {
+            return true;
+        }
+    }
+    if !pusi || (afc != 1 && afc != 3) {
+        return false;
+    }
+    // 2. Scan payload for H.264 IDR (NAL type 5) or HEVC IDR/CRA (NAL type 19..=21) start codes
+    let payload_off = if afc == 3 { 5 + (pkt[4] as usize) } else { 4 };
+    if payload_off + 8 >= 188 {
+        return false;
+    }
+    let payload = &pkt[payload_off..];
+    for w in payload.windows(5) {
+        if w[0] == 0x00 && w[1] == 0x00 && w[2] == 0x01 {
+            let nal_h264 = w[3] & 0x1F;
+            let nal_hevc = (w[3] >> 1) & 0x3F;
+            if nal_h264 == 5 || (19..=21).contains(&nal_hevc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn ensure_live_hls_session_with_initial(
     state: &Arc<ProxyState>,
     token: &str,
     reg: RegisteredStream,
+    initial_upstream: Option<(reqwest::Response, Vec<u8>)>,
 ) -> Arc<AsyncMutex<LiveHlsRing>> {
     let mut sessions = state.live_hls.lock().await;
     if let Some(existing) = sessions.get(token) {
-        let is_closed = existing.lock().await.closed;
+        let is_closed = existing.ring.lock().await.closed;
         if !is_closed {
-            return Arc::clone(existing);
+            return Arc::clone(&existing.ring);
+        }
+        if let Some(old) = sessions.remove(token) {
+            old.handle.abort();
         }
     }
-    if sessions.len() >= MAX_LIVE_HLS_SESSIONS {
-        let oldest_key = sessions.keys().next().cloned();
+
+    // True LRU eviction: evict the session with the oldest `last_access` and `.abort()` its task!
+    while sessions.len() >= MAX_LIVE_HLS_SESSIONS {
+        let mut oldest_key: Option<String> = None;
+        let mut oldest_time = Instant::now();
+        for (k, sess) in sessions.iter() {
+            let acc = sess.ring.lock().await.last_access;
+            if oldest_key.is_none() || acc < oldest_time {
+                oldest_time = acc;
+                oldest_key = Some(k.clone());
+            }
+        }
         if let Some(k) = oldest_key {
-            sessions.remove(&k);
+            if let Some(evicted) = sessions.remove(&k) {
+                evicted.handle.abort();
+            }
+        } else {
+            break;
         }
     }
 
     let ring = Arc::new(AsyncMutex::new(LiveHlsRing::new()));
-    sessions.insert(token.to_string(), Arc::clone(&ring));
-    drop(sessions);
-
     let bg_state = Arc::clone(state);
     let bg_ring = Arc::clone(&ring);
-    let bg_token = token.to_string();
-    tokio::spawn(async move {
-        let resp =
-            match send_upstream_request(&bg_state, &reg.url, &reg.headers, None, DEFAULT_MEDIA_UA)
-                .await
-            {
-                Ok(r) if r.status().is_success() => r,
-                _ => {
-                    bg_ring.lock().await.closed = true;
-                    return;
-                }
-            };
 
-        let mut resp = resp;
-        let mut pending = Vec::<u8>::with_capacity(LIVE_HLS_SEGMENT_BYTES + 65_536);
-        let mut seg_started = Instant::now();
+    let handle = tokio::spawn(async move {
+        let (mut resp, mut pending) = match initial_upstream {
+            Some((r, seed)) => (r, seed),
+            None => {
+                match send_upstream_request(
+                    &bg_state,
+                    &reg.url,
+                    &reg.headers,
+                    None,
+                    DEFAULT_MEDIA_UA,
+                )
+                .await
+                {
+                    Ok(r) if r.status().is_success() => (r, Vec::with_capacity(65_536)),
+                    _ => {
+                        bg_ring.lock().await.closed = true;
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut segmenter = TsSegmenter::new();
+
+        // Drain any initial seeded bytes first
+        drain_pending_ts(&mut pending, &mut segmenter, &bg_ring).await;
 
         while let Ok(Some(chunk)) = resp.chunk().await {
             {
@@ -1261,40 +1827,49 @@ async fn ensure_live_hls_session(
                 }
             }
             pending.extend_from_slice(&chunk);
-
-            // Align to MPEG-TS 0x47 sync byte once we have enough data
-            if !pending.is_empty() && pending[0] != 0x47 {
-                if let Some(sync_pos) = find_ts_sync_offset(&pending) {
-                    pending.drain(..sync_pos);
-                }
-            }
-
-            let elapsed_ms = seg_started.elapsed().as_millis() as u64;
-            if pending.len() >= LIVE_HLS_SEGMENT_BYTES
-                || (elapsed_ms >= LIVE_HLS_MAX_SEGMENT_MS && pending.len() >= 188 * 16)
-            {
-                let aligned_len = (pending.len() / 188) * 188;
-                if aligned_len >= 188 {
-                    let seg: Vec<u8> = pending.drain(..aligned_len).collect();
-                    let dur_secs = (elapsed_ms as f32 / 1000.0).clamp(1.0, 4.0);
-                    bg_ring.lock().await.push_segment(seg, dur_secs);
-                    seg_started = Instant::now();
-                }
-            }
+            drain_pending_ts(&mut pending, &mut segmenter, &bg_ring).await;
         }
 
-        // Flush final aligned chunk when stream ends (also helps finite test streams!)
-        let aligned_len = (pending.len() / 188) * 188;
-        if aligned_len >= 188 {
-            let seg: Vec<u8> = pending.drain(..aligned_len).collect();
-            let dur_secs = (seg_started.elapsed().as_millis() as f32 / 1000.0).clamp(1.0, 4.0);
-            bg_ring.lock().await.push_segment(seg, dur_secs);
+        if let Some((seg, dur)) = segmenter.flush() {
+            bg_ring.lock().await.push_segment(seg, dur);
         }
         bg_ring.lock().await.closed = true;
-        let _ = bg_token;
     });
 
+    sessions.insert(
+        token.to_string(),
+        LiveHlsSession {
+            ring: Arc::clone(&ring),
+            handle,
+        },
+    );
     ring
+}
+
+async fn drain_pending_ts(
+    pending: &mut Vec<u8>,
+    segmenter: &mut TsSegmenter,
+    ring: &Arc<AsyncMutex<LiveHlsRing>>,
+) {
+    if !pending.is_empty() && pending[0] != 0x47 {
+        if let Some(sync_pos) = find_ts_sync_offset(pending) {
+            pending.drain(..sync_pos);
+        } else if pending.len() > 65_536 {
+            pending.clear();
+            return;
+        }
+    }
+    let aligned_pkts = pending.len() / 188;
+    if aligned_pkts == 0 {
+        return;
+    }
+    let consume_bytes = aligned_pkts * 188;
+    let drained: Vec<u8> = pending.drain(..consume_bytes).collect();
+    for pkt in drained.as_chunks::<188>().0 {
+        if let Some((seg, dur)) = segmenter.feed_packet(pkt) {
+            ring.lock().await.push_segment(seg, dur);
+        }
+    }
 }
 
 fn looks_like_m3u8_bytes(bytes: &[u8]) -> bool {
@@ -1305,7 +1880,8 @@ fn looks_like_m3u8_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Rewrites all segment URLs, sub-playlist URLs, `#EXT-X-KEY`, and `#EXT-X-MAP` URIs inside
-/// an HLS `.m3u8` manifest to route through our local `/seg` proxy.
+/// an HLS `.m3u8` manifest to route through `/seg/{token}/<hint>?u=<b64>` (preserving extension
+/// hints for `AVPlayer` while skipping `data:` and `skd://` URIs).
 pub fn rewrite_m3u8(manifest: &str, base_url: &str, token: &str, port: u16) -> String {
     let base = Url::parse(base_url).ok();
     let manifest = manifest.trim_start_matches('\u{FEFF}');
@@ -1327,12 +1903,32 @@ pub fn rewrite_m3u8(manifest: &str, base_url: &str, token: &str, port: u16) -> S
             continue;
         }
         let abs = resolve_uri(base.as_ref(), trimmed);
+        let hint = infer_seg_hint_filename(&abs);
         let enc = URL_SAFE_NO_PAD.encode(abs.as_bytes());
         out.push_str(&format!(
-            "http://127.0.0.1:{port}/seg?token={token}&u={enc}\n"
+            "http://127.0.0.1:{port}/seg/{token}/{hint}?u={enc}\n"
         ));
     }
     out
+}
+
+fn infer_seg_hint_filename(abs_url: &str) -> &'static str {
+    let path = abs_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        "variant.m3u8"
+    } else if path.ends_with(".m4s") {
+        "chunk.m4s"
+    } else if path.ends_with(".mp4") {
+        "init.mp4"
+    } else if path.ends_with(".key") {
+        "stream.key"
+    } else {
+        "segment.ts"
+    }
 }
 
 fn rewrite_uri_attributes(line: &str, base: Option<&Url>, token: &str, port: u16) -> String {
@@ -1347,11 +1943,19 @@ fn rewrite_uri_attributes(line: &str, base: Option<&Url>, token: &str, port: u16
             return result;
         };
         let orig_uri = &after[..end_q];
-        let abs = resolve_uri(base, orig_uri);
-        let enc = URL_SAFE_NO_PAD.encode(abs.as_bytes());
-        result.push_str(&format!(
-            "http://127.0.0.1:{port}/seg?token={token}&u={enc}\""
-        ));
+        let lower_u = orig_uri.trim().to_ascii_lowercase();
+        // Never proxy inline `data:` keys or FairPlay `skd://` DRM URIs!
+        if lower_u.starts_with("data:") || lower_u.starts_with("skd://") {
+            result.push_str(orig_uri);
+            result.push('"');
+        } else {
+            let abs = resolve_uri(base, orig_uri);
+            let hint = infer_seg_hint_filename(&abs);
+            let enc = URL_SAFE_NO_PAD.encode(abs.as_bytes());
+            result.push_str(&format!(
+                "http://127.0.0.1:{port}/seg/{token}/{hint}?u={enc}\""
+            ));
+        }
         rest = &after[end_q + 1..];
     }
     result.push_str(rest);
@@ -1371,8 +1975,8 @@ fn resolve_uri(base: Option<&Url>, raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Strips fake PNG / JPEG / GIF / BMP header prefixes prepended to disguised MPEG-TS segments
-/// (common on Chinese TVBox VOD CDNs; FongMi TV strips these in its built-in proxy).
+/// Strips fake PNG / JPEG / GIF / BMP / WebP / ICO or garbage header prefixes prepended
+/// to disguised MPEG-TS segments (common on Chinese TVBox VOD CDNs).
 pub fn maybe_strip_fake_image_ts_prefix(bytes: &[u8]) -> &[u8] {
     if bytes.len() < 188 * 2 {
         return bytes;
@@ -1380,15 +1984,36 @@ pub fn maybe_strip_fake_image_ts_prefix(bytes: &[u8]) -> &[u8] {
     if bytes[0] == 0x47 && bytes[188] == 0x47 {
         return bytes;
     }
+    // Never strip valid non-TS media containers (MP4 ftyp, MKV/WebM EBML, FLV, Ogg, HLS)
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp"
+        || bytes.starts_with(b"\x1A\x45\xDF\xA3")
+        || bytes.starts_with(b"FLV")
+        || bytes.starts_with(b"OggS")
+        || looks_like_m3u8_bytes(bytes)
+    {
+        return bytes;
+    }
     let looks_disguised = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"\xFF\xD8\xFF")
         || bytes.starts_with(b"GIF8")
-        || bytes.starts_with(b"BM");
-    if !looks_disguised {
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"\x00\x00\x01\x00");
+    if looks_disguised {
+        if let Some(off) = find_ts_sync_offset(bytes) {
+            return &bytes[off..];
+        }
         return bytes;
     }
-    if let Some(off) = find_ts_sync_offset(bytes) {
-        return &bytes[off..];
+    // Also detect arbitrary short garbage prefixes (<= 4 KiB) followed by a strict triple-0x47 TS sync!
+    let quick_limit = bytes.len().min(4096 + 377);
+    if quick_limit >= 377 {
+        let max_i = (quick_limit - 377).min(4096);
+        if let Some(off) = (1..=max_i)
+            .find(|&i| bytes[i] == 0x47 && bytes[i + 188] == 0x47 && bytes[i + 376] == 0x47)
+        {
+            return &bytes[off..];
+        }
     }
     bytes
 }
@@ -1404,6 +2029,22 @@ fn find_ts_sync_offset(bytes: &[u8]) -> Option<usize> {
             && bytes[i + 188] == 0x47
             && (i + 376 >= bytes.len() || bytes[i + 376] == 0x47)
     })
+}
+
+fn guess_media_content_type_from_magic(url: &str, magic: &[u8]) -> &'static str {
+    if magic.len() >= 8 && &magic[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if magic.starts_with(b"\x1A\x45\xDF\xA3") {
+        return "video/x-matroska";
+    }
+    if magic.starts_with(b"FLV") {
+        return "video/x-flv";
+    }
+    if magic.len() >= 189 && magic[0] == 0x47 && magic[188] == 0x47 {
+        return "video/mp2t";
+    }
+    guess_media_content_type(url)
 }
 
 fn guess_media_content_type(url: &str) -> &'static str {
@@ -1449,7 +2090,7 @@ async fn send_bytes_with_cache(
     cache_control: Option<&str>,
 ) -> Result<(), String> {
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\n"
     );
     if let Some(cc) = cache_control {
         hdr.push_str(&format!("Cache-Control: {cc}\r\n"));
@@ -1492,6 +2133,12 @@ mod tests {
         assert_eq!(cleaned, ts.as_slice());
         assert_eq!(cleaned[0], 0x47);
         assert_eq!(cleaned[188], 0x47);
+
+        // Also verify WebP disguised prefix stripping!
+        let mut webp_disguised = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
+        webp_disguised.extend_from_slice(&ts);
+        let cleaned_webp = maybe_strip_fake_image_ts_prefix(&webp_disguised);
+        assert_eq!(cleaned_webp, ts.as_slice());
     }
 
     #[tokio::test]
@@ -1526,9 +2173,9 @@ mod tests {
                     if path == "/vod/index.m3u8" {
                         assert!(lower.contains("referer: https://vip.example.test/"));
                         assert!(lower.contains("user-agent: fongmi-ua/1.0"));
-                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:2.0,\nseg0.png\n#EXT-X-ENDLIST\n";
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n";
                         let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
@@ -1598,7 +2245,7 @@ mod tests {
             "application/vnd.apple.mpegurl"
         );
         let m3u8_text = resp.text().await.unwrap();
-        assert!(m3u8_text.contains(&format!("http://127.0.0.1:{}/seg?token=", proxy.port())));
+        assert!(m3u8_text.contains(&format!("http://127.0.0.1:{}/seg/", proxy.port())));
 
         // Fetch rewritten key & disguised PNG TS segment through proxy
         let key_url = m3u8_text
@@ -1644,6 +2291,7 @@ mod tests {
             .await
             .unwrap();
         assert!(live_m3u8.contains("#EXTM3U"));
+        assert!(live_m3u8.contains("#EXT-X-TARGETDURATION:6"));
         assert!(live_m3u8.contains("1.ts"));
         let ts_seg_url = live_hls.replace("index.m3u8", "1.ts");
         let ts_seg = client
@@ -1673,6 +2321,120 @@ mod tests {
         assert_eq!(img_bytes.as_ref(), b"\xFF\xD8\xFF\xE0FAKEJPG");
     }
 
+    #[tokio::test]
+    async fn avplayer_range_0_1_probe_on_extensionless_hls_and_mp4_works_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let has_range = req.to_ascii_lowercase().contains("range: bytes=0-511");
+
+                    if path == "/cdn/play_hls" {
+                        let body = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:4.0,\nchunk.ts\n#EXT-X-ENDLIST\n";
+                        if has_range {
+                            let slice = &body[..body.len().min(512)];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len() - 1,
+                                body.len(),
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(body).await;
+                        }
+                    } else if path == "/cdn/play_mp4" {
+                        let mut mp4 = vec![0u8; 1024];
+                        mp4[0..8].copy_from_slice(b"\x00\x00\x00\x18ftyp");
+                        let slice = &mp4[0..512];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-511/1024\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Extensionless HLS probed by AVPlayer with `Range: bytes=0-1` -> MUST return rewritten 200 M3U8!
+        let hls_url = proxy.register_stream(
+            &format!("http://{up_addr}/cdn/play_hls"),
+            HashMap::new(),
+            false,
+        );
+        assert!(hls_url.ends_with("/media"));
+        let r_hls = client
+            .get(&hls_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_hls.status(), 200);
+        assert_eq!(
+            r_hls
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/vnd.apple.mpegurl"
+        );
+        let text = r_hls.text().await.unwrap();
+        assert!(text.starts_with("#EXTM3U"));
+        assert!(text.contains("/seg/"));
+
+        // 2. Extensionless MP4 probed by AVPlayer with `Range: bytes=0-1` -> MUST return exact 2-byte 206!
+        let mp4_url = proxy.register_stream(
+            &format!("http://{up_addr}/cdn/play_mp4"),
+            HashMap::new(),
+            false,
+        );
+        let r_mp4 = client
+            .get(&mp4_url)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_mp4.status(), 206);
+        assert_eq!(
+            r_mp4
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bytes 0-1/1024"
+        );
+        let bytes = r_mp4.bytes().await.unwrap();
+        assert_eq!(bytes.as_ref(), b"\x00\x00");
+    }
+
     #[test]
     fn split_tvbox_image_spec_handles_at_headers_and_protocol_relative() {
         let (u1, r1) = split_tvbox_image_spec(
@@ -1684,5 +2446,49 @@ mod tests {
         let (u2, r2) = split_tvbox_image_spec("//img3.doubanio.com/b.jpg");
         assert_eq!(u2, "https://img3.doubanio.com/b.jpg");
         assert!(r2.is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_cross_origin_cookie_theft_and_unregistered_ssrf() {
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        proxy.set_cloud_credentials("__pus=secret123", "", "", "", "");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let bad_file = client
+            .get(format!("{}/file/tokenm.json", proxy.base_url()))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_file.status(), 403);
+
+        let ok_file = client
+            .get(format!("{}/file/tokenm.json", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_file.status(), 200);
+        assert!(ok_file
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        let enc_ssrf = URL_SAFE_NO_PAD.encode(b"http://169.254.169.254/latest/meta-data/");
+        let ssrf_img = client
+            .get(format!("{}/img?u={enc_ssrf}", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_img.status(), 403);
+
+        let ssrf_seg = client
+            .get(format!(
+                "{}/seg?token=fake999&u={enc_ssrf}",
+                proxy.base_url()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_seg.status(), 403);
     }
 }

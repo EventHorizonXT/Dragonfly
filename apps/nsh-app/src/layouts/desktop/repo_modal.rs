@@ -809,9 +809,7 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                                         .rounded(px(inner_r))
                                         .bg(move || theme().accent)
                                         .on_press(move || {
-                                            store.app_push_modal_open.set(false);
-                                            store.app_push_consent_given.set(false);
-                                            store.app_push_error.set(None);
+                                            store.stop_lan_push_server();
                                         })
                                         .child(
                                             text("停止并返回")

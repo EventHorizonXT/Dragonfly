@@ -1,12 +1,16 @@
 //! Dynamic `libmpv` desktop backend (macOS / Windows / Linux) via stable C ABI,
+//! with real `mpv_wait_event` lifecycle draining, per-load HTTP header reset,
+//! deferred subtitle loading on `MPV_EVENT_FILE_LOADED`, optional native `wid` embedding,
 //! plus a deterministic headless fallback backend for CI and headless UI tests.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use core_model::{AppError, PlayableStream};
+use core_model::{AppError, PlayableStream, SubtitleTrack};
 use libloading::Library;
 use tracing::{debug, info, warn};
 
@@ -17,6 +21,28 @@ struct MpvHandle {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+}
+
+const MPV_EVENT_NONE: c_int = 0;
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_START_FILE: c_int = 6;
+const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_END_FILE_REASON_EOF: c_int = 0;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
 type FnMpvCreate = unsafe extern "C" fn() -> *mut MpvHandle;
 type FnMpvInitialize = unsafe extern "C" fn(ctx: *mut MpvHandle) -> c_int;
 type FnMpvSetOptionString =
@@ -26,6 +52,8 @@ type FnMpvSetPropertyString =
 type FnMpvGetPropertyString =
     unsafe extern "C" fn(ctx: *mut MpvHandle, name: *const c_char) -> *mut c_char;
 type FnMpvCommand = unsafe extern "C" fn(ctx: *mut MpvHandle, args: *const *const c_char) -> c_int;
+type FnMpvWaitEvent =
+    unsafe extern "C" fn(ctx: *mut MpvHandle, timeout: c_double) -> *const MpvEvent;
 type FnMpvFree = unsafe extern "C" fn(data: *mut c_void);
 type FnMpvTerminateDestroy = unsafe extern "C" fn(ctx: *mut MpvHandle);
 type FnMpvErrorString = unsafe extern "C" fn(error: c_int) -> *const c_char;
@@ -38,6 +66,7 @@ struct MpvApi {
     set_property_string: FnMpvSetPropertyString,
     get_property_string: FnMpvGetPropertyString,
     command: FnMpvCommand,
+    wait_event: Option<FnMpvWaitEvent>,
     free: FnMpvFree,
     terminate_destroy: FnMpvTerminateDestroy,
     error_string: FnMpvErrorString,
@@ -50,6 +79,27 @@ impl MpvApi {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
                 candidates.push(PathBuf::from(trimmed));
+            }
+        }
+
+        // Check bundled library alongside executable first!
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                #[cfg(target_os = "macos")]
+                {
+                    candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
+                    candidates.push(dir.join("libmpv.2.dylib"));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    candidates.push(dir.join("libmpv-2.dll"));
+                    candidates.push(dir.join("mpv-2.dll"));
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    candidates.push(dir.join("libmpv.so.2"));
+                    candidates.push(dir.join("lib/libmpv.so.2"));
+                }
             }
         }
 
@@ -117,6 +167,10 @@ impl MpvApi {
             let command = *lib
                 .get::<FnMpvCommand>(b"mpv_command\0")
                 .map_err(|e| AppError::Player(format!("Missing mpv_command: {e}")))?;
+            let wait_event = lib
+                .get::<FnMpvWaitEvent>(b"mpv_wait_event\0")
+                .ok()
+                .map(|s| *s);
             let free = *lib
                 .get::<FnMpvFree>(b"mpv_free\0")
                 .map_err(|e| AppError::Player(format!("Missing mpv_free: {e}")))?;
@@ -135,6 +189,7 @@ impl MpvApi {
                 set_property_string,
                 get_property_string,
                 command,
+                wait_event,
                 free,
                 terminate_destroy,
                 error_string,
@@ -143,7 +198,6 @@ impl MpvApi {
     }
 
     fn err_text(&self, code: c_int) -> String {
-        // SAFETY: mpv_error_string returns a static NUL-terminated string.
         let ptr = unsafe { (self.error_string)(code) };
         if ptr.is_null() {
             return format!("mpv error code {code}");
@@ -160,7 +214,6 @@ struct RawMpvContext {
 }
 
 // SAFETY: Access to `RawMpvContext` is strictly serialized via `Mutex`.
-// `libmpv` explicitly supports calling API functions from different threads when synchronized.
 unsafe impl Send for RawMpvContext {}
 
 impl RawMpvContext {
@@ -221,12 +274,82 @@ impl RawMpvContext {
         }
         Ok(())
     }
+
+    /// Non-blocking drain of pending `mpv_wait_event(0.0)` queue.
+    fn drain_events(
+        &self,
+        shared_state: &Mutex<PlayerState>,
+        pending_subs: &Mutex<Vec<SubtitleTrack>>,
+    ) {
+        let Some(wait_fn) = self.api.wait_event else {
+            return;
+        };
+        for _ in 0..32 {
+            let ev_ptr = unsafe { wait_fn(self.handle, 0.0) };
+            if ev_ptr.is_null() {
+                break;
+            }
+            let ev = unsafe { &*ev_ptr };
+            match ev.event_id {
+                MPV_EVENT_NONE => break,
+                MPV_EVENT_SHUTDOWN => {
+                    if let Ok(mut st) = shared_state.lock() {
+                        *st = PlayerState::Idle;
+                    }
+                    break;
+                }
+                MPV_EVENT_START_FILE => {
+                    if let Ok(mut st) = shared_state.lock() {
+                        *st = PlayerState::Buffering;
+                    }
+                }
+                MPV_EVENT_FILE_LOADED => {
+                    let is_paused = self
+                        .get_property("pause")
+                        .map(|v| v == "yes")
+                        .unwrap_or(false);
+                    if let Ok(mut st) = shared_state.lock() {
+                        *st = if is_paused {
+                            PlayerState::Paused
+                        } else {
+                            PlayerState::Playing
+                        };
+                    }
+                    // Attach queued external ASS/SRT subtitle tracks AFTER file is actually loaded!
+                    let subs_to_add = pending_subs
+                        .lock()
+                        .map(|mut q| std::mem::take(&mut *q))
+                        .unwrap_or_default();
+                    for sub in subs_to_add {
+                        if !sub.url.trim().is_empty() {
+                            if let Err(err) =
+                                self.command(&["sub-add", sub.url.trim(), "auto", &sub.name])
+                            {
+                                warn!(target: "core_player", error = %err, "Failed to attach deferred subtitle");
+                            }
+                        }
+                    }
+                }
+                MPV_EVENT_END_FILE if !ev.data.is_null() => {
+                    let end = unsafe { &*(ev.data as *const MpvEventEndFile) };
+                    if let Ok(mut st) = shared_state.lock() {
+                        if end.reason == MPV_END_FILE_REASON_ERROR {
+                            let msg = self.api.err_text(end.error);
+                            *st = PlayerState::Error(format!("libmpv 播放失败: {msg}"));
+                        } else if end.reason == MPV_END_FILE_REASON_EOF {
+                            *st = PlayerState::Ended;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Drop for RawMpvContext {
     fn drop(&mut self) {
         if !self.handle.is_null() {
-            // SAFETY: Valid handle created by `mpv_create` and destroyed once on Drop.
             unsafe { (self.api.terminate_destroy)(self.handle) };
             self.handle = ptr::null_mut();
         }
@@ -242,6 +365,8 @@ pub struct MpvConfig {
     pub vo: String,
     /// Audio output driver (`null` for headless tests, empty string for platform default).
     pub ao: String,
+    /// Optional native window handle (`HWND` / `NSView*` / X11 `Window`) for embedded playback.
+    pub wid: Option<i64>,
 }
 
 impl Default for MpvConfig {
@@ -250,6 +375,7 @@ impl Default for MpvConfig {
             hwdec: "auto-safe".to_string(),
             vo: "gpu".to_string(),
             ao: String::new(),
+            wid: None,
         }
     }
 }
@@ -261,15 +387,19 @@ impl MpvConfig {
             hwdec: "auto-safe".to_string(),
             vo: "null".to_string(),
             ao: "null".to_string(),
+            wid: None,
         }
     }
 }
 
 /// Real `libmpv` player backend targeting macOS, Windows, and Linux.
 pub struct MpvPlayerBackend {
-    ctx: Mutex<RawMpvContext>,
+    ctx: Arc<Mutex<RawMpvContext>>,
     library_path: String,
-    state: PlayerState,
+    shared_state: Arc<Mutex<PlayerState>>,
+    pending_subs: Arc<Mutex<Vec<SubtitleTrack>>>,
+    stop_flag: Arc<AtomicBool>,
+    event_thread: Option<std::thread::JoinHandle<()>>,
     rate: f32,
     volume: u8,
     muted: bool,
@@ -278,10 +408,9 @@ pub struct MpvPlayerBackend {
 }
 
 impl MpvPlayerBackend {
-    /// Initializes a real `libmpv` instance with `hwdec=auto-safe` and subtitle support.
+    /// Initializes a real `libmpv` instance with `hwdec=auto-safe`, event draining, and subtitle support.
     pub fn new(config: MpvConfig) -> Result<Self, AppError> {
         let (api, library_path) = MpvApi::load()?;
-        // SAFETY: Standard libmpv lifecycle.
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
             return Err(AppError::Player("mpv_create() returned null".into()));
@@ -293,6 +422,11 @@ impl MpvPlayerBackend {
         ctx.set_option("sub-auto", "fuzzy")?;
         ctx.set_option("input-default-bindings", "no")?;
         ctx.set_option("input-vo-keyboard", "no")?;
+        ctx.set_option("tls-verify", "no")?;
+        ctx.set_option("network-timeout", "15")?;
+        if let Some(wid) = config.wid {
+            ctx.set_option("wid", &wid.to_string())?;
+        }
         if !config.vo.is_empty() {
             ctx.set_option("vo", &config.vo)?;
         }
@@ -310,10 +444,36 @@ impl MpvPlayerBackend {
 
         info!(target: "core_player", lib = %library_path, hwdec = %config.hwdec, "Initialized libmpv backend");
 
+        let shared_ctx = Arc::new(Mutex::new(ctx));
+        let shared_state = Arc::new(Mutex::new(PlayerState::Idle));
+        let pending_subs = Arc::new(Mutex::new(Vec::new()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // Background event pump: prevents libmpv's internal event queue from ever overflowing
+        // and attaches deferred subtitles once `MPV_EVENT_FILE_LOADED` fires.
+        let pump_ctx = Arc::clone(&shared_ctx);
+        let pump_state = Arc::clone(&shared_state);
+        let pump_subs = Arc::clone(&pending_subs);
+        let pump_stop = Arc::clone(&stop_flag);
+        let event_thread = std::thread::Builder::new()
+            .name("omnibox-mpv-events".into())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Relaxed) {
+                    if let Ok(guard) = pump_ctx.lock() {
+                        guard.drain_events(&pump_state, &pump_subs);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok();
+
         Ok(Self {
-            ctx: Mutex::new(ctx),
+            ctx: shared_ctx,
             library_path,
-            state: PlayerState::Idle,
+            shared_state,
+            pending_subs,
+            stop_flag,
+            event_thread,
             rate: 1.0,
             volume: 100,
             muted: false,
@@ -322,17 +482,14 @@ impl MpvPlayerBackend {
         })
     }
 
-    /// Returns the resolved `libmpv` dynamic library path.
     pub fn library_path(&self) -> &str {
         &self.library_path
     }
 
-    /// Reads a string property directly from `libmpv` (useful for diagnostics & tests).
     pub fn get_property(&self, name: &str) -> Option<String> {
         self.ctx.lock().ok()?.get_property(name)
     }
 
-    /// Queries the latest playback position in milliseconds from `libmpv`.
     pub fn position_ms(&mut self) -> u64 {
         if let Some(val) = self.get_property("time-pos") {
             if let Ok(secs) = val.parse::<f64>() {
@@ -344,7 +501,6 @@ impl MpvPlayerBackend {
         self.last_position_ms
     }
 
-    /// Queries the media duration in milliseconds from `libmpv`.
     pub fn duration_ms(&mut self) -> u64 {
         if let Some(val) = self.get_property("duration") {
             if let Ok(secs) = val.parse::<f64>() {
@@ -356,27 +512,19 @@ impl MpvPlayerBackend {
         self.last_duration_ms
     }
 
-    /// Sets volume (`0..=100`).
-    pub fn set_volume(&mut self, volume: u8) -> Result<(), AppError> {
-        let clamped = volume.min(100);
-        let ctx = self
-            .ctx
-            .lock()
-            .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
-        ctx.set_property("volume", &clamped.to_string())?;
-        self.volume = clamped;
-        Ok(())
+    fn set_state(&self, st: PlayerState) {
+        if let Ok(mut guard) = self.shared_state.lock() {
+            *guard = st;
+        }
     }
+}
 
-    /// Toggles mute state.
-    pub fn set_muted(&mut self, muted: bool) -> Result<(), AppError> {
-        let ctx = self
-            .ctx
-            .lock()
-            .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
-        ctx.set_property("mute", if muted { "yes" } else { "no" })?;
-        self.muted = muted;
-        Ok(())
+impl Drop for MpvPlayerBackend {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.event_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -387,37 +535,54 @@ impl PlayerBackend for MpvPlayerBackend {
             return Err(AppError::Player("Cannot load empty stream URL".into()));
         }
 
+        // Route streams carrying custom headers through LocalMediaProxy if running, so headers
+        // with commas (Cookie/User-Agent) AND fake-PNG TS unwrapping work 100% reliably!
+        let effective_url = if !stream.headers.is_empty() && !url.starts_with("http://127.0.0.1:") {
+            if let Some(proxy) = crate::LocalMediaProxy::global_if_started() {
+                proxy.register_stream(url, stream.headers.clone(), stream.is_live)
+            } else {
+                url.to_string()
+            }
+        } else {
+            url.to_string()
+        };
+
         let ctx = self
             .ctx
             .lock()
             .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
 
-        // Configure HTTP headers (User-Agent, Referer, custom headers) without logging secrets.
-        if let Some(ua) = stream
-            .headers
-            .get("User-Agent")
-            .or_else(|| stream.headers.get("user-agent"))
-        {
-            let _ = ctx.set_property("user-agent", ua);
-        }
-        if let Some(referer) = stream
-            .headers
-            .get("Referer")
-            .or_else(|| stream.headers.get("referer"))
-        {
-            let _ = ctx.set_property("referrer", referer);
-        }
+        // Always reset previous stream's HTTP headers first so cookies/Referers NEVER leak across sites!
+        let _ = ctx.set_property("user-agent", "okhttp/3.15");
+        let _ = ctx.set_property("referrer", "");
+        let _ = ctx.set_property("http-header-fields", "");
 
-        let extra_headers: Vec<String> = stream
-            .headers
-            .iter()
-            .filter(|(k, _)| {
-                !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer")
-            })
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect();
-        if !extra_headers.is_empty() {
-            let _ = ctx.set_property("http-header-fields", &extra_headers.join(","));
+        if effective_url == url {
+            if let Some(ua) = stream
+                .headers
+                .get("User-Agent")
+                .or_else(|| stream.headers.get("user-agent"))
+            {
+                let _ = ctx.set_property("user-agent", ua);
+            }
+            if let Some(referer) = stream
+                .headers
+                .get("Referer")
+                .or_else(|| stream.headers.get("referer"))
+            {
+                let _ = ctx.set_property("referrer", referer);
+            }
+            let extra_headers: Vec<String> = stream
+                .headers
+                .iter()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("referer")
+                })
+                .map(|(k, v)| format!("{k}: {}", v.replace(',', ";")))
+                .collect();
+            if !extra_headers.is_empty() {
+                let _ = ctx.set_property("http-header-fields", &extra_headers.join(","));
+            }
         }
 
         if start_pos_ms > 0 && !stream.is_live {
@@ -427,20 +592,16 @@ impl PlayerBackend for MpvPlayerBackend {
             let _ = ctx.set_property("start", "none");
         }
 
-        ctx.set_property("pause", "no")?;
-        ctx.command(&["loadfile", url, "replace"])?;
-
-        // Attach external ASS/SRT subtitle tracks.
-        for sub in &stream.subtitles {
-            if !sub.url.trim().is_empty() {
-                if let Err(err) = ctx.command(&["sub-add", sub.url.trim(), "auto", &sub.name]) {
-                    warn!(target: "core_player", error = %err, "Failed to attach subtitle track");
-                }
-            }
+        // Queue subtitles so the event thread attaches them right after `MPV_EVENT_FILE_LOADED`
+        if let Ok(mut subs) = self.pending_subs.lock() {
+            *subs = stream.subtitles.clone();
         }
 
+        ctx.set_property("pause", "no")?;
+        ctx.command(&["loadfile", &effective_url, "replace"])?;
+
         self.last_position_ms = start_pos_ms;
-        self.state = PlayerState::Playing;
+        self.set_state(PlayerState::Playing);
         debug!(
             target: "core_player",
             is_live = stream.is_live,
@@ -457,7 +618,7 @@ impl PlayerBackend for MpvPlayerBackend {
             .lock()
             .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
         ctx.set_property("pause", "no")?;
-        self.state = PlayerState::Playing;
+        self.set_state(PlayerState::Playing);
         Ok(())
     }
 
@@ -467,7 +628,7 @@ impl PlayerBackend for MpvPlayerBackend {
             .lock()
             .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
         ctx.set_property("pause", "yes")?;
-        self.state = PlayerState::Paused;
+        self.set_state(PlayerState::Paused);
         Ok(())
     }
 
@@ -477,10 +638,9 @@ impl PlayerBackend for MpvPlayerBackend {
             .lock()
             .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
         let secs = format!("{:.3}", pos_ms as f64 / 1000.0);
-        // If no file is actively loaded yet, ignore MPV_ERROR_COMMAND cleanly after updating position.
         if let Err(err) = ctx.command(&["seek", &secs, "absolute"]) {
             debug!(target: "core_player", pos_ms, error = %err, "libmpv seek deferred/failed");
-            if matches!(self.state, PlayerState::Playing | PlayerState::Paused) {
+            if matches!(self.state(), PlayerState::Playing | PlayerState::Paused) {
                 let _ = ctx.set_property("start", &format!("+{secs}"));
             }
         }
@@ -531,8 +691,32 @@ impl PlayerBackend for MpvPlayerBackend {
         Ok(())
     }
 
+    fn set_volume(&mut self, volume: u8) -> Result<(), AppError> {
+        let clamped = volume.min(100);
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
+        ctx.set_property("volume", &clamped.to_string())?;
+        self.volume = clamped;
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), AppError> {
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
+        ctx.set_property("mute", if muted { "yes" } else { "no" })?;
+        self.muted = muted;
+        Ok(())
+    }
+
     fn state(&self) -> PlayerState {
-        self.state.clone()
+        self.shared_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(PlayerState::Idle)
     }
 }
 
@@ -542,6 +726,8 @@ pub struct HeadlessPlayerBackend {
     pub current_stream: Option<PlayableStream>,
     pub position_ms: u64,
     pub rate: f32,
+    pub volume: u8,
+    pub muted: bool,
     pub audio_track: i32,
     pub subtitle_track: i32,
     pub state: PlayerState,
@@ -555,6 +741,8 @@ impl HeadlessPlayerBackend {
             current_stream: None,
             position_ms: 0,
             rate: 1.0,
+            volume: 100,
+            muted: false,
             audio_track: 1,
             subtitle_track: -1,
             state: PlayerState::Idle,
@@ -614,6 +802,16 @@ impl PlayerBackend for HeadlessPlayerBackend {
         Ok(())
     }
 
+    fn set_volume(&mut self, volume: u8) -> Result<(), AppError> {
+        self.volume = volume.min(100);
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), AppError> {
+        self.muted = muted;
+        Ok(())
+    }
+
     fn state(&self) -> PlayerState {
         self.state.clone()
     }
@@ -637,7 +835,12 @@ impl DesktopPlayerBackend {
         }
     }
 
-    /// Returns a human-readable backend label (`"libmpv"` or `"headless"`).
+    /// Creates a deterministic headless controller backend (used when native embedded `<video>`
+    /// drives playback directly, e.g. macOS/iOS AVPlayer via LocalMediaProxy).
+    pub fn headless_controller() -> Self {
+        Self::Headless(HeadlessPlayerBackend::new())
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match self {
             Self::Mpv(_) => "libmpv",
@@ -645,7 +848,6 @@ impl DesktopPlayerBackend {
         }
     }
 
-    /// Returns true if backed by real `libmpv`.
     pub fn is_mpv(&self) -> bool {
         matches!(self, Self::Mpv(_))
     }
@@ -698,6 +900,20 @@ impl PlayerBackend for DesktopPlayerBackend {
         match self {
             Self::Mpv(b) => b.set_subtitle_track(track_id),
             Self::Headless(b) => b.set_subtitle_track(track_id),
+        }
+    }
+
+    fn set_volume(&mut self, volume: u8) -> Result<(), AppError> {
+        match self {
+            Self::Mpv(b) => b.set_volume(volume),
+            Self::Headless(b) => b.set_volume(volume),
+        }
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), AppError> {
+        match self {
+            Self::Mpv(b) => b.set_muted(muted),
+            Self::Headless(b) => b.set_muted(muted),
         }
     }
 

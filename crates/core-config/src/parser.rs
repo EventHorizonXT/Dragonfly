@@ -14,6 +14,7 @@ use crate::decoder::decode_and_parse_value_with_key;
 use crate::filter::{ConfigFilterOptions, SiteFilter};
 
 /// Output of parsing a subscription URL payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ParsedSubscription {
     /// A single directly usable repository with sites/lives/parses.
@@ -189,7 +190,7 @@ pub fn parse_subscription_bytes_with_key(
 
             let name = raw_name.unwrap_or(&key).to_string();
 
-            let resolved_api = resolve_relative_url(base_url.as_ref(), api);
+            let resolved_api = resolve_site_api_url(base_url.as_ref(), api);
             let resolved_ext = raw_site
                 .ext
                 .map(|ext| resolve_ext_value(base_url.as_ref(), ext));
@@ -206,16 +207,34 @@ pub fn parse_subscription_bytes_with_key(
                 .filter(|s| !s.is_empty())
                 .map(|s| resolve_relative_url(base_url.as_ref(), s));
 
+            let inferred_type = match raw_site.site_type {
+                Some(code) => SiteType::from_code(code),
+                None => {
+                    let low = resolved_api.to_ascii_lowercase();
+                    if low.starts_with("csp_") || low.ends_with(".js") || low.contains("drpy") {
+                        SiteType::Js
+                    } else if low.contains("/provide/vod") && low.contains("xml") {
+                        SiteType::Xml
+                    } else {
+                        SiteType::Json
+                    }
+                }
+            };
+
             Some(SiteConfig {
                 key,
                 name,
-                site_type: SiteType::from_code(raw_site.site_type),
+                site_type: inferred_type,
                 api: resolved_api,
                 ext: resolved_ext,
                 jar: resolved_jar,
                 play_url: resolved_play_url,
                 changeable: raw_site.changeable,
                 player_type: raw_site.player_type,
+                categories: raw_site.categories,
+                hide: raw_site.hide,
+                timeout_secs: raw_site.timeout,
+                headers: raw_site.header,
                 searchable: raw_site.searchable,
                 quick_search: raw_site.quick_search,
                 filterable: raw_site.filterable,
@@ -285,6 +304,9 @@ pub fn parse_subscription_bytes_with_key(
         spider_jar,
         wallpaper,
         flags: raw_doc.flags,
+        hosts: raw_doc.hosts,
+        rules: raw_doc.rules,
+        ads: raw_doc.ads,
         sites: filtered_sites,
         lives,
         parses,
@@ -317,6 +339,10 @@ fn try_wrap_direct_live_playlist(
         Err(_) => encoding_rs::GB18030.decode(raw).0.into_owned(),
     };
     let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text).trim();
+    // Never misclassify malformed JSON as a TXT live playlist!
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
     let is_m3u = trimmed.starts_with("#EXTM3U")
         || trimmed.lines().take(5).any(|l| {
             let t = l.trim();
@@ -324,8 +350,10 @@ fn try_wrap_direct_live_playlist(
         });
     let is_txt_live = trimmed.contains("#genre#")
         || trimmed.lines().take(12).any(|l| {
-            l.split_once(',')
-                .is_some_and(|(ch, u)| !ch.trim().is_empty() && u.trim().starts_with("http"))
+            l.split_once(',').is_some_and(|(ch, u)| {
+                let ch_t = ch.trim();
+                !ch_t.is_empty() && !ch_t.starts_with('"') && u.trim().starts_with("http")
+            })
         });
 
     if !is_m3u && !is_txt_live {
@@ -357,9 +385,12 @@ fn try_wrap_direct_live_playlist(
     let live_cfg = LiveSourceConfig {
         name: name.clone(),
         url: live_url.clone(),
+        live_type: 0,
         epg: None,
         logo: None,
         ua: None,
+        headers: std::collections::HashMap::new(),
+        player_type: None,
         boot: true,
     };
 
@@ -380,6 +411,9 @@ fn try_wrap_direct_live_playlist(
         spider_jar: None,
         wallpaper: None,
         flags: Vec::new(),
+        hosts: Vec::new(),
+        rules: Vec::new(),
+        ads: Vec::new(),
         sites: Vec::new(),
         lives: vec![live_cfg],
         parses: Vec::new(),
@@ -413,9 +447,50 @@ fn infer_repo_name(source_url: &str) -> String {
     "Custom Repo".to_string()
 }
 
+/// Resolves relative URLs (`./`, `../`, `/path`, `clan://localhost/...`) against `base`.
 fn resolve_relative_url(base: Option<&Url>, raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // TVBox `clan://localhost/path` is a standard synonym for `./path` relative to config base URL
+    if let Some(rest) = trimmed
+        .strip_prefix("clan://localhost/")
+        .or_else(|| trimmed.strip_prefix("clan://localhost"))
+    {
+        let rel = format!("./{}", rest.trim_start_matches('/'));
+        if let Some(base_url) = base {
+            if let Ok(joined) = base_url.join(&rel) {
+                return joined.to_string();
+            }
+        }
+        return rel;
+    }
+    if trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
+        if let Some(base_url) = base {
+            if let Ok(joined) = base_url.join(trimmed) {
+                return joined.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Resolves a site `api` URL including bare relative asset paths (`js/drpy2.min.js`, `lib/foo.py`)
+/// without disturbing `csp_*` class names.
+fn resolve_site_api_url(base: Option<&Url>, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("csp_") || trimmed.contains("://") {
+        return resolve_relative_url(base, trimmed);
+    }
+    if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
+        return resolve_relative_url(base, trimmed);
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.ends_with(".js") || low.ends_with(".py") || low.ends_with(".jar") || low.contains('/') {
         if let Some(base_url) = base {
             if let Ok(joined) = base_url.join(trimmed) {
                 return joined.to_string();
@@ -427,28 +502,100 @@ fn resolve_relative_url(base: Option<&Url>, raw: &str) -> String {
 
 fn resolve_spider_url(base: Option<&Url>, raw: &str) -> String {
     if let Some((url_part, suffix)) = raw.split_once(';') {
-        let resolved = resolve_relative_url(base, url_part);
+        let resolved = resolve_site_api_url(base, url_part);
         format!("{resolved};{suffix}")
     } else {
-        resolve_relative_url(base, raw)
+        resolve_site_api_url(base, raw)
     }
+}
+
+fn resolve_ext_string(base: Option<&Url>, s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return s.to_string();
+    }
+    // Composite `$$$` ext (e.g. `./a.txt$$$./b.txt`)
+    if trimmed.contains("$$$") {
+        return trimmed
+            .split("$$$")
+            .map(|part| resolve_ext_string(base, part))
+            .collect::<Vec<_>>()
+            .join("$$$");
+    }
+    // Composite `?type=url&params=./lib/cfg.json`
+    if let Some((left, right)) = trimmed.split_once("params=") {
+        let resolved_left = resolve_relative_url(base, left);
+        let resolved_right = resolve_relative_url(base, right);
+        return format!("{resolved_left}params={resolved_right}");
+    }
+    let resolved = resolve_relative_url(base, trimmed);
+    if resolved != trimmed {
+        return resolved;
+    }
+    // Bare relative asset path inside ext (e.g. `js/foo.js`, `lib/xbpq.json`, `txt/live.txt`)
+    let low = trimmed.to_ascii_lowercase();
+    if !trimmed.contains("://")
+        && !trimmed.contains(' ')
+        && (low.ends_with(".js")
+            || low.ends_with(".json")
+            || low.ends_with(".txt")
+            || low.ends_with(".m3u")
+            || low.ends_with(".jar"))
+    {
+        if let Some(base_url) = base {
+            if let Ok(joined) = base_url.join(trimmed) {
+                return joined.to_string();
+            }
+        }
+    }
+    s.to_string()
 }
 
 fn resolve_ext_value(base: Option<&Url>, value: serde_json::Value) -> serde_json::Value {
     match value {
-        serde_json::Value::String(s) => serde_json::Value::String(resolve_relative_url(base, &s)),
+        serde_json::Value::String(s) => serde_json::Value::String(resolve_ext_string(base, &s)),
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.into_iter()
+                .map(|v| resolve_ext_value(base, v))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, resolve_ext_value(base, v)))
+                .collect(),
+        ),
         other => other,
     }
 }
 
-/// Unwraps legacy TVBox live proxy URLs like `proxy://do=live&type=txt&ext=<base64_url>`
-/// into their underlying HTTP(S) / relative playlist URL.
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Unwraps legacy TVBox live proxy URLs like `proxy://do=live&type=txt&ext=<base64_or_url>`
+/// and `clan://localhost/...` into fetchable HTTP(S) / relative playlist URLs.
 fn unwrap_tvbox_live_url(base: Option<&Url>, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Strip optional `&&&` dual-separator suffix used by some configs for icons/backgrounds
     let cleaned = trimmed.split("&&&").next().unwrap_or(trimmed).trim();
     if cleaned.is_empty() {
         return None;
@@ -458,12 +605,21 @@ fn unwrap_tvbox_live_url(base: Option<&Url>, raw: &str) -> Option<String> {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("ext") {
-                    let b64 = v.trim();
+                    let dec_param = percent_decode_str(v.trim());
+                    let param_t = dec_param.trim();
+                    if param_t.starts_with("http://")
+                        || param_t.starts_with("https://")
+                        || param_t.starts_with("./")
+                        || param_t.starts_with("../")
+                        || param_t.starts_with("clan://")
+                    {
+                        return Some(resolve_relative_url(base, param_t));
+                    }
                     let bytes = STANDARD
-                        .decode(b64)
-                        .or_else(|_| STANDARD_NO_PAD.decode(b64))
-                        .or_else(|_| URL_SAFE.decode(b64))
-                        .or_else(|_| URL_SAFE_NO_PAD.decode(b64));
+                        .decode(param_t)
+                        .or_else(|_| STANDARD_NO_PAD.decode(param_t))
+                        .or_else(|_| URL_SAFE.decode(param_t))
+                        .or_else(|_| URL_SAFE_NO_PAD.decode(param_t));
                     if let Ok(decoded_bytes) = bytes {
                         if let Ok(decoded_url) = String::from_utf8(decoded_bytes) {
                             let target = decoded_url.trim();
@@ -478,12 +634,15 @@ fn unwrap_tvbox_live_url(base: Option<&Url>, raw: &str) -> Option<String> {
         return None;
     }
 
-    // Skip Android-app-internal asset/clan schemes that cannot be fetched remotely
-    if cleaned.starts_with("clan://") || cleaned.starts_with("assets://") {
+    if cleaned.starts_with("assets://") {
         return None;
     }
 
-    Some(resolve_relative_url(base, cleaned))
+    let resolved = resolve_relative_url(base, cleaned);
+    if resolved.starts_with("clan://") {
+        return None;
+    }
+    Some(resolved)
 }
 
 fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<LiveSourceConfig> {
@@ -510,6 +669,7 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
                         .unwrap_or("Live")
                         .to_string(),
                     url,
+                    live_type: modern.live_type,
                     epg: modern
                         .epg
                         .as_deref()
@@ -528,6 +688,8 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned),
+                    headers: modern.header,
+                    player_type: modern.player_type,
                     boot: modern.boot,
                 });
                 continue;
@@ -558,10 +720,28 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
                                     .to_string()
                             }),
                         url: resolved,
-                        epg: None,
-                        logo: None,
-                        ua: None,
-                        boot: false,
+                        live_type: 0,
+                        epg: legacy
+                            .epg
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| resolve_relative_url(base, s)),
+                        logo: legacy
+                            .logo
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        ua: legacy
+                            .ua
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                        headers: std::collections::HashMap::new(),
+                        player_type: None,
+                        boot: legacy.boot,
                     });
                 }
             }
@@ -578,6 +758,12 @@ struct RawRootConfig {
     wallpaper: Option<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     flags: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    hosts: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
+    rules: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    ads: Vec<String>,
     #[serde(
         rename = "storeHouse",
         alias = "storehouse",
@@ -632,12 +818,8 @@ struct RawSiteConfig {
     key: String,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
-    #[serde(
-        rename = "type",
-        default,
-        deserialize_with = "deserialize_flexible_i32"
-    )]
-    site_type: i32,
+    #[serde(rename = "type", default, deserialize_with = "deserialize_opt_i32")]
+    site_type: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_string_lossy")]
     api: String,
     #[serde(default)]
@@ -653,7 +835,7 @@ struct RawSiteConfig {
     play_url: Option<String>,
     #[serde(
         default = "default_true",
-        deserialize_with = "deserialize_flexible_bool"
+        deserialize_with = "deserialize_flexible_bool_default_true"
     )]
     changeable: bool,
     #[serde(
@@ -663,9 +845,21 @@ struct RawSiteConfig {
         deserialize_with = "deserialize_opt_i32"
     )]
     player_type: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    categories: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
+    hide: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_u32")]
+    timeout: Option<u32>,
+    #[serde(
+        alias = "headers",
+        default,
+        deserialize_with = "deserialize_header_map"
+    )]
+    header: std::collections::HashMap<String, String>,
     #[serde(
         default = "default_true",
-        deserialize_with = "deserialize_flexible_bool"
+        deserialize_with = "deserialize_flexible_bool_default_true"
     )]
     searchable: bool,
     #[serde(
@@ -685,6 +879,12 @@ struct RawSiteConfig {
 struct RawModernLive {
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_flexible_i32"
+    )]
+    live_type: i32,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
@@ -695,6 +895,19 @@ struct RawModernLive {
     logo: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     ua: Option<String>,
+    #[serde(
+        alias = "headers",
+        default,
+        deserialize_with = "deserialize_header_map"
+    )]
+    header: std::collections::HashMap<String, String>,
+    #[serde(
+        rename = "playerType",
+        alias = "player_type",
+        default,
+        deserialize_with = "deserialize_opt_i32"
+    )]
+    player_type: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     boot: bool,
 }
@@ -703,6 +916,14 @@ struct RawModernLive {
 struct RawLegacyLiveGroup {
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     group: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    epg: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    logo: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    ua: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
+    boot: bool,
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     channels: Vec<RawLegacyLiveChannel>,
 }
@@ -823,6 +1044,67 @@ where
         serde_json::Value::String(s) => s.trim().parse::<i32>().ok(),
         _ => None,
     })
+}
+
+fn deserialize_opt_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::Number(n) => n.as_u64().map(|v| v as u32),
+        serde_json::Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    })
+}
+
+fn deserialize_header_map<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    let mut out = std::collections::HashMap::new();
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(s) = v.as_str() {
+                    out.insert(k, s.to_string());
+                } else if !v.is_null() {
+                    out.insert(k, v.to_string());
+                }
+            }
+        }
+        serde_json::Value::String(s) => {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(s.trim()) {
+                for (k, v) in map {
+                    if let Some(sv) = v.as_str() {
+                        out.insert(k, sv.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn deserialize_flexible_bool_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(true),
+        serde_json::Value::Bool(b) => Ok(b),
+        serde_json::Value::Number(n) => Ok(n.as_i64().map(|v| v != 0).unwrap_or(true)),
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Ok(true),
+        },
+        _ => Ok(true),
+    }
 }
 
 fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
