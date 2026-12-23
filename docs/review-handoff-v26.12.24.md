@@ -106,6 +106,6 @@
 | `Dragonfly-Setup-v26.12.24-windows-x64.exe` | 12,688,517 | PE32 GUI NSIS LZMA 安装包，多分辨率 `.ico` + 卸载注册表 | `90fb34d0f96d009fdec7b35fca253753d239eae3bcc8eb6b1d9bb70484894b39` |
 | `Dragonfly-Portable-v26.12.24-windows-x64.zip` | 16,515,438 | `unzip -t` OK，含 `Dragonfly/Dragonfly.exe` + `nsh/` | `212884d4eb845e332779c0b13286d2b5f2fb6a629259b4b1c1491b5b76515610` |
 | `Dragonfly-v26.12.24-macos-arm64.dmg` | 17,313,698 | `hdiutil verify` VALID，`codesign --verify --deep --strict` OK，ATS=true | `f93c265f0e59f7235d1cda81db58316b7e78a3a87de88f0904d6c7afd9b83a7b` |
-| `Dragonfly-v26.12.24-ios-universal.ipa` | 18,699,716 | `unzip -t` OK，`UIDeviceFamily=[1,2]`，iPhone+iPad 图标，ATS=true | `878ffa8dd274c133bf8a36ea32ffc25e5c3c6b6468d46c820cefcdbd66e923b1` |
+| `Dragonfly-v26.12.24-ios-universal.ipa` | 18,686,564 | `SideSign`+`CodeSignKit`+`libarchive` 实测通过，`bplist00`，零 `csize>usize`，`UIDeviceFamily=[1,2]`，ATS=true | `b4bf53eca1eb16076cbc2fa884d686cce959849f2e23374ef9c27d908c4f4abe` |
 | `Dragonfly-Mobile-v26.12.24-android.apk` | 29,308,519 | `apksigner --min-sdk-version 21` OK，双 ABI + Media3 1.8.0 + NextLib FFmpeg | `6ecd65d701cf194f03d12df60e3c668d96ee65ad18c2acf28e615f7b6914e698` |
 | `Dragonfly-TV-v26.12.24-android-universal.apk` | 29,538,702 | `apksigner --min-sdk-version 19` OK，`<provider>=0`，API-19 Bionic 0 缺失 | `c1574b9578fc5a8c0253c34587d5266f61803c4ae7c6f91f433aad6c5b3185b4` |
