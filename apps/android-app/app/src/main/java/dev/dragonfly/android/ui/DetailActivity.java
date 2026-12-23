@@ -3,7 +3,9 @@ package dev.dragonfly.android.ui;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -36,16 +38,18 @@ import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.core.WebViewSniffer;
 import dev.dragonfly.android.player.ExoPlayerHolder;
 import dev.dragonfly.android.player.PlayerActivity;
 
 /**
- * Authentic FongMi TV / Mobile Detail Screen:
- * - Embedded live Media3 ExoPlayer preview window (click/OK -> Fullscreen seamlessly preserving position!)
- * - Automatic Cross-Site Source Matching ("同名换源"):
- *   Always searches all playable sites in background; when arriving from Douban (zero play lines),
- *   automatically opens the first matched playable source so the user can watch in 1 click!
- * - Play Lines + Reverse toggle + 20-episode Range tabs + Episode Grid + Favorite toggle
+ * Refined Cinema Detail Screen (OLED Mobile + 10-foot Android TV):
+ * - Edge-to-Edge WindowInsets (zero status-bar or gesture-pill overlap)
+ * - Full-bleed 16:9 Preview ExoPlayer Stage on Mobile (with poster backdrop, eased top/bottom scrims,
+ *   floating translucent Back & Fullscreen vector pills) / Side-by-side Cinema Stage on TV
+ * - Auto-retry via local media proxy on preview playback errors
+ * - Automatic Cross-Site Source Matching ("全站换源") + Douban 1-click auto-switch to playable source
+ * - Clean Editorial Metadata, Expandable Synopsis, Segmented Lines & 20-Ep Range Grid
  */
 @OptIn(markerClass = UnstableApi.class)
 public class DetailActivity extends AppCompatActivity {
@@ -65,11 +69,14 @@ public class DetailActivity extends AppCompatActivity {
     private int selectedLineIdx = 0;
     private int selectedEpIdx = 0;
     private boolean reverseEpisodes = false;
+    private boolean synopsisExpanded = false;
+    private boolean isFavorited = false;
     private int rangeIdx = 0;
     private boolean autoSwitchedFromDouban = false;
 
     private ExoPlayer previewPlayer;
     private PlayerView previewView;
+    private ImageView previewBackdrop;
     private String previewResolvedUrl = "";
     private HashMap<String, String> previewHeaders = new HashMap<>();
     private TextView previewHint;
@@ -78,9 +85,10 @@ public class DetailActivity extends AppCompatActivity {
     private TextView titleView;
     private TextView metaView;
     private TextView synopsisView;
-    private Button favBtn;
-    private Button fullscreenBtn;
-    private Button reverseBtn;
+    private LinearLayout favPill;
+    private TextView favPillLabel;
+    private LinearLayout reversePill;
+    private TextView reversePillLabel;
     private LinearLayout altSourcesRow;
     private TextView altSourcesStatus;
     private LinearLayout linesRow;
@@ -102,6 +110,7 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Theme.setupEdgeToEdge(this);
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
@@ -122,126 +131,129 @@ public class DetailActivity extends AppCompatActivity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Theme.BG_CANVAS);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = Theme.dp(this, BuildConfig.IS_TV ? 26 : 14);
-        root.setPadding(pad, Theme.dp(this, 14), pad, Theme.dp(this, 28));
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
 
-        // Top nav row
-        LinearLayout navRow = new LinearLayout(this);
-        navRow.setOrientation(LinearLayout.HORIZONTAL);
-        navRow.setGravity(Gravity.CENTER_VERTICAL);
-        Button backBtn = Theme.makeChipButton(this, "← 返回", false);
-        backBtn.setOnClickListener(v -> finish());
-        navRow.addView(backBtn);
-
-        TextView pageHdr = Theme.makeMuted(this, "影片详情 · 点击小窗全屏播放", 13f);
-        LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        phLp.leftMargin = Theme.dp(this, 12);
-        navRow.addView(pageHdr, phLp);
-        root.addView(navRow);
-
-        // Hero section: TV puts Preview Player left + Info right; Mobile stacks Preview top + Info below
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(BuildConfig.IS_TV ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = Theme.dp(this, 14);
-
-        // Embedded FongMi Preview ExoPlayer Frame (16:9)
+        // Preview Stage Builder
         FrameLayout previewFrame = new FrameLayout(this);
-        previewFrame.setBackground(Theme.focusableCardBg(this, 0xFF000000, false, 12f));
+        previewFrame.setBackgroundColor(0xFF000000);
         previewFrame.setFocusable(true);
         previewFrame.setClickable(true);
         previewFrame.setOnClickListener(v -> openFullscreenPlayer());
 
+        previewBackdrop = new ImageView(this);
+        previewBackdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        previewBackdrop.setAlpha(0.35f);
+        ImageHelper.loadPoster(previewBackdrop, initialPoster, initialTitle);
+        previewFrame.addView(previewBackdrop, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         previewView = new PlayerView(this);
         previewView.setUseController(false);
-        previewView.setBackgroundColor(0xFF000000);
+        previewView.setBackgroundColor(0x00000000);
         previewFrame.addView(previewView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Eased top & bottom scrims over preview
+        View topScrim = new View(this);
+        topScrim.setBackground(Theme.easedScrimTop());
+        previewFrame.addView(topScrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 68), Gravity.TOP));
+
+        View botScrim = new View(this);
+        botScrim.setBackground(Theme.easedScrimBottom());
+        previewFrame.addView(botScrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 56), Gravity.BOTTOM));
 
         previewLoading = new ProgressBar(this);
         previewFrame.addView(previewLoading, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
+        // Bottom overlay bar inside preview: status hint + fullscreen expand icon
+        LinearLayout previewBotRow = new LinearLayout(this);
+        previewBotRow.setOrientation(LinearLayout.HORIZONTAL);
+        previewBotRow.setGravity(Gravity.CENTER_VERTICAL);
+        previewBotRow.setPadding(Theme.dp(this, 12), Theme.dp(this, 6), Theme.dp(this, 10), Theme.dp(this, 8));
+
         previewHint = new TextView(this);
         previewHint.setText("正在加载片源...");
-        previewHint.setTextColor(0xFFFFFFFF);
+        previewHint.setTextColor(Theme.TEXT_PRIMARY);
         previewHint.setTextSize(12f);
-        previewHint.setBackgroundColor(0x99000000);
-        previewHint.setPadding(Theme.dp(this, 10), Theme.dp(this, 5), Theme.dp(this, 10), Theme.dp(this, 5));
-        previewFrame.addView(previewHint, new FrameLayout.LayoutParams(
+        previewHint.setSingleLine(true);
+        previewHint.setEllipsize(TextUtils.TruncateAt.END);
+        previewBotRow.addView(previewHint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView expandBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_PRIMARY, 0x80090C12, "全屏播放");
+        expandBtn.setOnClickListener(v -> openFullscreenPlayer());
+        previewBotRow.addView(expandBtn, new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34)));
+
+        previewFrame.addView(previewBotRow, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        int previewW = BuildConfig.IS_TV ? Theme.dp(this, 420) : ViewGroup.LayoutParams.MATCH_PARENT;
-        int previewH = BuildConfig.IS_TV ? Theme.dp(this, 236) : Theme.dp(this, 210);
-        LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(previewW, previewH);
-        if (BuildConfig.IS_TV) pfLp.rightMargin = Theme.dp(this, 20);
-        else pfLp.bottomMargin = Theme.dp(this, 14);
-        hero.addView(previewFrame, pfLp);
+        // Body Content Container
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
 
-        // Metadata + Action Buttons Column
-        LinearLayout infoCol = new LinearLayout(this);
-        infoCol.setOrientation(LinearLayout.VERTICAL);
+        if (BuildConfig.IS_TV) {
+            Theme.applyAllInsetsPadding(outer, 26, 14, 26, 28);
 
-        titleView = Theme.makeTitle(this, initialTitle, BuildConfig.IS_TV ? 22f : 19f);
-        infoCol.addView(titleView);
+            // TV top nav row
+            LinearLayout navRow = new LinearLayout(this);
+            navRow.setOrientation(LinearLayout.HORIZONTAL);
+            navRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout backPill = Theme.makeIconPill(this, Icons.Name.CHEVRON_LEFT, "返回", null, false);
+            backPill.setOnClickListener(v -> finish());
+            navRow.addView(backPill);
+            TextView pageHdr = Theme.makeMuted(this, "影片详情 · 确认键全屏播放", 13f);
+            LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            phLp.leftMargin = Theme.dp(this, 14);
+            navRow.addView(pageHdr, phLp);
+            outer.addView(navRow);
 
-        metaView = Theme.makeMuted(this, "加载中...", 13f);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mlp.topMargin = Theme.dp(this, 6);
-        infoCol.addView(metaView, mlp);
+            // TV side-by-side hero
+            LinearLayout hero = new LinearLayout(this);
+            hero.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.topMargin = Theme.dp(this, 16);
 
-        synopsisView = Theme.makeMuted(this, "", 12.5f);
-        synopsisView.setMaxLines(4);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = Theme.dp(this, 6);
-        infoCol.addView(synopsisView, slp);
+            Theme.clipRounded(previewFrame, 14f);
+            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(Theme.dp(this, 430), Theme.dp(this, 242));
+            pfLp.rightMargin = Theme.dp(this, 22);
+            hero.addView(previewFrame, pfLp);
 
-        LinearLayout actionRow = new LinearLayout(this);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = Theme.dp(this, 12);
+            LinearLayout infoCol = buildEditorialInfoColumn();
+            hero.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            outer.addView(hero, hlp);
+            outer.addView(body);
+        } else {
+            // Mobile: Full-bleed edge-to-edge 16:9 Cinema Stage at top with status-bar safe floating Back button!
+            LinearLayout topSafeOverlay = new LinearLayout(this);
+            topSafeOverlay.setOrientation(LinearLayout.HORIZONTAL);
+            topSafeOverlay.setGravity(Gravity.CENTER_VERTICAL);
+            Theme.applyTopInsetPadding(topSafeOverlay, 12, 8, 12, 8);
 
-        fullscreenBtn = Theme.makePrimaryButton(this, "▶ 全屏播放");
-        fullscreenBtn.setOnClickListener(v -> openFullscreenPlayer());
-        actionRow.addView(fullscreenBtn);
+            ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x99090C12, "返回");
+            backBtn.setOnClickListener(v -> finish());
+            topSafeOverlay.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
+            previewFrame.addView(topSafeOverlay, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        favBtn = Theme.makeChipButton(this, "☆ 收藏", false);
-        favBtn.setOnClickListener(v -> toggleFavorite());
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.leftMargin = Theme.dp(this, 10);
-        actionRow.addView(favBtn, flp);
+            int stageH = Math.round(getResources().getDisplayMetrics().widthPixels * 9f / 16f) + Theme.dp(this, 24);
+            outer.addView(previewFrame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(Theme.dp(this, 232), stageH)));
 
-        reverseBtn = Theme.makeChipButton(this, "正序", false);
-        reverseBtn.setOnClickListener(v -> {
-            reverseEpisodes = !reverseEpisodes;
-            reverseBtn.setText(reverseEpisodes ? "倒序" : "正序");
-            rangeIdx = 0;
-            renderEpisodes();
-        });
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = Theme.dp(this, 10);
-        actionRow.addView(reverseBtn, rlp);
+            Theme.applyBottomInsetPadding(body, 14, 16, 14, 28, false);
+            body.addView(buildEditorialInfoColumn());
+            outer.addView(body);
+        }
 
-        infoCol.addView(actionRow, alp);
-        hero.addView(infoCol, new LinearLayout.LayoutParams(
-                BuildConfig.IS_TV ? 0 : ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                BuildConfig.IS_TV ? 1f : 0f));
-
-        root.addView(hero, hlp);
-
-        // FongMi Automatic Cross-Site Source Switcher ("换源列表")
-        altSourcesStatus = Theme.makeTitle(this, "全站换源（自动检索中...）", 14f);
+        // Cross-Site Source Switcher ("全站换源")
+        altSourcesStatus = Theme.makeTitle(this, "全站换源", 14.5f);
         LinearLayout.LayoutParams asTitleLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        asTitleLp.topMargin = Theme.dp(this, 18);
-        root.addView(altSourcesStatus, asTitleLp);
+        asTitleLp.topMargin = Theme.dp(this, 20);
+        body.addView(altSourcesStatus, asTitleLp);
 
         HorizontalScrollView altScroll = new HorizontalScrollView(this);
         altScroll.setHorizontalScrollBarEnabled(false);
@@ -251,14 +263,14 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout.LayoutParams asLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         asLp.topMargin = Theme.dp(this, 8);
-        root.addView(altScroll, asLp);
+        body.addView(altScroll, asLp);
 
         // Play Lines section
-        TextView linesTitle = Theme.makeTitle(this, "播放线路", 14f);
+        TextView linesTitle = Theme.makeTitle(this, "播放线路", 14.5f);
         LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ltLp.topMargin = Theme.dp(this, 16);
-        root.addView(linesTitle, ltLp);
+        ltLp.topMargin = Theme.dp(this, 18);
+        body.addView(linesTitle, ltLp);
 
         HorizontalScrollView linesScroll = new HorizontalScrollView(this);
         linesScroll.setHorizontalScrollBarEnabled(false);
@@ -268,7 +280,7 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout.LayoutParams lrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lrLp.topMargin = Theme.dp(this, 8);
-        root.addView(linesScroll, lrLp);
+        body.addView(linesScroll, lrLp);
 
         // Episode Range Tabs (1-20, 21-40...)
         HorizontalScrollView rangeScroll = new HorizontalScrollView(this);
@@ -279,7 +291,7 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rrLp.topMargin = Theme.dp(this, 10);
-        root.addView(rangeScroll, rrLp);
+        body.addView(rangeScroll, rrLp);
 
         // Episode Grid
         episodesGrid = new LinearLayout(this);
@@ -287,10 +299,77 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout.LayoutParams egLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         egLp.topMargin = Theme.dp(this, 10);
-        root.addView(episodesGrid, egLp);
+        body.addView(episodesGrid, egLp);
 
-        scroll.addView(root);
+        scroll.addView(outer);
         setContentView(scroll);
+    }
+
+    private LinearLayout buildEditorialInfoColumn() {
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+
+        titleView = Theme.makeTitle(this, initialTitle, BuildConfig.IS_TV ? 23f : 20f);
+        infoCol.addView(titleView);
+
+        metaView = Theme.makeMuted(this, "正在获取影片信息...", 12.5f);
+        Theme.applyTabularNums(metaView);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.topMargin = Theme.dp(this, 5);
+        infoCol.addView(metaView, mlp);
+
+        synopsisView = Theme.makeMuted(this, "", 13f);
+        synopsisView.setTextColor(Theme.TEXT_SECONDARY);
+        synopsisView.setMaxLines(3);
+        synopsisView.setEllipsize(TextUtils.TruncateAt.END);
+        synopsisView.setLineSpacing(Theme.dp(this, 3), 1f);
+        synopsisView.setOnClickListener(v -> {
+            synopsisExpanded = !synopsisExpanded;
+            synopsisView.setMaxLines(synopsisExpanded ? 24 : 3);
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Theme.dp(this, 8);
+        infoCol.addView(synopsisView, slp);
+
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = Theme.dp(this, 14);
+
+        Button fullscreenBtn = Theme.makePrimaryButton(this, "全屏播放");
+        fullscreenBtn.setCompoundDrawablesWithIntrinsicBounds(
+                Icons.of(this, Icons.Name.PLAY, 16f, Theme.TEXT_ON_AMBER), null, null, null);
+        fullscreenBtn.setCompoundDrawablePadding(Theme.dp(this, 6));
+        fullscreenBtn.setOnClickListener(v -> openFullscreenPlayer());
+        actionRow.addView(fullscreenBtn);
+
+        favPill = Theme.makeIconPill(this, Icons.Name.STAR, "收藏", null, false);
+        favPillLabel = favPill.findViewWithTag("pill_label");
+        favPill.setOnClickListener(v -> toggleFavorite());
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.leftMargin = Theme.dp(this, 10);
+        actionRow.addView(favPill, flp);
+
+        reversePill = Theme.makeIconPill(this, Icons.Name.SORT, "正序", null, false);
+        reversePillLabel = reversePill.findViewWithTag("pill_label");
+        reversePill.setOnClickListener(v -> {
+            reverseEpisodes = !reverseEpisodes;
+            if (reversePillLabel != null) reversePillLabel.setText(reverseEpisodes ? "倒序" : "正序");
+            rangeIdx = 0;
+            renderEpisodes();
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.leftMargin = Theme.dp(this, 10);
+        actionRow.addView(reversePill, rlp);
+
+        infoCol.addView(actionRow, alp);
+        return infoCol;
     }
 
     private void loadDetailFor(String siteKey, String vodId) {
@@ -304,7 +383,7 @@ public class DetailActivity extends AppCompatActivity {
             return;
         }
         previewLoading.setVisibility(View.VISIBLE);
-        previewHint.setText("正在从「" + site.name + "」加载详情...");
+        previewHint.setText("正在加载「" + Theme.cleanCompactSiteLabel(site.name) + "」...");
 
         HybridSpiderService.get().loadDetail(this, site, vodId, new HybridSpiderService.ResultCallback<Models.VodDetailItem>() {
             @Override
@@ -317,9 +396,12 @@ public class DetailActivity extends AppCompatActivity {
                 selectedEpIdx = 0;
                 rangeIdx = 0;
 
+                if (!detail.poster.isEmpty() && previewBackdrop != null) {
+                    ImageHelper.loadPoster(previewBackdrop, detail.poster, detail.title);
+                }
                 titleView.setText(detail.title);
                 StringBuilder meta = new StringBuilder();
-                meta.append("来源：").append(site.name);
+                meta.append(Theme.cleanCompactSiteLabel(site.name));
                 if (!detail.year.isEmpty()) meta.append(" · ").append(detail.year);
                 if (!detail.area.isEmpty()) meta.append(" · ").append(detail.area);
                 if (!detail.remarks.isEmpty()) meta.append(" · ").append(detail.remarks);
@@ -329,7 +411,6 @@ public class DetailActivity extends AppCompatActivity {
                 renderPlayLines();
                 renderEpisodes();
 
-                // Always kick off automatic cross-site search for alternative sources ("换源")
                 if (altSources.isEmpty()) {
                     startCrossSiteSearch(detail.title, siteKey, detail.playLines.isEmpty());
                 } else {
@@ -340,7 +421,7 @@ public class DetailActivity extends AppCompatActivity {
                     resolveAndStartPreview();
                 } else {
                     previewLoading.setVisibility(View.VISIBLE);
-                    previewHint.setText("豆瓣榜单无直连线路，正在自动聚合全站可播放片源...");
+                    previewHint.setText("正在全站自动匹配可播放片源...");
                 }
             }
 
@@ -348,7 +429,7 @@ public class DetailActivity extends AppCompatActivity {
             public void onError(String message) {
                 if (isFinishing()) return;
                 previewLoading.setVisibility(View.GONE);
-                previewHint.setText("详情加载失败：" + message);
+                previewHint.setText("详情加载失败，正在自动搜索其他源");
                 if (altSources.isEmpty() && !initialTitle.isEmpty()) {
                     startCrossSiteSearch(initialTitle, siteKey, true);
                 }
@@ -357,7 +438,7 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void startCrossSiteSearch(String keyword, String excludeSite, boolean autoPickFirst) {
-        altSourcesStatus.setText("全站换源：正在并发搜索「" + keyword + "」...");
+        altSourcesStatus.setText("全站换源 · 检索中...");
         altSources.clear();
         renderAltSources();
 
@@ -375,14 +456,13 @@ public class DetailActivity extends AppCompatActivity {
                     }
                     if (!dup) altSources.add(item);
                 }
-                altSourcesStatus.setText("全站换源（已匹配 " + altSources.size() + " 个可播片源，点击秒切）");
+                altSourcesStatus.setText("全站换源 · 已匹配 " + altSources.size() + " 源");
                 renderAltSources();
 
-                // FongMi magic: if we arrived from Douban with 0 play lines, auto-load the first matched playable site!
                 if (autoPickFirst && !autoSwitchedFromDouban && !altSources.isEmpty()) {
                     autoSwitchedFromDouban = true;
                     Models.VodItem best = pickBestMatch(altSources, keyword);
-                    Toast.makeText(DetailActivity.this, "已自动匹配片源：" + best.siteName, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(DetailActivity.this, "已自动匹配：" + Theme.cleanCompactSiteLabel(best.siteName), Toast.LENGTH_SHORT).show();
                     loadDetailFor(best.siteKey, best.vodId);
                 }
             }
@@ -391,13 +471,13 @@ public class DetailActivity extends AppCompatActivity {
             public void onComplete(int totalItems, int doneSites, int totalSites) {
                 if (isFinishing()) return;
                 if (altSources.isEmpty()) {
-                    altSourcesStatus.setText("全站换源（暂未搜到其他同名片源）");
+                    altSourcesStatus.setText("全站换源 · 暂无其他同名源");
                     if (detail == null || detail.playLines.isEmpty()) {
                         previewLoading.setVisibility(View.GONE);
-                        previewHint.setText("未在当前仓库搜到可播放源，请切换其他首页源或订阅仓");
+                        previewHint.setText("暂未搜到可播源，请切换其他首页源");
                     }
                 } else {
-                    altSourcesStatus.setText("全站换源（共 " + altSources.size() + " 个源 · 点击切换）");
+                    altSourcesStatus.setText("全站换源 · " + altSources.size() + " 个可播源");
                 }
             }
         });
@@ -415,7 +495,8 @@ public class DetailActivity extends AppCompatActivity {
         altSourcesRow.removeAllViews();
         for (Models.VodItem item : altSources) {
             boolean isCurrent = item.siteKey.equals(currentSiteKey) && item.vodId.equals(currentVodId);
-            String label = item.siteName + (item.remarks.isEmpty() ? "" : " · " + item.remarks);
+            String siteShort = Theme.cleanCompactSiteLabel(item.siteName);
+            String label = siteShort + (item.remarks.isEmpty() ? "" : " · " + item.remarks);
             Button btn = Theme.makeChipButton(this, label, isCurrent);
             btn.setOnClickListener(v -> {
                 releasePreviewPlayer();
@@ -435,6 +516,7 @@ public class DetailActivity extends AppCompatActivity {
             final int idx = i;
             Models.PlayLine line = detail.playLines.get(i);
             Button btn = Theme.makeChipButton(this, line.flag + " (" + line.episodes.size() + ")", i == selectedLineIdx);
+            Theme.applyTabularNums(btn);
             btn.setOnClickListener(v -> {
                 selectedLineIdx = idx;
                 if (selectedEpIdx >= line.episodes.size()) selectedEpIdx = 0;
@@ -467,14 +549,15 @@ public class DetailActivity extends AppCompatActivity {
                 final int rIdx = r;
                 int start = r * pageSize + 1;
                 int end = Math.min(total, (r + 1) * pageSize);
-                Button rb = Theme.makeChipButton(this, start + "-" + end, r == rangeIdx);
+                Button rb = Theme.makeChipButton(this, start + "–" + end, r == rangeIdx);
+                Theme.applyTabularNums(rb);
                 rb.setOnClickListener(v -> {
                     rangeIdx = rIdx;
                     renderEpisodes();
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.rightMargin = Theme.dp(this, 8);
+                lp.rightMargin = Theme.dp(this, 6);
                 rangesRow.addView(rb, lp);
             }
         }
@@ -496,7 +579,12 @@ public class DetailActivity extends AppCompatActivity {
                 rlp.bottomMargin = Theme.dp(this, 8);
                 episodesGrid.addView(currentRow, rlp);
             }
-            Button epBtn = Theme.makeChipButton(this, ep.name, realIdx == selectedEpIdx);
+            boolean active = (realIdx == selectedEpIdx);
+            Button epBtn = Theme.makeChipButton(this, ep.name, active);
+            epBtn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, active, 10f));
+            epBtn.setMinHeight(Theme.dp(this, 40));
+            epBtn.setPadding(Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8));
+            Theme.applyTabularNums(epBtn);
             epBtn.setOnClickListener(v -> {
                 selectedEpIdx = realIdx;
                 renderEpisodes();
@@ -533,20 +621,16 @@ public class DetailActivity extends AppCompatActivity {
                 if (isFinishing()) return;
                 previewResolvedUrl = data.url;
                 previewHeaders = data.headers != null ? data.headers : new HashMap<>();
-                startPreviewExo(previewResolvedUrl, previewHeaders);
+                startPreviewExo(previewResolvedUrl, previewHeaders, false);
             }
 
             @Override
             public void onError(String message) {
                 if (isFinishing()) return;
                 previewLoading.setVisibility(View.GONE);
-                previewHint.setText("解析失败（可点击下方切换线路或全站换源）：" + message);
+                previewHint.setText("解析失败，可切换线路或全站换源");
             }
         });
-    }
-
-    private void startPreviewExo(String url, HashMap<String, String> headers) {
-        startPreviewExo(url, headers, false);
     }
 
     private void startPreviewExo(String url, HashMap<String, String> headers, boolean useProxy) {
@@ -558,6 +642,7 @@ public class DetailActivity extends AppCompatActivity {
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_READY) {
                     previewLoading.setVisibility(View.GONE);
+                    if (previewBackdrop != null) previewBackdrop.setVisibility(View.GONE);
                     previewHint.setText("播放中 · 点击画面进入全屏");
                 } else if (state == Player.STATE_BUFFERING) {
                     previewLoading.setVisibility(View.VISIBLE);
@@ -566,13 +651,13 @@ public class DetailActivity extends AppCompatActivity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                if (!useProxy && !dev.dragonfly.android.core.WebViewSniffer.isLocalProxyUrl(url)) {
-                    previewHint.setText("直连失败，自动切换本地媒体代理重试...");
+                if (!useProxy && !WebViewSniffer.isLocalProxyUrl(url)) {
+                    previewHint.setText("直连异常，自动切换本地媒体代理重试...");
                     startPreviewExo(url, headers, true);
                     return;
                 }
                 previewLoading.setVisibility(View.GONE);
-                previewHint.setText("小窗加载失败，点击全屏将启用外部播放或换源");
+                previewHint.setText("小窗加载失败，点击全屏可用外部播放或换源");
             }
         });
         previewPlayer.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, useProxy));
@@ -586,7 +671,7 @@ public class DetailActivity extends AppCompatActivity {
 
     private void openFullscreenPlayer() {
         if (detail == null || detail.playLines.isEmpty()) {
-            Toast.makeText(this, "当前暂无可播线路，请稍候或选择上方匹配片源", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "当前暂无可播线路，请稍候或选择匹配片源", Toast.LENGTH_SHORT).show();
             return;
         }
         long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
@@ -613,10 +698,20 @@ public class DetailActivity extends AppCompatActivity {
             obj.put("created_at", System.currentTimeMillis() / 1000L);
             CoreBridge.toggleFavorite(obj.toString(), (ok, env, err) -> {
                 if (ok && env != null) {
-                    boolean nowFav = env.optBoolean("data", false);
-                    favBtn.setText(nowFav ? "★ 已收藏" : "☆ 收藏");
-                    Theme.styleChip(DetailActivity.this, favBtn, nowFav);
-                    Toast.makeText(DetailActivity.this, nowFav ? "已加入收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
+                    isFavorited = env.optBoolean("data", false);
+                    favPill.setBackground(Theme.focusableCardBg(DetailActivity.this, Theme.BG_PILL_SUBTLE, isFavorited, 20f));
+                    if (favPillLabel != null) {
+                        favPillLabel.setText(isFavorited ? "已收藏" : "收藏");
+                        favPillLabel.setTextColor(isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY);
+                    }
+                    if (favPill.getChildCount() > 0 && favPill.getChildAt(0) instanceof ImageView) {
+                        ((ImageView) favPill.getChildAt(0)).setImageDrawable(Icons.of(
+                                DetailActivity.this,
+                                isFavorited ? Icons.Name.STAR_FILLED : Icons.Name.STAR,
+                                16f,
+                                isFavorited ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY));
+                    }
+                    Toast.makeText(DetailActivity.this, isFavorited ? "已加入收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
                 }
             });
         } catch (Throwable ignored) {

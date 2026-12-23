@@ -1,13 +1,14 @@
 package dev.dragonfly.android.player;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.graphics.Typeface;
 import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -16,6 +17,8 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
@@ -41,15 +44,16 @@ import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.ui.Icons;
 import dev.dragonfly.android.ui.Theme;
 
 /**
- * Fullscreen FongMi-grade Media3 ExoPlayer Activity for VOD playback:
- * - Supports custom HTTP headers, HLS/DASH/MP4/MKV/FLV/TS, local `/media` proxy fallback
- * - Mobile Touch Gestures: left brightness, right volume, horizontal seek, long-press 2.0x
- * - TV D-Pad Controls: ←/→ seek, OK play/pause, ↓ OSD, Menu episodes/lines, Back exit
- * - Speed (0.5x-3.0x), Aspect ratio (适应/铺满/裁剪), Episode/Line switcher, External Player
- * - Automatic SQLite watch-history resume & periodic saving + auto next episode
+ * Fullscreen OLED Cinema Media3 ExoPlayer Activity:
+ * - Edge-to-Edge display-cutout safe OSD with smooth eased top/bottom vertical scrims (zero harsh bars)
+ * - Horizontal-scrollable action bar so controls NEVER clip on narrow phones
+ * - Tabular numerals (`tnum`) on seek timestamps so timers never jitter
+ * - Smooth 180ms ease-out OSD fade + Dark OLED dialogs for episode/line switching
+ * - Mobile gestures (brightness, volume, seek, hold 2.0x) & TV D-Pad controls
  */
 @OptIn(markerClass = UnstableApi.class)
 public class PlayerActivity extends AppCompatActivity {
@@ -148,6 +152,7 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Theme.setupEdgeToEdge(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         hideSystemBars();
@@ -194,13 +199,12 @@ public class PlayerActivity extends AppCompatActivity {
         root.addView(playerView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Gesture & tap layer
         View gestureLayer = new View(this);
         gestureLayer.setOnTouchListener(this::handleStageTouch);
         root.addView(gestureLayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Center loading & gesture banner
+        // Center Loading + Frosted Gesture HUD
         LinearLayout centerBox = new LinearLayout(this);
         centerBox.setOrientation(LinearLayout.VERTICAL);
         centerBox.setGravity(Gravity.CENTER);
@@ -209,71 +213,76 @@ public class PlayerActivity extends AppCompatActivity {
         centerBox.addView(loadingSpinner);
 
         statusCenterView = new TextView(this);
-        statusCenterView.setTextColor(0xFFFFFFFF);
-        statusCenterView.setTextSize(15f);
-        statusCenterView.setBackground(Theme.roundedRect(0xCC111622, Theme.ACCENT_AMBER, 1, 10f, this));
-        statusCenterView.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 10));
+        statusCenterView.setTextColor(Theme.TEXT_PRIMARY);
+        statusCenterView.setTextSize(14.5f);
+        statusCenterView.setTypeface(Typeface.DEFAULT_BOLD);
+        Theme.applyTabularNums(statusCenterView);
+        statusCenterView.setBackground(Theme.roundedRect(0xD80D111A, Theme.BORDER_ACTIVE, 0.8f, 22f, this));
+        statusCenterView.setPadding(Theme.dp(this, 18), Theme.dp(this, 9), Theme.dp(this, 18), Theme.dp(this, 9));
         statusCenterView.setVisibility(View.GONE);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.topMargin = Theme.dp(this, 10);
         centerBox.addView(statusCenterView, clp);
-        FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        root.addView(centerBox, centerLp);
+        root.addView(centerBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-        // Full OSD overlay (Top bar + Bottom controls)
+        // Full OSD overlay with smooth eased vertical scrims
         LinearLayout osd = new LinearLayout(this);
         osd.setOrientation(LinearLayout.VERTICAL);
         osdRoot = osd;
 
-        // Top Bar
+        // Top Bar (Eased Top Scrim + Cutout-Safe Padding)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(0xCC090C14);
-        topBar.setPadding(Theme.dp(this, 18), Theme.dp(this, 12), Theme.dp(this, 18), Theme.dp(this, 12));
+        topBar.setBackground(Theme.easedScrimTop());
+        Theme.applyTopInsetPadding(topBar, 20, 12, 20, 18);
 
-        Button backBtn = Theme.makeChipButton(this, "← 返回", false);
+        ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x700B0E14, "返回");
         backBtn.setOnClickListener(v -> finish());
-        topBar.addView(backBtn);
+        topBar.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleView = Theme.makeTitle(this, detail.title, 17f);
         titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         subtitleView = Theme.makeMuted(this, currentEpisodeLabel(), 12f);
         subtitleView.setSingleLine(true);
+        subtitleView.setEllipsize(TextUtils.TruncateAt.END);
+        Theme.applyTabularNums(subtitleView);
         titleCol.addView(titleView);
         titleCol.addView(subtitleView);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tlp.leftMargin = Theme.dp(this, 14);
+        tlp.leftMargin = Theme.dp(this, 12);
+        tlp.rightMargin = Theme.dp(this, 12);
         topBar.addView(titleCol, tlp);
 
-        Button extBtn = Theme.makeChipButton(this, "外部播放", false);
-        extBtn.setOnClickListener(v -> ExoPlayerHolder.openExternalPlayer(this, currentResolvedUrl, detail.title));
-        topBar.addView(extBtn);
+        LinearLayout extPill = Theme.makeIconPill(this, Icons.Name.EXTERNAL, "外部播放", null, false);
+        extPill.setOnClickListener(v -> ExoPlayerHolder.openExternalPlayer(this, currentResolvedUrl, detail.title));
+        topBar.addView(extPill);
 
         osd.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Flexible middle spacer
         View midSpacer = new View(this);
         midSpacer.setClickable(false);
         osd.addView(midSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Bottom Controls Bar
+        // Bottom Controls Bar (Eased Bottom Scrim + Safe Insets + HorizontalScrollable Controls)
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.VERTICAL);
-        bottomBar.setBackgroundColor(0xD8090C14);
-        bottomBar.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 14));
+        bottomBar.setBackground(Theme.easedScrimBottom());
+        Theme.applyBottomInsetPadding(bottomBar, 20, 16, 20, 14, false);
 
-        // Timeline row
+        // Timeline row with tabular numerals (zero jitter!)
         LinearLayout timeRow = new LinearLayout(this);
         timeRow.setOrientation(LinearLayout.HORIZONTAL);
         timeRow.setGravity(Gravity.CENTER_VERTICAL);
-        timePosView = Theme.makeTitle(this, "00:00", 12f);
+        timePosView = Theme.makeTitle(this, "00:00", 12.5f);
         timePosView.setTextColor(Theme.ACCENT_AMBER);
+        Theme.applyTabularNums(timePosView);
         seekBar = new SeekBar(this);
         seekBar.setMax(1000);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -305,7 +314,8 @@ public class PlayerActivity extends AppCompatActivity {
                 scheduleHideOsd();
             }
         });
-        timeDurView = Theme.makeMuted(this, "00:00", 12f);
+        timeDurView = Theme.makeMuted(this, "00:00", 12.5f);
+        Theme.applyTabularNums(timeDurView);
         timeRow.addView(timePosView);
         LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         sblp.leftMargin = Theme.dp(this, 10);
@@ -315,15 +325,16 @@ public class PlayerActivity extends AppCompatActivity {
         bottomBar.addView(timeRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Action buttons row
+        // Scrollable action buttons row (never clips on narrow screens!)
+        HorizontalScrollView actScroll = new HorizontalScrollView(this);
+        actScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = Theme.dp(this, 8);
 
         playPauseBtn = Theme.makePrimaryButton(this, "暂停");
+        playPauseBtn.setMinHeight(Theme.dp(this, 36));
+        playPauseBtn.setMinimumHeight(Theme.dp(this, 36));
         playPauseBtn.setOnClickListener(v -> togglePlayPause());
         addActionBtn(actions, playPauseBtn);
 
@@ -344,6 +355,7 @@ public class PlayerActivity extends AppCompatActivity {
         addActionBtn(actions, lineBtn);
 
         speedBtn = Theme.makeChipButton(this, "1.0x", false);
+        Theme.applyTabularNums(speedBtn);
         speedBtn.setOnClickListener(v -> cycleSpeed());
         addActionBtn(actions, speedBtn);
 
@@ -355,7 +367,12 @@ public class PlayerActivity extends AppCompatActivity {
         proxyBtn.setOnClickListener(v -> toggleProxyMode());
         addActionBtn(actions, proxyBtn);
 
-        bottomBar.addView(actions, alp);
+        actScroll.addView(actions);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = Theme.dp(this, 10);
+        bottomBar.addView(actScroll, alp);
+
         osd.addView(bottomBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -441,14 +458,14 @@ public class PlayerActivity extends AppCompatActivity {
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
                 if (!forceLocalProxy) {
-                    // Auto-retry ONCE through local `/media` proxy (strips disguised PNG TS prefixes + M3U8 rewrite!)
                     forceLocalProxy = true;
                     proxyBtn.setText("代理去壳");
-                    showCenterBanner("直连异常，自动启用本地代理重试...");
+                    Theme.styleChip(PlayerActivity.this, proxyBtn, true);
+                    showCenterBanner("直连异常，自动切换本地代理重试...");
                     startExoPlayback(url, headers, Math.max(0L, player != null ? player.getCurrentPosition() : resumeMs));
                     return;
                 }
-                showCenterBanner("播放失败(" + error.errorCode + ")，请点击「换线路」或「外部播放」");
+                showCenterBanner("播放失败(" + error.errorCode + ")，请切换线路或使用外部播放");
                 setOsdVisible(true);
             }
         });
@@ -488,6 +505,7 @@ public class PlayerActivity extends AppCompatActivity {
         episodeIndex = next;
         forceLocalProxy = false;
         proxyBtn.setText("直连");
+        Theme.styleChip(this, proxyBtn, false);
         resolveAndPlayCurrent(0L);
     }
 
@@ -495,14 +513,15 @@ public class PlayerActivity extends AppCompatActivity {
         Models.PlayLine line = detail.playLines.get(lineIndex);
         String[] names = new String[line.episodes.size()];
         for (int i = 0; i < line.episodes.size(); i++) {
-            names[i] = (i == episodeIndex ? "▶ " : "") + line.episodes.get(i).name;
+            names[i] = (i == episodeIndex ? "● " : "   ") + line.episodes.get(i).name;
         }
-        new AlertDialog.Builder(this)
+        Theme.makeDarkAlert(this)
                 .setTitle("选择剧集（" + line.flag + "）")
                 .setItems(names, (d, which) -> {
                     episodeIndex = which;
                     forceLocalProxy = false;
                     proxyBtn.setText("直连");
+                    Theme.styleChip(this, proxyBtn, false);
                     resolveAndPlayCurrent(0L);
                 })
                 .show();
@@ -512,10 +531,10 @@ public class PlayerActivity extends AppCompatActivity {
         String[] names = new String[detail.playLines.size()];
         for (int i = 0; i < detail.playLines.size(); i++) {
             Models.PlayLine l = detail.playLines.get(i);
-            names[i] = (i == lineIndex ? "● " : "") + l.flag + "（" + l.episodes.size() + "集）";
+            names[i] = (i == lineIndex ? "● " : "   ") + l.flag + "（" + l.episodes.size() + "集）";
         }
-        new AlertDialog.Builder(this)
-                .setTitle("切换播放线路（自动续播进度）")
+        Theme.makeDarkAlert(this)
+                .setTitle("切换播放线路（自动续播）")
                 .setItems(names, (d, which) -> {
                     long curPos = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
                     lineIndex = which;
@@ -523,6 +542,7 @@ public class PlayerActivity extends AppCompatActivity {
                     if (episodeIndex >= nextLine.episodes.size()) episodeIndex = 0;
                     forceLocalProxy = false;
                     proxyBtn.setText("直连");
+                    Theme.styleChip(this, proxyBtn, false);
                     resolveAndPlayCurrent(curPos);
                 })
                 .show();
@@ -539,6 +559,7 @@ public class PlayerActivity extends AppCompatActivity {
         }
         currentSpeed = speeds[idx];
         speedBtn.setText(String.format(Locale.US, "%.2gx", currentSpeed));
+        Theme.styleChip(this, speedBtn, Math.abs(currentSpeed - 1.0f) > 0.05f);
         if (player != null) player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
         showCenterBanner(String.format(Locale.US, "倍速 %.2gx", currentSpeed));
         scheduleHideOsd();
@@ -555,6 +576,7 @@ public class PlayerActivity extends AppCompatActivity {
     private void toggleProxyMode() {
         forceLocalProxy = !forceLocalProxy;
         proxyBtn.setText(forceLocalProxy ? "代理去壳" : "直连");
+        Theme.styleChip(this, proxyBtn, forceLocalProxy);
         long cur = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
         if (!currentResolvedUrl.isEmpty()) {
             startExoPlayback(currentResolvedUrl, currentHeaders, cur);
@@ -640,7 +662,7 @@ public class PlayerActivity extends AppCompatActivity {
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && !osdVisible && player != null) {
             long target = Math.max(0L, player.getCurrentPosition() - 15_000L);
             player.seekTo(target);
-            showCenterBanner("快退 -15s (" + Models.formatDuration(target) + ")");
+            showCenterBanner("快退 -15s · " + Models.formatDuration(target));
             hideCenterBannerDelayed();
             return true;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && !osdVisible && player != null) {
@@ -648,7 +670,7 @@ public class PlayerActivity extends AppCompatActivity {
             long target = player.getCurrentPosition() + 30_000L;
             if (dur > 0) target = Math.min(dur, target);
             player.seekTo(target);
-            showCenterBanner("快进 +30s (" + Models.formatDuration(target) + ")");
+            showCenterBanner("快进 +30s · " + Models.formatDuration(target));
             hideCenterBannerDelayed();
             return true;
         } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && !osdVisible) {
@@ -680,9 +702,16 @@ public class PlayerActivity extends AppCompatActivity {
 
     private void setOsdVisible(boolean visible) {
         osdVisible = visible;
-        osdRoot.setVisibility(visible ? View.VISIBLE : View.GONE);
-        handler.removeCallbacks(hideOsdTask);
-        if (visible) scheduleHideOsd();
+        osdRoot.animate().cancel();
+        if (visible) {
+            osdRoot.setVisibility(View.VISIBLE);
+            osdRoot.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
+            scheduleHideOsd();
+        } else {
+            osdRoot.animate().alpha(0f).setDuration(150).setInterpolator(Theme.easeOut())
+                    .withEndAction(() -> osdRoot.setVisibility(View.GONE)).start();
+            handler.removeCallbacks(hideOsdTask);
+        }
     }
 
     private void scheduleHideOsd() {

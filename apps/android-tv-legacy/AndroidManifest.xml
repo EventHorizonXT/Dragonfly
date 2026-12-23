@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.dragonfly.tv.legacy"
-    android:versionCode="2612233"
-    android:versionName="26.12.23_fix3">
+    android:versionCode="2612234"
+    android:versionName="26.12.23_fix4">
 
     <uses-sdk
         android:minSdkVersion="19"

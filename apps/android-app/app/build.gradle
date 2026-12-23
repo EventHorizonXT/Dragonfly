@@ -2,8 +2,8 @@ plugins {
     id 'com.android.application'
 }
 
-def releaseVerName = project.hasProperty('dragonflyVersionName') ? project.property('dragonflyVersionName') : '26.12.23_fix3'
-def releaseVerCode = project.hasProperty('dragonflyVersionCode') ? project.property('dragonflyVersionCode').toInteger() : 2612233
+def releaseVerName = project.hasProperty('dragonflyVersionName') ? project.property('dragonflyVersionName') : '26.12.23_fix4'
+def releaseVerCode = project.hasProperty('dragonflyVersionCode') ? project.property('dragonflyVersionCode').toInteger() : 2612234
 def targetAbi = project.hasProperty('dragonflyAbi') ? project.property('dragonflyAbi') : 'arm64-v8a'
 
 android {

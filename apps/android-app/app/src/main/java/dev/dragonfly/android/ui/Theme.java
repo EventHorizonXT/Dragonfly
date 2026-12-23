@@ -1,34 +1,86 @@
 package dev.dragonfly.android.ui;
 
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
+import android.graphics.Outline;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.view.Window;
+import android.view.WindowManager;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
+
 /**
- * Unified dark cinema palette & TV/Mobile focusable control builders (FongMi-inspired).
+ * Dragonfly OLED Cinema Design System (synthesizing ui-ux-pro-max + Emil Kowalski design engineering):
+ * - True Android 5–15 Edge-to-Edge WindowInsets (status bar, display cutout, gesture bar, IME)
+ * - OLED deep cinema palette with WCAG AA+ contrast & subtle 1px translucent hairlines
+ * - Custom `--ease-out` cubic-bezier(0.23, 1, 0.32, 1) motion + instant `scale(0.97)` press response
+ * - Eased multi-stop scrims (zero harsh black boxes), tabular numerals (`tnum`), tight heading tracking
+ * - Clean single-line pill truncation & emoji-stripped compact site labels
  */
 public final class Theme {
-    public static final int BG_CANVAS = 0xFF0B0E14;
-    public static final int BG_SURFACE = 0xFF141923;
-    public static final int BG_CARD = 0xFF1A2130;
-    public static final int BG_CARD_FOCUS = 0xFF253147;
+    // OLED Cinema Dark Tokens
+    public static final int BG_CANVAS = 0xFF090B10;
+    public static final int BG_SURFACE = 0xFF11151F;
+    public static final int BG_ELEVATED = 0xFF171C29;
+    public static final int BG_CARD = 0xFF141925;
+    public static final int BG_CARD_FOCUS = 0xFF232E45;
+    public static final int BG_GLASS = 0xCC0D111A;
+    public static final int BG_PILL_SUBTLE = 0x16FFFFFF;
+    public static final int BG_PILL_ACTIVE = 0x24F5A524;
+
     public static final int ACCENT_AMBER = 0xFFF5A524;
+    public static final int ACCENT_AMBER_SOFT = 0xFFFFC15A;
     public static final int ACCENT_CYAN = 0xFF38BDF8;
     public static final int ACCENT_GREEN = 0xFF34D399;
     public static final int ACCENT_RED = 0xFFFB7185;
-    public static final int TEXT_PRIMARY = 0xFFF8FAFC;
-    public static final int TEXT_SECONDARY = 0xFFCBD5E1;
-    public static final int TEXT_MUTED = 0xFF94A3B8;
-    public static final int BORDER_SUBTLE = 0xFF253047;
-    public static final int TEXT_ON_AMBER = 0xFF0B0E14;
+
+    public static final int TEXT_PRIMARY = 0xFFF4F6FA;
+    public static final int TEXT_SECONDARY = 0xFFC8D2E3;
+    public static final int TEXT_MUTED = 0xFF8D99AE;
+    public static final int TEXT_ON_AMBER = 0xFF090B10;
+
+    public static final int BORDER_HAIRLINE = 0x1AFFFFFF;
+    public static final int BORDER_SUBTLE = 0x26FFFFFF;
+    public static final int BORDER_ACTIVE = 0x80F5A524;
+
+    private static Interpolator sEaseOut;
+
+    /** Emil Kowalski strong UI ease-out: cubic-bezier(0.23, 1, 0.32, 1) */
+    public static Interpolator easeOut() {
+        if (sEaseOut == null) {
+            sEaseOut = new PathInterpolator(0.23f, 1f, 0.32f, 1f);
+        }
+        return sEaseOut;
+    }
 
     private Theme() {
     }
@@ -38,24 +90,156 @@ public final class Theme {
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
     }
 
-    public static GradientDrawable roundedRect(int fill, int stroke, int strokeDp, float radiusDp, Context ctx) {
+    /**
+     * Enables modern Android 5–15 Edge-to-Edge with transparent system bars,
+     * dark-mode light-colored icons, and shortEdges display cutout support.
+     */
+    public static void setupEdgeToEdge(Activity activity) {
+        Window window = activity.getWindow();
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(0x00000000);
+        window.setNavigationBarColor(0x00000000);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+        if (ctrl != null) {
+            ctrl.setAppearanceLightStatusBars(false);
+            ctrl.setAppearanceLightNavigationBars(false);
+        }
+    }
+
+    /** Adds status-bar + display-cutout top inset to a header container without compounding on re-dispatch. */
+    public static void applyTopInsetPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp) {
+        Context ctx = view.getContext();
+        int l = dp(ctx, extraLeftDp);
+        int t = dp(ctx, extraTopDp);
+        int r = dp(ctx, extraRightDp);
+        int b = dp(ctx, extraBottomDp);
+        view.setPadding(l, t, r, b);
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b);
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(view);
+    }
+
+    /** Adds navigation-bar + IME bottom inset to a bottom bar or scrolling container. */
+    public static void applyBottomInsetPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp, boolean includeIme) {
+        Context ctx = view.getContext();
+        int l = dp(ctx, extraLeftDp);
+        int t = dp(ctx, extraTopDp);
+        int r = dp(ctx, extraRightDp);
+        int b = dp(ctx, extraBottomDp);
+        view.setPadding(l, t, r, b);
+        int mask = WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                | (includeIme ? WindowInsetsCompat.Type.ime() : 0);
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
+            Insets sys = insets.getInsets(mask);
+            v.setPadding(l + sys.left, t, r + sys.right, b + sys.bottom);
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(view);
+    }
+
+    /** Adds full top+bottom+horizontal cutout/systemBar insets to a root container or drawer. */
+    public static void applyAllInsetsPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp) {
+        Context ctx = view.getContext();
+        int l = dp(ctx, extraLeftDp);
+        int t = dp(ctx, extraTopDp);
+        int r = dp(ctx, extraRightDp);
+        int b = dp(ctx, extraBottomDp);
+        view.setPadding(l, t, r, b);
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b + sys.bottom);
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(view);
+    }
+
+    /** Clips any view (such as ImageView/FrameLayout) cleanly to true smooth rounded corners. */
+    public static void clipRounded(View view, float radiusDp) {
+        final float rPx = dp(view.getContext(), radiusDp);
+        view.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline outline) {
+                outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), rPx);
+            }
+        });
+        view.setClipToOutline(true);
+    }
+
+    /** Emil Kowalski instant tactile press response: scale(0.97) on ACTION_DOWN, ease-out snap back. */
+    @SuppressLint("ClickableViewAccessibility")
+    public static void attachPressFeedback(View view, float pressedScale) {
+        view.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
+                v.animate().scaleX(pressedScale).scaleY(pressedScale)
+                        .setDuration(100).setInterpolator(easeOut()).start();
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().cancel();
+                v.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(160).setInterpolator(easeOut()).start();
+                if (action == MotionEvent.ACTION_UP) {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP,
+                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                }
+            }
+            return false;
+        });
+    }
+
+    public static GradientDrawable roundedRect(int fill, int stroke, float strokeDp, float radiusDp, Context ctx) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(fill);
         gd.setCornerRadius(dp(ctx, radiusDp));
-        if (strokeDp > 0) {
-            gd.setStroke(dp(ctx, strokeDp), stroke);
+        if (strokeDp > 0f && stroke != 0) {
+            gd.setStroke(Math.max(1, dp(ctx, strokeDp)), stroke);
         }
+        return gd;
+    }
+
+    public static GradientDrawable topRoundedSheetBg(Context ctx, int fill, float radiusDp) {
+        float r = dp(ctx, radiusDp);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fill);
+        gd.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        gd.setStroke(Math.max(1, dp(ctx, 0.5f)), BORDER_HAIRLINE);
+        return gd;
+    }
+
+    /** Multi-stop eased bottom scrim (avoids harsh rectangular edge on posters & player HUD). */
+    public static GradientDrawable easedScrimBottom() {
+        GradientDrawable gd = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x0007090F, 0x1607090F, 0x5207090F, 0xB807090F, 0xE607090F});
+        gd.setShape(GradientDrawable.RECTANGLE);
+        return gd;
+    }
+
+    /** Multi-stop eased top scrim for fullscreen player & preview headers. */
+    public static GradientDrawable easedScrimTop() {
+        GradientDrawable gd = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xE007090F, 0xA807090F, 0x4507090F, 0x0007090F});
+        gd.setShape(GradientDrawable.RECTANGLE);
         return gd;
     }
 
     public static StateListDrawable focusableCardBg(Context ctx, int normalFill, boolean active, float radiusDp) {
         StateListDrawable sld = new StateListDrawable();
-        GradientDrawable focused = roundedRect(active ? 0xFF2C2312 : BG_CARD_FOCUS, 0xFFFFFFFF, 2, radiusDp, ctx);
-        GradientDrawable pressed = roundedRect(0xFF2F3E5B, ACCENT_AMBER, 2, radiusDp, ctx);
+        GradientDrawable focused = roundedRect(active ? 0xFF2B2314 : BG_CARD_FOCUS, 0xFFFFFFFF, 2f, radiusDp, ctx);
+        GradientDrawable pressed = roundedRect(0xFF263147, ACCENT_AMBER, 1.2f, radiusDp, ctx);
         GradientDrawable normal = roundedRect(
-                active ? 0xFF2A2112 : normalFill,
-                active ? ACCENT_AMBER : BORDER_SUBTLE,
-                1,
+                active ? BG_PILL_ACTIVE : normalFill,
+                active ? BORDER_ACTIVE : BORDER_HAIRLINE,
+                active ? 1f : 0.75f,
                 radiusDp,
                 ctx
         );
@@ -65,14 +249,25 @@ public final class Theme {
         return sld;
     }
 
+    public static StateListDrawable posterFocusOverlay(Context ctx, float radiusDp) {
+        StateListDrawable sld = new StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_focused},
+                roundedRect(0x00000000, 0xFFFFFFFF, 2.5f, radiusDp, ctx));
+        sld.addState(new int[]{android.R.attr.state_pressed},
+                roundedRect(0x18FFFFFF, ACCENT_AMBER, 1.2f, radiusDp, ctx));
+        sld.addState(new int[]{},
+                roundedRect(0x00000000, BORDER_HAIRLINE, 0.6f, radiusDp, ctx));
+        return sld;
+    }
+
     public static StateListDrawable primaryButtonBg(Context ctx, float radiusDp) {
         StateListDrawable sld = new StateListDrawable();
         sld.addState(new int[]{android.R.attr.state_focused},
-                roundedRect(0xFFFFBC4A, 0xFFFFFFFF, 2, radiusDp, ctx));
+                roundedRect(ACCENT_AMBER_SOFT, 0xFFFFFFFF, 2f, radiusDp, ctx));
         sld.addState(new int[]{android.R.attr.state_pressed},
-                roundedRect(0xFFD98E14, 0xFFFFFFFF, 2, radiusDp, ctx));
+                roundedRect(0xFFD98E14, ACCENT_AMBER_SOFT, 1f, radiusDp, ctx));
         sld.addState(new int[]{},
-                roundedRect(ACCENT_AMBER, ACCENT_AMBER, 0, radiusDp, ctx));
+                roundedRect(ACCENT_AMBER, 0, 0f, radiusDp, ctx));
         return sld;
     }
 
@@ -82,21 +277,27 @@ public final class Theme {
         b.setText(label);
         b.setTextSize(13f);
         b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
         b.setGravity(Gravity.CENTER);
         b.setFocusable(true);
         b.setFocusableInTouchMode(false);
-        int ph = dp(ctx, 14);
-        int pv = dp(ctx, 8);
+        b.setIncludeFontPadding(false);
+        b.setStateListAnimator(null);
+        int ph = dp(ctx, 13);
+        int pv = dp(ctx, 7);
         b.setPadding(ph, pv, ph, pv);
-        b.setMinHeight(dp(ctx, 38));
+        b.setMinHeight(dp(ctx, 36));
         b.setMinWidth(0);
+        b.setMinimumWidth(0);
         styleChip(ctx, b, active);
+        attachPressFeedback(b, 0.97f);
         return b;
     }
 
     public static void styleChip(Context ctx, Button b, boolean active) {
-        b.setBackground(focusableCardBg(ctx, BG_CARD, active, 10f));
-        b.setTextColor(active ? ACCENT_AMBER : TEXT_PRIMARY);
+        b.setBackground(focusableCardBg(ctx, BG_PILL_SUBTLE, active, 18f));
+        b.setTextColor(active ? ACCENT_AMBER : TEXT_SECONDARY);
+        b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
     }
 
     public static Button makePrimaryButton(Context ctx, String label) {
@@ -105,14 +306,78 @@ public final class Theme {
         b.setText(label);
         b.setTextSize(14f);
         b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(TEXT_ON_AMBER);
-        b.setBackground(primaryButtonBg(ctx, 10f));
+        b.setBackground(primaryButtonBg(ctx, 22f));
         b.setFocusable(true);
+        b.setIncludeFontPadding(false);
+        b.setStateListAnimator(null);
         int ph = dp(ctx, 18);
         int pv = dp(ctx, 10);
         b.setPadding(ph, pv, ph, pv);
         b.setMinHeight(dp(ctx, 42));
+        b.setMinimumHeight(dp(ctx, 42));
+        attachPressFeedback(b, 0.97f);
         return b;
+    }
+
+    /** Crisp translucent icon-only circular/pill button (40x40dp touch target). */
+    public static ImageView makeIconButton(Context ctx, Icons.Name icon, int iconColor, int bgFill, String contentDesc) {
+        ImageView iv = new ImageView(ctx);
+        iv.setImageDrawable(Icons.of(ctx, icon, 19f, iconColor));
+        iv.setScaleType(ImageView.ScaleType.CENTER);
+        iv.setBackground(focusableCardBg(ctx, bgFill, false, 20f));
+        iv.setFocusable(true);
+        iv.setClickable(true);
+        iv.setContentDescription(contentDesc);
+        int pad = dp(ctx, 9);
+        iv.setPadding(pad, pad, pad, pad);
+        attachPressFeedback(iv, 0.93f);
+        return iv;
+    }
+
+    /** Sleek pill button combining a leading vector icon + single-line truncated label + optional trailing icon. */
+    public static LinearLayout makeIconPill(Context ctx, Icons.Name leftIcon, String label, Icons.Name rightIcon, boolean active) {
+        LinearLayout pill = new LinearLayout(ctx);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setFocusable(true);
+        pill.setClickable(true);
+        pill.setBackground(focusableCardBg(ctx, BG_PILL_SUBTLE, active, 20f));
+        pill.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
+        pill.setMinimumHeight(dp(ctx, 38));
+
+        int fg = active ? ACCENT_AMBER : TEXT_PRIMARY;
+        if (leftIcon != null) {
+            ImageView li = new ImageView(ctx);
+            li.setImageDrawable(Icons.of(ctx, leftIcon, 16f, fg));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(ctx, 16), dp(ctx, 16));
+            lp.rightMargin = dp(ctx, 6);
+            pill.addView(li, lp);
+        }
+
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextColor(fg);
+        tv.setTextSize(13.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setIncludeFontPadding(false);
+        tv.setTag("pill_label");
+        pill.addView(tv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (rightIcon != null) {
+            ImageView ri = new ImageView(ctx);
+            ri.setImageDrawable(Icons.of(ctx, rightIcon, 15f, active ? ACCENT_AMBER : TEXT_MUTED));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15));
+            rp.leftMargin = dp(ctx, 4);
+            pill.addView(ri, rp);
+        }
+        attachPressFeedback(pill, 0.97f);
+        return pill;
     }
 
     public static EditText makeInput(Context ctx, String hint) {
@@ -120,9 +385,9 @@ public final class Theme {
         et.setHint(hint);
         et.setHintTextColor(TEXT_MUTED);
         et.setTextColor(TEXT_PRIMARY);
-        et.setTextSize(14f);
+        et.setTextSize(15f);
         et.setSingleLine(true);
-        et.setBackground(roundedRect(BG_SURFACE, BORDER_SUBTLE, 1, 10f, ctx));
+        et.setBackground(roundedRect(BG_ELEVATED, BORDER_SUBTLE, 0.8f, 12f, ctx));
         int ph = dp(ctx, 14);
         int pv = dp(ctx, 10);
         et.setPadding(ph, pv, ph, pv);
@@ -135,7 +400,10 @@ public final class Theme {
         tv.setText(text);
         tv.setTextColor(TEXT_PRIMARY);
         tv.setTextSize(sp);
-        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        if (sp >= 17f) {
+            tv.setLetterSpacing(-0.02f);
+        }
         return tv;
     }
 
@@ -147,10 +415,100 @@ public final class Theme {
         return tv;
     }
 
+    /** Prevents horizontal layout jitter on timers, clocks, ratings, and live counters. */
+    public static void applyTabularNums(TextView tv) {
+        tv.setFontFeatureSettings("tnum");
+    }
+
     public static void applyFocusScale(View v, float scale) {
         v.setOnFocusChangeListener((view, hasFocus) -> {
-            view.animate().scaleX(hasFocus ? scale : 1.0f).scaleY(hasFocus ? scale : 1.0f).setDuration(120).start();
+            view.animate().cancel();
+            view.animate()
+                    .scaleX(hasFocus ? scale : 1.0f)
+                    .scaleY(hasFocus ? scale : 1.0f)
+                    .setDuration(110)
+                    .setInterpolator(easeOut())
+                    .start();
         });
+    }
+
+    /**
+     * Builds a sleek dark OLED Mobile BottomSheetDialog with drag handle & safe bottom padding.
+     */
+    public static BottomSheetDialog makeDarkSheet(Context ctx, String title, View content) {
+        BottomSheetDialog dialog = new BottomSheetDialog(ctx, dev.dragonfly.android.R.style.Theme_Dragonfly_BottomSheet);
+        LinearLayout sheet = new LinearLayout(ctx);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(topRoundedSheetBg(ctx, BG_SURFACE, 22f));
+        sheet.setPadding(dp(ctx, 18), dp(ctx, 10), dp(ctx, 18), dp(ctx, 20));
+
+        // Drag handle pill
+        View handle = new View(ctx);
+        handle.setBackground(roundedRect(0x38FFFFFF, 0, 0f, 3f, ctx));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(ctx, 38), dp(ctx, 4));
+        hlp.gravity = Gravity.CENTER_HORIZONTAL;
+        hlp.bottomMargin = dp(ctx, 14);
+        sheet.addView(handle, hlp);
+
+        // Title + Close row
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tv = makeTitle(ctx, title, 17f);
+        header.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ImageView closeBtn = makeIconButton(ctx, Icons.Name.CLOSE, TEXT_MUTED, BG_PILL_SUBTLE, "关闭");
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34)));
+        LinearLayout.LayoutParams hdrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hdrLp.bottomMargin = dp(ctx, 12);
+        sheet.addView(header, hdrLp);
+
+        sheet.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dialog.setContentView(sheet);
+        dialog.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+        dialog.getBehavior().setSkipCollapsed(true);
+        return dialog;
+    }
+
+    /** Dark OLED-themed AlertDialog builder (safe for TV D-Pad and confirmations). */
+    public static AlertDialog.Builder makeDarkAlert(Context ctx) {
+        return new AlertDialog.Builder(ctx, dev.dragonfly.android.R.style.Theme_Dragonfly_Dialog);
+    }
+
+    /**
+     * Strips leading/decorative emojis & excessive delimiters from noisy TVBox site names
+     * (e.g. "👽玩偶哥哥┃4K弹幕" -> "玩偶哥哥") for compact, calm poster pill badges.
+     */
+    public static String cleanCompactSiteLabel(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < raw.length()) {
+            int cp = raw.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            int type = Character.getType(cp);
+            boolean isDelimiter = (cp == '|' || cp == '┃' || cp == '│' || cp == '｜' || cp == '/' || cp == '·');
+            boolean isEmojiLike = !isDelimiter && ((cp >= 0x1F000)
+                    || (cp >= 0x2600 && cp <= 0x27BF)
+                    || (cp >= 0xFE00 && cp <= 0xFE0F)
+                    || type == Character.OTHER_SYMBOL
+                    || type == Character.SURROGATE);
+            if (!isEmojiLike) {
+                sb.appendCodePoint(cp);
+            }
+            i += charCount;
+        }
+        String s = sb.toString().trim();
+        // If site name has separator like "玩偶哥哥 | 4K 弹幕" or "玩偶哥哥┃4K", keep the clean primary name
+        String[] parts = s.split("[|┃│｜/·]");
+        if (parts.length > 0 && !parts[0].trim().isEmpty()) {
+            s = parts[0].trim();
+        }
+        if (s.isEmpty()) return raw.trim();
+        return s.length() > 8 ? s.substring(0, 8) : s;
     }
 
     public static ColorStateList singleColor(int color) {

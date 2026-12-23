@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_canvas">#0B0E14</color>
-    <color name="bg_surface">#141923</color>
-    <color name="bg_card">#1A2130</color>
+    <color name="bg_canvas">#090B10</color>
+    <color name="bg_surface">#11151F</color>
+    <color name="bg_elevated">#171C29</color>
     <color name="accent_amber">#F5A524</color>
     <color name="accent_cyan">#38BDF8</color>
-    <color name="text_primary">#F8FAFC</color>
-    <color name="text_muted">#94A3B8</color>
-    <color name="border_subtle">#252F42</color>
+    <color name="text_primary">#F4F6FA</color>
+    <color name="text_muted">#8D99AE</color>
 </resources>

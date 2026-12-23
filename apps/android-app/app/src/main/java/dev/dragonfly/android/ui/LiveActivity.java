@@ -1,12 +1,13 @@
 package dev.dragonfly.android.ui;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -15,6 +16,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -32,6 +34,7 @@ import androidx.media3.ui.PlayerView;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CoreBridge;
@@ -40,11 +43,11 @@ import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.player.ExoPlayerHolder;
 
 /**
- * Fullscreen FongMi-grade Live IPTV Player backed by Media3 ExoPlayer:
- * - Auto-failover across backup stream URLs when a line fails
- * - Left translucent Group + Channel drawer (D-Pad & Touch)
+ * Fullscreen OLED Cinema Live IPTV Player backed by Media3 ExoPlayer:
+ * - Edge-to-Edge WindowInsets safe drawer & floating HUD (zero cutout/gesture collision)
+ * - Auto-failover across backup stream URLs
+ * - Sleek translucent Group + Channel drawer with tabular channel numbers & vector controls
  * - 0-9 digit zapping, ↑/↓ channel zapping, ←/→ line switching
- * - Standalone Custom Live URL import (persisted independently of VOD config!)
  */
 @OptIn(markerClass = UnstableApi.class)
 public class LiveActivity extends AppCompatActivity {
@@ -65,7 +68,9 @@ public class LiveActivity extends AppCompatActivity {
     private final StringBuilder digitBuf = new StringBuilder();
     private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private final Runnable hideInfoTask = () -> infoBanner.setVisibility(View.GONE);
+    private final Runnable hideInfoTask = () -> infoBanner.animate()
+            .alpha(0f).setDuration(200).setInterpolator(Theme.easeOut())
+            .withEndAction(() -> infoBanner.setVisibility(View.GONE)).start();
     private final Runnable commitDigitsTask = this::commitDigitZap;
 
     public static void launch(Context ctx) {
@@ -75,6 +80,7 @@ public class LiveActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Theme.setupEdgeToEdge(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -98,41 +104,51 @@ public class LiveActivity extends AppCompatActivity {
         root.addView(loadingSpinner, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-        // Bottom floating channel info banner
+        // Bottom floating glass channel HUD
         infoBanner = new TextView(this);
-        infoBanner.setTextColor(0xFFFFFFFF);
-        infoBanner.setTextSize(15f);
-        infoBanner.setBackground(Theme.roundedRect(0xD8111622, Theme.ACCENT_AMBER, 1, 12f, this));
-        infoBanner.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 10));
+        infoBanner.setTextColor(Theme.TEXT_PRIMARY);
+        infoBanner.setTextSize(14f);
+        infoBanner.setTypeface(Typeface.DEFAULT_BOLD);
+        Theme.applyTabularNums(infoBanner);
+        infoBanner.setBackground(Theme.roundedRect(0xD80D111A, Theme.BORDER_ACTIVE, 0.8f, 22f, this));
+        infoBanner.setPadding(Theme.dp(this, 18), Theme.dp(this, 9), Theme.dp(this, 18), Theme.dp(this, 9));
         FrameLayout.LayoutParams ibLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        ibLp.bottomMargin = Theme.dp(this, 24);
+        ibLp.bottomMargin = Theme.dp(this, 36);
         root.addView(infoBanner, ibLp);
 
         // Top-right digit zapping overlay
         digitOverlay = new TextView(this);
         digitOverlay.setTextColor(Theme.ACCENT_AMBER);
         digitOverlay.setTextSize(34f);
-        digitOverlay.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        digitOverlay.setBackground(Theme.roundedRect(0xCC0B0E14, Theme.ACCENT_AMBER, 2, 12f, this));
+        digitOverlay.setTypeface(Typeface.DEFAULT_BOLD);
+        Theme.applyTabularNums(digitOverlay);
+        digitOverlay.setBackground(Theme.roundedRect(0xDC0B0E14, Theme.BORDER_ACTIVE, 1.5f, 14f, this));
         digitOverlay.setPadding(Theme.dp(this, 18), Theme.dp(this, 8), Theme.dp(this, 18), Theme.dp(this, 8));
         digitOverlay.setVisibility(View.GONE);
         FrameLayout.LayoutParams digLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        digLp.topMargin = Theme.dp(this, 24);
+        digLp.topMargin = Theme.dp(this, 36);
         digLp.rightMargin = Theme.dp(this, 24);
         root.addView(digitOverlay, digLp);
 
-        // Left FongMi Group + Channel Drawer
+        // Left OLED Glass Group + Channel Drawer (safe insets!)
         LinearLayout drawer = new LinearLayout(this);
         drawer.setOrientation(LinearLayout.VERTICAL);
-        drawer.setBackgroundColor(0xE80D111A);
-        drawer.setPadding(Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14));
+        drawer.setBackgroundColor(0xEC0B0E15);
+        Theme.applyAllInsetsPadding(drawer, 14, 12, 14, 12);
         drawerOverlay = drawer;
 
         LinearLayout drawerTop = new LinearLayout(this);
         drawerTop.setOrientation(LinearLayout.HORIZONTAL);
         drawerTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, Theme.BG_PILL_SUBTLE, "返回");
+        backBtn.setOnClickListener(v -> finish());
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34));
+        bLp.rightMargin = Theme.dp(this, 10);
+        drawerTop.addView(backBtn, bLp);
+
         TextView hdr = Theme.makeTitle(this, "电视直播", 17f);
         drawerTop.addView(hdr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -140,34 +156,39 @@ public class LiveActivity extends AppCompatActivity {
         customBtn.setOnClickListener(v -> showLiveSourceDialog());
         drawerTop.addView(customBtn);
 
-        Button extBtn = Theme.makeChipButton(this, "外播", false);
+        ImageView extBtn = Theme.makeIconButton(this, Icons.Name.EXTERNAL, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "外部播放");
         extBtn.setOnClickListener(v -> {
             Models.LiveChannelItem ch = currentChannel();
             ExoPlayerHolder.openExternalPlayer(this, activeStreamUrl, ch != null ? ch.name : "直播");
         });
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34));
         elp.leftMargin = Theme.dp(this, 6);
         drawerTop.addView(extBtn, elp);
 
-        Button closeBtn = Theme.makeChipButton(this, "关闭", false);
-        closeBtn.setOnClickListener(v -> drawerOverlay.setVisibility(View.GONE));
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ImageView closeBtn = Theme.makeIconButton(this, Icons.Name.CLOSE, Theme.TEXT_MUTED, Theme.BG_PILL_SUBTLE, "收起");
+        closeBtn.setOnClickListener(v -> setDrawerVisible(false));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34));
         clp.leftMargin = Theme.dp(this, 6);
         drawerTop.addView(closeBtn, clp);
 
         drawer.addView(drawerTop, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        View sep = new View(this);
+        sep.setBackgroundColor(Theme.BORDER_HAIRLINE);
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+        sepLp.topMargin = Theme.dp(this, 10);
+        sepLp.bottomMargin = Theme.dp(this, 10);
+        drawer.addView(sep, sepLp);
+
         LinearLayout cols = new LinearLayout(this);
         cols.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams colsLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        colsLp.topMargin = Theme.dp(this, 10);
 
         ScrollView groupScroll = new ScrollView(this);
         groupListHost = new LinearLayout(this);
         groupListHost.setOrientation(LinearLayout.VERTICAL);
         groupScroll.addView(groupListHost);
-        cols.addView(groupScroll, new LinearLayout.LayoutParams(Theme.dp(this, 132), ViewGroup.LayoutParams.MATCH_PARENT));
+        cols.addView(groupScroll, new LinearLayout.LayoutParams(Theme.dp(this, 124), ViewGroup.LayoutParams.MATCH_PARENT));
 
         ScrollView chScroll = new ScrollView(this);
         channelListHost = new LinearLayout(this);
@@ -177,9 +198,11 @@ public class LiveActivity extends AppCompatActivity {
         chLp.leftMargin = Theme.dp(this, 10);
         cols.addView(chScroll, chLp);
 
-        drawer.addView(cols, colsLp);
+        drawer.addView(cols, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        int drawerW = BuildConfig.IS_TV ? Theme.dp(this, 440) : Theme.dp(this, 340);
+        int drawerW = BuildConfig.IS_TV
+                ? Theme.dp(this, 440)
+                : Math.min(Theme.dp(this, 348), Math.round(getResources().getDisplayMetrics().widthPixels * 0.88f));
         root.addView(drawer, new FrameLayout.LayoutParams(drawerW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
         setContentView(root);
     }
@@ -204,7 +227,7 @@ public class LiveActivity extends AppCompatActivity {
                 if (isFinishing()) return;
                 loadingSpinner.setVisibility(View.GONE);
                 showInfo(message);
-                drawerOverlay.setVisibility(View.VISIBLE);
+                setDrawerVisible(true);
             }
         });
     }
@@ -214,7 +237,8 @@ public class LiveActivity extends AppCompatActivity {
         for (int i = 0; i < groups.size(); i++) {
             final int gIdx = i;
             Models.LiveGroupItem g = groups.get(i);
-            Button btn = Theme.makeChipButton(this, g.name + " (" + g.channels.size() + ")", i == activeGroupIdx);
+            Button btn = Theme.makeChipButton(this, g.name, i == activeGroupIdx);
+            btn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, i == activeGroupIdx, 10f));
             btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             btn.setOnClickListener(v -> {
                 activeGroupIdx = gIdx;
@@ -233,12 +257,15 @@ public class LiveActivity extends AppCompatActivity {
             final int cIdx = j;
             Models.LiveChannelItem ch = curGroup.channels.get(j);
             boolean active = (j == activeChannelIdx);
-            String label = (j + 1) + ". " + ch.name + (ch.urls.size() > 1 ? " [" + ch.urls.size() + "源]" : "");
+            String num = String.format(Locale.US, "%02d  ", j + 1);
+            String label = num + ch.name + (ch.urls.size() > 1 ? " · " + ch.urls.size() + "源" : "");
             Button btn = Theme.makeChipButton(this, label, active);
+            btn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, active, 10f));
             btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            Theme.applyTabularNums(btn);
             btn.setOnClickListener(v -> {
                 playChannel(activeGroupIdx, cIdx, 0);
-                drawerOverlay.setVisibility(View.GONE);
+                setDrawerVisible(false);
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -266,7 +293,7 @@ public class LiveActivity extends AppCompatActivity {
         activeLineIdx = Math.max(0, Math.min(lineIdx, ch.urls.size() - 1));
         activeStreamUrl = ch.urls.get(activeLineIdx);
 
-        showInfo("正在播放：" + ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size());
+        showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size());
         loadingSpinner.setVisibility(View.VISIBLE);
 
         releasePlayer();
@@ -286,10 +313,10 @@ public class LiveActivity extends AppCompatActivity {
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
                 if (activeLineIdx + 1 < ch.urls.size()) {
-                    showInfo(ch.name + " 线路 " + (activeLineIdx + 1) + " 不可用，自动切线路 " + (activeLineIdx + 2) + "...");
+                    showInfo(ch.name + " 切至备用线路 " + (activeLineIdx + 2) + "...");
                     playChannel(activeGroupIdx, activeChannelIdx, activeLineIdx + 1);
                 } else {
-                    showInfo("「" + ch.name + "」全部线路不可用，按 ↑/↓ 换台");
+                    showInfo("「" + ch.name + "」暂不可播，点击屏幕切换频道");
                 }
             }
         });
@@ -331,9 +358,9 @@ public class LiveActivity extends AppCompatActivity {
     private void showLiveSourceDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(Theme.dp(this, 18), Theme.dp(this, 14), Theme.dp(this, 18), Theme.dp(this, 10));
+        box.setPadding(Theme.dp(this, 18), Theme.dp(this, 12), Theme.dp(this, 18), Theme.dp(this, 8));
 
-        EditText nameEt = Theme.makeInput(this, "直播源名称（选填，例如：自用高清直播）");
+        EditText nameEt = Theme.makeInput(this, "直播源名称（选填）");
         EditText urlEt = Theme.makeInput(this, "独立 M3U / TXT 直播源地址");
         String existingUrl = CoreBridge.getKvSync("custom_live_url");
         String existingName = CoreBridge.getKvSync("custom_live_name");
@@ -345,14 +372,12 @@ public class LiveActivity extends AppCompatActivity {
         ulp.topMargin = Theme.dp(this, 10);
         box.addView(urlEt, ulp);
 
-        new AlertDialog.Builder(this)
+        Theme.makeDarkAlert(this)
                 .setTitle("独立直播源设置")
                 .setView(box)
                 .setPositiveButton("保存并加载", (d, w) -> {
-                    String u = urlEt.getText().toString().trim();
-                    String n = nameEt.getText().toString().trim();
-                    CoreBridge.setKvSync("custom_live_url", u);
-                    CoreBridge.setKvSync("custom_live_name", n);
+                    CoreBridge.setKvSync("custom_live_url", urlEt.getText().toString().trim());
+                    CoreBridge.setKvSync("custom_live_name", nameEt.getText().toString().trim());
                     loadLiveSources(0);
                 })
                 .setNeutralButton("切换仓内直播源", (d, w) -> showRepoLivePicker())
@@ -370,7 +395,7 @@ public class LiveActivity extends AppCompatActivity {
         for (int i = 0; i < repo.lives.size(); i++) {
             names[i] = repo.lives.get(i).name;
         }
-        new AlertDialog.Builder(this)
+        Theme.makeDarkAlert(this)
                 .setTitle("选择仓库直播源")
                 .setItems(names, (d, which) -> {
                     String customUrl = CoreBridge.getKvSync("custom_live_url");
@@ -380,17 +405,30 @@ public class LiveActivity extends AppCompatActivity {
                 .show();
     }
 
+    private void setDrawerVisible(boolean show) {
+        drawerOverlay.animate().cancel();
+        if (show) {
+            renderGroupsAndChannels();
+            drawerOverlay.setVisibility(View.VISIBLE);
+            drawerOverlay.setAlpha(0f);
+            drawerOverlay.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
+        } else {
+            drawerOverlay.animate().alpha(0f).setDuration(140).setInterpolator(Theme.easeOut())
+                    .withEndAction(() -> drawerOverlay.setVisibility(View.GONE)).start();
+        }
+    }
+
     private void toggleDrawer() {
-        boolean show = drawerOverlay.getVisibility() != View.VISIBLE;
-        drawerOverlay.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (show) renderGroupsAndChannels();
+        setDrawerVisible(drawerOverlay.getVisibility() != View.VISIBLE);
     }
 
     private void showInfo(String text) {
+        infoBanner.animate().cancel();
         infoBanner.setText(text);
+        infoBanner.setAlpha(1f);
         infoBanner.setVisibility(View.VISIBLE);
         handler.removeCallbacks(hideInfoTask);
-        handler.postDelayed(hideInfoTask, 4500L);
+        handler.postDelayed(hideInfoTask, 4200L);
     }
 
     @Override
@@ -425,7 +463,7 @@ public class LiveActivity extends AppCompatActivity {
                 return true;
             }
         } else if (keyCode == KeyEvent.KEYCODE_BACK) {
-            drawerOverlay.setVisibility(View.GONE);
+            setDrawerVisible(false);
             return true;
         }
         return super.onKeyDown(keyCode, event);

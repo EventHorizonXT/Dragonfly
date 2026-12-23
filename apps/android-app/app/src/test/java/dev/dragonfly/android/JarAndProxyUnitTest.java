@@ -9,6 +9,7 @@ import dev.dragonfly.android.core.JarLoader;
 import dev.dragonfly.android.core.LocalProxyServer;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
+import dev.dragonfly.android.ui.Theme;
 
 import static org.junit.Assert.*;
 
@@ -88,5 +89,8 @@ public class JarAndProxyUnitTest {
         assertTrue(WebViewSniffer.isLocalProxyUrl("proxy://do=quark&id=123"));
         assertEquals("http://127.0.0.1:9978/proxy?do=ali&type=m3u8", LocalProxyServer.normalizeProxyScheme("proxy://do=ali&type=m3u8"));
         assertFalse(WebViewSniffer.looksLikeDirectVideo("https://cdn.example/poster.jpg"));
+        assertEquals("玩偶哥哥", Theme.cleanCompactSiteLabel("👽玩偶哥哥 | 4K 弹幕"));
+        assertEquals("立播", Theme.cleanCompactSiteLabel("⭐立播 | 不卡"));
+        assertEquals("瓜子", Theme.cleanCompactSiteLabel("👀瓜子┃不卡"));
     }
 }
