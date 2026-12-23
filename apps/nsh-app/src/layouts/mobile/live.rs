@@ -14,6 +14,7 @@ use crate::components::media_art::{
     epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
     safe_url_summary,
 };
+use crate::components::native_video_surface;
 use crate::design::{
     GlassConfig, GlassKind, Radius, StatusBadgeKind, apply_liquid_glass, status_badge,
 };
@@ -53,11 +54,14 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
 
             view().pt(px(top_inset)).bg(rgb(0x000000)).child(
                 view()
+                    .relative()
+                    .overflow_hidden()
                     .w(px(w))
                     .h(px(stage_h))
                     .bg(rgb(0x050507))
                     .p(px(12.0))
                     .justify_between()
+                    .child(native_video_surface(store))
                     .child(
                         view()
                             .flex_row()
@@ -537,6 +541,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
         .relative()
         .flex_1()
         .bg(rgb(0x000000))
+        .child(native_video_surface(store))
         .child(dynamic(move || {
             let insets = safe_area();
             view()

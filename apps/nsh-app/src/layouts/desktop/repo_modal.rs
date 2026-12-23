@@ -1,6 +1,8 @@
-//! Concentric `R = 24` centered Atelier Liquid Glass repository configuration modal,
-//! with URL/path/inline-JSON import, native local `.json` config file picker,
-//! multi-repo/DC sub-list, saved repos switcher, and inline LAN QR Push toggle.
+//! Concentric `R = 24` centered Atelier Liquid Glass repository configuration modal (FongMi parity):
+//! - Custom config name input (`input-repo-name`) + URL / local path / M3U / inline JSON input (`input-repo-url`)
+//! - Native local `.json`/`.m3u`/`.txt` file picker (`btn-pick-local-config`)
+//! - In-place edit (rename or change URL), refresh, and delete for every saved repository
+//! - Multi-repo / DC (`storeHouse`) sub-list + inline LAN QR Push toggle
 
 use nsh_base::{button, input, theme};
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
@@ -19,7 +21,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
         let cfg = GlassConfig::from_store(store);
         let is_dark = cfg.is_dark;
         let win_w = store.desktop_window_width.get();
-        let modal_w = (win_w - 48.0).clamp(300.0, 560.0);
+        let modal_w = (win_w - 48.0).clamp(320.0, 580.0);
         let modal_r = Radius::MODAL; // 24
         let pad = 20.0;
         let inner_r = inner_radius(modal_r, 12.0); // 12
@@ -29,6 +31,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
             store.app_push_consent_given.set(false);
             store.app_push_error.set(None);
             store.repo_modal_error.set(None);
+            store.editing_repo_id.set(None);
             store.repo_modal_open.set(false);
         };
 
@@ -37,8 +40,8 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                 OpenDialog::files()
                     .multiple(false)
                     .filter(FileFilter::new(
-                        "TVBox 配置文件",
-                        ["json", "json5", "txt", "cfg", "tvbox"],
+                        "TVBox / 直播配置文件",
+                        ["json", "json5", "txt", "m3u", "m3u8", "cfg", "tvbox"],
                     ))
                     .button_label("导入配置"),
             );
@@ -46,10 +49,15 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                 if let Ok(Some(paths)) = picked.await
                     && let Some(first) = paths.into_iter().next()
                 {
-                    let name = first
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(ToOwned::to_owned);
+                    let custom = store.repo_input_name.get_untracked().trim().to_string();
+                    let name = if !custom.is_empty() {
+                        Some(custom)
+                    } else {
+                        first
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned)
+                    };
                     let path_str = first.display().to_string();
                     store.repo_input_url.set(path_str.clone());
                     store.import_repo_url(path_str, name);
@@ -61,7 +69,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
             .test_id("desktop-repo-modal-card")
             .p(px(pad))
             .w(px(modal_w))
-            .max_h(px(620.0))
+            .max_h(px(640.0))
             .rounded(px(modal_r))
             .gap(px(14.0))
             .on_press(|| {})
@@ -76,6 +84,8 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                         text(move || {
                             if store.app_push_modal_open.get() {
                                 "局域网扫码推送"
+                            } else if store.editing_repo_id.with(Option::is_some) {
+                                "编辑订阅配置"
                             } else {
                                 "订阅仓库配置"
                             }
@@ -112,6 +122,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                     store.app_push_error.set(None);
                                 } else {
                                     store.repo_modal_error.set(None);
+                                    store.editing_repo_id.set(None);
                                     store.repo_modal_open.set(false);
                                 }
                             })
@@ -124,39 +135,77 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                 }
 
                 let is_loading = store.loading.get();
+                let is_editing = store.editing_repo_id.with(Option::is_some);
 
                 scroll()
-                    .max_h(px(480.0))
+                    .max_h(px(520.0))
                     .child(
                         view()
-                            .gap(px(14.0))
+                            .gap(px(12.0))
                             .child(
-                                text("支持单仓 / 多仓 / DC(storeHouse)、AES 加密、图片隐写、本地 .json 文件或直接粘贴 JSON。")
+                                text("支持单仓 / 多仓 / DC(storeHouse)、AES 加密、图片隐写、本地文件、M3U 直播源或直接粘贴 JSON。")
                                     .text_xs()
                                     .line_height(px(18.0))
                                     .text_color(move || theme().muted_foreground),
                             )
                             .child(
-                                input()
-                                    .test_id("input-repo-url")
-                                    .h(px(42.0))
-                                    .value(store.repo_input_url)
-                                    .on_change(move |v: &str| {
-                                        store.repo_modal_error.set(None);
-                                        store.repo_input_url.set(v.to_string())
-                                    })
-                                    .on_submit(move |v: &str| {
-                                        store.import_repo_url(v.to_string(), None);
-                                    })
-                                    .placeholder("输入订阅链接、本地文件路径或粘贴 JSON 配置...")
-                                    .px_3()
-                                    .rounded(px(inner_r))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(move || theme().muted)
-                                    .border_1()
-                                    .border_color(move || theme().input)
-                                    .text_sm()
-                                    .text_color(move || theme().foreground),
+                                view()
+                                    .gap(px(8.0))
+                                    .child(
+                                        input()
+                                            .test_id("input-repo-name")
+                                            .h(px(40.0))
+                                            .value(store.repo_input_name)
+                                            .on_change(move |v: &str| {
+                                                store.repo_modal_error.set(None);
+                                                store.repo_input_name.set(v.to_string())
+                                            })
+                                            .on_submit(move |_: &str| {
+                                                if store.editing_repo_id.with(Option::is_some) {
+                                                    store.save_repo_edit();
+                                                } else {
+                                                    let u = store.repo_input_url.get_untracked();
+                                                    if !u.trim().is_empty() {
+                                                        store.import_repo_url(u, None);
+                                                    }
+                                                }
+                                            })
+                                            .placeholder("配置名称（可选，留空自动识别）")
+                                            .px_3()
+                                            .rounded(px(inner_r))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(move || theme().muted)
+                                            .border_1()
+                                            .border_color(move || theme().input)
+                                            .text_sm()
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        input()
+                                            .test_id("input-repo-url")
+                                            .h(px(42.0))
+                                            .value(store.repo_input_url)
+                                            .on_change(move |v: &str| {
+                                                store.repo_modal_error.set(None);
+                                                store.repo_input_url.set(v.to_string())
+                                            })
+                                            .on_submit(move |v: &str| {
+                                                if store.editing_repo_id.with(Option::is_some) {
+                                                    store.save_repo_edit();
+                                                } else {
+                                                    store.import_repo_url(v.to_string(), None);
+                                                }
+                                            })
+                                            .placeholder("输入订阅链接、本地文件路径、M3U 直播源或粘贴 JSON...")
+                                            .px_3()
+                                            .rounded(px(inner_r))
+                                            .border_curve(BorderCurve::Continuous)
+                                            .bg(move || theme().muted)
+                                            .border_1()
+                                            .border_color(move || theme().input)
+                                            .text_sm()
+                                            .text_color(move || theme().foreground),
+                                    ),
                             )
                             .child(dynamic(move || {
                                 let err = store.repo_modal_error.get()?;
@@ -177,7 +226,30 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                         ),
                                 )
                             }))
-                            .child(
+                            .child(if is_editing {
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(app_button(
+                                        "btn-save-repo-edit",
+                                        ButtonVariant::Primary,
+                                        if is_loading { "保存中..." } else { "保存修改" },
+                                        move || {
+                                            if !store.loading.get_untracked() {
+                                                store.save_repo_edit();
+                                            }
+                                        },
+                                    ))
+                                    .child(app_button(
+                                        "btn-cancel-repo-edit",
+                                        ButtonVariant::Secondary,
+                                        "取消编辑",
+                                        move || store.cancel_edit_repo(),
+                                    ))
+                                    .into_element()
+                            } else {
                                 view()
                                     .flex_row()
                                     .flex_wrap()
@@ -266,8 +338,9 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                                         theme().secondary_foreground
                                                     }),
                                             ),
-                                    ),
-                            )
+                                    )
+                                    .into_element()
+                            })
                             .child(dynamic(move || {
                                 let entries = store.multi_repo_entries.get();
                                 if entries.is_empty() {
@@ -332,34 +405,45 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                 if saved.is_empty() {
                                     return None;
                                 }
+                                let editing_id = store.editing_repo_id.get();
                                 Some(
                                     view()
                                         .gap(px(8.0))
                                         .child(
-                                            text("已保存的仓库（点击切换）")
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().foreground),
+                                            text(format!(
+                                                "已保存的配置（共 {} 个 · 点击切换，右侧改名/刷新/删除）",
+                                                saved.len()
+                                            ))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
                                         )
                                         .children(saved.into_iter().map(move |repo| {
                                             let repo_id = repo.id.clone();
-                                            let tid = format!("repo-switch-{repo_id}");
+                                            let repo_for_edit = repo.clone();
+                                            let id_switch = repo_id.clone();
+                                            let id_refresh = repo_id.clone();
+                                            let id_delete = repo_id.clone();
                                             let is_active = repo.is_active;
-                                            let safe_url = safe_url_summary(&repo.url, 42);
-                                            button()
-                                                .test_id(&tid)
-                                                .min_h(px(48.0))
+                                            let is_row_editing =
+                                                editing_id.as_deref() == Some(repo_id.as_str());
+                                            let safe_url = safe_url_summary(&repo.url, 38);
+
+                                            view()
+                                                .min_h(px(52.0))
                                                 .px_3()
                                                 .py_2()
                                                 .flex_row()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap_2()
+                                                .gap(px(8.0))
                                                 .overflow_hidden()
                                                 .rounded(px(inner_r))
                                                 .border_1()
                                                 .border_color(move || {
-                                                    if is_active {
+                                                    if is_row_editing {
+                                                        theme().primary
+                                                    } else if is_active {
                                                         theme().primary.opacity(0.45)
                                                     } else {
                                                         theme().border
@@ -372,46 +456,169 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                                         theme().muted
                                                     }
                                                 })
-                                                .cursor_pointer()
                                                 .transition_colors()
                                                 .duration(Motion::DUR_FAST)
-                                                .on_press(move || {
-                                                    store.switch_saved_repo(repo_id.clone())
-                                                })
                                                 .child(
-                                                    view()
+                                                    button()
+                                                        .test_id(&format!("repo-switch-{repo_id}"))
                                                         .flex_1()
                                                         .min_w(px(0.0))
-                                                        .gap(px(2.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .overflow_hidden()
+                                                        .cursor_pointer()
+                                                        .on_press(move || {
+                                                            store.switch_saved_repo(
+                                                                id_switch.clone(),
+                                                            )
+                                                        })
+                                                        .child(is_active.then(|| {
+                                                            view().flex_shrink_0().child(app_icon(
+                                                                AppIcon::Shared(TvIcon::Check),
+                                                                15.0,
+                                                                IconColors::primary(is_dark),
+                                                            ))
+                                                        }))
                                                         .child(
-                                                            text(repo.name)
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .number_of_lines(1)
-                                                                .text_color(move || {
-                                                                    if is_active {
-                                                                        theme().accent_foreground
-                                                                    } else {
-                                                                        theme().foreground
-                                                                    }
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            text(safe_url)
-                                                                .text_xs()
-                                                                .number_of_lines(1)
-                                                                .text_color(move || {
-                                                                    theme().muted_foreground
-                                                                }),
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .gap(px(2.0))
+                                                                .child(
+                                                                    text(repo.name)
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .number_of_lines(1)
+                                                                        .text_color(move || {
+                                                                            if is_active {
+                                                                                theme()
+                                                                                    .accent_foreground
+                                                                            } else {
+                                                                                theme().foreground
+                                                                            }
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    text(safe_url)
+                                                                        .text_xs()
+                                                                        .number_of_lines(1)
+                                                                        .text_color(move || {
+                                                                            theme().muted_foreground
+                                                                        }),
+                                                                ),
                                                         ),
                                                 )
-                                                .child(is_active.then(|| {
-                                                    view().flex_shrink_0().child(app_icon(
-                                                        AppIcon::Shared(TvIcon::Check),
-                                                        16.0,
-                                                        IconColors::primary(is_dark),
-                                                    ))
-                                                }))
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .child(
+                                                            button()
+                                                                .test_id(&format!(
+                                                                    "repo-edit-{repo_id}"
+                                                                ))
+                                                                .accessibility_label("编辑名称与地址")
+                                                                .w(px(30.0))
+                                                                .h(px(30.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(Radius::BADGE))
+                                                                .bg(move || theme().secondary)
+                                                                .border_1()
+                                                                .border_color(move || {
+                                                                    theme().border
+                                                                })
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(move || theme().card)
+                                                                })
+                                                                .on_press(move || {
+                                                                    store.start_edit_repo(
+                                                                        repo_for_edit.clone(),
+                                                                    )
+                                                                })
+                                                                .child(app_icon(
+                                                                    AppIcon::Shared(TvIcon::Edit),
+                                                                    14.0,
+                                                                    IconColors::fg(is_dark),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            button()
+                                                                .test_id(&format!(
+                                                                    "repo-refresh-{repo_id}"
+                                                                ))
+                                                                .accessibility_label("刷新订阅")
+                                                                .w(px(30.0))
+                                                                .h(px(30.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(Radius::BADGE))
+                                                                .bg(move || theme().secondary)
+                                                                .border_1()
+                                                                .border_color(move || {
+                                                                    theme().border
+                                                                })
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(move || theme().card)
+                                                                })
+                                                                .on_press(move || {
+                                                                    store.refresh_saved_repo(
+                                                                        id_refresh.clone(),
+                                                                    )
+                                                                })
+                                                                .child(app_icon(
+                                                                    AppIcon::Shared(
+                                                                        TvIcon::Refresh,
+                                                                    ),
+                                                                    14.0,
+                                                                    IconColors::fg(is_dark),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            button()
+                                                                .test_id(&format!(
+                                                                    "repo-delete-{repo_id}"
+                                                                ))
+                                                                .accessibility_label("删除配置")
+                                                                .w(px(30.0))
+                                                                .h(px(30.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(Radius::BADGE))
+                                                                .bg(move || {
+                                                                    theme()
+                                                                        .destructive
+                                                                        .opacity(0.14)
+                                                                })
+                                                                .border_1()
+                                                                .border_color(move || {
+                                                                    theme()
+                                                                        .destructive
+                                                                        .opacity(0.45)
+                                                                })
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_press(move || {
+                                                                    store.delete_saved_repo(
+                                                                        id_delete.clone(),
+                                                                    )
+                                                                })
+                                                                .child(app_icon(
+                                                                    AppIcon::Shared(TvIcon::Trash),
+                                                                    14.0,
+                                                                    IconColors::danger(is_dark),
+                                                                )),
+                                                        ),
+                                                )
                                         })),
                                 )
                             })),

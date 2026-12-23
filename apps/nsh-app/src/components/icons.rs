@@ -40,6 +40,7 @@ pub enum TvIcon {
     Clock,
     Folder,
     Sparkles,
+    Edit,
 }
 
 impl TvIcon {
@@ -137,6 +138,9 @@ impl TvIcon {
             ),
             Self::Sparkles => format!(
                 r#"<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" fill="{color}"/>"#
+            ),
+            Self::Edit => format!(
+                r#"<path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
             ),
         }
     }

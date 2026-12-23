@@ -468,6 +468,40 @@ mod tests {
         assert_eq!(repos[0].url, "https://dc.test/repo/main.json");
         assert_eq!(repos[1].name, "备用仓");
 
+        // 5b. Plain UTF-8 JSON served with spoofed `Content-Type: image/jpeg` (e.g. 王二小 mirror)
+        let parsed_spoofed_img = parse_subscription_bytes(
+            plain_cfg.as_bytes(),
+            Some("image/jpeg"),
+            "http://tvbox.example.top/config",
+            Some("王二小自定义名"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse plain JSON even with spoofed image/jpeg Content-Type");
+        let ParsedSubscription::SingleRepo(spoofed_repo) = parsed_spoofed_img.subscription else {
+            panic!("expected SingleRepo for spoofed image/jpeg JSON");
+        };
+        assert_eq!(spoofed_repo.name, "王二小自定义名");
+        assert_eq!(spoofed_repo.sites.len(), 2);
+
+        // 5c. Direct M3U IPTV live playlist imported directly into config modal
+        let raw_m3u =
+            "#EXTM3U\n#EXTINF:-1 group-title=\"央视\",CCTV-1\nhttp://live.test/cctv1.m3u8\n";
+        let parsed_m3u = parse_subscription_bytes(
+            raw_m3u.as_bytes(),
+            Some("audio/x-mpegurl"),
+            "https://iptv.test/cn.m3u",
+            Some("我的电视直播"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse direct M3U live subscription");
+        let ParsedSubscription::SingleRepo(live_repo) = parsed_m3u.subscription else {
+            panic!("expected SingleRepo for direct M3U");
+        };
+        assert_eq!(live_repo.name, "我的电视直播");
+        assert!(live_repo.sites.is_empty());
+        assert_eq!(live_repo.lives.len(), 1);
+        assert_eq!(live_repo.lives[0].url, "https://iptv.test/cn.m3u");
+
         // 6. Non-TVBox JSON and HTML anti-bot page both return clear errors
         assert!(parse_subscription_bytes(
             br#"{"code":403,"msg":"denied"}"#,

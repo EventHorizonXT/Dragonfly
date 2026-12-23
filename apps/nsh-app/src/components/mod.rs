@@ -5,6 +5,7 @@ pub mod icons;
 pub mod media_art;
 pub mod player_overlay;
 pub mod poster_card;
+pub mod video_surface;
 
 pub use episode_pill::episode_pill;
 pub use icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo, qr_code_view, tv_icon};
@@ -16,3 +17,4 @@ pub use media_art::{
 };
 pub use player_overlay::player_overlay;
 pub use poster_card::poster_card;
+pub use video_surface::native_video_surface;

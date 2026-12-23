@@ -11,6 +11,7 @@ pub mod cms;
 pub mod js;
 pub mod netdisk;
 pub mod search;
+pub mod tvbox_native;
 pub mod webdav;
 
 use std::collections::HashMap;
@@ -28,6 +29,10 @@ pub use cms::{
 pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
 pub use netdisk::{NetDiskProvider, NetDiskSpider};
 pub use search::{AggregateSearchConfig, AggregateSearcher, SearchTarget};
+pub use tvbox_native::{
+    detect_native_csp, looks_like_direct_stream, resolve_play_via_parses, AlistSpider,
+    AppYsV2Spider, DoubanSpider, NativeCspKind, XbpqSpider,
+};
 pub use webdav::{parse_propfind_xml, DavEntry, WebDavSpider};
 
 /// Unified spider engine contract shared across CMS, QuickJS, WebDAV, and NetDisk sources.
@@ -70,7 +75,8 @@ pub fn is_webdav_site(site: &SiteConfig) -> bool {
 }
 
 /// Returns `true` if Dragonfly's native Rust / QuickJS engine can execute this site directly
-/// (filtering out Android-only Java JAR `csp_*` spiders that cannot run without a JVM).
+/// (including native implementations of `csp_Douban`, `csp_AppYsV2`, `csp_XBPQ`, `csp_XYQ`,
+/// `csp_Alist`, `csp_WebDAV`, plus CatVod JS / drpy2 / CMS JSON / CMS XML / TVBox T4 / WebDAV / NetDisk).
 pub fn is_site_runnable(site: &SiteConfig) -> bool {
     let api = site.api.trim();
     if api.is_empty() {
@@ -82,6 +88,9 @@ pub fn is_site_runnable(site: &SiteConfig) -> bool {
             api_lower.starts_with("http://") || api_lower.starts_with("https://")
         }
         SiteType::Js => {
+            if detect_native_csp(site).is_some() {
+                return true;
+            }
             if api_lower.starts_with("csp_") || api_lower.ends_with(".jar") {
                 return false;
             }
@@ -123,18 +132,23 @@ pub fn create_spider(
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
-                "站点「{}」使用安卓 JAR/CSP 爬虫（{}），当前原生内核暂不支持直接执行",
+                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），当前非安卓 JVM 环境暂无法直接执行",
                 site.name, site.api
             ),
         });
     }
     match site.site_type {
         SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::with_client(site, client)?)),
-        SiteType::Js => Ok(Arc::new(JsSpider::new(
-            site,
-            JsSandboxConfig::default(),
-            None,
-        ))),
+        SiteType::Js => {
+            if let Some(kind) = detect_native_csp(&site) {
+                return create_native_csp_spider(kind, site, Duration::from_secs(10));
+            }
+            Ok(Arc::new(JsSpider::new(
+                site,
+                JsSandboxConfig::default(),
+                None,
+            )))
+        }
         SiteType::WebDav => {
             if is_webdav_site(&site) {
                 Ok(Arc::new(WebDavSpider::with_client(site, client)))
@@ -147,6 +161,33 @@ pub fn create_spider(
             site_key: site.key,
             message: format!("Unsupported spider site type {other:?}"),
         }),
+    }
+}
+
+fn create_native_csp_spider(
+    kind: NativeCspKind,
+    mut site: SiteConfig,
+    timeout: Duration,
+) -> Result<Arc<dyn SpiderEngine>, AppError> {
+    match kind {
+        NativeCspKind::Douban => Ok(Arc::new(DoubanSpider::new(site, timeout)?)),
+        NativeCspKind::AppYsV2 => Ok(Arc::new(AppYsV2Spider::new(site, timeout)?)),
+        NativeCspKind::Xbpq => Ok(Arc::new(XbpqSpider::new(site, timeout)?)),
+        NativeCspKind::Alist => Ok(Arc::new(AlistSpider::new(site, timeout)?)),
+        NativeCspKind::WebDav => {
+            // Promote `ext` URL into `site.api` when `csp_WebDAV` specifies server inside `ext`
+            if let Some(url) = site.ext.as_ref().and_then(|v| {
+                v.as_str().map(ToOwned::to_owned).or_else(|| {
+                    v.get("url")
+                        .or_else(|| v.get("server"))
+                        .and_then(|u| u.as_str())
+                        .map(ToOwned::to_owned)
+                })
+            }) {
+                site.api = url;
+            }
+            Ok(Arc::new(WebDavSpider::new(site, timeout)?))
+        }
     }
 }
 
@@ -169,21 +210,26 @@ pub fn create_spider_with_storage(
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
-                "站点「{}」使用安卓 JAR/CSP 爬虫（{}），当前原生内核暂不支持直接执行",
+                "站点「{}」使用安卓专用 DEX/JAR 爬虫（{}），当前非安卓 JVM 环境暂无法直接执行",
                 site.name, site.api
             ),
         });
     }
     match site.site_type {
         SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::new(site, timeout)?)),
-        SiteType::Js => Ok(Arc::new(JsSpider::new(
-            site,
-            JsSandboxConfig {
-                exec_timeout: timeout,
-                ..JsSandboxConfig::default()
-            },
-            storage,
-        ))),
+        SiteType::Js => {
+            if let Some(kind) = detect_native_csp(&site) {
+                return create_native_csp_spider(kind, site, timeout);
+            }
+            Ok(Arc::new(JsSpider::new(
+                site,
+                JsSandboxConfig {
+                    exec_timeout: timeout,
+                    ..JsSandboxConfig::default()
+                },
+                storage,
+            )))
+        }
         SiteType::WebDav => {
             if is_webdav_site(&site) {
                 Ok(Arc::new(WebDavSpider::new(site, timeout)?))
@@ -983,9 +1029,16 @@ mod tests {
 
     #[tokio::test]
     async fn site_runnability_null_safe_cms_and_t4_http_spider_work() {
-        // 1. Distinguish Android Java JAR `csp_*` from QuickJS `.js` and TVBox T4 HTTP vs WebDAV
-        let csp_jar = test_site("Douban", SiteType::Js, "csp_Douban", true);
+        // 1. Distinguish Android-only DEX JAR `csp_*Guard` from native Rust `csp_Douban`/`csp_XBPQ`/`csp_AppYsV2`, QuickJS, T4, and WebDAV
+        let csp_jar = test_site("WoGG", SiteType::Js, "csp_WoGGGuard", true);
         assert!(!is_site_runnable(&csp_jar));
+
+        let douban_native = test_site("Douban", SiteType::Js, "csp_Douban", true);
+        assert!(is_site_runnable(&douban_native));
+
+        let mut xbpq_site = test_site("xbpq_demo", SiteType::Js, "csp_XBPQ", true);
+        xbpq_site.ext = Some(serde_json::json!({"主页url": "http://127.0.0.1/"}));
+        assert!(is_site_runnable(&xbpq_site));
 
         let real_js = test_site(
             "drpy_ok",
@@ -1063,6 +1116,146 @@ mod tests {
             playable.headers.get("Referer").map(String::as_str),
             Some("https://t4.test/")
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_tvbox_spiders_xbpq_appysv2_parses_and_catvod_imports_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (ct, body) = if path.starts_with("/appys/nav") {
+                    (
+                        "application/json",
+                        r#"{"list":[{"type_id":1,"type_name":"电影"}]}"#,
+                    )
+                } else if path.starts_with("/appys/video_detail") {
+                    (
+                        "application/json",
+                        r#"{"data":{"vod_id":7,"vod_name":"流浪地球","vod_pic":"https://img.test/7.jpg","vod_play_from":"蓝光","vod_play_url":"正片$https://cdn.test/7.m3u8"}}"#,
+                    )
+                } else if path.starts_with("/appys/video") {
+                    (
+                        "application/json",
+                        r#"{"list":[{"vod_id":7,"vod_name":"流浪地球","vod_pic":"https://img.test/7.jpg","vod_remarks":"4K"}]}"#,
+                    )
+                } else if path.starts_with("/xbpq/home") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<html><body><div class="card"><a href="/xbpq/vod/1" title="黑客帝国">黑客帝国</a><img src="/pic/1.jpg"/><span>HD</span></div></body></html>"#,
+                    )
+                } else if path.starts_with("/xbpq/vod/1") {
+                    (
+                        "text/html; charset=utf-8",
+                        r#"<html><body><h1>黑客帝国</h1><div class="line"><span>极速线</span></div><div class="eps"><a href="https://cdn.test/matrix.m3u8">正片</a></div></body></html>"#,
+                    )
+                } else {
+                    (
+                        "application/json",
+                        r#"{"url":"https://parsed.test/real.m3u8","header":{"Referer":"https://parsed.test/"}}"#,
+                    )
+                };
+
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. AppYsV2 native spider
+        let mut appys = test_site("appys", SiteType::Js, "csp_AppYsV2", true);
+        appys.ext = Some(serde_json::Value::String(format!("http://{addr}/appys")));
+        let appys_engine = create_spider_with_timeout(appys, Duration::from_secs(5)).unwrap();
+        let (cats, items) = appys_engine.home().await.unwrap();
+        assert_eq!(cats[0].type_name, "电影");
+        assert_eq!(items[0].title, "流浪地球");
+        let det = appys_engine.detail("7").await.unwrap();
+        assert_eq!(
+            det.play_sources[0].episodes[0].url,
+            "https://cdn.test/7.m3u8"
+        );
+
+        // 2. XBPQ native spider
+        let mut xbpq = test_site("xbpq", SiteType::Js, "csp_XBPQ", true);
+        xbpq.ext = Some(serde_json::json!({
+            "主页url": format!("http://{addr}/xbpq/home"),
+            "分类": "电影$1#剧集$2",
+            "数组": "<div class=\"card\">&&</div>",
+            "标题": "title=\"&&\"",
+            "图片": "src=\"&&\"",
+            "副标题": "<span>&&</span>",
+            "链接": "href=\"&&\"",
+            "线路数组": "<div class=\"line\">&&</div>",
+            "线路标题": "<span>&&</span>",
+            "播放数组": "<div class=\"eps\">&&</div>",
+            "播放列表": "<a&&</a>"
+        }));
+        let xbpq_engine = create_spider_with_timeout(xbpq, Duration::from_secs(5)).unwrap();
+        let (xcats, xitems) = xbpq_engine.home().await.unwrap();
+        assert_eq!(xcats.len(), 2);
+        assert_eq!(xitems[0].title, "黑客帝国");
+        let xdet = xbpq_engine.detail(&xitems[0].vod_id).await.unwrap();
+        assert_eq!(xdet.play_sources[0].flag, "极速线");
+        assert_eq!(
+            xdet.play_sources[0].episodes[0].url,
+            "https://cdn.test/matrix.m3u8"
+        );
+
+        // 3. TVBox JSON `parses` resolution
+        let parses = vec![core_model::ParseConfig {
+            name: "JSON解析".into(),
+            parse_type: 1,
+            url: format!("http://{addr}/parse?url="),
+            ext: None,
+        }];
+        let resolved = resolve_play_via_parses(
+            &parses,
+            "https://v.qq.com/x/cover/demo.html",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("JSON parser resolves webpage URL");
+        assert_eq!(resolved.url, "https://parsed.test/real.m3u8");
+
+        // 4. CatVod JS script with `import { load, _ } from 'assets://js/lib/cat.js'`
+        let cat_script = r#"
+            import { load, _ } from 'assets://js/lib/cat.js';
+            export default {
+                init() {},
+                home() {
+                    const $ = load('<ul><li class="m">三体</li></ul>');
+                    const title = _.trim($('li.m').text());
+                    return JSON.stringify({
+                        class: [{ type_id: '1', type_name: '科幻' }],
+                        list: [{ vod_id: '1', vod_name: title, vod_pic: '', vod_remarks: 'JS' }]
+                    });
+                }
+            };
+        "#;
+        let cat_site = test_site("cat_imp", SiteType::Js, "inline://cat_imp.js", true);
+        let cat_spider =
+            JsSpider::from_source(cat_site, cat_script, JsSandboxConfig::default(), None);
+        let (ccats, citems) = cat_spider.home().await.expect("CatVod JS with ES import");
+        assert_eq!(ccats[0].type_name, "科幻");
+        assert_eq!(citems[0].title, "三体");
 
         server.await.unwrap();
     }

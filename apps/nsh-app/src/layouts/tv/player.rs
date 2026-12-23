@@ -10,6 +10,7 @@ use core_player::PlayerState;
 use nsh_core::prelude::*;
 
 use crate::components::icons::{TvIcon, tv_icon};
+use crate::components::native_video_surface;
 use crate::design::Radius;
 use crate::state::{AppStore, format_duration_ms};
 
@@ -22,6 +23,7 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
         .flex_1()
         .bg(rgb(0x04060a))
         .justify_between()
+        .child(native_video_surface(store))
         // Top Bar (shown whenever OSD is visible OR playback is paused)
         .child(when(
             move || {

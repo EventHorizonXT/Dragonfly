@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use crate::components::episode_pill::episode_pill_sized;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{friendly_line_name, media_art_frame, safe_url_summary};
-use crate::components::player_overlay;
+use crate::components::{native_video_surface, player_overlay};
 use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
 use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
@@ -44,7 +44,8 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 .test_id("player-video-stage")
                                 .absolute()
                                 .inset_0()
-                                .pointer_events(PointerEvents::None),
+                                .pointer_events(PointerEvents::None)
+                                .child(native_video_surface(store)),
                         )
                         .child(
                             view()
@@ -329,6 +330,8 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                         .gradient_from(rgba(0x00000066))
                                         .gradient_to(rgba(0x000000dd)),
                                 )
+                                // Native hardware video surface renders cleanly above fallback art, behind HUD
+                                .child(native_video_surface(store))
                                 // Stage tap hitbox placed BEHIND HUD host so clicking HUD buttons never toggles HUD off!
                                 .child(
                                     view()

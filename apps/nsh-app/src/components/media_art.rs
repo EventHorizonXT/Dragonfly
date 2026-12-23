@@ -78,10 +78,22 @@ pub fn site_type_label(site_type: SiteType) -> &'static str {
     }
 }
 
-/// Returns the precise protocol label for a concrete `SiteConfig` (distinguishing JAR vs JS & T4 vs WebDAV).
+/// Returns the precise protocol label for a concrete `SiteConfig` (distinguishing native CSP, JAR, JS, T4, and WebDAV).
 pub fn site_protocol_label(site: &SiteConfig) -> &'static str {
-    if site.site_type == SiteType::Js && !core_spider::is_site_runnable(site) {
-        return "安卓 JAR";
+    if site.site_type == SiteType::Js {
+        if let Some(kind) = core_spider::detect_native_csp(site) {
+            return match kind {
+                core_spider::NativeCspKind::Douban => "豆瓣片单",
+                core_spider::NativeCspKind::AppYsV2 => "AppYsV2",
+                core_spider::NativeCspKind::Xbpq => "XBPQ",
+                core_spider::NativeCspKind::Alist => "Alist",
+                core_spider::NativeCspKind::WebDav => "WebDAV",
+            };
+        }
+        if !core_spider::is_site_runnable(site) {
+            return "安卓 JAR";
+        }
+        return "QuickJS";
     }
     if site.site_type == SiteType::WebDav {
         return if core_spider::is_webdav_site(site) {

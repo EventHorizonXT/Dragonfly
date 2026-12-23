@@ -39,22 +39,36 @@ async fn fetch_text_resource(
     timeout: std::time::Duration,
 ) -> Result<String, core_model::AppError> {
     let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:text/plain;base64,") {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .map_err(|e| core_model::AppError::Network(format!("Invalid inline live data: {e}")))?;
+        return String::from_utf8(bytes)
+            .map(|s| s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string())
+            .map_err(|e| core_model::AppError::Network(format!("Invalid UTF-8 live data: {e}")));
+    }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let decoded = rest.replace("%20", " ");
         let local_path = std::path::PathBuf::from(decoded);
-        return std::fs::read_to_string(&local_path).map_err(|e| {
-            core_model::AppError::Network(format!(
-                "Failed to read local live resource '{}': {e}",
-                local_path.display()
-            ))
-        });
+        return std::fs::read_to_string(&local_path)
+            .map(|s| s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string())
+            .map_err(|e| {
+                core_model::AppError::Network(format!(
+                    "Failed to read local live resource '{}': {e}",
+                    local_path.display()
+                ))
+            });
     }
 
     let lower = trimmed.to_ascii_lowercase();
     let is_local = lower.contains("://127.0.0.1")
         || lower.contains("://localhost")
         || lower.contains("://[::1]");
-    let ua = user_agent.unwrap_or("okhttp/3.15");
+    let ua = user_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("okhttp/3.15");
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(10))

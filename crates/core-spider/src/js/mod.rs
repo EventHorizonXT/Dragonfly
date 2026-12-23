@@ -792,6 +792,8 @@ fn build_http_client(
         .user_agent("okhttp/3.15");
     if is_local {
         builder = builder.no_proxy();
+    } else {
+        builder = builder.danger_accept_invalid_certs(true);
     }
     builder
         .build()
@@ -833,12 +835,48 @@ fn map_js_err(site_key: &str) -> impl Fn(rquickjs::Error) -> AppError + '_ {
     }
 }
 
-/// Normalizes ES module `export default` syntax so scripts evaluate smoothly in
-/// standard QuickJS global script mode while still supporting CommonJS `module.exports`.
+/// Normalizes ES module `import` and `export default` syntax so real CatVod JS and `drpy`
+/// scripts evaluate smoothly in QuickJS global script mode with built-in `cat.js`/`CryptoJS` shims.
 fn normalize_es_module_script(script: &str) -> String {
-    let mut out = script.to_string();
+    let mut lines_out = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("import ") && trimmed.contains(" from ") {
+            // Shim common CatVod JS imports (`assets://js/lib/cat.js`, `crypto-js`, etc.)
+            // onto our built-in globals so scripts run cleanly without external bundle files.
+            if let Some(after_imp) = trimmed.strip_prefix("import ") {
+                if let Some((binding, _from)) = after_imp.split_once(" from ") {
+                    let b = binding.trim();
+                    if b.starts_with('{') && b.ends_with('}') {
+                        lines_out.push(format!("const {b} = globalThis.__cat_lib__;"));
+                        continue;
+                    } else if !b.is_empty() && b != "*" && !b.contains('*') {
+                        if b.to_ascii_lowercase().contains("crypto") {
+                            lines_out.push(format!("const {b} = globalThis.CryptoJS;"));
+                        } else {
+                            lines_out.push(format!("const {b} = globalThis.__cat_lib__;"));
+                        }
+                        continue;
+                    }
+                }
+            }
+            lines_out.push(format!("// stripped: {trimmed}"));
+            continue;
+        }
+        lines_out.push(line.to_string());
+    }
+    let mut out = lines_out.join("\n");
     if out.contains("export default") {
         out = out.replacen("export default", "globalThis.__spider__ =", 1);
+    }
+    if out.contains("export function ") {
+        out = out.replace("export function ", "function ");
+    }
+    if out.contains("export const ") {
+        out = out.replace("export const ", "const ");
+    }
+    if out.contains("export let ") {
+        out = out.replace("export let ", "let ");
     }
     out
 }
@@ -917,6 +955,105 @@ globalThis.aesCbcEncrypt = (p, k, iv) => __omnibox_aes_enc(String(p || ""), Stri
 globalThis.aesCbcDecrypt = (c, k, iv) => __omnibox_aes_dec(String(c || ""), String(k || ""), String(iv || ""));
 globalThis.urlEncode = (s) => __omnibox_url_enc(String(s || ""));
 globalThis.urlDecode = (s) => __omnibox_url_dec(String(s || ""));
+globalThis.log = (...args) => {};
+globalThis.print = (...args) => {};
+
+// Common drpy / CatVod HTTP aliases
+globalThis.request = function(url, options) {
+  const res = globalThis.req(url, options || {});
+  return res.content || "";
+};
+globalThis.fetch = globalThis.request;
+globalThis.getHtml = globalThis.request;
+globalThis.post = function(url, options) {
+  const opts = Object.assign({}, options || {}, { method: "POST" });
+  return globalThis.request(url, opts);
+};
+
+// Lightweight CryptoJS & lodash (`_`) & cheerio (`load`) shims for real CatVod JS spiders
+globalThis.CryptoJS = {
+  enc: {
+    Utf8: {
+      parse: (s) => String(s || ""),
+      stringify: (w) => String(w || ""),
+    },
+    Base64: {
+      parse: (s) => globalThis.base64Decode(String(s || "")),
+      stringify: (w) => globalThis.base64Encode(String(w || "")),
+    },
+    Hex: {
+      parse: (s) => String(s || ""),
+      stringify: (w) => String(w || ""),
+    },
+  },
+  mode: { CBC: "CBC", ECB: "ECB" },
+  pad: { Pkcs7: "Pkcs7", ZeroPadding: "ZeroPadding" },
+  MD5: (s) => ({ toString: () => globalThis.md5(String(s || "")) }),
+  AES: {
+    encrypt: (plain, key, opts) => ({
+      toString: () => globalThis.aesCbcEncrypt(String(plain || ""), String(key || ""), String((opts && opts.iv) || "")),
+    }),
+    decrypt: (cipher, key, opts) => ({
+      toString: () => globalThis.aesCbcDecrypt(String(cipher || ""), String(key || ""), String((opts && opts.iv) || "")),
+    }),
+  },
+};
+
+globalThis._ = {
+  isEmpty: (v) => v == null || (typeof v === "string" || Array.isArray(v) ? v.length === 0 : Object.keys(v).length === 0),
+  isArray: Array.isArray,
+  isString: (v) => typeof v === "string",
+  isObject: (v) => v !== null && typeof v === "object",
+  map: (arr, fn) => (Array.isArray(arr) ? arr.map(fn) : []),
+  filter: (arr, fn) => (Array.isArray(arr) ? arr.filter(fn) : []),
+  find: (arr, fn) => (Array.isArray(arr) ? arr.find(fn) : undefined),
+  each: (arr, fn) => { if (Array.isArray(arr)) arr.forEach(fn); else if (arr && typeof arr === "object") Object.keys(arr).forEach((k) => fn(arr[k], k)); },
+  forEach: (arr, fn) => globalThis._.each(arr, fn),
+  uniq: (arr) => Array.from(new Set(arr || [])),
+  trim: (s) => String(s || "").trim(),
+  split: (s, sep) => String(s || "").split(sep),
+  join: (arr, sep) => (Array.isArray(arr) ? arr.join(sep) : ""),
+  cloneDeep: (v) => JSON.parse(JSON.stringify(v)),
+};
+
+globalThis.load = function(htmlStr) {
+  const rootHtml = String(htmlStr || "");
+  function wrapNodes(nodes) {
+    const arr = Array.isArray(nodes) ? nodes : [];
+    const obj = {
+      length: arr.length,
+      each(fn) { arr.forEach((n, i) => fn(i, n)); return obj; },
+      map(fn) { return { get: () => arr.map((n, i) => fn(i, n)) }; },
+      toArray() { return arr.slice(); },
+      first() { return wrapNodes(arr.length ? [arr[0]] : []); },
+      eq(i) { return wrapNodes(arr[i] ? [arr[i]] : []); },
+      find(sel) {
+        const out = [];
+        arr.forEach((n) => { out.push(...jsp.pdfa(n, sel)); });
+        return wrapNodes(out);
+      },
+      text() { return arr.length ? jsp.pdfh(arr[0], "Text") : ""; },
+      attr(name) { return arr.length ? jsp.pdfh(arr[0], `*&&${name}`) : ""; },
+      html() { return arr[0] || ""; },
+    };
+    arr.forEach((n, i) => { obj[i] = n; });
+    return obj;
+  }
+  return function $(sel) {
+    if (typeof sel !== "string") return wrapNodes([String(sel || "")]);
+    return wrapNodes(jsp.pdfa(rootHtml, sel));
+  };
+};
+
+globalThis.__cat_lib__ = {
+  load: globalThis.load,
+  _: globalThis._,
+  Crypto: globalThis.CryptoJS,
+  CryptoJS: globalThis.CryptoJS,
+  req: globalThis.req,
+  local: globalThis.local,
+  jsp: globalThis.jsp,
+};
 
 function __drpyParseList(html, ruleSpec, host) {
   if (!ruleSpec) return [];
@@ -950,11 +1087,29 @@ function __drpyAdapter(rule) {
     home(_filter) {
       const names = String(rule.class_name || "").split("&").filter(Boolean);
       const urls = String(rule.class_url || "").split("&").filter(Boolean);
-      const classes = names.map((n, i) => ({ type_id: urls[i] || n, type_name: n }));
+      let classes = names.map((n, i) => ({ type_id: urls[i] || n, type_name: n }));
+      let homeHtml = "";
+      if (classes.length === 0 && rule.class_parse) {
+        homeHtml = fetchHtml(host + "/");
+        const cp = String(rule.class_parse).split(";").map(s => s.trim());
+        const nodes = jsp.pdfa(homeHtml, cp[0] || "");
+        const reStr = cp[3] || "";
+        const re = reStr ? new RegExp(reStr) : null;
+        classes = nodes.map(n => {
+          const name = cp[1] ? jsp.pdfh(n, cp[1]) : jsp.pdfh(n, "Text");
+          let id = cp[2] ? jsp.pdfh(n, cp[2]) : "";
+          if (re && id) {
+            const m = id.match(re);
+            if (m && m[1]) id = m[1];
+          }
+          return { type_id: id, type_name: name };
+        }).filter(c => c.type_id && c.type_name);
+      }
       let list = [];
-      if (rule["推荐"] && rule["推荐"] !== "*") {
-        const html = fetchHtml(host + "/");
-        list = __drpyParseList(html, rule["推荐"], host);
+      const recSpec = rule["推荐"] === "*" ? rule["一级"] : rule["推荐"];
+      if (recSpec && recSpec !== "*") {
+        if (!homeHtml) homeHtml = fetchHtml(host + "/");
+        list = __drpyParseList(homeHtml, recSpec, host);
       }
       return JSON.stringify({ class: classes, list });
     },

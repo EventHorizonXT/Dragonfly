@@ -806,6 +806,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 name = "core-live"
 version = "26.12.23"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "core-model",
  "quick-xml",

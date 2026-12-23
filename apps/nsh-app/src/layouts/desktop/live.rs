@@ -14,6 +14,7 @@ use crate::components::media_art::{
     epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
     safe_url_summary,
 };
+use crate::components::native_video_surface;
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
     apply_liquid_glass, status_badge,
@@ -184,6 +185,8 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                     .h(px(if fullscreen { 720.0 } else { stage_h }));
                 if fullscreen { stage.flex_1() } else { stage }
             }
+            .relative()
+            .overflow_hidden()
             .p_5()
             .rounded(px(if fullscreen { 0.0 } else { Radius::CARD }))
             .border_curve(BorderCurve::Continuous)
@@ -195,6 +198,7 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                 AdaptiveColor::new(rgba(0xffffff1a), rgba(0xffffff1a))
             })
             .justify_between()
+            .child(native_video_surface(store))
             .child(
                 view()
                     .flex_row()
@@ -293,19 +297,26 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                             })),
                     ),
             )
-            .child(
-                view().items_center().gap_2().child(
-                    text(move || {
-                        store
-                            .active_live_channel
-                            .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                            .unwrap_or_else(|| "请选择右侧频道或拖入 M3U/TXT 文件".to_string())
-                    })
-                    .text_size(px(28.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(white()),
-                ),
-            )
+            .child(when(
+                move || {
+                    store.is_headless_runtime.get()
+                        || !matches!(store.player_state.get(), PlayerState::Playing)
+                        || store.active_live_channel.with(Option::is_none)
+                },
+                move || {
+                    view().items_center().gap_2().child(
+                        text(move || {
+                            store
+                                .active_live_channel
+                                .with(|c| c.as_ref().map(|ch| ch.name.clone()))
+                                .unwrap_or_else(|| "请选择右侧频道或拖入 M3U/TXT 文件".to_string())
+                        })
+                        .text_size(px(28.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(white()),
+                    )
+                },
+            ))
             .child(
                 view()
                     .flex_row()
@@ -574,6 +585,62 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 .child(app_icon(AppIcon::Close, 15.0, IconColors::muted(is_dark))),
                         ),
                 )
+                // Live source switcher when repo provides multiple IPTV playlists (FongMi parity)
+                .child(dynamic(move || {
+                    let sources = store.live_sources.get();
+                    if sources.len() <= 1 {
+                        return None;
+                    }
+                    let active_idx = store.active_live_source_index.get();
+                    Some(
+                        scroll()
+                            .horizontal()
+                            .child(view().flex_row().gap(px(6.0)).children(
+                                sources.into_iter().enumerate().map(move |(i, src)| {
+                                    let selected = i == active_idx;
+                                    button()
+                                        .test_id(&format!("desktop-live-source-{i}"))
+                                        .h(px(28.0))
+                                        .px_2()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .rounded(px(Radius::BADGE))
+                                        .bg(move || {
+                                            if selected {
+                                                theme().accent
+                                            } else {
+                                                theme().muted
+                                            }
+                                        })
+                                        .border_1()
+                                        .border_color(move || {
+                                            if selected {
+                                                theme().primary.opacity(0.6)
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .on_press(move || store.select_live_source_index(i))
+                                        .child(
+                                            text(src.name)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1)
+                                                .text_color(move || {
+                                                    if selected {
+                                                        theme().accent_foreground
+                                                    } else {
+                                                        theme().muted_foreground
+                                                    }
+                                                }),
+                                        )
+                                }),
+                            )),
+                    )
+                }))
                 // EPG Current + Next + real clamped progress bar placed directly under header
                 // so sparse channel lists NEVER create a huge empty chasm above EPG!
                 .child(dynamic(move || {

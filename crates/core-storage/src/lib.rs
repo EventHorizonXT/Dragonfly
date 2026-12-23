@@ -234,6 +234,72 @@ impl Storage {
         .await
     }
 
+    /// Renames a saved repository in place while preserving its ID, URL, cached JSON, and active flag.
+    pub async fn rename_repo(
+        &self,
+        repo_id: impl Into<String>,
+        new_name: impl Into<String>,
+    ) -> Result<bool, AppError> {
+        let repo_id = repo_id.into();
+        let new_name = new_name.into().trim().to_string();
+        if new_name.is_empty() {
+            return Err(AppError::Storage("配置名称不能为空".into()));
+        }
+        let now = Utc::now().timestamp();
+        self.run_blocking(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE repos SET name = ?2, updated_at = ?3 WHERE id = ?1;",
+                    params![repo_id, new_name, now],
+                )
+                .map_err(map_sql_err)?;
+            Ok(affected > 0)
+        })
+        .await
+    }
+
+    /// Atomically replaces an existing repository record (e.g., when editing its URL changes the ID).
+    pub async fn replace_repo(
+        &self,
+        old_repo_id: impl Into<String>,
+        replacement: RepoRecord,
+    ) -> Result<(), AppError> {
+        let old_repo_id = old_repo_id.into();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            if replacement.is_active {
+                tx.execute("UPDATE repos SET is_active = 0;", [])
+                    .map_err(map_sql_err)?;
+            }
+            if old_repo_id != replacement.id {
+                tx.execute("DELETE FROM repos WHERE id = ?1;", params![old_repo_id])
+                    .map_err(map_sql_err)?;
+            }
+            tx.execute(
+                "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                     name = excluded.name,
+                     url = excluded.url,
+                     raw_json = excluded.raw_json,
+                     is_active = excluded.is_active,
+                     updated_at = excluded.updated_at;",
+                params![
+                    replacement.id,
+                    replacement.name,
+                    replacement.url,
+                    replacement.raw_json,
+                    i32::from(replacement.is_active),
+                    replacement.updated_at,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // 2. Watch History (`watch_history` table)
     // -------------------------------------------------------------------------

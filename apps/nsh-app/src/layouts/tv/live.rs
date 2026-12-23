@@ -11,6 +11,7 @@
 use nsh_core::prelude::*;
 
 use crate::components::icons::{TvIcon, tv_icon};
+use crate::components::native_video_surface;
 use crate::state::AppStore;
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
@@ -22,6 +23,7 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
         .flex_1()
         .bg(rgb(0x04060a))
         .justify_between()
+        .child(native_video_surface(store))
         // Top Status Row: LIVE pill + live clock & numeric digit zap HUD
         .child(
             view()

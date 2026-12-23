@@ -102,10 +102,26 @@ impl CmsSpider {
             site_key: self.site.key.clone(),
             message: format!("Invalid CMS API URL '{}': {e}", self.site.api),
         })?;
-        if !params.is_empty() {
+        // TVBox T4 servers accept an optional `ext` parameter from the site config
+        let ext_param = if self.format == CmsFormat::TvBoxT4 {
+            self.site.ext.as_ref().and_then(|v| match v {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                serde_json::Value::Object(m) if !m.is_empty() => Some(v.to_string()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if !params.is_empty() || ext_param.is_some() {
+            let has_ext = url.query().unwrap_or("").contains("ext=");
             let mut pairs = url.query_pairs_mut();
             for (k, v) in params {
                 pairs.append_pair(k, v);
+            }
+            if let Some(ext) = ext_param {
+                if !has_ext {
+                    pairs.append_pair("ext", &ext);
+                }
             }
         }
         Ok(url)

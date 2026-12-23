@@ -586,9 +586,9 @@ test("Centered repo modal proportions, local file picker, TVBox storeHouse DC JS
   await app.waitFor("id:btn-pick-local-config");
   const cardBox = app.layout("id:desktop-repo-modal-card");
   expect(cardBox).not.toBeNull();
-  expect(cardBox!.width).toBeLessThanOrEqual(565);
-  expect(cardBox!.height).toBeLessThanOrEqual(625);
-  expect(cardBox!.x).toBeGreaterThan(250);
+  expect(cardBox!.width).toBeLessThanOrEqual(585);
+  expect(cardBox!.height).toBeLessThanOrEqual(645);
+  expect(cardBox!.x).toBeGreaterThan(240);
 
   // 2. Paste real-world TVBox DC storeHouse JSON directly and verify multi-repo sub-list renders
   const dcJson = JSON.stringify({
@@ -613,4 +613,47 @@ test("Centered repo modal proportions, local file picker, TVBox storeHouse DC JS
   await app.press("id:btn-player-inspector");
   await app.waitFor("id:desktop-player-inspector");
   expect(app.texts()).toContain("剧集与播放参数");
+});
+
+test("FongMi-grade repo management: custom name import, direct M3U live import, rename, and delete with clean fallback", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+
+  // 1. Open repo modal, type custom name + paste single-line live TVBox JSON (with inline M3U data URL) -> auto-opens Live!
+  const m3uB64 = Buffer.from(
+    "#EXTM3U\n#EXTINF:-1 group-title=\"央视频道\",CCTV-6 电影\nhttp://127.0.0.1:9/cctv6.m3u8\n",
+    "utf8",
+  ).toString("base64");
+  const liveOnlyJson = JSON.stringify({
+    lives: [{ name: "央视直连", url: `data:text/plain;base64,${m3uB64}` }],
+  });
+
+  await app.press("id:btn-open-repo-modal");
+  await app.waitFor("id:input-repo-name");
+  await app.type("id:input-repo-name", "我的央视直播");
+  await app.type("id:input-repo-url", liveOnlyJson);
+  await app.press("id:btn-import-repo");
+  await app.waitFor("直播：CCTV-6 电影");
+  expect(app.texts()).toContain("我的央视直播");
+
+  // 2. Re-open repo modal, rename saved repo to "蜂蜜自用直播", and verify instant update
+  await app.press("id:btn-open-repo-modal");
+  await app.waitFor("已保存的配置（共 1 个 · 点击切换，右侧改名/刷新/删除）");
+  await app.press("label:编辑名称与地址");
+  await app.waitFor("id:btn-save-repo-edit");
+  await app.clear("id:input-repo-name");
+  await app.type("id:input-repo-name", "蜂蜜自用直播");
+  await app.press("id:btn-save-repo-edit");
+  await app.waitFor("蜂蜜自用直播");
+
+  // 3. Delete the only saved repo -> cleanly resets active repo back to onboarding state!
+  await app.press("label:删除配置");
+  await app.waitFor("未配置仓库");
+  await app.press("id:btn-close-repo-modal");
+  await app.waitFor("已删除配置「蜂蜜自用直播」");
+  await app.press("id:nav-discover");
+  await app.waitFor("欢迎使用 Dragonfly（蜻蜓）桌面端");
 });

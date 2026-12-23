@@ -59,7 +59,16 @@ pub fn parse_subscription_bytes_with_key(
     filter_options: &ConfigFilterOptions,
     aes_key: Option<&str>,
 ) -> Result<ParsedPayload, AppError> {
-    let (decoded_json, value) = decode_and_parse_value_with_key(raw, content_type, aes_key)?;
+    let (decoded_json, value) = match decode_and_parse_value_with_key(raw, content_type, aes_key) {
+        Ok(pair) => pair,
+        Err(json_err) => {
+            // Support direct M3U / `#genre#` TXT IPTV live playlist URLs/files (just like FongMi TV!)
+            if let Some(live_payload) = try_wrap_direct_live_playlist(raw, source_url, repo_name) {
+                return Ok(live_payload);
+            }
+            return Err(json_err);
+        }
+    };
     let base_url = Url::parse(source_url).ok();
 
     if !value.is_object() {
@@ -269,6 +278,91 @@ pub fn stable_repo_id(url: &str) -> String {
     hasher.update(url.trim().as_bytes());
     let digest = hasher.finalize();
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Detects a direct IPTV M3U or `#genre#` TXT playlist (often pasted directly into FongMi/TVBox)
+/// and wraps it as a valid single-repo subscription containing that live source.
+fn try_wrap_direct_live_playlist(
+    raw: &[u8],
+    source_url: &str,
+    repo_name: Option<&str>,
+) -> Option<ParsedPayload> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::GB18030.decode(raw).0.into_owned(),
+    };
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text).trim();
+    let is_m3u = trimmed.starts_with("#EXTM3U")
+        || trimmed.lines().take(5).any(|l| {
+            let t = l.trim();
+            t.starts_with("#EXTM3U") || t.starts_with("#EXTINF:")
+        });
+    let is_txt_live = trimmed.contains("#genre#")
+        || trimmed.lines().take(12).any(|l| {
+            l.split_once(',')
+                .is_some_and(|(ch, u)| !ch.trim().is_empty() && u.trim().starts_with("http"))
+        });
+
+    if !is_m3u && !is_txt_live {
+        return None;
+    }
+
+    let name = repo_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let inferred = infer_repo_name(source_url);
+            if inferred == "Custom Repo" {
+                "直播订阅源".to_string()
+            } else {
+                inferred
+            }
+        });
+
+    let live_url = if source_url.starts_with("inline://") {
+        format!(
+            "data:text/plain;base64,{}",
+            STANDARD.encode(trimmed.as_bytes())
+        )
+    } else {
+        source_url.to_string()
+    };
+
+    let live_cfg = LiveSourceConfig {
+        name: name.clone(),
+        url: live_url.clone(),
+        epg: None,
+        logo: None,
+        ua: None,
+        boot: true,
+    };
+
+    let decoded_json = serde_json::json!({
+        "lives": [{
+            "name": name,
+            "type": 0,
+            "url": live_url,
+            "boot": true
+        }]
+    })
+    .to_string();
+
+    let repo = RepoConfig {
+        id: stable_repo_id(source_url),
+        name,
+        url: source_url.to_string(),
+        spider_jar: None,
+        sites: Vec::new(),
+        lives: vec![live_cfg],
+        parses: Vec::new(),
+        updated_at: Utc::now().timestamp(),
+    };
+
+    Some(ParsedPayload {
+        decoded_json,
+        subscription: ParsedSubscription::SingleRepo(repo),
+    })
 }
 
 fn infer_repo_name(source_url: &str) -> String {

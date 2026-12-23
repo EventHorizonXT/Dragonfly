@@ -55,9 +55,23 @@ fn decode_payload_recursive(
         .unwrap_or(false);
     let is_image_magic = has_image_magic(raw);
 
-    if is_image_header || is_image_magic {
+    // IMPORTANT: Real TVBox mirrors (e.g., 王二小) often serve plain UTF-8 JSON with a spoofed
+    // `Content-Type: image/jpeg` header and NO image bytes or `**` delimiter.
+    // Only extract steganography immediately when binary image magic bytes are present, or when
+    // an image header accompanies a payload that actually contains `**` (and isn't already JSON).
+    if is_image_magic {
         let inner = extract_stego_base64(raw)?;
         return decode_payload_recursive(inner.as_bytes(), None, aes_key, depth + 1);
+    }
+    if is_image_header && rfind_subslice(raw, b"**").is_some() {
+        let looks_utf8_json = std::str::from_utf8(raw)
+            .ok()
+            .map(|s| looks_like_json_or_comment(strip_bom(s).trim()))
+            .unwrap_or(false);
+        if !looks_utf8_json {
+            let inner = extract_stego_base64(raw)?;
+            return decode_payload_recursive(inner.as_bytes(), None, aes_key, depth + 1);
+        }
     }
 
     let owned_text: String = match std::str::from_utf8(raw) {

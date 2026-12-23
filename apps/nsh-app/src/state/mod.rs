@@ -29,7 +29,7 @@ use core_player::{
 };
 use core_spider::{
     AggregateSearchConfig, AggregateSearcher, SearchTarget, create_spider_with_storage,
-    is_site_runnable,
+    is_site_runnable, looks_like_direct_stream, resolve_play_via_parses,
 };
 use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
@@ -96,7 +96,11 @@ impl StoreRuntime {
             MpvConfig::default()
         };
         let backend = DesktopPlayerBackend::auto(mpv_cfg);
-        let backend_name = backend.backend_name().to_string();
+        let backend_name = if !is_headless && backend.backend_name() == "headless" {
+            "native-av".to_string()
+        } else {
+            backend.backend_name().to_string()
+        };
         let controller = PlayerController::new(backend, Some(storage.clone()));
 
         let _ = logs.record(
@@ -197,6 +201,7 @@ pub struct AppStore {
     pub active_live_playing_group: Signal<String>,
     pub is_headless_runtime: Signal<bool>,
     pub desktop_search_input_ref: Signal<Option<ElementRef>>,
+    pub native_video_ref: Signal<Option<ElementRef>>,
     repo_gen: Signal<u64>,
     site_req_seq: Signal<u64>,
     cat_req_seq: Signal<u64>,
@@ -218,7 +223,9 @@ pub struct AppStore {
 
     // Repo config modal & subscriptions
     pub repo_modal_open: Signal<bool>,
+    pub repo_input_name: Signal<String>,
     pub repo_input_url: Signal<String>,
+    pub editing_repo_id: Signal<Option<String>>,
     pub repos: Signal<Vec<RepoRecord>>,
     pub active_repo: Signal<Option<RepoConfig>>,
     pub multi_repo_entries: Signal<Vec<RepoIndexEntry>>,
@@ -261,6 +268,8 @@ pub struct AppStore {
     pub player_notice: Signal<String>,
 
     // Live IPTV
+    pub live_sources: Signal<Vec<LiveSourceConfig>>,
+    pub active_live_source_index: Signal<usize>,
     pub live_groups: Signal<Vec<LiveGroup>>,
     pub active_live_group: Signal<String>,
     pub active_live_channel: Signal<Option<LiveChannel>>,
@@ -363,6 +372,7 @@ impl AppStore {
                         .unwrap_or(false),
             ),
             desktop_search_input_ref: signal(None),
+            native_video_ref: signal(None),
             repo_gen: signal(0),
             site_req_seq: signal(0),
             cat_req_seq: signal(0),
@@ -380,7 +390,9 @@ impl AppStore {
             player_pip_active: signal(false),
             player_cast_status: signal(String::new()),
             repo_modal_open: signal(false),
+            repo_input_name: signal(String::new()),
             repo_input_url: signal(String::new()),
+            editing_repo_id: signal(None),
             repos: signal(Vec::new()),
             active_repo: signal(None),
             multi_repo_entries: signal(Vec::new()),
@@ -413,6 +425,8 @@ impl AppStore {
             player_always_on_top: signal(false),
             player_mini_mode: signal(false),
             player_notice: signal(String::new()),
+            live_sources: signal(Vec::new()),
+            active_live_source_index: signal(0),
             live_groups: signal(Vec::new()),
             active_live_group: signal(String::new()),
             active_live_channel: signal(None),
@@ -886,6 +900,14 @@ impl AppStore {
         }
         self.repo_modal_error.set(None);
 
+        let custom_name = name_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let typed = self.repo_input_name.get_untracked().trim().to_string();
+                (!typed.is_empty()).then_some(typed)
+            });
+
         let store = *self;
         let rt = self.rt();
         store.loading.set(true);
@@ -902,7 +924,7 @@ impl AppStore {
                 };
                 let opts = ConfigFilterOptions::default();
                 let parsed = match fetcher
-                    .fetch_subscription(&trimmed, name_override.as_deref(), &opts)
+                    .fetch_subscription(&trimmed, custom_name.as_deref(), &opts)
                     .await
                 {
                     Ok(p) => p,
@@ -917,6 +939,14 @@ impl AppStore {
                         let _ = tx.send(Ok(ImportOutcome::MultiRepo(repos)));
                     }
                     ParsedSubscription::SingleRepo(mut repo) => {
+                        let existing = rt.storage.list_repos().await.unwrap_or_default();
+                        // Preserve user's previously customized name when refreshing same URL without override
+                        if custom_name.is_none()
+                            && let Some(prev) = existing.iter().find(|r| r.id == repo.id)
+                            && !prev.name.trim().is_empty()
+                        {
+                            repo.name = prev.name.clone();
+                        }
                         let rules = rt.storage.list_site_rules().await.unwrap_or_default();
                         repo.sites = apply_site_rules(repo.sites, &rules);
                         let record = RepoRecord {
@@ -950,12 +980,29 @@ impl AppStore {
                 Ok(Ok(ImportOutcome::SingleRepo(repo, saved_repos))) => {
                     store.repos.set(saved_repos);
                     store.multi_repo_entries.set(Vec::new());
+                    store.editing_repo_id.set(None);
+                    store.repo_input_name.set(String::new());
                     store.repo_modal_open.set(false);
                     let runnable_count = repo.sites.iter().filter(|s| is_site_runnable(s)).count();
-                    let toast_msg = if runnable_count == 0 && !repo.sites.is_empty() {
+                    let is_live_only = repo.sites.is_empty() && !repo.lives.is_empty();
+                    let toast_msg = if is_live_only {
                         format!(
-                            "已导入「{}」：{} 个站点均为安卓 JAR 源（暂不支持），{} 个直播源",
+                            "已导入直播配置「{}」：{} 个直播源",
                             repo.name,
+                            repo.lives.len()
+                        )
+                    } else if runnable_count == 0 && !repo.sites.is_empty() {
+                        format!(
+                            "已导入「{}」：{} 个站点均为安卓专用 JAR 源，{} 个直播源可用",
+                            repo.name,
+                            repo.sites.len(),
+                            repo.lives.len()
+                        )
+                    } else if runnable_count < repo.sites.len() {
+                        format!(
+                            "已导入「{}」：{}/{} 个站点原生可用，{} 个直播源",
+                            repo.name,
+                            runnable_count,
                             repo.sites.len(),
                             repo.lives.len()
                         )
@@ -979,6 +1026,9 @@ impl AppStore {
                         ),
                     );
                     store.apply_loaded_repo(repo);
+                    if is_live_only {
+                        store.navigate_root(Route::Live);
+                    }
                 }
                 Ok(Err(err)) => {
                     if store.repo_modal_open.get_untracked() && !store.is_tv_active() {
@@ -997,6 +1047,277 @@ impl AppStore {
                 Err(_) => {}
             }
         });
+    }
+
+    /// Starts editing an existing saved repository's custom name and URL inside the repo modal.
+    pub fn start_edit_repo(&self, repo: RepoRecord) {
+        self.repo_modal_error.set(None);
+        self.editing_repo_id.set(Some(repo.id));
+        self.repo_input_name.set(repo.name);
+        self.repo_input_url.set(repo.url);
+    }
+
+    /// Cancels editing a saved repository and clears the form inputs.
+    pub fn cancel_edit_repo(&self) {
+        self.editing_repo_id.set(None);
+        self.repo_input_name.set(String::new());
+        self.repo_input_url.set(String::new());
+        self.repo_modal_error.set(None);
+    }
+
+    /// Saves edits to an existing saved repository (instant SQLite rename if URL unchanged;
+    /// full re-fetch + atomic replace if URL changed).
+    pub fn save_repo_edit(&self) {
+        let Some(old_id) = self.editing_repo_id.get_untracked() else {
+            let url = self.repo_input_url.get_untracked();
+            self.import_repo_url(url, None);
+            return;
+        };
+        let new_name = self.repo_input_name.get_untracked().trim().to_string();
+        let new_url = self.repo_input_url.get_untracked().trim().to_string();
+        if new_url.is_empty() {
+            self.repo_modal_error
+                .set(Some("订阅地址不能为空".to_string()));
+            return;
+        }
+        let existing = self
+            .repos
+            .with(|list| list.iter().find(|r| r.id == old_id).cloned());
+        let Some(orig) = existing else {
+            self.editing_repo_id.set(None);
+            self.import_repo_url(new_url, (!new_name.is_empty()).then_some(new_name));
+            return;
+        };
+
+        let store = *self;
+        let rt = self.rt();
+        self.repo_modal_error.set(None);
+
+        // Fast path: URL unchanged -> instant in-place rename without network call!
+        if orig.url.trim() == new_url {
+            if new_name.is_empty() {
+                self.repo_modal_error
+                    .set(Some("请输入自定义配置名称".to_string()));
+                return;
+            }
+            self.spawn_app(async move {
+                let (tx, rx) = oneshot::channel();
+                let rename_id = old_id.clone();
+                let rename_val = new_name.clone();
+                tokio_rt().spawn(async move {
+                    let res = rt.storage.rename_repo(&rename_id, &rename_val).await;
+                    let list = rt.storage.list_repos().await.unwrap_or_default();
+                    let _ = tx.send((res.map_err(|e| e.to_string()), list));
+                });
+                if let Ok((res, list)) = rx.await {
+                    match res {
+                        Ok(_) => {
+                            store.repos.set(list);
+                            store.active_repo.update(|opt| {
+                                if let Some(active) = opt.as_mut()
+                                    && active.id == old_id
+                                {
+                                    active.name = new_name.clone();
+                                }
+                            });
+                            store.editing_repo_id.set(None);
+                            store.repo_input_name.set(String::new());
+                            store.repo_input_url.set(String::new());
+                            store.show_toast(format!("已将配置重命名为「{new_name}」"));
+                        }
+                        Err(err) => {
+                            store
+                                .repo_modal_error
+                                .set(Some(format!("重命名失败：{err}")));
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        // URL changed -> re-fetch new subscription under custom name and replace old record atomically
+        store.loading.set(true);
+        let name_opt = (!new_name.is_empty()).then_some(new_name);
+        let was_active = orig.is_active;
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let fetcher = match ConfigFetcher::new(Duration::from_secs(15)) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let parsed = match fetcher
+                    .fetch_subscription(
+                        &new_url,
+                        name_opt.as_deref(),
+                        &ConfigFilterOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                match parsed.subscription {
+                    ParsedSubscription::MultiRepo { repos, .. } => {
+                        let _ = tx.send(Ok(ImportOutcome::MultiRepo(repos)));
+                    }
+                    ParsedSubscription::SingleRepo(mut repo) => {
+                        let rules = rt.storage.list_site_rules().await.unwrap_or_default();
+                        repo.sites = apply_site_rules(repo.sites, &rules);
+                        let record = RepoRecord {
+                            id: repo.id.clone(),
+                            name: repo.name.clone(),
+                            url: repo.url.clone(),
+                            raw_json: Some(parsed.decoded_json),
+                            is_active: was_active,
+                            updated_at: Utc::now().timestamp(),
+                        };
+                        if let Err(e) = rt.storage.replace_repo(&old_id, record).await {
+                            let _ = tx.send(Err(e.to_string()));
+                            return;
+                        }
+                        let saved = rt.storage.list_repos().await.unwrap_or_default();
+                        let _ = tx.send(Ok(ImportOutcome::SingleRepo(repo, saved)));
+                    }
+                }
+            });
+
+            store.loading.set(false);
+            match rx.await {
+                Ok(Ok(ImportOutcome::MultiRepo(entries))) => {
+                    store.multi_repo_entries.set(entries);
+                    store.editing_repo_id.set(None);
+                }
+                Ok(Ok(ImportOutcome::SingleRepo(repo, saved))) => {
+                    store.repos.set(saved);
+                    store.editing_repo_id.set(None);
+                    store.repo_input_name.set(String::new());
+                    store.repo_input_url.set(String::new());
+                    store.show_toast(format!("已更新配置「{}」", repo.name));
+                    if was_active {
+                        store.repo_modal_open.set(false);
+                        store.apply_loaded_repo(repo);
+                    }
+                }
+                Ok(Err(err)) => {
+                    store
+                        .repo_modal_error
+                        .set(Some(format!("更新配置失败：{err}")));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Refreshes an existing saved repository from its URL while keeping its custom display name.
+    pub fn refresh_saved_repo(&self, repo_id: String) {
+        let Some(rec) = self
+            .repos
+            .with(|list| list.iter().find(|r| r.id == repo_id).cloned())
+        else {
+            return;
+        };
+        self.import_repo_url(rec.url, Some(rec.name));
+    }
+
+    /// Deletes a saved repository from SQLite; if it was active, activates the next saved repo
+    /// or cleanly resets the app back to the empty onboarding state.
+    pub fn delete_saved_repo(&self, repo_id: String) {
+        let deleted_rec = self
+            .repos
+            .with(|list| list.iter().find(|r| r.id == repo_id).cloned());
+        let deleted_name = deleted_rec
+            .as_ref()
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "配置".to_string());
+        let was_active = deleted_rec.as_ref().is_some_and(|r| r.is_active)
+            || self
+                .active_repo
+                .with(|a| a.as_ref().is_some_and(|r| r.id == repo_id));
+
+        if self.editing_repo_id.get_untracked().as_deref() == Some(repo_id.as_str()) {
+            self.cancel_edit_repo();
+        }
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            let target_id = repo_id.clone();
+            tokio_rt().spawn(async move {
+                if let Err(e) = rt.storage.delete_repo(&target_id).await {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+                let remaining = rt.storage.list_repos().await.unwrap_or_default();
+                let next_active_id = if was_active {
+                    remaining.first().map(|r| r.id.clone())
+                } else {
+                    None
+                };
+                if let Some(ref next_id) = next_active_id {
+                    let _ = rt.storage.set_active_repo(next_id).await;
+                }
+                let updated_list = rt.storage.list_repos().await.unwrap_or_default();
+                let _ = tx.send(Ok((updated_list, next_active_id)));
+            });
+
+            match rx.await {
+                Ok(Ok((updated_list, next_active_id))) => {
+                    store.repos.set(updated_list);
+                    if was_active {
+                        if let Some(next_id) = next_active_id {
+                            store.show_toast(format!(
+                                "已删除「{deleted_name}」，自动切换至下一配置"
+                            ));
+                            store.switch_saved_repo(next_id);
+                        } else {
+                            store.clear_active_repo_state();
+                            store.show_toast(format!("已删除配置「{deleted_name}」"));
+                        }
+                    } else {
+                        store.show_toast(format!("已删除配置「{deleted_name}」"));
+                    }
+                }
+                Ok(Err(err)) => store.log_error("config", &format!("删除配置失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn clear_active_repo_state(&self) {
+        self.repo_gen.update(|g| *g = g.wrapping_add(1));
+        self.rt().repo_gen.store(
+            self.repo_gen.get_untracked(),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.active_repo.set(None);
+        self.sites.set(Vec::new());
+        self.active_site_key.set(None);
+        self.categories.set(Vec::new());
+        self.active_category_id.set(None);
+        self.poster_items.set(Vec::new());
+        self.search_results.set(Vec::new());
+        self.search_site_filter.set(None);
+        self.current_detail.set(None);
+        self.detail_load_error.set(None);
+        self.live_sources.set(Vec::new());
+        self.active_live_source_index.set(0);
+        self.live_groups.set(Vec::new());
+        self.active_live_group.set(String::new());
+        self.active_live_playing_group.set(String::new());
+        self.active_live_channel.set(None);
+        self.live_epg_current.set(None);
+        self.live_epg_next.set(None);
+        self.live_probe_results.set(Vec::new());
+        self.live_probe_pending.set(false);
     }
 
     pub fn select_sub_repo(&self, entry: RepoIndexEntry) {
@@ -1099,7 +1420,7 @@ impl AppStore {
             .iter()
             .find(|s| is_site_runnable(s))
             .map(|s| s.key.clone());
-        let first_live = repo.lives.first().cloned();
+        let all_lives = repo.lives.clone();
 
         // Clear stale content from previous repo before populating new repo
         self.categories.set(Vec::new());
@@ -1108,6 +1429,8 @@ impl AppStore {
         self.search_site_filter.set(None);
         self.current_detail.set(None);
         self.detail_load_error.set(None);
+        self.live_sources.set(all_lives.clone());
+        self.active_live_source_index.set(0);
         self.live_groups.set(Vec::new());
         self.active_live_group.set(String::new());
         self.active_live_playing_group.set(String::new());
@@ -1126,8 +1449,8 @@ impl AppStore {
             self.active_site_key.set(None);
         }
 
-        if let Some(live_src) = first_live {
-            self.load_live_source(live_src, false);
+        if !all_lives.is_empty() {
+            self.load_live_sources_cascade(all_lives, 0, false);
         }
     }
 
@@ -1163,10 +1486,25 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let res = match create_spider_with_storage(
                     site,
-                    Duration::from_secs(8),
+                    Duration::from_secs(10),
                     Some(rt.storage.clone()),
                 ) {
-                    Ok(spider) => spider.home().await.map_err(|e| e.to_string()),
+                    Ok(spider) => match spider.home().await {
+                        Ok((cats, mut items)) => {
+                            // Just like FongMi TV: if a site's home() only returns categories
+                            // with an empty poster list, automatically populate from the first category!
+                            if items.is_empty()
+                                && let Some(first_cat) = cats.first()
+                                && let Ok(cat_items) = spider
+                                    .category(&first_cat.type_id, 1, &HashMap::new())
+                                    .await
+                            {
+                                items = cat_items;
+                            }
+                            Ok((cats, items))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
                     Err(e) => Err(e.to_string()),
                 };
                 let _ = tx.send(res);
@@ -1669,12 +2007,15 @@ impl AppStore {
         let is_demo_dur = self.live_epg_is_demo.get_untracked() || self.is_demo_or_headless();
         store.loading.set(true);
 
+        let repo_parses = self
+            .active_repo
+            .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let stream = match create_spider_with_storage(
+                let mut stream = match create_spider_with_storage(
                     site,
-                    Duration::from_secs(8),
+                    Duration::from_secs(10),
                     Some(rt.storage.clone()),
                 ) {
                     Ok(spider) => match spider.resolve_play_url(&play_flag, &episode.url).await {
@@ -1689,6 +2030,14 @@ impl AppStore {
                         return;
                     }
                 };
+                if !looks_like_direct_stream(&stream.url)
+                    && !repo_parses.is_empty()
+                    && let Some(parsed_stream) =
+                        resolve_play_via_parses(&repo_parses, &stream.url, Duration::from_secs(8))
+                            .await
+                {
+                    stream = parsed_stream;
+                }
 
                 let saved = rt
                     .storage
@@ -2088,6 +2437,9 @@ impl AppStore {
                 let _ = tx.send((res, history));
             });
             if let Ok((Ok(new_pos), history)) = rx.await {
+                if let Some(el) = store.native_video_ref.get_untracked() {
+                    el.seek(new_pos as f64 / 1000.0);
+                }
                 store.player_position_ms.set(new_pos);
                 store.history_items.set(history);
                 store
@@ -2095,6 +2447,75 @@ impl AppStore {
                     .set(format!("已跳转并保存进度：{}", format_duration_ms(new_pos)));
             }
         });
+    }
+
+    /// Handles native hardware `<video>` `on_load` metadata (duration + initial resume seek).
+    pub fn on_native_video_load(&self, duration_secs: f32) {
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            self.player_duration_ms
+                .set((duration_secs as f64 * 1000.0).round() as u64);
+        }
+        let resume_ms = self.player_position_ms.get_untracked();
+        if resume_ms > 2_000
+            && !self.player_is_live.get_untracked()
+            && let Some(el) = self.native_video_ref.get_untracked()
+        {
+            el.seek(resume_ms as f64 / 1000.0);
+        }
+        self.player_state.set(PlayerState::Playing);
+    }
+
+    /// Handles periodic progress callbacks from the native hardware `<video>` element.
+    pub fn on_native_video_progress(&self, current_secs: f32, duration_secs: f32) {
+        if !current_secs.is_finite() || current_secs < 0.0 {
+            return;
+        }
+        let pos_ms = (current_secs as f64 * 1000.0).round() as u64;
+        let dur_ms = if duration_secs.is_finite() && duration_secs > 0.0 {
+            (duration_secs as f64 * 1000.0).round() as u64
+        } else {
+            self.player_duration_ms.get_untracked()
+        };
+        self.player_position_ms.set(pos_ms);
+        if dur_ms > 0 {
+            self.player_duration_ms.set(dur_ms);
+        }
+        if !self.player_is_live.get_untracked() {
+            let rt = self.rt();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+            });
+        }
+    }
+
+    /// Handles buffering state updates from the native `<video>` surface.
+    pub fn on_native_video_buffer(&self, buffering: bool) {
+        if buffering {
+            self.player_state.set(PlayerState::Buffering);
+        } else if matches!(self.player_state.get_untracked(), PlayerState::Buffering) {
+            self.player_state.set(PlayerState::Playing);
+        }
+    }
+
+    /// Advances to the next episode automatically when a VOD stream finishes playing.
+    pub fn on_native_video_end(&self) {
+        if !self.player_is_live.get_untracked() {
+            self.step_vod_episode(1);
+        }
+    }
+
+    /// Surfaces native playback decoding/network errors cleanly in the player HUD.
+    pub fn on_native_video_error(&self, message: &str) {
+        let trimmed = message.trim();
+        let notice = if trimmed.is_empty() {
+            "视频流加载失败，可尝试切换其他线路".to_string()
+        } else {
+            format!("播放出错：{trimmed}（可尝试切换线路）")
+        };
+        self.player_state.set(PlayerState::Error(notice.clone()));
+        self.player_notice.set(notice.clone());
+        self.log_error("player", &notice);
     }
 
     /// Seeks directly to an absolute millisecond timestamp (used by progress bar scrubbing).
@@ -2173,6 +2594,134 @@ impl AppStore {
     // -------------------------------------------------------------------------
     // Live IPTV & EPG & Probing
     // -------------------------------------------------------------------------
+
+    /// Selects a specific live source from `store.live_sources` by index.
+    pub fn select_live_source_index(&self, idx: usize) {
+        let sources = self.live_sources.get_untracked();
+        if let Some(src) = sources.get(idx).cloned() {
+            self.active_live_source_index.set(idx);
+            self.load_live_source(src, false);
+        }
+    }
+
+    /// Tries live sources in sequence starting from `start_idx`, cascading automatically
+    /// to backup live sources if an upstream mirror times out or fails (FongMi parity).
+    fn load_live_sources_cascade(
+        &self,
+        sources: Vec<LiveSourceConfig>,
+        start_idx: usize,
+        open_live_view: bool,
+    ) {
+        let Some(first) = sources.get(start_idx).cloned() else {
+            return;
+        };
+        if sources.len() <= 1 {
+            self.active_live_source_index.set(start_idx);
+            self.load_live_source(first, open_live_view);
+            return;
+        }
+
+        let store = *self;
+        let rt = self.rt();
+        let cur_repo_gen = self.repo_gen.get_untracked();
+        let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
+        self.live_req_seq.set(live_seq);
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut last_err = String::new();
+                for (offset, src) in sources.iter().enumerate().skip(start_idx) {
+                    let is_demo = src.url.starts_with("http://127.0.0.1:");
+                    let epg_date = if is_demo {
+                        DEMO_EPG_DATE.to_string()
+                    } else {
+                        Local::now().format("%Y-%m-%d").to_string()
+                    };
+                    let epg_ts = if is_demo {
+                        DEMO_EPG_SAMPLE_TS
+                    } else {
+                        Utc::now().timestamp()
+                    };
+                    match fetch_playlist(&src.url, src.ua.as_deref(), Duration::from_secs(8)).await
+                    {
+                        Ok(parsed) if !parsed.groups.is_empty() => {
+                            let epg_url =
+                                src.epg.clone().or_else(|| parsed.epg_urls.first().cloned());
+                            if let Some(epg_u) = epg_url
+                                && let Ok(xmltv) =
+                                    fetch_xmltv_epg(&epg_u, Duration::from_secs(6)).await
+                            {
+                                rt.epg_cache.insert_xmltv(&epg_date, xmltv);
+                            }
+                            let _ = tx.send(Ok((offset, parsed.groups, is_demo, epg_date, epg_ts)));
+                            return;
+                        }
+                        Ok(_) => last_err = format!("直播源「{}」无可用频道", src.name),
+                        Err(e) => last_err = format!("直播源「{}」失败: {e}", src.name),
+                    }
+                }
+                let _ = tx.send(Err(last_err));
+            });
+
+            let result = rx.await;
+            if store.repo_gen.get_untracked() != cur_repo_gen
+                || store.live_req_seq.get_untracked() != live_seq
+            {
+                return;
+            }
+            match result {
+                Ok(Ok((chosen_idx, groups, is_demo, epg_date, epg_ts))) => {
+                    store.active_live_source_index.set(chosen_idx);
+                    let first_group_name =
+                        groups.first().map(|g| g.name.clone()).unwrap_or_default();
+                    let first_channel = groups.first().and_then(|g| g.channels.first().cloned());
+                    store.live_epg_is_demo.set(is_demo);
+                    store.live_epg_query_ts.set(epg_ts);
+                    store.live_groups.set(groups);
+                    store.active_live_group.set(first_group_name.clone());
+                    store.active_live_playing_group.set(first_group_name);
+                    if let Some(ch) = first_channel {
+                        let should_start_stream = open_live_view
+                            || store.route.get_untracked() == Route::Live
+                            || store.is_tv_active();
+                        if should_start_stream {
+                            store.select_live_channel(ch);
+                        } else {
+                            store.active_live_channel.set(Some(ch.clone()));
+                            store.tv_live_line_index.set(0);
+                            store.live_probe_results.set(Vec::new());
+                            let qn = ch
+                                .tvg_id
+                                .clone()
+                                .or_else(|| ch.tvg_name.clone())
+                                .unwrap_or_else(|| ch.name.clone());
+                            let rt_epg = store.rt();
+                            store.spawn_app(async move {
+                                let (etx, erx) = oneshot::channel();
+                                tokio_rt().spawn(async move {
+                                    let pair =
+                                        rt_epg.epg_cache.current_and_next(&epg_date, &qn, epg_ts);
+                                    let _ = etx.send(pair);
+                                });
+                                if let Ok((curr, next)) = erx.await
+                                    && store.repo_gen.get_untracked() == cur_repo_gen
+                                {
+                                    store.live_epg_current.set(curr);
+                                    store.live_epg_next.set(next);
+                                }
+                            });
+                        }
+                    }
+                    if open_live_view {
+                        store.navigate_root(Route::Live);
+                    }
+                }
+                Ok(Err(err)) => store.log_error("live", &format!("加载直播源失败: {err}")),
+                Err(_) => {}
+            }
+        });
+    }
 
     pub fn load_live_source(&self, source: LiveSourceConfig, open_live_view: bool) {
         let store = *self;

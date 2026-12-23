@@ -15,6 +15,7 @@ use nsh_core::prelude::*;
 use crate::components::episode_pill::episode_pill_sized;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{episode_range_label, friendly_line_name, media_art_frame};
+use crate::components::native_video_surface;
 use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::{AppStore, format_duration_ms};
@@ -320,6 +321,8 @@ fn portrait_player(store: AppStore) -> impl IntoElement {
                         .gradient_from(rgba(0x00000077))
                         .gradient_to(rgba(0x000000aa)),
                 )
+                // Native hardware video surface renders cleanly above fallback art, behind gestures & HUD
+                .child(native_video_surface(store))
                 // Background gesture responder layer BEHIND the HUD buttons so tapping HUD
                 // controls NEVER triggers the stage tap-to-hide handler!
                 .child(stage_gesture_layer)
@@ -855,7 +858,7 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
     let ep_drawer_open = signal(false);
 
     let stage_bg = attach_stage_gestures(
-        view().absolute().inset_0().bg(rgb(0x000000)),
+        view().absolute().inset_0(),
         store,
         win_w,
         scrub_preview_ms,
@@ -873,6 +876,8 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                 win_w.set(w);
             }
         })
+        // Native hardware video surface behind transparent touch-gesture layer & HUD
+        .child(native_video_surface(store))
         // Touch-gesture stage layer (tap toggles HUD, drag seeks/bright/vol, hold=2x)
         .child(stage_bg)
         // Dimming layer reflecting simulated brightness (`0..=100`)

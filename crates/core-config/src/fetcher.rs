@@ -12,7 +12,9 @@ use crate::parser::{parse_subscription_bytes_with_key, ParsedPayload, ParsedSubs
 
 /// TVBox / FongMi compatible User-Agent expected by mainstream subscription hosts.
 pub const DEFAULT_USER_AGENT: &str = "okhttp/3.15";
-const FALLBACK_USER_AGENTS: [&str; 2] = [
+const FALLBACK_USER_AGENTS: [&str; 4] = [
+    "okhttp/3.12.11",
+    "okhttp/5.0.0-alpha.14",
     "okhttp/4.12.0",
     "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
 ];
@@ -93,8 +95,13 @@ impl ConfigFetcher {
             ));
         }
 
-        // 1. Pasted inline raw JSON / JSON5 config text
-        if trimmed.starts_with('{') || trimmed.starts_with("/*") || trimmed.starts_with("//") {
+        // 1. Pasted inline raw JSON / JSON5 config text or inline M3U / TXT live playlist
+        if trimmed.starts_with('{')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("#EXTM3U")
+            || trimmed.contains("#genre#")
+        {
             return parse_subscription_bytes_with_key(
                 trimmed.as_bytes(),
                 Some("application/json"),
