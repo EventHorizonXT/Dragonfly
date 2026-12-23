@@ -24,7 +24,7 @@
 - **Desktop（macOS / Windows）& iOS / iPadOS**（[crates/core-player/src/proxy.rs](file:///Volumes/HarmonySSD/DevWorkspace/Projects/Home/Developer/TVBOX/crates/core-player/src/proxy.rs), [apps/nsh-app/src/state/mod.rs](file:///Volumes/HarmonySSD/DevWorkspace/Projects/Home/Developer/TVBOX/apps/nsh-app/src/state/mod.rs)）：
   - 在 `LocalMediaProxy` 新增 `/remux/{token}/stream.mp4` 实时 FFmpeg 转封装端点（`-c:v copy -c:a aac` 输出 fragmented MP4），支持 MKV / AC3 / EAC3 / DTS 等原生 AVPlayer 不兼容封装/音轨的零转码高画质兼容播放。
   - 原生 `<video>` 触发错误时自动尝试切换至 FFmpeg 兼容转封装（单次防死循环 `player_fallback_attempted`），并保留桌面 HUD 手动切换 `原生硬解 / FFmpeg兼容` 及 `外部播放` 按钮。
-  - iOS / iPadOS 横屏调校浮层新增 `外部播放（Infuse / VLC）` 兜底入口（通过 `nsh_core::open_url` 唤起）。
+  - iOS / iPadOS 横屏调校浮层新增 `外部播放（Infuse / VLC）` 兜底入口（通过 `nsh_core::prelude::open_url` 唤起，并在 `Info.plist` 声明 `LSApplicationQueriesSchemes`：`infuse` / `vlc-x-callback` / `nplayer-http` / `nplayer-https`）。
 - **Android 5.0–15（Mobile / Tablet / TV API 21+）**（[apps/android-app/app/build.gradle](file:///Volumes/HarmonySSD/DevWorkspace/Projects/Home/Developer/TVBOX/apps/android-app/app/build.gradle), [apps/android-app/app/src/main/java/dev/dragonfly/android/player/ExoPlayerHolder.java](file:///Volumes/HarmonySSD/DevWorkspace/Projects/Home/Developer/TVBOX/apps/android-app/app/src/main/java/dev/dragonfly/android/player/ExoPlayerHolder.java), [PlayerActivity.java](file:///Volumes/HarmonySSD/DevWorkspace/Projects/Home/Developer/TVBOX/apps/android-app/app/src/main/java/dev/dragonfly/android/player/PlayerActivity.java)）：
   - 升级 **Jetpack Media3 1.8.0** 并集成 **NextLib FFmpeg 扩展**（`io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0`），封装 `NextRenderersFactory`。
   - 默认 `DECODER_AUTO`（硬解优先，AC3/EAC3/DTS/TrueHD/FLAC 自动回退 FFmpeg 软解）；解码异常时自动降级 `DECODER_FFMPEG_PREFER` 并串联 `LocalProxyServer`，支持 OSD 实时切换 `智能硬解 / FFmpeg软解`。
@@ -95,4 +95,17 @@
 6. **模态与快捷键优先级（`desktop/mod.rs` & `mobile/mod.rs`）**：
    - 核查输入框编辑态（`When::NotEditing` vs `When::Always`）下 `M` / `[` / `]` / `N` / `P` / `F` / `Space` 不会劫持正常打字；核查 `Esc` 层级栈顺序（右键菜单 → 确认弹窗 → 仓库弹窗 → 侧栏抽屉 → 站点选择器 → Inspector → 全屏 → 小窗 → 返回）。
 7. **6 包发布产物完整性核验**：
-   - 核查 `v26.12.24` Release 中的 6 个安装包文件名、架构、签名、Info.plist（iOS ATS 与 `UIDeviceFamily = [1, 2]`）及 SHA-256 校验值。
+   - 核查 `v26.12.24` Release 中的 6 个安装包文件名、架构、签名、Info.plist（iOS ATS 与 `UIDeviceFamily = [1, 2]`、`LSApplicationQueriesSchemes`）及 SHA-256 校验值。
+
+---
+
+## 5. `v26.12.24` 正式产物实测校验清单（SHA-256）
+
+| 产物文件名 | 大小（字节） | 关键验证证据 | SHA-256 |
+| --- | ---: | --- | --- |
+| `Dragonfly-Setup-v26.12.24-windows-x64.exe` | 12,688,517 | PE32 GUI NSIS LZMA 安装包，多分辨率 `.ico` + 卸载注册表 | `90fb34d0f96d009fdec7b35fca253753d239eae3bcc8eb6b1d9bb70484894b39` |
+| `Dragonfly-Portable-v26.12.24-windows-x64.zip` | 16,515,438 | `unzip -t` OK，含 `Dragonfly/Dragonfly.exe` + `nsh/` | `212884d4eb845e332779c0b13286d2b5f2fb6a629259b4b1c1491b5b76515610` |
+| `Dragonfly-v26.12.24-macos-arm64.dmg` | 17,313,698 | `hdiutil verify` VALID，`codesign --verify --deep --strict` OK，ATS=true | `f93c265f0e59f7235d1cda81db58316b7e78a3a87de88f0904d6c7afd9b83a7b` |
+| `Dragonfly-v26.12.24-ios-universal.ipa` | 18,699,716 | `unzip -t` OK，`UIDeviceFamily=[1,2]`，iPhone+iPad 图标，ATS=true | `878ffa8dd274c133bf8a36ea32ffc25e5c3c6b6468d46c820cefcdbd66e923b1` |
+| `Dragonfly-Mobile-v26.12.24-android.apk` | 29,308,519 | `apksigner --min-sdk-version 21` OK，双 ABI + Media3 1.8.0 + NextLib FFmpeg | `6ecd65d701cf194f03d12df60e3c668d96ee65ad18c2acf28e615f7b6914e698` |
+| `Dragonfly-TV-v26.12.24-android-universal.apk` | 29,538,702 | `apksigner --min-sdk-version 19` OK，`<provider>=0`，API-19 Bionic 0 缺失 | `c1574b9578fc5a8c0253c34587d5266f61803c4ae7c6f91f433aad6c5b3185b4` |
