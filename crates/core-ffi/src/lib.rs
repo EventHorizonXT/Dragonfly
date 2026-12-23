@@ -9,10 +9,11 @@ pub mod c_abi;
 pub mod service;
 
 pub use c_abi::{
-    omnibox_free_string, omnibox_get_category, omnibox_get_detail, omnibox_get_home,
-    omnibox_get_state, omnibox_init_app, omnibox_list_favorites, omnibox_list_history,
-    omnibox_load_live, omnibox_resolve_play, omnibox_save_history, omnibox_search_json,
-    omnibox_search_stream, omnibox_sync_repo, omnibox_sync_webdav, omnibox_toggle_favorite,
+    omnibox_activate_repo, omnibox_delete_repo, omnibox_free_string, omnibox_get_category,
+    omnibox_get_detail, omnibox_get_home, omnibox_get_state, omnibox_init_app,
+    omnibox_list_favorites, omnibox_list_history, omnibox_load_live, omnibox_rename_repo,
+    omnibox_resolve_play, omnibox_save_history, omnibox_search_json, omnibox_search_stream,
+    omnibox_sync_repo, omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
     SearchEventCallback,
 };
 pub use service::{
@@ -239,6 +240,32 @@ mod tests {
         assert_eq!(favs["data"].as_array().unwrap().len(), 1);
         let fav_off = take_c_json(unsafe { omnibox_toggle_favorite(c_fav.as_ptr()) });
         assert_eq!(fav_off["data"], false);
+
+        // 6c. Custom-name sync, rename, and delete repo via C-ABI
+        let c_custom = CString::new("自建影视主仓").unwrap();
+        let named_sync =
+            take_c_json(unsafe { omnibox_sync_repo_named(c_url.as_ptr(), c_custom.as_ptr()) });
+        assert_eq!(named_sync["ok"], true);
+        assert_eq!(named_sync["data"]["repo"]["name"], "自建影视主仓");
+        let repo_id = named_sync["data"]["repo"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let c_repo_id = CString::new(repo_id).unwrap();
+        let c_renamed = CString::new("客厅蜂蜜专仓").unwrap();
+        let rename_res =
+            take_c_json(unsafe { omnibox_rename_repo(c_repo_id.as_ptr(), c_renamed.as_ptr()) });
+        assert_eq!(rename_res["ok"], true);
+        assert_eq!(rename_res["data"], true);
+        let state_after_rename = take_c_json(omnibox_get_state());
+        assert_eq!(
+            state_after_rename["data"]["active_repo"]["name"],
+            "客厅蜂蜜专仓"
+        );
+        let del_res = take_c_json(unsafe { omnibox_delete_repo(c_repo_id.as_ptr()) });
+        assert_eq!(del_res["ok"], true);
+        assert!(del_res["data"]["active_repo"].is_null());
+        assert_eq!(del_res["data"]["repos"].as_array().unwrap().len(), 0);
 
         // 7. Null pointer safety check at FFI boundary (must never crash)
         let null_err = take_c_json(unsafe { omnibox_get_home(std::ptr::null()) });

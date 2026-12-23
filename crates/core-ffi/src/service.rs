@@ -18,8 +18,8 @@ use core_model::{
 };
 use core_player::{DesktopPlayerBackend, MpvConfig};
 use core_spider::{
-    create_spider_with_storage, AggregateSearchConfig, AggregateSearcher, SearchTarget,
-    SpiderEngine,
+    create_spider_with_storage, resolve_play_via_parses, AggregateSearchConfig, AggregateSearcher,
+    SearchTarget, SpiderEngine,
 };
 use core_storage::{RollingLogStore, Storage, SyncReport, WebDavSyncClient, WebDavSyncConfig};
 use serde::{Deserialize, Serialize};
@@ -161,9 +161,41 @@ impl OmniBoxCore {
 
     /// Fetches, parses, filters, persists, and activates a TVBox / CatVod subscription URL.
     pub async fn sync_repo(&self, url: &str) -> Result<SyncRepoResponse, AppError> {
-        let fetcher = ConfigFetcher::new(Duration::from_secs(10))?;
+        self.sync_repo_with_name(url, None).await
+    }
+
+    /// Fetches, parses, filters, persists, and activates a subscription URL with an optional
+    /// user-specified custom display name.
+    pub async fn sync_repo_with_name(
+        &self,
+        url: &str,
+        custom_name: Option<&str>,
+    ) -> Result<SyncRepoResponse, AppError> {
+        let trimmed_url = url.trim();
+        let requested_name = custom_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned);
+        let existing_name = if requested_name.is_none() {
+            self.storage
+                .list_repos()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| r.url.trim() == trimmed_url)
+                .map(|r| r.name)
+        } else {
+            None
+        };
+        let effective_name = requested_name.or(existing_name);
+
+        let fetcher = ConfigFetcher::new(Duration::from_secs(12))?;
         let parsed = fetcher
-            .fetch_subscription(url, None, &ConfigFilterOptions::default())
+            .fetch_subscription(
+                trimmed_url,
+                effective_name.as_deref(),
+                &ConfigFilterOptions::default(),
+            )
             .await?;
 
         match parsed.subscription {
@@ -171,6 +203,9 @@ impl OmniBoxCore {
                 Ok(SyncRepoResponse::MultiRepo { repos })
             }
             ParsedSubscription::SingleRepo(mut repo) => {
+                if let Some(name) = effective_name {
+                    repo.name = name;
+                }
                 let rules = self.storage.list_site_rules().await.unwrap_or_default();
                 repo.sites = apply_site_rules(repo.sites, &rules);
                 self.storage
@@ -194,10 +229,112 @@ impl OmniBoxCore {
         }
     }
 
+    /// Activates a previously saved repository by `repo_id`.
+    pub async fn activate_repo(&self, repo_id: &str) -> Result<RepoConfig, AppError> {
+        let target = self
+            .storage
+            .list_repos()
+            .await?
+            .into_iter()
+            .find(|r| r.id == repo_id)
+            .ok_or_else(|| AppError::ConfigParse(format!("Repository '{repo_id}' not found")))?;
+
+        let raw_json = match target.raw_json.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => raw.to_string(),
+            _ => {
+                let fetcher = ConfigFetcher::new(Duration::from_secs(12))?;
+                let fetched = fetcher
+                    .fetch_subscription(
+                        &target.url,
+                        Some(&target.name),
+                        &ConfigFilterOptions::default(),
+                    )
+                    .await?;
+                fetched.decoded_json
+            }
+        };
+
+        let parsed = parse_subscription_bytes(
+            raw_json.as_bytes(),
+            Some("application/json"),
+            &target.url,
+            Some(&target.name),
+            &ConfigFilterOptions::default(),
+        )?;
+        let ParsedSubscription::SingleRepo(mut repo) = parsed.subscription else {
+            return Err(AppError::ConfigParse(
+                "Saved repository payload is not a single-repo configuration".into(),
+            ));
+        };
+        repo.id = target.id.clone();
+        repo.name = target.name.clone();
+        let rules = self.storage.list_site_rules().await.unwrap_or_default();
+        repo.sites = apply_site_rules(repo.sites, &rules);
+        self.storage.set_active_repo(&target.id).await?;
+        self.install_repo(repo.clone()).await;
+        Ok(repo)
+    }
+
+    /// Renames a saved repository without re-fetching its remote payload.
+    pub async fn rename_repo(&self, repo_id: &str, new_name: &str) -> Result<bool, AppError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::ConfigParse(
+                "Repository name cannot be empty".into(),
+            ));
+        }
+        let updated = self.storage.rename_repo(repo_id, trimmed).await?;
+        if updated {
+            let mut active = self.active_repo.write().await;
+            if let Some(repo) = active.as_mut() {
+                if repo.id == repo_id {
+                    repo.name = trimmed.to_string();
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Deletes a saved repository; if it was active, activates the next available saved repo
+    /// or resets to an empty state.
+    pub async fn delete_repo(&self, repo_id: &str) -> Result<AppStateSnapshot, AppError> {
+        let was_active = self
+            .active_repo
+            .read()
+            .await
+            .as_ref()
+            .map(|r| r.id == repo_id)
+            .unwrap_or(false);
+        self.storage.delete_repo(repo_id).await?;
+        let remaining = self.storage.list_repos().await?;
+        if was_active {
+            if let Some(next) = remaining.first() {
+                if self.activate_repo(&next.id).await.is_err() {
+                    *self.active_repo.write().await = None;
+                    self.spiders.write().await.clear();
+                }
+            } else {
+                *self.active_repo.write().await = None;
+                self.spiders.write().await.clear();
+            }
+        }
+        self.get_state().await
+    }
+
     /// Returns home categories and featured VOD cards for `site_key`.
     pub async fn get_home(&self, site_key: &str) -> Result<HomeResponse, AppError> {
         let spider = self.get_or_build_spider(site_key).await?;
-        let (categories, items) = spider.home().await?;
+        let (categories, mut items) = spider.home().await?;
+        if items.is_empty() {
+            if let Some(first_cat) = categories.first() {
+                if let Ok(cat_items) = spider
+                    .category(&first_cat.type_id, 1, &HashMap::new())
+                    .await
+                {
+                    items = cat_items;
+                }
+            }
+        }
         Ok(HomeResponse { categories, items })
     }
 
@@ -291,7 +428,22 @@ impl OmniBoxCore {
         url: &str,
     ) -> Result<PlayableStream, AppError> {
         let spider = self.get_or_build_spider(site_key).await?;
-        spider.resolve_play_url(flag, url).await
+        let stream = spider.resolve_play_url(flag, url).await?;
+        let parses = self
+            .active_repo
+            .read()
+            .await
+            .as_ref()
+            .map(|r| r.parses.clone())
+            .unwrap_or_default();
+        if !parses.is_empty() {
+            if let Some(parsed) =
+                resolve_play_via_parses(&parses, &stream.url, Duration::from_secs(8)).await
+            {
+                return Ok(parsed);
+            }
+        }
+        Ok(stream)
     }
 
     /// Persists a `WatchHistory` JSON record to local SQLite.

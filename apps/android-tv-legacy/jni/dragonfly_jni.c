@@ -11,6 +11,10 @@ extern void omnibox_free_string(char *ptr);
 extern char *omnibox_init_app(const char *data_dir);
 extern char *omnibox_get_state(void);
 extern char *omnibox_sync_repo(const char *url);
+extern char *omnibox_sync_repo_named(const char *url, const char *custom_name);
+extern char *omnibox_activate_repo(const char *repo_id);
+extern char *omnibox_rename_repo(const char *repo_id, const char *new_name);
+extern char *omnibox_delete_repo(const char *repo_id);
 extern char *omnibox_get_home(const char *site_key);
 extern char *omnibox_get_category(const char *site_key, const char *tid, uint32_t page);
 extern char *omnibox_search_json(const char *keyword, uint32_t page);
@@ -53,6 +57,46 @@ Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepo(JNIEnv *env, jclass cls, 
     const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
     char *res = omnibox_sync_repo(u);
     if (u) (*env)->ReleaseStringUTFChars(env, url, u);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepoNamed(JNIEnv *env, jclass cls, jstring url, jstring customName) {
+    (void)cls;
+    const char *u = url ? (*env)->GetStringUTFChars(env, url, NULL) : NULL;
+    const char *n = customName ? (*env)->GetStringUTFChars(env, customName, NULL) : NULL;
+    char *res = omnibox_sync_repo_named(u, n);
+    if (u) (*env)->ReleaseStringUTFChars(env, url, u);
+    if (n) (*env)->ReleaseStringUTFChars(env, customName, n);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeActivateRepo(JNIEnv *env, jclass cls, jstring repoId) {
+    (void)cls;
+    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    char *res = omnibox_activate_repo(id);
+    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeRenameRepo(JNIEnv *env, jclass cls, jstring repoId, jstring newName) {
+    (void)cls;
+    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    const char *n = newName ? (*env)->GetStringUTFChars(env, newName, NULL) : NULL;
+    char *res = omnibox_rename_repo(id, n);
+    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
+    if (n) (*env)->ReleaseStringUTFChars(env, newName, n);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeDeleteRepo(JNIEnv *env, jclass cls, jstring repoId) {
+    (void)cls;
+    const char *id = repoId ? (*env)->GetStringUTFChars(env, repoId, NULL) : NULL;
+    char *res = omnibox_delete_repo(id);
+    if (id) (*env)->ReleaseStringUTFChars(env, repoId, id);
     return take_rust_json(env, res);
 }
 

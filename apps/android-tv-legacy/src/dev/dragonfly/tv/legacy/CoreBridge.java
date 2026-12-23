@@ -42,6 +42,10 @@ public final class CoreBridge {
     private static native String nativeInitApp(String dataDir);
     private static native String nativeGetState();
     private static native String nativeSyncRepo(String url);
+    private static native String nativeSyncRepoNamed(String url, String customName);
+    private static native String nativeActivateRepo(String repoId);
+    private static native String nativeRenameRepo(String repoId, String newName);
+    private static native String nativeDeleteRepo(String repoId);
     private static native String nativeGetHome(String siteKey);
     private static native String nativeGetCategory(String siteKey, String tid, int page);
     private static native String nativeSearchJson(String keyword, int page);
@@ -113,6 +117,42 @@ public final class CoreBridge {
             @Override
             public String run() {
                 return nativeSyncRepo(url);
+            }
+        }, cb);
+    }
+
+    public static void syncRepoNamed(final String url, final String customName, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeSyncRepoNamed(url, customName);
+            }
+        }, cb);
+    }
+
+    public static void activateRepo(final String repoId, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeActivateRepo(repoId);
+            }
+        }, cb);
+    }
+
+    public static void renameRepo(final String repoId, final String newName, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeRenameRepo(repoId, newName);
+            }
+        }, cb);
+    }
+
+    public static void deleteRepo(final String repoId, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeDeleteRepo(repoId);
             }
         }, cb);
     }

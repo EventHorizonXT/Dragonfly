@@ -135,6 +135,83 @@ pub unsafe extern "C" fn omnibox_sync_repo(url: *const c_char) -> *mut c_char {
     })
 }
 
+/// Fetches, parses, persists, and activates a subscription URL with an optional custom name.
+///
+/// # Safety
+/// `url` must be a valid NUL-terminated UTF-8 string; `custom_name` may be null or UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_sync_repo_named(
+    url: *const c_char,
+    custom_name: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let url_str = unsafe { read_c_str(url, "url") }?;
+        let name_opt = if custom_name.is_null() {
+            None
+        } else {
+            let s = unsafe { read_c_str(custom_name, "custom_name") }?;
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+        let core = get_core()?;
+        runtime()
+            .block_on(core.sync_repo_with_name(&url_str, name_opt.as_deref()))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Activates a saved repository by its ID.
+///
+/// # Safety
+/// `repo_id` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_activate_repo(repo_id: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let id = unsafe { read_c_str(repo_id, "repo_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.activate_repo(&id))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Renames a saved repository by its ID.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_rename_repo(
+    repo_id: *const c_char,
+    new_name: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let id = unsafe { read_c_str(repo_id, "repo_id") }?;
+        let name = unsafe { read_c_str(new_name, "new_name") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.rename_repo(&id, &name))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Deletes a saved repository by its ID and returns the updated state snapshot.
+///
+/// # Safety
+/// `repo_id` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_delete_repo(repo_id: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let id = unsafe { read_c_str(repo_id, "repo_id") }?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.delete_repo(&id))
+            .map_err(|e| e.to_string())
+    })
+}
+
 /// Fetches home categories and featured VOD cards for `site_key`.
 ///
 /// # Safety

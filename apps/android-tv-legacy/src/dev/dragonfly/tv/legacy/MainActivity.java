@@ -49,7 +49,9 @@ public class MainActivity extends Activity {
     private TextView headerStatus;
 
     // Active subscription state
+    private String activeRepoId = "";
     private String activeRepoName = "未导入订阅仓";
+    private JSONArray savedRepos = new JSONArray();
     private JSONArray sites = new JSONArray();
     private JSONArray liveSources = new JSONArray();
     private int activeSiteIndex = 0;
@@ -166,8 +168,11 @@ public class MainActivity extends Activity {
                 if (!ok || env == null) return;
                 JSONObject data = env.optJSONObject("data");
                 if (data == null) return;
+                JSONArray reposArr = data.optJSONArray("repos");
+                savedRepos = reposArr != null ? reposArr : new JSONArray();
                 JSONObject active = data.optJSONObject("active_repo");
                 if (active != null) {
+                    activeRepoId = active.optString("id", "");
                     activeRepoName = active.optString("name", "已激活订阅仓");
                     sites = active.optJSONArray("sites");
                     if (sites == null) sites = new JSONArray();
@@ -181,6 +186,7 @@ public class MainActivity extends Activity {
                         renderActiveTab();
                     }
                 } else {
+                    activeRepoId = "";
                     activeRepoName = "未导入订阅仓";
                     sites = new JSONArray();
                     liveSources = new JSONArray();
@@ -665,23 +671,30 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
 
-        box.addView(makeSectionTitle("导入 TVBox / CatVod 订阅仓库"));
-        box.addView(makeMutedLine("支持单仓 JSON、多仓索引、非标准注释 JSON5 及图片隐写（** + Base64），内置 Rust rustls 现代 HTTPS 栈，完美解决 Android 4.4 证书过期问题。"));
+        box.addView(makeSectionTitle("导入 TVBox / CatVod / 直播配置"));
+        box.addView(makeMutedLine("支持自定义配置名称、单仓/多仓 JSON、非标准 JSON5、图片隐写、直接 M3U/TXT 直播源及内建豆瓣/AppYsV2/XBPQ/Alist/CatVod JS 解析。"));
+
+        final EditText nameInput = makeInput("配置名称（选填，例如：蜂蜜主仓 / 客厅直播）");
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = TvTheme.dp(this, 10);
+        box.addView(nameInput, nlp);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        final EditText urlInput = makeInput("https://.../config.json");
+        final EditText urlInput = makeInput("配置地址（https://.../config.json 或 .m3u / .txt）");
         Button importBtn = makePrimaryButton("拉取并激活");
         importBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 String url = urlInput.getText().toString().trim();
+                String customName = nameInput.getText().toString().trim();
                 if (url.length() == 0) {
                     toast("请先输入订阅地址");
                     return;
                 }
-                syncRepoUrl(url);
+                syncRepoUrl(url, customName);
             }
         });
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -690,12 +703,127 @@ public class MainActivity extends Activity {
         row.addView(importBtn);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = TvTheme.dp(this, 12);
-        rlp.bottomMargin = TvTheme.dp(this, 20);
+        rlp.topMargin = TvTheme.dp(this, 10);
+        rlp.bottomMargin = TvTheme.dp(this, 18);
         box.addView(row, rlp);
 
-        box.addView(makeSectionTitle("当前运行环境"));
-        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
+        box.addView(makeSectionTitle("已保存配置（" + savedRepos.length() + "）"));
+        if (savedRepos.length() == 0) {
+            box.addView(makeMutedLine("暂无已保存配置，请在上方输入配置地址导入。"));
+        } else {
+            for (int i = 0; i < savedRepos.length(); i++) {
+                final JSONObject r = savedRepos.optJSONObject(i);
+                if (r == null) continue;
+                final String rid = r.optString("id", "");
+                final String rname = r.optString("name", "未命名配置");
+                final String rurl = r.optString("url", "");
+                final boolean isCurrent = rid.equals(activeRepoId) || r.optBoolean("is_active", false);
+
+                LinearLayout itemRow = new LinearLayout(this);
+                itemRow.setOrientation(LinearLayout.HORIZONTAL);
+                itemRow.setGravity(Gravity.CENTER_VERTICAL);
+                itemRow.setBackgroundColor(TvTheme.BG_SURFACE);
+                itemRow.setPadding(TvTheme.dp(this, 14), TvTheme.dp(this, 10), TvTheme.dp(this, 14), TvTheme.dp(this, 10));
+
+                LinearLayout infoCol = new LinearLayout(this);
+                infoCol.setOrientation(LinearLayout.VERTICAL);
+                TextView title = new TextView(this);
+                title.setText((isCurrent ? "● " : "") + rname + (isCurrent ? "（当前）" : ""));
+                title.setTextColor(isCurrent ? TvTheme.ACCENT_AMBER : TvTheme.TEXT_PRIMARY);
+                title.setTextSize(15);
+                title.setTypeface(Typeface.DEFAULT_BOLD);
+                infoCol.addView(title);
+                TextView sub = new TextView(this);
+                sub.setText(rurl);
+                sub.setTextColor(TvTheme.TEXT_MUTED);
+                sub.setTextSize(12);
+                sub.setSingleLine(true);
+                infoCol.addView(sub);
+                itemRow.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                if (!isCurrent) {
+                    Button useBtn = makeChipButton("启用", false);
+                    useBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            CoreBridge.activateRepo(rid, new CoreBridge.JsonCallback() {
+                                @Override
+                                public void onResult(boolean ok, JSONObject env, String error) {
+                                    if (!ok) {
+                                        toast("切换失败: " + error);
+                                        return;
+                                    }
+                                    toast("已切换到「" + rname + "」");
+                                    refreshCoreState(true);
+                                }
+                            });
+                        }
+                    });
+                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.leftMargin = TvTheme.dp(this, 8);
+                    itemRow.addView(useBtn, blp);
+                }
+
+                Button renameBtn = makeChipButton("改名", false);
+                renameBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showRenameRepoDialog(rid, rname);
+                    }
+                });
+                LinearLayout.LayoutParams rnlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rnlp.leftMargin = TvTheme.dp(this, 8);
+                itemRow.addView(renameBtn, rnlp);
+
+                Button refreshBtn = makeChipButton("刷新", false);
+                refreshBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        syncRepoUrl(rurl, rname);
+                    }
+                });
+                LinearLayout.LayoutParams rflp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rflp.leftMargin = TvTheme.dp(this, 8);
+                itemRow.addView(refreshBtn, rflp);
+
+                Button delBtn = makeChipButton("删除", false);
+                delBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        CoreBridge.deleteRepo(rid, new CoreBridge.JsonCallback() {
+                            @Override
+                            public void onResult(boolean ok, JSONObject env, String error) {
+                                if (!ok) {
+                                    toast("删除失败: " + error);
+                                    return;
+                                }
+                                toast("已删除配置「" + rname + "」");
+                                refreshCoreState(true);
+                            }
+                        });
+                    }
+                });
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dlp.leftMargin = TvTheme.dp(this, 8);
+                itemRow.addView(delBtn, dlp);
+
+                LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                itemLp.topMargin = TvTheme.dp(this, 8);
+                box.addView(itemRow, itemLp);
+            }
+        }
+
+        LinearLayout.LayoutParams envTitleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        envTitleLp.topMargin = TvTheme.dp(this, 18);
+        TextView envTitle = makeSectionTitle("当前运行环境");
+        box.addView(envTitle, envTitleLp);
+        box.addView(makeMutedLine("版本：Dragonfly TV v26.12.23_fix2 (Android 4.4+ 32位兼容专版 · minSdk 19)"));
         box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
         box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
 
@@ -703,9 +831,40 @@ public class MainActivity extends Activity {
         contentHost.addView(sv);
     }
 
-    private void syncRepoUrl(String url) {
+    private void showRenameRepoDialog(final String repoId, final String currentName) {
+        final EditText input = makeInput("输入新的配置名称");
+        input.setText(currentName);
+        new AlertDialog.Builder(this)
+                .setTitle("重命名配置")
+                .setView(input)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        final String nextName = input.getText().toString().trim();
+                        if (nextName.length() == 0) {
+                            toast("名称不能为空");
+                            return;
+                        }
+                        CoreBridge.renameRepo(repoId, nextName, new CoreBridge.JsonCallback() {
+                            @Override
+                            public void onResult(boolean ok, JSONObject env, String error) {
+                                if (!ok) {
+                                    toast("重命名失败: " + error);
+                                    return;
+                                }
+                                toast("已重命名为「" + nextName + "」");
+                                refreshCoreState(false);
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void syncRepoUrl(String url, final String customName) {
         headerStatus.setText("正在拉取订阅仓...");
-        CoreBridge.syncRepo(url, new CoreBridge.JsonCallback() {
+        CoreBridge.syncRepoNamed(url, customName, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
                 if (!ok || env == null) {
@@ -723,7 +882,12 @@ public class MainActivity extends Activity {
                     }
                 } else {
                     toast("订阅仓激活成功！");
-                    activeTab = TAB_DISCOVER;
+                    JSONObject repoObj = data.optJSONObject("repo");
+                    JSONArray repoSites = repoObj != null ? repoObj.optJSONArray("sites") : null;
+                    JSONArray repoLives = repoObj != null ? repoObj.optJSONArray("lives") : null;
+                    boolean liveOnly = (repoSites == null || repoSites.length() == 0)
+                            && (repoLives != null && repoLives.length() > 0);
+                    activeTab = liveOnly ? TAB_LIVE : TAB_DISCOVER;
                     for (int i = 0; i < navButtons.size(); i++) {
                         styleChipButton(navButtons.get(i), i == activeTab);
                     }
@@ -746,7 +910,7 @@ public class MainActivity extends Activity {
                     public void onClick(DialogInterface dialog, int which) {
                         JSONObject chosen = repos.optJSONObject(which);
                         if (chosen != null) {
-                            syncRepoUrl(chosen.optString("url", ""));
+                            syncRepoUrl(chosen.optString("url", ""), chosen.optString("name", ""));
                         }
                     }
                 })
