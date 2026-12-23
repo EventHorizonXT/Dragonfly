@@ -70,7 +70,7 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
         let cfg = GlassConfig::from_store(store);
         let is_dark = cfg.is_dark;
         let dock_r = Radius::DOCK; // 20
-        let pad = 12.0;
+        let pad = 10.0;
         let inner_r = inner_radius(dock_r, 8.0); // 12
 
         let rate_options = vec![
@@ -112,7 +112,7 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
         let hud = view()
             .test_id("desktop-player-hud")
             .p(px(pad))
-            .gap_2()
+            .gap(px(6.0))
             .rounded(px(dock_r))
             .on_press(move || {
                 // Keep HUD alive on interaction inside HUD
@@ -511,10 +511,13 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                     let click_flag = flag;
                                     button()
                                         .test_id(&tid)
+                                        .max_w(px(180.0))
                                         .px_3()
                                         .py(px(4.0))
+                                        .flex_shrink_0()
                                         .items_center()
                                         .justify_center()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::BADGE))
                                         .border_curve(BorderCurve::Continuous)
                                         .border_1()
@@ -543,6 +546,7 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                             text(label)
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if is_active {
                                                         theme().primary_foreground

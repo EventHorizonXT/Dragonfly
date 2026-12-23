@@ -1,7 +1,9 @@
-//! Mobile Liquid Glass bottom sheet repository configuration modal (spec §3.6),
-//! with multi-repo sub-list, saved repos switcher (`repo-switch-{id}`), and LAN QR Push view.
+//! Centered Mobile Liquid Glass repository configuration sheet (replacing full-screen `dialog()`),
+//! with URL/path/inline-JSON import, local config file picker, multi-repo/DC sub-list,
+//! saved repos switcher (`repo-switch-{id}`), and LAN QR Push view.
 
-use nsh_base::{button, dialog, input, theme};
+use nsh_base::{button, input, theme};
+use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, qr_code_view};
@@ -17,29 +19,58 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
         let is_dark = cfg.is_dark;
         let modal_r = Radius::MODAL;
         let pad = 16.0;
-        let inner_r = inner_radius(modal_r, pad);
+        let inner_r = inner_radius(modal_r, 12.0);
         let kb_h = keyboard_height().0;
         let max_modal_h = (560.0 - kb_h * 0.45).max(300.0);
 
-        let body = dialog()
-            .on_cancel(move || {
-                store.app_push_modal_open.set(false);
-                store.app_push_consent_given.set(false);
-                store.app_push_error.set(None);
-                store.repo_modal_error.set(None);
-                store.repo_modal_open.set(false);
-            })
+        let close_modal = move || {
+            store.app_push_modal_open.set(false);
+            store.app_push_consent_given.set(false);
+            store.app_push_error.set(None);
+            store.repo_modal_error.set(None);
+            store.repo_modal_open.set(false);
+        };
+
+        let pick_local_config = move || {
+            let picked = pick_paths(
+                OpenDialog::files()
+                    .multiple(false)
+                    .filter(FileFilter::new(
+                        "TVBox 配置文件",
+                        ["json", "json5", "txt", "cfg", "tvbox"],
+                    ))
+                    .button_label("导入配置"),
+            );
+            spawn(async move {
+                if let Ok(Some(paths)) = picked.await
+                    && let Some(first) = paths.into_iter().next()
+                {
+                    let name = first
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToOwned::to_owned);
+                    let path_str = first.display().to_string();
+                    store.repo_input_url.set(path_str.clone());
+                    store.import_repo_url(path_str, name);
+                }
+            });
+        };
+
+        let card = view()
+            .test_id("mobile-repo-modal-card")
             .p(px(pad))
-            .w(px(344.0))
+            .w(px(348.0))
             .max_w(relative(0.92))
             .max_h(px(max_modal_h))
             .rounded(px(modal_r))
             .gap(px(12.0))
+            .on_press(|| {})
             .child(
                 view()
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
                         text(move || {
                             if store.app_push_modal_open.get() {
@@ -50,6 +81,9 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                         })
                         .text_base()
                         .font_weight(FontWeight::BOLD)
+                        .number_of_lines(1)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_color(move || theme().card_foreground),
                     )
                     .child(
@@ -60,10 +94,13 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                 "btn-close-repo-modal"
                             })
                             .accessibility_label("关闭")
-                            .w(px(44.0))
-                            .h(px(44.0))
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .flex_shrink_0()
                             .rounded(px(inner_r))
                             .bg(move || theme().secondary)
+                            .border_1()
+                            .border_color(move || theme().border)
                             .items_center()
                             .justify_center()
                             .on_press(move || {
@@ -102,7 +139,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                     .child(app_button(
                                         "mobile-push-confirm-start",
                                         ButtonVariant::Primary,
-                                        "开启局域网扫码推送（演示）",
+                                        "开启局域网推送",
                                         move || store.confirm_start_app_push(),
                                     ))
                                     .child(app_button(
@@ -185,6 +222,8 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                         .child(
                             view()
                                 .flex_row()
+                                .flex_wrap()
+                                .justify_center()
                                 .gap(px(8.0))
                                 .child(url_opt.map(|copy_url| {
                                     app_button(
@@ -214,15 +253,22 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                         .into_element();
                 }
 
+                let is_loading = store.loading.get();
+
                 scroll()
-                    .max_h(px((max_modal_h - 90.0).max(180.0)))
+                    .max_h(px((max_modal_h - 86.0).max(180.0)))
                     .child(
                         view()
                             .gap(px(12.0))
                             .child(
+                                text("支持单仓/多仓/DC、AES 加密、本地 .json 文件或直接粘贴 JSON。")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
                                 input()
                                     .test_id("input-repo-url")
-                                    .h(px(44.0))
+                                    .h(px(42.0))
                                     .value(store.repo_input_url)
                                     .on_change(move |v: &str| {
                                         store.repo_modal_error.set(None);
@@ -231,7 +277,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                     .on_submit(move |v: &str| {
                                         store.import_repo_url(v.to_string(), None)
                                     })
-                                    .placeholder("https://example.com/tvbox/config.json")
+                                    .placeholder("订阅链接、本地路径或粘贴 JSON...")
                                     .px_3()
                                     .rounded(px(inner_r))
                                     .bg(move || theme().muted)
@@ -253,6 +299,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                         .child(
                                             text(err)
                                                 .text_xs()
+                                                .line_height(px(17.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || theme().destructive),
                                         ),
@@ -262,43 +309,83 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                 view()
                                     .flex_row()
                                     .flex_wrap()
+                                    .items_center()
                                     .gap(px(8.0))
                                     .child(app_button(
                                         "btn-import-repo",
                                         ButtonVariant::Primary,
-                                        "导入",
+                                        if is_loading { "导入中..." } else { "导入" },
                                         move || {
-                                            store.import_repo_url(
-                                                store.repo_input_url.get_untracked(),
-                                                None,
-                                            )
+                                            if !store.loading.get_untracked() {
+                                                store.import_repo_url(
+                                                    store.repo_input_url.get_untracked(),
+                                                    None,
+                                                )
+                                            }
                                         },
                                     ))
+                                    .child(
+                                        button()
+                                            .test_id("btn-pick-local-config")
+                                            .h(px(36.0))
+                                            .px_3()
+                                            .flex_shrink_0()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(5.0))
+                                            .overflow_hidden()
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().secondary)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .on_press(pick_local_config)
+                                            .child(app_icon(
+                                                AppIcon::Shared(TvIcon::Folder),
+                                                14.0,
+                                                IconColors::fg(is_dark),
+                                            ))
+                                            .child(
+                                                text("本地文件")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
+                                                    .text_color(move || {
+                                                        theme().secondary_foreground
+                                                    }),
+                                            ),
+                                    )
                                     .child(app_button(
                                         "btn-load-demo-repo",
                                         ButtonVariant::Secondary,
-                                        "载入测试订阅",
+                                        "测试订阅",
                                         move || store.load_demo_subscription(),
                                     ))
                                     .child(
                                         button()
                                             .h(px(36.0))
                                             .px_3()
+                                            .flex_shrink_0()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .justify_center()
+                                            .gap(px(5.0))
+                                            .overflow_hidden()
                                             .rounded(px(Radius::CONTROL))
                                             .bg(move || theme().secondary)
+                                            .border_1()
+                                            .border_color(move || theme().border)
                                             .on_press(move || store.open_app_push_modal())
                                             .child(app_icon(
                                                 AppIcon::Shared(TvIcon::PushQr),
-                                                15.0,
+                                                14.0,
                                                 IconColors::fg(is_dark),
                                             ))
                                             .child(
                                                 text("扫码推送")
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
                                                     .text_color(move || {
                                                         theme().secondary_foreground
                                                     }),
@@ -322,13 +409,17 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                             .min_h(px(44.0))
                                             .px_3()
                                             .py_2()
+                                            .overflow_hidden()
                                             .rounded(px(inner_r))
                                             .bg(move || theme().secondary)
                                             .on_press(move || store.select_sub_repo(entry.clone()))
                                             .child(
-                                                text(label).text_xs().text_color(move || {
-                                                    theme().secondary_foreground
-                                                }),
+                                                text(label)
+                                                    .text_xs()
+                                                    .number_of_lines(1)
+                                                    .text_color(move || {
+                                                        theme().secondary_foreground
+                                                    }),
                                             )
                                     }),
                                 ))
@@ -357,6 +448,8 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                 .flex_row()
                                                 .items_center()
                                                 .justify_between()
+                                                .gap_2()
+                                                .overflow_hidden()
                                                 .rounded(px(inner_r))
                                                 .bg(move || {
                                                     if is_active {
@@ -370,8 +463,11 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                 })
                                                 .child(
                                                     text(repo.name)
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
                                                         .text_color(move || {
                                                             if is_active {
                                                                 theme().accent_foreground
@@ -381,11 +477,11 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                         }),
                                                 )
                                                 .child(is_active.then(|| {
-                                                    app_icon(
+                                                    view().flex_shrink_0().child(app_icon(
                                                         AppIcon::Shared(TvIcon::Check),
                                                         14.0,
                                                         IconColors::primary(is_dark),
-                                                    )
+                                                    ))
                                                 }))
                                         })),
                                 )
@@ -394,6 +490,15 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                     .into_element()
             }));
 
-        apply_liquid_glass(body, GlassKind::Modal, cfg)
+        view()
+            .test_id("mobile-repo-modal-scrim")
+            .absolute()
+            .inset_0()
+            .z_index(72)
+            .bg(rgba(0x05070bcc))
+            .items_center()
+            .justify_center()
+            .on_press(close_modal)
+            .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
     })
 }

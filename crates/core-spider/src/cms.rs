@@ -1,4 +1,4 @@
-//! Apple CMS v10 JSON (`ac=list/detail/videolist`) and CMS XML spider engine.
+//! Apple CMS v10 JSON (`ac=list/detail/videolist`), CMS XML, and TVBox T4 HTTP spider engine.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,27 +10,30 @@ use core_model::{
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::SpiderEngine;
 
-const DEFAULT_USER_AGENT: &str = "OmniBox/0.1 (CMS-Spider)";
+const DEFAULT_USER_AGENT: &str = "okhttp/3.15";
 
-/// Wire format spoken by a CMS endpoint.
+/// Wire format spoken by a CMS / remote HTTP spider endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmsFormat {
     Json,
     Xml,
+    /// TVBox `type = 4` remote HTTP JSON spider API.
+    TvBoxT4,
 }
 
-/// Spider implementation supporting MacCMS v10 JSON and CMS XML protocols.
+/// Spider implementation supporting MacCMS v10 JSON, CMS XML, and TVBox T4 HTTP protocols.
 #[derive(Clone)]
 pub struct CmsSpider {
     site: SiteConfig,
     format: CmsFormat,
     client: reqwest::Client,
+    insecure_client: Option<reqwest::Client>,
 }
 
 impl CmsSpider {
@@ -43,6 +46,7 @@ impl CmsSpider {
             .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::limited(10))
             .user_agent(DEFAULT_USER_AGENT);
         if is_local {
             builder = builder.no_proxy();
@@ -51,7 +55,20 @@ impl CmsSpider {
             site_key: site.key.clone(),
             message: format!("Failed to build HTTP client: {e}"),
         })?;
-        Self::with_client(site, client)
+        let insecure_client = if !is_local {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .danger_accept_invalid_certs(true)
+                .user_agent(DEFAULT_USER_AGENT)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let mut spider = Self::with_client(site, client)?;
+        spider.insecure_client = insecure_client;
+        Ok(spider)
     }
 
     /// Creates a `CmsSpider` with a caller-supplied `reqwest::Client`.
@@ -59,6 +76,7 @@ impl CmsSpider {
         let format = match site.site_type {
             SiteType::Xml => CmsFormat::Xml,
             SiteType::Json => CmsFormat::Json,
+            SiteType::WebDav => CmsFormat::TvBoxT4,
             other => {
                 return Err(AppError::Spider {
                     site_key: site.key.clone(),
@@ -70,6 +88,7 @@ impl CmsSpider {
             site,
             format,
             client,
+            insecure_client: None,
         })
     }
 
@@ -83,7 +102,7 @@ impl CmsSpider {
             site_key: self.site.key.clone(),
             message: format!("Invalid CMS API URL '{}': {e}", self.site.api),
         })?;
-        {
+        if !params.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in params {
                 pairs.append_pair(k, v);
@@ -116,11 +135,12 @@ impl CmsSpider {
         headers
     }
 
-    async fn fetch_text(&self, params: &[(&str, String)]) -> Result<String, AppError> {
-        let url = self.build_url(params)?;
-        debug!(target: "core_spider", site = %self.site.key, url = %url, "Sending CMS request");
-
-        let mut req = self.client.get(url.clone());
+    async fn fetch_text_with_client(
+        &self,
+        client: &reqwest::Client,
+        url: &Url,
+    ) -> Result<String, AppError> {
+        let mut req = client.get(url.clone());
         for (k, v) in self.extract_site_headers() {
             req = req.header(k, v);
         }
@@ -145,15 +165,83 @@ impl CmsSpider {
             ))
         })
     }
+
+    async fn fetch_text(&self, params: &[(&str, String)]) -> Result<String, AppError> {
+        let url = self.build_url(params)?;
+        debug!(target: "core_spider", site = %self.site.key, url = %url, "Sending CMS request");
+
+        match self.fetch_text_with_client(&self.client, &url).await {
+            Ok(text) => Ok(text),
+            Err(first_err) => {
+                let msg = first_err.to_string().to_ascii_lowercase();
+                let is_tls = msg.contains("tls")
+                    || msg.contains("ssl")
+                    || msg.contains("cert")
+                    || msg.contains("handshake");
+                if is_tls {
+                    if let Some(ref insecure) = self.insecure_client {
+                        if let Ok(text) = self.fetch_text_with_client(insecure, &url).await {
+                            return Ok(text);
+                        }
+                    }
+                }
+                Err(first_err)
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl SpiderEngine for CmsSpider {
     async fn home(&self) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
-        let body = self.fetch_text(&[("ac", "list".to_string())]).await?;
         match self.format {
-            CmsFormat::Json => parse_cms_json_list(&self.site.key, &body),
-            CmsFormat::Xml => parse_cms_xml_list(&self.site.key, &body),
+            CmsFormat::TvBoxT4 => {
+                // TVBox T4 servers accept bare URL or `?ac=list`
+                let body = match self.fetch_text(&[]).await {
+                    Ok(b) if !b.trim().is_empty() => b,
+                    _ => self.fetch_text(&[("ac", "list".to_string())]).await?,
+                };
+                let (cats, mut items) = parse_cms_json_list(&self.site.key, &body)?;
+                if items.is_empty() {
+                    if let Ok(detail_body) = self
+                        .fetch_text(&[("ac", "detail".to_string()), ("pg", "1".to_string())])
+                        .await
+                    {
+                        if let Ok((_, rich_items)) =
+                            parse_cms_json_list(&self.site.key, &detail_body)
+                        {
+                            items = rich_items;
+                        }
+                    }
+                }
+                Ok((cats, items))
+            }
+            CmsFormat::Json => {
+                let body = self.fetch_text(&[("ac", "list".to_string())]).await?;
+                let (cats, mut items) = parse_cms_json_list(&self.site.key, &body)?;
+                // Real MacCMS v10 `ac=list` often omits `vod_pic` posters or list items.
+                // Only issue a follow-up `ac=detail&pg=1` when items are empty or lack posters.
+                let missing_posters =
+                    items.is_empty() || items.iter().all(|item| item.poster.trim().is_empty());
+                if missing_posters && !cats.is_empty() {
+                    if let Ok(rich_body) = self
+                        .fetch_text(&[("ac", "detail".to_string()), ("pg", "1".to_string())])
+                        .await
+                    {
+                        if let Ok((_, rich_items)) = parse_cms_json_list(&self.site.key, &rich_body)
+                        {
+                            if !rich_items.is_empty() {
+                                items = rich_items;
+                            }
+                        }
+                    }
+                }
+                Ok((cats, items))
+            }
+            CmsFormat::Xml => {
+                let body = self.fetch_text(&[("ac", "list".to_string())]).await?;
+                parse_cms_xml_list(&self.site.key, &body)
+            }
         }
     }
 
@@ -164,8 +252,12 @@ impl SpiderEngine for CmsSpider {
         filters: &HashMap<String, String>,
     ) -> Result<Vec<VodSummary>, AppError> {
         let page = page.max(1);
+        let ac = match self.format {
+            CmsFormat::TvBoxT4 => "detail",
+            CmsFormat::Json | CmsFormat::Xml => "videolist",
+        };
         let mut params = vec![
-            ("ac", "videolist".to_string()),
+            ("ac", ac.to_string()),
             ("t", tid.to_string()),
             ("pg", page.to_string()),
         ];
@@ -176,7 +268,7 @@ impl SpiderEngine for CmsSpider {
         }
         let body = self.fetch_text(&params).await?;
         let (_, items) = match self.format {
-            CmsFormat::Json => parse_cms_json_list(&self.site.key, &body)?,
+            CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_list(&self.site.key, &body)?,
             CmsFormat::Xml => parse_cms_xml_list(&self.site.key, &body)?,
         };
         Ok(items)
@@ -184,39 +276,42 @@ impl SpiderEngine for CmsSpider {
 
     async fn detail(&self, vod_id: &str) -> Result<VodDetail, AppError> {
         let ac = match self.format {
-            CmsFormat::Json => "detail",
+            CmsFormat::Json | CmsFormat::TvBoxT4 => "detail",
             CmsFormat::Xml => "videolist",
         };
         let body = self
             .fetch_text(&[("ac", ac.to_string()), ("ids", vod_id.to_string())])
             .await?;
         match self.format {
-            CmsFormat::Json => parse_cms_json_detail(&self.site.key, &body),
+            CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_detail(&self.site.key, &body),
             CmsFormat::Xml => parse_cms_xml_detail(&self.site.key, &body),
         }
     }
 
     async fn search(&self, keyword: &str, page: u32) -> Result<Vec<VodSummary>, AppError> {
         let page = page.max(1);
-        let ac = match self.format {
-            CmsFormat::Json => "detail",
-            CmsFormat::Xml => "videolist",
-        };
-        let body = self
-            .fetch_text(&[
-                ("ac", ac.to_string()),
+        let params = match self.format {
+            CmsFormat::TvBoxT4 => vec![("wd", keyword.to_string()), ("pg", page.to_string())],
+            CmsFormat::Json => vec![
+                ("ac", "detail".to_string()),
                 ("wd", keyword.to_string()),
                 ("pg", page.to_string()),
-            ])
-            .await?;
+            ],
+            CmsFormat::Xml => vec![
+                ("ac", "videolist".to_string()),
+                ("wd", keyword.to_string()),
+                ("pg", page.to_string()),
+            ],
+        };
+        let body = self.fetch_text(&params).await?;
         let (_, items) = match self.format {
-            CmsFormat::Json => parse_cms_json_list(&self.site.key, &body)?,
+            CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_list(&self.site.key, &body)?,
             CmsFormat::Xml => parse_cms_xml_list(&self.site.key, &body)?,
         };
         Ok(items)
     }
 
-    async fn resolve_play_url(&self, _flag: &str, url: &str) -> Result<PlayableStream, AppError> {
+    async fn resolve_play_url(&self, flag: &str, url: &str) -> Result<PlayableStream, AppError> {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return Err(AppError::Spider {
@@ -224,6 +319,32 @@ impl SpiderEngine for CmsSpider {
                 message: "Empty episode play URL".into(),
             });
         }
+
+        if self.format == CmsFormat::TvBoxT4 && !looks_like_direct_media_url(trimmed) {
+            if let Ok(body) = self
+                .fetch_text(&[("play", trimmed.to_string()), ("flag", flag.to_string())])
+                .await
+            {
+                if let Ok(parsed) =
+                    serde_json::from_str::<T4PlayResponse>(extract_json_slice(&body))
+                {
+                    let resolved = parsed.url.trim().to_string();
+                    if !resolved.is_empty() {
+                        let mut headers = self.extract_site_headers();
+                        if let Some(h) = parsed.header.or(parsed.headers) {
+                            headers.extend(h);
+                        }
+                        return Ok(PlayableStream {
+                            url: resolved,
+                            headers,
+                            subtitles: Vec::new(),
+                            is_live: false,
+                        });
+                    }
+                }
+            }
+        }
+
         Ok(PlayableStream {
             url: trimmed.to_string(),
             headers: self.extract_site_headers(),
@@ -233,6 +354,54 @@ impl SpiderEngine for CmsSpider {
     }
 }
 
+fn looks_like_direct_media_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
+    path.ends_with(".m3u8")
+        || path.ends_with(".mp4")
+        || path.ends_with(".mkv")
+        || path.ends_with(".flv")
+        || path.ends_with(".ts")
+        || path.ends_with(".webm")
+}
+
+fn extract_json_slice(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return trimmed;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            return &trimmed[start..=end];
+        }
+    }
+    trimmed
+}
+
+fn extract_xml_slice(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).trim();
+    if trimmed.starts_with('<') {
+        return trimmed;
+    }
+    if let Some(start) = trimmed.find('<') {
+        return &trimmed[start..];
+    }
+    trimmed
+}
+
+#[derive(Debug, Deserialize)]
+struct T4PlayResponse {
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
+    url: String,
+    #[serde(default)]
+    header: Option<HashMap<String, String>>,
+    #[serde(default)]
+    headers: Option<HashMap<String, String>>,
+}
+
 /// Parses a MacCMS v10 JSON response (`ac=list`, `ac=videolist`, `ac=detail`)
 /// into categories and `VodSummary` items.
 pub fn parse_cms_json_list(
@@ -240,7 +409,7 @@ pub fn parse_cms_json_list(
     body: &str,
 ) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
     let parsed: CmsJsonResponse =
-        serde_json::from_str(body.trim()).map_err(|e| AppError::Spider {
+        serde_json::from_str(extract_json_slice(body)).map_err(|e| AppError::Spider {
             site_key: site_key.to_string(),
             message: format!("Failed to parse CMS JSON list: {e}"),
         })?;
@@ -274,7 +443,7 @@ pub fn parse_cms_json_list(
 /// Parses a MacCMS v10 JSON detail response (`ac=detail&ids=...`) into `VodDetail`.
 pub fn parse_cms_json_detail(site_key: &str, body: &str) -> Result<VodDetail, AppError> {
     let parsed: CmsJsonResponse =
-        serde_json::from_str(body.trim()).map_err(|e| AppError::Spider {
+        serde_json::from_str(extract_json_slice(body)).map_err(|e| AppError::Spider {
             site_key: site_key.to_string(),
             message: format!("Failed to parse CMS JSON detail: {e}"),
         })?;
@@ -314,7 +483,7 @@ pub fn parse_cms_xml_list(
     site_key: &str,
     body: &str,
 ) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
-    let parsed = parse_cms_xml_raw(site_key, body)?;
+    let parsed = parse_cms_xml_raw(site_key, extract_xml_slice(body))?;
     let summaries = parsed
         .videos
         .into_iter()
@@ -325,7 +494,7 @@ pub fn parse_cms_xml_list(
 
 /// Parses a CMS XML detail response into `VodDetail`.
 pub fn parse_cms_xml_detail(site_key: &str, body: &str) -> Result<VodDetail, AppError> {
-    let parsed = parse_cms_xml_raw(site_key, body)?;
+    let parsed = parse_cms_xml_raw(site_key, extract_xml_slice(body))?;
     let video = parsed
         .videos
         .into_iter()
@@ -447,35 +616,79 @@ fn strip_simple_html(input: &str) -> String {
     out.trim().to_string()
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StringOrInt {
-    Str(String),
-    Int(i64),
-    Uint(u64),
+fn deserialize_string_lossy<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
 }
 
-impl StringOrInt {
-    fn into_string(self) -> String {
-        match self {
-            Self::Str(s) => s.trim().to_string(),
-            Self::Int(n) => n.to_string(),
-            Self::Uint(n) => n.to_string(),
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(parsed) = serde_json::from_value::<T>(item) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
         }
+        _ => Ok(Vec::new()),
     }
 }
 
-impl Default for StringOrInt {
-    fn default() -> Self {
-        Self::Str(String::new())
+#[derive(Debug, Default)]
+struct StringOrInt(String);
+
+impl StringOrInt {
+    fn into_string(self) -> String {
+        self.0.trim().to_string()
+    }
+}
+
+impl<'de> Deserialize<'de> for StringOrInt {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let s = match val {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        Ok(Self(s))
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct CmsJsonResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     class: Vec<CmsJsonClass>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     list: Vec<CmsJsonVod>,
 }
 
@@ -483,7 +696,7 @@ struct CmsJsonResponse {
 struct CmsJsonClass {
     #[serde(default)]
     type_id: StringOrInt,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     type_name: String,
 }
 
@@ -491,25 +704,25 @@ struct CmsJsonClass {
 struct CmsJsonVod {
     #[serde(default)]
     vod_id: StringOrInt,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     vod_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     vod_pic: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     vod_remarks: String,
     #[serde(default)]
     vod_year: Option<StringOrInt>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_area: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_director: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_actor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_play_from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     vod_play_url: Option<String>,
 }
 

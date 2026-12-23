@@ -380,10 +380,13 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     .test_id("tv-detail-fav")
                                                     .element_ref(&act1_ref)
                                                     .flex_row()
+                                                    .flex_shrink_0()
                                                     .items_center()
+                                                    .justify_center()
                                                     .gap(px(8.0))
                                                     .px(px(18.0))
                                                     .py(px(11.0))
+                                                    .overflow_hidden()
                                                     .rounded(px(10.0))
                                                     .cursor_pointer()
                                                     .bg(move || {
@@ -429,6 +432,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         })
                                                         .text_size(px(15.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
+                                                        .number_of_lines(1)
                                                         .text_color(rgb(0xf8fafc)),
                                                     ),
                                             )
@@ -452,10 +456,13 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     .test_id("tv-detail-sort")
                                                     .element_ref(&act3_ref)
                                                     .flex_row()
+                                                    .flex_shrink_0()
                                                     .items_center()
+                                                    .justify_center()
                                                     .gap(px(8.0))
                                                     .px(px(18.0))
                                                     .py(px(11.0))
+                                                    .overflow_hidden()
                                                     .rounded(px(10.0))
                                                     .cursor_pointer()
                                                     .bg(move || {
@@ -493,6 +500,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         })
                                                         .text_size(px(15.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
+                                                        .number_of_lines(1)
                                                         .text_color(rgb(0xf8fafc)),
                                                     ),
                                             ),
@@ -532,10 +540,12 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .test_id(&format!("tv-source-{i}"))
                                             .element_ref(&src_ref)
                                             .flex_row()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .gap(px(8.0))
                                             .px(px(18.0))
                                             .py(px(10.0))
+                                            .overflow_hidden()
                                             .rounded(px(10.0))
                                             .cursor_pointer()
                                             .bg(move || {
@@ -715,6 +725,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 .w(px(186.0))
                                                 .h(px(48.0))
                                                 .px(px(14.0))
+                                                .overflow_hidden()
                                                 .rounded(px(10.0))
                                                 .border_curve(BorderCurve::Continuous)
                                                 .flex_row()
@@ -794,10 +805,13 @@ fn detail_action_btn(
         .test_id(tid)
         .element_ref(el_ref)
         .flex_row()
+        .flex_shrink_0()
         .items_center()
+        .justify_center()
         .gap(px(8.0))
         .px(px(18.0))
         .py(px(11.0))
+        .overflow_hidden()
         .rounded(px(10.0))
         .cursor_pointer()
         .bg(move || {
@@ -825,6 +839,7 @@ fn detail_action_btn(
             text(label)
                 .text_size(px(15.0))
                 .font_weight(FontWeight::BOLD)
+                .number_of_lines(1)
                 .text_color(if primary {
                     rgb(0x0b0e14)
                 } else {

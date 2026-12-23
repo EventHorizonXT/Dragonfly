@@ -66,16 +66,31 @@ fn looks_like_internal_key(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// Returns the readable protocol label for a `SiteType`.
+/// Returns the readable protocol label for a site configuration.
 pub fn site_type_label(site_type: SiteType) -> &'static str {
     match site_type {
         SiteType::Json => "CMS JSON",
         SiteType::Xml => "CMS XML",
         SiteType::Js => "QuickJS",
-        SiteType::WebDav => "WebDAV",
+        SiteType::WebDav => "T4 / WebDAV",
         SiteType::NetDisk => "网盘",
         _ => "扩展源",
     }
+}
+
+/// Returns the precise protocol label for a concrete `SiteConfig` (distinguishing JAR vs JS & T4 vs WebDAV).
+pub fn site_protocol_label(site: &SiteConfig) -> &'static str {
+    if site.site_type == SiteType::Js && !core_spider::is_site_runnable(site) {
+        return "安卓 JAR";
+    }
+    if site.site_type == SiteType::WebDav {
+        return if core_spider::is_webdav_site(site) {
+            "WebDAV"
+        } else {
+            "TVBox T4"
+        };
+    }
+    site_type_label(site.site_type)
 }
 
 /// Returns a compact protocol tag suitable for horizontal site strips and badges.
@@ -84,18 +99,23 @@ pub fn site_type_short(site_type: SiteType) -> &'static str {
         SiteType::Json => "JSON",
         SiteType::Xml => "XML",
         SiteType::Js => "JS",
-        SiteType::WebDav => "DAV",
+        SiteType::WebDav => "T4",
         SiteType::NetDisk => "网盘",
         _ => "扩展",
     }
 }
 
-/// Returns whether a site type is currently supported for VOD browsing.
+/// Returns whether a site type is supported in general.
 pub fn is_supported_site_type(site_type: SiteType) -> bool {
     matches!(
         site_type,
         SiteType::Json | SiteType::Xml | SiteType::Js | SiteType::WebDav | SiteType::NetDisk
     )
+}
+
+/// Returns whether a concrete `SiteConfig` can actually be executed by Dragonfly's native engine.
+pub fn is_site_playable(site: &SiteConfig) -> bool {
+    core_spider::is_site_runnable(site)
 }
 
 /// Returns a readable play-line name, falling back to `线路 n` for raw internal keys.

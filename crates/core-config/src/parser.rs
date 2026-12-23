@@ -1,5 +1,7 @@
-//! Parser for TVBox / CatVod single-repo and multi-repo subscription payloads.
+//! Parser for TVBox / CatVod single-repo, multi-repo (`urls`), and DC (`storeHouse`) subscriptions.
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
 use chrono::Utc;
 use core_model::{
     AppError, LiveSourceConfig, ParseConfig, RepoConfig, RepoIndexEntry, SiteConfig, SiteType,
@@ -8,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::decoder::decode_and_parse_value;
+use crate::decoder::decode_and_parse_value_with_key;
 use crate::filter::{ConfigFilterOptions, SiteFilter};
 
 /// Output of parsing a subscription URL payload.
@@ -16,7 +18,7 @@ use crate::filter::{ConfigFilterOptions, SiteFilter};
 pub enum ParsedSubscription {
     /// A single directly usable repository with sites/lives/parses.
     SingleRepo(RepoConfig),
-    /// A multi-repo index listing multiple sub-repository URLs.
+    /// A multi-repo or DC index listing multiple sub-repository URLs.
     MultiRepo {
         name: Option<String>,
         repos: Vec<RepoIndexEntry>,
@@ -38,13 +40,78 @@ pub fn parse_subscription_bytes(
     repo_name: Option<&str>,
     filter_options: &ConfigFilterOptions,
 ) -> Result<ParsedPayload, AppError> {
-    let (decoded_json, value) = decode_and_parse_value(raw, content_type)?;
+    parse_subscription_bytes_with_key(
+        raw,
+        content_type,
+        source_url,
+        repo_name,
+        filter_options,
+        None,
+    )
+}
+
+/// Parses raw subscription bytes (with an optional TVBox AES-ECB key) into a repository or multi-repo index.
+pub fn parse_subscription_bytes_with_key(
+    raw: &[u8],
+    content_type: Option<&str>,
+    source_url: &str,
+    repo_name: Option<&str>,
+    filter_options: &ConfigFilterOptions,
+    aes_key: Option<&str>,
+) -> Result<ParsedPayload, AppError> {
+    let (decoded_json, value) = decode_and_parse_value_with_key(raw, content_type, aes_key)?;
     let base_url = Url::parse(source_url).ok();
+
+    if !value.is_object() {
+        return Err(AppError::ConfigParse(
+            "TVBox 配置文件根节点必须为 JSON 对象（例如包含 sites / lives / urls / storeHouse）"
+                .into(),
+        ));
+    }
 
     let raw_doc: RawRootConfig = serde_json::from_value(value).map_err(|e| {
         AppError::ConfigParse(format!("Invalid TVBox/CatVod config structure: {e}"))
     })?;
 
+    // 1. TVBox DC multi-repo (`storeHouse`: [{ sourceName, sourceUrl }])
+    if !raw_doc.store_house.is_empty() {
+        let repos = raw_doc
+            .store_house
+            .into_iter()
+            .filter_map(|entry| {
+                let raw_u = entry.source_url.or(entry.url)?;
+                let url = raw_u.trim();
+                if url.is_empty() {
+                    return None;
+                }
+                let resolved_url = resolve_relative_url(base_url.as_ref(), url);
+                let name = entry
+                    .source_name
+                    .or(entry.name)
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| resolved_url.clone());
+                Some(RepoIndexEntry {
+                    name,
+                    url: resolved_url,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        if !repos.is_empty() {
+            return Ok(ParsedPayload {
+                decoded_json,
+                subscription: ParsedSubscription::MultiRepo {
+                    name: repo_name.map(ToOwned::to_owned),
+                    repos,
+                },
+            });
+        }
+    }
+
+    // 2. TVBox standard multi-repo (`urls`: [{ name, url }])
     if !raw_doc.urls.is_empty() {
         let repos = raw_doc
             .urls
@@ -85,23 +152,33 @@ pub fn parse_subscription_bytes(
     }
 
     let filter = SiteFilter::compile(filter_options)?;
+    let raw_sites_count = raw_doc.sites.len();
 
     let sites: Vec<SiteConfig> = raw_doc
         .sites
         .into_iter()
-        .filter_map(|raw_site| {
-            let key = raw_site.key.trim().to_string();
+        .enumerate()
+        .filter_map(|(idx, raw_site)| {
             let api = raw_site.api.trim();
-            if key.is_empty() || api.is_empty() {
+            if api.is_empty() {
                 return None;
             }
-            let name = raw_site
+            let raw_key = raw_site.key.trim();
+            let raw_name = raw_site
                 .name
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&key)
-                .to_string();
+                .filter(|s| !s.is_empty());
+
+            let key = if !raw_key.is_empty() {
+                raw_key.to_string()
+            } else if let Some(n) = raw_name {
+                n.to_string()
+            } else {
+                format!("site_{idx}")
+            };
+
+            let name = raw_name.unwrap_or(&key).to_string();
 
             let resolved_api = resolve_relative_url(base_url.as_ref(), api);
             let resolved_ext = raw_site
@@ -123,7 +200,6 @@ pub fn parse_subscription_bytes(
         .collect();
 
     let filtered_sites = filter.filter_sites(sites);
-
     let lives = parse_lives(raw_doc.lives, base_url.as_ref());
 
     let parses = raw_doc
@@ -135,13 +211,26 @@ pub fn parse_subscription_bytes(
                 return None;
             }
             Some(ParseConfig {
-                name: p.name.unwrap_or_else(|| "Parse".to_string()),
+                name: p
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Parse")
+                    .to_string(),
                 parse_type: p.parse_type,
                 url: resolve_relative_url(base_url.as_ref(), url),
                 ext: p.ext,
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
+
+    if raw_sites_count == 0 && lives.is_empty() && parses.is_empty() {
+        return Err(AppError::ConfigParse(
+            "该 JSON 不包含有效的 TVBox 订阅结构（缺少 sites / lives / urls / storeHouse 字段）"
+                .into(),
+        ));
+    }
 
     let spider_jar = raw_doc
         .spider
@@ -183,10 +272,24 @@ pub fn stable_repo_id(url: &str) -> String {
 }
 
 fn infer_repo_name(source_url: &str) -> String {
-    Url::parse(source_url)
-        .ok()
-        .and_then(|u| u.host_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "Custom Repo".to_string())
+    if let Ok(u) = Url::parse(source_url) {
+        if u.scheme() == "file" {
+            if let Ok(path) = u.to_file_path() {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let trimmed = stem.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(host) = u.host_str() {
+            if !host.is_empty() {
+                return host.to_string();
+            }
+        }
+    }
+    "Custom Repo".to_string()
 }
 
 fn resolve_relative_url(base: Option<&Url>, raw: &str) -> String {
@@ -217,22 +320,93 @@ fn resolve_ext_value(base: Option<&Url>, value: serde_json::Value) -> serde_json
     }
 }
 
+/// Unwraps legacy TVBox live proxy URLs like `proxy://do=live&type=txt&ext=<base64_url>`
+/// into their underlying HTTP(S) / relative playlist URL.
+fn unwrap_tvbox_live_url(base: Option<&Url>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip optional `&&&` dual-separator suffix used by some configs for icons/backgrounds
+    let cleaned = trimmed.split("&&&").next().unwrap_or(trimmed).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if let Some(query) = cleaned.strip_prefix("proxy://") {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("ext") {
+                    let b64 = v.trim();
+                    let bytes = STANDARD
+                        .decode(b64)
+                        .or_else(|_| STANDARD_NO_PAD.decode(b64))
+                        .or_else(|_| URL_SAFE.decode(b64))
+                        .or_else(|_| URL_SAFE_NO_PAD.decode(b64));
+                    if let Ok(decoded_bytes) = bytes {
+                        if let Ok(decoded_url) = String::from_utf8(decoded_bytes) {
+                            let target = decoded_url.trim();
+                            if !target.is_empty() {
+                                return Some(resolve_relative_url(base, target));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Skip Android-app-internal asset/clan schemes that cannot be fetched remotely
+    if cleaned.starts_with("clan://") || cleaned.starts_with("assets://") {
+        return None;
+    }
+
+    Some(resolve_relative_url(base, cleaned))
+}
+
 fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<LiveSourceConfig> {
     let mut out = Vec::new();
     for item in raw_lives {
         if let Ok(modern) = serde_json::from_value::<RawModernLive>(item.clone()) {
-            if let Some(url) = modern
+            let candidate_url = modern
                 .url
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .and_then(|u| unwrap_tvbox_live_url(base, u))
+                .or_else(|| {
+                    modern
+                        .ext
+                        .as_deref()
+                        .and_then(|u| unwrap_tvbox_live_url(base, u))
+                });
+            if let Some(url) = candidate_url {
                 out.push(LiveSourceConfig {
-                    name: modern.name.unwrap_or_else(|| "Live".to_string()),
-                    url: resolve_relative_url(base, url),
-                    epg: modern.epg,
-                    logo: modern.logo,
-                    ua: modern.ua,
+                    name: modern
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Live")
+                        .to_string(),
+                    url,
+                    epg: modern
+                        .epg
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| resolve_relative_url(base, s)),
+                    logo: modern
+                        .logo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    ua: modern
+                        .ua
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
                     boot: modern.boot,
                 });
                 continue;
@@ -243,15 +417,26 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
         if let Ok(legacy) = serde_json::from_value::<RawLegacyLiveGroup>(item) {
             for ch in legacy.channels {
                 for raw_url in ch.urls {
-                    let trimmed = raw_url.trim();
-                    if trimmed.is_empty() {
+                    let Some(resolved) = unwrap_tvbox_live_url(base, &raw_url) else {
                         continue;
-                    }
+                    };
                     out.push(LiveSourceConfig {
-                        name: ch.name.clone().unwrap_or_else(|| {
-                            legacy.group.clone().unwrap_or_else(|| "Live".to_string())
-                        }),
-                        url: resolve_relative_url(base, trimmed),
+                        name: ch
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                legacy
+                                    .group
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Live")
+                                    .to_string()
+                            }),
+                        url: resolved,
                         epg: None,
                         logo: None,
                         ua: None,
@@ -266,33 +451,69 @@ fn parse_lives(raw_lives: Vec<serde_json::Value>, base: Option<&Url>) -> Vec<Liv
 
 #[derive(Debug, Deserialize)]
 struct RawRootConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     spider: Option<String>,
-    #[serde(default)]
+    #[serde(
+        rename = "storeHouse",
+        alias = "storehouse",
+        alias = "store_house",
+        default,
+        deserialize_with = "deserialize_null_vec"
+    )]
+    store_house: Vec<RawStoreHouseEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     urls: Vec<RawRepoUrl>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     sites: Vec<RawSiteConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     lives: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     parses: Vec<RawParseConfig>,
 }
 
 #[derive(Debug, Deserialize)]
+struct RawStoreHouseEntry {
+    #[serde(
+        rename = "sourceName",
+        alias = "source_name",
+        default,
+        deserialize_with = "deserialize_opt_string"
+    )]
+    source_name: Option<String>,
+    #[serde(
+        rename = "sourceUrl",
+        alias = "source_url",
+        default,
+        deserialize_with = "deserialize_opt_string"
+    )]
+    source_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawRepoUrl {
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawSiteConfig {
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_flexible_i32"
+    )]
     site_type: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     api: String,
     #[serde(default)]
     ext: Option<serde_json::Value>,
@@ -310,21 +531,23 @@ struct RawSiteConfig {
     quick_search: bool,
     #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     filterable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_i32")]
     weight: i32,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawModernLive {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     epg: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     logo: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     ua: Option<String>,
     #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     boot: bool,
@@ -332,27 +555,31 @@ struct RawModernLive {
 
 #[derive(Debug, Deserialize)]
 struct RawLegacyLiveGroup {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     group: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     channels: Vec<RawLegacyLiveChannel>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawLegacyLiveChannel {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     urls: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawParseConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     name: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_flexible_i32"
+    )]
     parse_type: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_lossy")]
     url: String,
     #[serde(default)]
     ext: Option<serde_json::Value>,
@@ -360,6 +587,81 @@ struct RawParseConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(parsed) = serde_json::from_value::<T>(item) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn deserialize_string_lossy<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::String(s) => vec![s],
+        serde_json::Value::Array(arr) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn deserialize_flexible_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(match val {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0) as i32,
+        serde_json::Value::String(s) => s.trim().parse::<i32>().unwrap_or(0),
+        serde_json::Value::Bool(b) => i32::from(b),
+        _ => 0,
+    })
 }
 
 fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>

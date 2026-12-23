@@ -3,7 +3,7 @@
 //!   resume & delete buttons, and a destructive confirmation dialog for Clear All.
 //! - Favorites grid with 2:3 real cover / theatrical SVG posters and independent remove action.
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
@@ -453,12 +453,12 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let cfg = GlassConfig::from_store(store);
         if let Some((sk, vid, title)) = store.confirm_delete_history.get() {
-            let body = dialog()
-                .on_cancel(move || store.confirm_delete_history.set(None))
+            let card = view()
                 .w(px(400.0))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
+                .on_press(|| {})
                 .child(
                     text("删除观看记录？")
                         .text_lg()
@@ -491,16 +491,26 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 );
-            return Some(apply_liquid_glass(body, GlassKind::Modal, cfg));
+            return Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(74)
+                    .bg(rgba(0x05070bcc))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || store.confirm_delete_history.set(None))
+                    .child(apply_liquid_glass(card, GlassKind::Modal, cfg)),
+            );
         }
 
         if let Some((sk, vid, title)) = store.confirm_remove_favorite.get() {
-            let body = dialog()
-                .on_cancel(move || store.confirm_remove_favorite.set(None))
+            let card = view()
                 .w(px(400.0))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
+                .on_press(|| {})
                 .child(
                     text("移出我的收藏？")
                         .text_lg()
@@ -533,7 +543,17 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 );
-            return Some(apply_liquid_glass(body, GlassKind::Modal, cfg));
+            return Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(74)
+                    .bg(rgba(0x05070bcc))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || store.confirm_remove_favorite.set(None))
+                    .child(apply_liquid_glass(card, GlassKind::Modal, cfg)),
+            );
         }
 
         None
@@ -544,12 +564,12 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
 pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
     when(store.confirm_clear_history_open, move || {
         let cfg = GlassConfig::from_store(store);
-        let body = dialog()
-            .on_cancel(move || store.confirm_clear_history_open.set(false))
+        let card = view()
             .w(px(400.0))
             .p(px(20.0))
             .gap(px(14.0))
             .rounded(px(Radius::MODAL))
+            .on_press(|| {})
             .child(
                 text("确认清空观看历史？")
                     .text_lg()
@@ -579,6 +599,14 @@ pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
                         move || store.clear_history(),
                     )),
             );
-        apply_liquid_glass(body, GlassKind::Modal, cfg)
+        view()
+            .absolute()
+            .inset_0()
+            .z_index(74)
+            .bg(rgba(0x05070bcc))
+            .items_center()
+            .justify_center()
+            .on_press(move || store.confirm_clear_history_open.set(false))
+            .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
     })
 }

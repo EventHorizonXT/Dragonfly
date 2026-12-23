@@ -789,7 +789,7 @@ fn build_http_client(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(policy)
-        .user_agent("OmniBox/0.1 (QuickJS-Spider)");
+        .user_agent("okhttp/3.15");
     if is_local {
         builder = builder.no_proxy();
     }

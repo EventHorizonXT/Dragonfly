@@ -316,6 +316,8 @@ fn keyword_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
         .test_id(tid)
         .h(px(32.0))
         .px_3()
+        .flex_shrink_0()
+        .overflow_hidden()
         .rounded(px(Radius::PILL))
         .bg(move || theme().card)
         .border_1()
@@ -332,6 +334,7 @@ fn keyword_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
             text(label)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1)
                 .text_color(move || theme().foreground),
         )
 }
@@ -343,7 +346,10 @@ fn filter_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
 ) -> impl IntoElement + use<L, F> {
     button()
         .h(px(32.0))
+        .max_w(px(200.0))
         .px_3()
+        .flex_shrink_0()
+        .overflow_hidden()
         .rounded(px(Radius::PILL))
         .bg(move || {
             if selected {
@@ -368,6 +374,7 @@ fn filter_chip<L: IntoReactive<SharedString>, F: Fn() + 'static>(
             text(label)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1)
                 .text_color(move || {
                     if selected {
                         theme().primary_foreground

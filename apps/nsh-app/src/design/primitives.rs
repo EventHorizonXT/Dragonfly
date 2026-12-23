@@ -40,6 +40,7 @@ pub fn app_button<L: IntoReactive<SharedString>, F: Fn() + 'static>(
         text(label)
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
+            .number_of_lines(1)
             .text_color(text_color),
         on_press,
     )
@@ -54,8 +55,13 @@ pub fn app_button_content<C: IntoElement, F: Fn() + 'static>(
 ) -> impl IntoElement + use<C, F> {
     let base = button()
         .test_id(tid)
+        .min_h(px(36.0))
         .px_3()
         .py_2()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
         .rounded(px(Radius::CONTROL))
         .border_curve(BorderCurve::Continuous)
         .border_1()
@@ -107,7 +113,7 @@ pub fn segmented_control(
     active_value: impl Fn() -> String + Clone + 'static,
     on_select: impl Fn(String) + Clone + 'static,
 ) -> impl IntoElement {
-    segmented_control_enabled(options, active_value, on_select, false)
+    segmented_control_inner(options, active_value, on_select, false, false)
 }
 
 /// Segmented control variant that supports genuine `disabled` state (e.g. glass intensity when
@@ -118,14 +124,37 @@ pub fn segmented_control_enabled(
     on_select: impl Fn(String) + Clone + 'static,
     disabled: bool,
 ) -> impl IntoElement {
+    segmented_control_inner(options, active_value, on_select, disabled, false)
+}
+
+/// Full-width evenly distributed segmented control for Mobile panels (zero awkward empty right cavity).
+pub fn segmented_control_full_width(
+    options: Vec<(String, String, String)>, // (value, label, test_id)
+    active_value: impl Fn() -> String + Clone + 'static,
+    on_select: impl Fn(String) + Clone + 'static,
+    disabled: bool,
+) -> impl IntoElement {
+    segmented_control_inner(options, active_value, on_select, disabled, true)
+}
+
+fn segmented_control_inner(
+    options: Vec<(String, String, String)>, // (value, label, test_id)
+    active_value: impl Fn() -> String + Clone + 'static,
+    on_select: impl Fn(String) + Clone + 'static,
+    disabled: bool,
+    full_width: bool,
+) -> impl IntoElement {
     let track_r = Radius::CONTROL;
     let pad = 4.0;
     let thumb_r = inner_radius(track_r, pad);
 
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
+    let track = if full_width {
+        view().w_full().flex_row().items_center()
+    } else {
+        view().self_start().flex_row().flex_wrap().items_center()
+    };
+
+    track
         .p(px(pad))
         .gap_1()
         .rounded(px(track_r))
@@ -140,11 +169,13 @@ pub fn segmented_control_enabled(
             let val_cmp = val.clone();
             let val_cmp_text = val.clone();
             let val_click = val;
-            button()
+            let mut seg = button()
                 .test_id(&tid)
                 .disabled(disabled)
-                .px_3()
                 .py(px(6.0))
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
                 .rounded(px(thumb_r))
                 .border_curve(BorderCurve::Continuous)
                 .cursor_pointer()
@@ -168,19 +199,25 @@ pub fn segmented_control_enabled(
                     if !disabled {
                         select_fn(val_click.clone());
                     }
-                })
-                .child(
-                    text(label)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if active_fn_text() == val_cmp_text {
-                                theme().primary_foreground
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                )
+                });
+            seg = if full_width {
+                seg.flex_1().min_w(px(0.0)).px_2()
+            } else {
+                seg.flex_shrink_0().px_3()
+            };
+            seg.child(
+                text(label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .number_of_lines(1)
+                    .text_color(move || {
+                        if active_fn_text() == val_cmp_text {
+                            theme().primary_foreground
+                        } else {
+                            theme().muted_foreground
+                        }
+                    }),
+            )
         }))
 }
 

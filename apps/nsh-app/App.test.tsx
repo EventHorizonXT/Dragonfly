@@ -572,3 +572,45 @@ test("Stage 3 Mobile: cast toast clears landscape toggle (390x844 & 844x390), st
     expect(box!.x + box!.width).toBeLessThanOrEqual(391);
   }
 });
+
+test("Centered repo modal proportions, local file picker, TVBox storeHouse DC JSON import, and Player Inspector HUD click", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+
+  // 1. Open repo modal and verify centered card bounds (never blown up to 1280x820 fullscreen)
+  await app.press("id:btn-open-repo-modal");
+  await app.waitFor("id:desktop-repo-modal-card");
+  await app.waitFor("id:btn-pick-local-config");
+  const cardBox = app.layout("id:desktop-repo-modal-card");
+  expect(cardBox).not.toBeNull();
+  expect(cardBox!.width).toBeLessThanOrEqual(565);
+  expect(cardBox!.height).toBeLessThanOrEqual(625);
+  expect(cardBox!.x).toBeGreaterThan(250);
+
+  // 2. Paste real-world TVBox DC storeHouse JSON directly and verify multi-repo sub-list renders
+  const dcJson = JSON.stringify({
+    storeHouse: [
+      { sourceName: "饭太硬线路", sourceUrl: "http://127.0.0.1:9/fan.json" },
+      { sourceName: "肥猫备用仓", sourceUrl: "http://127.0.0.1:9/feimao.json" },
+    ],
+  });
+  await app.type("id:input-repo-url", dcJson);
+  await app.press("id:btn-import-repo");
+  await app.waitFor("选择多仓子线路（共 2 条）");
+  await app.waitFor("id:sub-repo-0");
+  await app.waitFor("id:sub-repo-1");
+
+  // 3. Load built-in demo subscription, open player, and click Inspector button cleanly inside HUD
+  await app.press("id:btn-load-demo-repo");
+  await app.waitFor("三体");
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:episode-btn-0");
+  await app.press("id:episode-btn-0");
+  await app.waitFor("id:btn-player-inspector");
+  await app.press("id:btn-player-inspector");
+  await app.waitFor("id:desktop-player-inspector");
+  expect(app.texts()).toContain("剧集与播放参数");
+});

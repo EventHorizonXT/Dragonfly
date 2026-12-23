@@ -12,7 +12,7 @@ pub mod player;
 pub mod repo_modal;
 pub mod search;
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, theme};
 use nsh_core::LiveRegion;
 use nsh_core::prelude::*;
 
@@ -124,105 +124,110 @@ pub fn is_mobile_dock_visible(store: AppStore) -> bool {
         && !matches!(route, Route::Player | Route::Detail { .. })
 }
 
-/// Bottom-anchored Toast clearing the Dock, visible Player HUD, keyboard, and safe area (spec §3.1).
+/// Toast clearing Dock, visible Player HUD (including landscape middle capsules), keyboard, and safe area (spec §3.1).
 fn mobile_toast(store: AppStore) -> impl IntoElement {
-    view()
-        .absolute()
-        .left(px(16.0))
-        .right(px(16.0))
-        .bottom(move || {
-            let bottom_inset = safe_area().bottom.0;
-            let kb = keyboard_height().0;
-            let route = store.route.get();
-            let base = bottom_inset.max(kb);
-            if route == Route::Player && store.mobile_player_hud_visible.get() {
-                if store.mobile_landscape.get() {
-                    // Clear landscape bottom HUD bar (progress + transport + aux row)
-                    px(bottom_inset + 150.0)
+    dynamic(move || {
+        if store.repo_modal_open.get() {
+            return None;
+        }
+        let msg = store.status_banner.get()?;
+        let insets = safe_area();
+        let route = store.route.get();
+        let is_landscape_media =
+            store.mobile_landscape.get() && matches!(route, Route::Player | Route::Live);
+        let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let outer_r = Radius::CARD;
+        let inner_r = inner_radius(outer_r, 6.0);
+        let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
+
+        let toast_el = view()
+            .test_id("status-banner")
+            .accessibility_live_region(move || LiveRegion::Polite)
+            .min_h(px(44.0))
+            .max_w(px(400.0))
+            .px_3()
+            .py(px(6.0))
+            .gap(px(10.0))
+            .flex_row()
+            .items_center()
+            .rounded(px(outer_r))
+            .pointer_events(PointerEvents::BoxNone)
+            .child(app_icon(
+                if is_err {
+                    AppIcon::Alert
                 } else {
-                    // Anchor near top safely above portrait transport / below stage controls
-                    px(bottom_inset + 220.0)
-                }
+                    AppIcon::Shared(TvIcon::Check)
+                },
+                18.0,
+                if is_err {
+                    IconColors::warning(is_dark)
+                } else {
+                    IconColors::success(is_dark)
+                },
+            ))
+            .child(
+                text(msg)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .number_of_lines(2)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                button()
+                    .test_id("btn-dismiss-toast")
+                    .accessibility_label("关闭提示")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .rounded(px(inner_r))
+                    .items_center()
+                    .justify_center()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || store.dismiss_status_banner())
+                    .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
+            );
+
+        let host = view()
+            .absolute()
+            .left(px(16.0))
+            .right(px(16.0))
+            .z_index(60)
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(apply_liquid_glass(toast_el, GlassKind::Toast, cfg));
+
+        if is_landscape_media {
+            // Sit cleanly in the empty band below the top bar and above middle gesture capsules
+            Some(host.top(px(insets.top.0 + 78.0)))
+        } else {
+            let kb = keyboard_height().0;
+            let base = insets.bottom.0.max(kb);
+            let bottom_offset = if route == Route::Player && store.mobile_player_hud_visible.get() {
+                insets.bottom.0 + 220.0
             } else if is_mobile_dock_visible(store) {
-                px(bottom_inset + 12.0 + 64.0 + 14.0)
+                insets.bottom.0 + 12.0 + 64.0 + 14.0
             } else {
-                px(base + 16.0)
-            }
-        })
-        .z_index(60)
-        .items_center()
-        .pointer_events(PointerEvents::BoxNone)
-        .child(dynamic(move || {
-            if store.repo_modal_open.get() {
-                return None;
-            }
-            let msg = store.status_banner.get()?;
-            let cfg = GlassConfig::from_store(store);
-            let is_dark = cfg.is_dark;
-            let outer_r = Radius::CARD;
-            let inner_r = inner_radius(outer_r, 6.0);
-            let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
-            let toast_el = view()
-                .test_id("status-banner")
-                .accessibility_live_region(move || LiveRegion::Polite)
-                .min_h(px(48.0))
-                .max_w(px(400.0))
-                .px_3()
-                .py_2()
-                .gap(px(10.0))
-                .flex_row()
-                .items_center()
-                .rounded(px(outer_r))
-                .pointer_events(PointerEvents::BoxNone)
-                .child(app_icon(
-                    if is_err {
-                        AppIcon::Alert
-                    } else {
-                        AppIcon::Shared(TvIcon::Check)
-                    },
-                    18.0,
-                    if is_err {
-                        IconColors::warning(is_dark)
-                    } else {
-                        IconColors::success(is_dark)
-                    },
-                ))
-                .child(
-                    text(msg)
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .number_of_lines(2)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    button()
-                        .test_id("btn-dismiss-toast")
-                        .accessibility_label("关闭提示")
-                        .w(px(44.0))
-                        .h(px(44.0))
-                        .rounded(px(inner_r))
-                        .items_center()
-                        .justify_center()
-                        .pointer_events(PointerEvents::Auto)
-                        .on_press(move || store.dismiss_status_banner())
-                        .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
-                );
-            Some(apply_liquid_glass(toast_el, GlassKind::Toast, cfg))
-        }))
+                base + 16.0
+            };
+            Some(host.bottom(px(bottom_offset)))
+        }
+    })
 }
 
 fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let cfg = GlassConfig::from_store(store);
         if let Some((sk, vid, title)) = store.confirm_delete_history.get() {
-            let body = dialog()
-                .on_cancel(move || store.confirm_delete_history.set(None))
-                .w(px(320.0))
+            let card = view()
+                .w(px(328.0))
+                .max_w(relative(0.9))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
+                .on_press(|| {})
                 .child(
                     text("删除观看记录？")
                         .text_lg()
@@ -255,16 +260,27 @@ fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 );
-            return Some(apply_liquid_glass(body, GlassKind::Modal, cfg));
+            return Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(74)
+                    .bg(rgba(0x05070bcc))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || store.confirm_delete_history.set(None))
+                    .child(apply_liquid_glass(card, GlassKind::Modal, cfg)),
+            );
         }
 
         if let Some((sk, vid, title)) = store.confirm_remove_favorite.get() {
-            let body = dialog()
-                .on_cancel(move || store.confirm_remove_favorite.set(None))
-                .w(px(320.0))
+            let card = view()
+                .w(px(328.0))
+                .max_w(relative(0.9))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
+                .on_press(|| {})
                 .child(
                     text("移出我的收藏？")
                         .text_lg()
@@ -297,7 +313,17 @@ fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                             },
                         )),
                 );
-            return Some(apply_liquid_glass(body, GlassKind::Modal, cfg));
+            return Some(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .z_index(74)
+                    .bg(rgba(0x05070bcc))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || store.confirm_remove_favorite.set(None))
+                    .child(apply_liquid_glass(card, GlassKind::Modal, cfg)),
+            );
         }
 
         None
@@ -307,12 +333,13 @@ fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
 fn mobile_confirm_clear_dialog(store: AppStore) -> impl IntoElement {
     when(store.confirm_clear_history_open, move || {
         let cfg = GlassConfig::from_store(store);
-        let body = dialog()
-            .on_cancel(move || store.confirm_clear_history_open.set(false))
-            .w(px(340.0))
+        let card = view()
+            .w(px(336.0))
+            .max_w(relative(0.9))
             .p(px(20.0))
             .gap(px(14.0))
             .rounded(px(Radius::MODAL))
+            .on_press(|| {})
             .child(
                 text("确认清空观看历史？")
                     .text_lg()
@@ -342,6 +369,14 @@ fn mobile_confirm_clear_dialog(store: AppStore) -> impl IntoElement {
                         move || store.clear_history(),
                     )),
             );
-        apply_liquid_glass(body, GlassKind::Modal, cfg)
+        view()
+            .absolute()
+            .inset_0()
+            .z_index(74)
+            .bg(rgba(0x05070bcc))
+            .items_center()
+            .justify_center()
+            .on_press(move || store.confirm_clear_history_open.set(false))
+            .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
     })
 }

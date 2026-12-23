@@ -38,13 +38,27 @@ async fn fetch_text_resource(
     user_agent: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<String, core_model::AppError> {
-    let lower = url.to_ascii_lowercase();
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = rest.replace("%20", " ");
+        let local_path = std::path::PathBuf::from(decoded);
+        return std::fs::read_to_string(&local_path).map_err(|e| {
+            core_model::AppError::Network(format!(
+                "Failed to read local live resource '{}': {e}",
+                local_path.display()
+            ))
+        });
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
     let is_local = lower.contains("://127.0.0.1")
         || lower.contains("://localhost")
         || lower.contains("://[::1]");
+    let ua = user_agent.unwrap_or("okhttp/3.15");
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .user_agent(user_agent.unwrap_or("OmniBox/0.1 (LiveClient)"));
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent(ua);
     if is_local {
         builder = builder.no_proxy();
     }
@@ -52,20 +66,46 @@ async fn fetch_text_resource(
         .build()
         .map_err(|e| core_model::AppError::Network(format!("Live HTTP client error: {e}")))?;
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| core_model::AppError::Network(format!("Failed to fetch {url}: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(core_model::AppError::Network(format!(
-            "Live resource HTTP {} for {url}",
-            resp.status()
-        )));
+    let send_once = |c: reqwest::Client| {
+        let u = trimmed.to_string();
+        async move {
+            let resp =
+                c.get(&u).send().await.map_err(|e| {
+                    core_model::AppError::Network(format!("Failed to fetch {u}: {e}"))
+                })?;
+            if !resp.status().is_success() {
+                return Err(core_model::AppError::Network(format!(
+                    "Live resource HTTP {} for {u}",
+                    resp.status()
+                )));
+            }
+            resp.text()
+                .await
+                .map_err(|e| core_model::AppError::Network(format!("Failed to read {u}: {e}")))
+        }
+    };
+
+    match send_once(client).await {
+        Ok(text) => Ok(text),
+        Err(first_err) => {
+            let msg = first_err.to_string().to_ascii_lowercase();
+            let is_tls = msg.contains("tls") || msg.contains("ssl") || msg.contains("cert");
+            if !is_local && is_tls {
+                if let Ok(insecure) = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::limited(10))
+                    .danger_accept_invalid_certs(true)
+                    .user_agent(ua)
+                    .build()
+                {
+                    if let Ok(text) = send_once(insecure).await {
+                        return Ok(text);
+                    }
+                }
+            }
+            Err(first_err)
+        }
     }
-    resp.text()
-        .await
-        .map_err(|e| core_model::AppError::Network(format!("Failed to read {url}: {e}")))
 }
 
 #[cfg(test)]

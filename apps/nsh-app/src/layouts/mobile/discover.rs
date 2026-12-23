@@ -10,8 +10,8 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{
-    content_badge, friendly_site, is_supported_site_type, media_art_frame, media_poster_card,
-    site_type_label,
+    content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card,
+    site_protocol_label,
 };
 use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
 use crate::router::Route;
@@ -81,9 +81,11 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                         .h(px(36.0))
                                         .max_w(px(156.0))
                                         .px_3()
+                                        .flex_shrink_0()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(4.0))
+                                        .overflow_hidden()
                                         .rounded(px(Radius::PILL))
                                         .bg(move || theme().card)
                                         .border_1()
@@ -91,16 +93,18 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                         .on_press(move || store.mobile_site_picker_open.set(true))
                                         .child(
                                             text(label)
+                                                .flex_1()
+                                                .min_w(px(0.0))
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .number_of_lines(1)
                                                 .text_color(move || theme().foreground),
                                         )
-                                        .child(app_icon(
+                                        .child(view().flex_shrink_0().child(app_icon(
                                             AppIcon::ChevronDown,
                                             14.0,
                                             IconColors::muted(is_dark),
-                                        ))
+                                        )))
                                         .into_element()
                                 }))
                                 .child(
@@ -221,7 +225,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     let vid = vod.vod_id.clone();
                     let sk_play = vod.site_key.clone();
                     let vid_play = vod.vod_id.clone();
-                    let hero_h = (w * 9.0 / 16.0).round();
+                    let hero_h = (w * 0.48).clamp(176.0, 212.0).round();
                     let meta = [vod.year.clone().unwrap_or_default(), vod.remarks.clone()]
                         .into_iter()
                         .filter(|s| !s.is_empty())
@@ -704,8 +708,8 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
                     sites.clone().into_iter().map(move |site| {
                         let key = site.key.clone();
                         let display = friendly_site(&sites, &key);
-                        let proto = site_type_label(site.site_type);
-                        let supported = is_supported_site_type(site.site_type);
+                        let proto = site_protocol_label(&site);
+                        let supported = is_site_playable(&site);
                         let selected = active_key.as_deref() == Some(key.as_str());
                         button()
                             .test_id(&format!("mobile-site-{key}"))

@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
-    friendly_site, is_supported_site_type, site_type_label, site_type_short,
+    friendly_site, is_site_playable, site_protocol_label, site_type_short,
 };
 use crate::design::{GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, inner_radius};
 use crate::layouts::desktop::is_sidebar_collapsed;
@@ -22,9 +22,10 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
             OpenDialog::files()
                 .multiple(false)
                 .filter(FileFilter::new(
-                    "视频或直播源",
+                    "配置、视频或直播源",
                     [
-                        "mp4", "mkv", "mov", "flv", "ts", "webm", "m3u", "m3u8", "txt",
+                        "json", "json5", "cfg", "tvbox", "mp4", "mkv", "mov", "flv", "ts", "webm",
+                        "m3u", "m3u8", "txt",
                     ],
                 ))
                 .button_label("打开"),
@@ -160,6 +161,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
+                                .overflow_hidden()
                                 .rounded(px(inner_r))
                                 .border_curve(BorderCurve::Continuous)
                                 .bg(move || theme().secondary)
@@ -172,21 +174,26 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                                 })
                                 .child(
                                     text(label)
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .number_of_lines(1)
                                         .text_color(move || theme().secondary_foreground),
                                 )
                                 .child((!compact && !proto.is_empty()).then(|| {
-                                    text(proto)
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground)
+                                    view().flex_shrink_0().child(
+                                        text(proto)
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().muted_foreground),
+                                    )
                                 }))
-                                .child(app_icon(
+                                .child(view().flex_shrink_0().child(app_icon(
                                     AppIcon::ChevronDown,
                                     14.0,
                                     IconColors::muted(is_dark),
-                                ))
+                                )))
                                 .into_element()
                         })
                     },
@@ -338,11 +345,13 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                             .test_id("btn-topbar-repo")
                             .accessibility_label("管理订阅仓库")
                             .h(px(40.0))
+                            .max_w(px(176.0))
                             .px_3()
                             .flex_shrink_0()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
+                            .overflow_hidden()
                             .rounded(px(inner_r))
                             .border_curve(BorderCurve::Continuous)
                             .bg(move || theme().secondary)
@@ -354,11 +363,11 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                                 store.app_push_modal_open.set(false);
                                 store.repo_modal_open.set(true);
                             })
-                            .child(app_icon(
+                            .child(view().flex_shrink_0().child(app_icon(
                                 AppIcon::Shared(TvIcon::Sliders),
                                 16.0,
                                 IconColors::fg(is_dark),
-                            ))
+                            )))
                             .child((!compact).then(|| {
                                 text(move || {
                                     store
@@ -366,6 +375,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                                         .with(|r| r.as_ref().map(|repo| repo.name.clone()))
                                         .unwrap_or_else(|| "配置源".to_string())
                                 })
+                                .min_w(px(0.0))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .number_of_lines(1)
@@ -445,8 +455,8 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                     sites.clone().into_iter().map(move |site| {
                         let key = site.key.clone();
                         let display = friendly_site(&sites, &key);
-                        let proto = site_type_label(site.site_type);
-                        let supported = is_supported_site_type(site.site_type);
+                        let proto = site_protocol_label(&site);
+                        let supported = is_site_playable(&site);
                         let selected = active_key.as_deref() == Some(key.as_str());
                         let tid = format!("desktop-site-option-{key}");
 

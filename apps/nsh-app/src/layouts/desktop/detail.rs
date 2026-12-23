@@ -138,8 +138,8 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                 let narrow = content_w < 720.0;
                 let poster_w = if narrow { 112.0 } else { 176.0 };
                 let poster_h = if narrow { 168.0 } else { 264.0 };
-                let ep_gap = 12.0;
-                let ep_cols = ((content_w + ep_gap) / 120.0).floor().clamp(2.0, 10.0) as usize;
+                let ep_gap = 10.0;
+                let ep_cols = ((content_w + ep_gap) / 118.0).floor().clamp(2.0, 9.0) as usize;
                 let ep_w = ((content_w - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
 
                 let solid = store.reduce_transparency.get();
@@ -252,9 +252,12 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     .disabled(primary_ep.is_none())
                                     .h(px(40.0))
                                     .px_5()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(rgb(0xe5a93c))
@@ -279,6 +282,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         })
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1)
                                         .text_color(rgb(0x0d0b07)),
                                     ),
                             )
@@ -287,9 +291,12 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     .test_id("btn-toggle-favorite")
                                     .h(px(40.0))
                                     .px_4()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(hero_btn_bg)
@@ -319,6 +326,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         })
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
                                         .text_color(white()),
                                     ),
                             )
@@ -327,9 +335,12 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     .test_id("desktop-detail-change-source")
                                     .h(px(40.0))
                                     .px_4()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(hero_btn_bg)
@@ -348,6 +359,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         text("换源搜片")
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
                                             .text_color(white()),
                                     ),
                             )
@@ -356,9 +368,12 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     .test_id("desktop-detail-sort")
                                     .h(px(40.0))
                                     .px_4()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap_2()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(hero_btn_bg)
@@ -375,6 +390,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         text(if reverse { "倒序" } else { "正序" })
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
                                             .text_color(white()),
                                     ),
                             ),
@@ -470,9 +486,12 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     button()
                                         .test_id(&tid)
                                         .h(px(40.0))
+                                        .max_w(px(240.0))
                                         .px_4()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .justify_center()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
                                         .border_curve(BorderCurve::Continuous)
                                         .border_1()
@@ -506,6 +525,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                                     FontWeight::MEDIUM
                                                 })
                                                 .tabular_nums()
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if selected {
                                                         theme().accent_foreground

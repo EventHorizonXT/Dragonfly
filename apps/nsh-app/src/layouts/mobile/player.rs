@@ -711,7 +711,7 @@ fn portrait_player(store: AppStore) -> impl IntoElement {
                     let reverse = store.tv_episode_reverse.get();
                     let visible_eps = visible_detail_episodes(store);
                     let ep_gap = 8.0;
-                    let ep_cols = if u < 328.0 { 3 } else { 4 };
+                    let ep_cols = if u < 400.0 { 3 } else { 4 };
                     let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
 
                     Some(
@@ -1032,79 +1032,88 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                             )),
                     );
 
-                // Gesture-equivalent auxiliary bar (Brightness / 2.0x Hold-Speed / Volume)
+                // Compact, content-hugging auxiliary controls (Brightness / 2.0x / Volume)
+                // anchored cleanly without hogging the video canvas center!
                 let aux_controls = view()
                     .flex_row()
+                    .flex_wrap()
                     .justify_between()
                     .items_center()
-                    .gap(px(if narrow { 8.0 } else { 16.0 }))
+                    .gap(px(if narrow { 8.0 } else { 12.0 }))
                     .pointer_events(PointerEvents::BoxNone)
-                    // Brightness panel
+                    // Compact Brightness capsule
                     .child(
                         view()
-                            .flex_1()
-                            .p(px(8.0))
-                            .gap(px(6.0))
-                            .rounded(px(Radius::CARD))
+                            .self_start()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(Radius::PILL))
                             .bg(if solid {
                                 rgb(0x16171d)
                             } else {
-                                rgba(0x16171dcc)
+                                rgba(0x16171dd0)
                             })
                             .border_1()
                             .border_color(if solid {
                                 rgb(0x3a3d4c)
                             } else {
-                                rgba(0xffffff22)
+                                rgba(0xffffff24)
                             })
-                            .items_center()
+                            .child(app_icon(AppIcon::Brightness, 14.0, "#F4C76B"))
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(app_icon(AppIcon::Brightness, 14.0, "#F4C76B"))
-                                    .child(
-                                        text(move || {
-                                            format!("亮度 {}%", store.mobile_brightness.get())
-                                        })
-                                        .test_id("mobile-brightness-label")
-                                        .text_xs()
-                                        .tabular_nums()
-                                        .text_color(rgb(0xf4c76b)),
-                                    ),
+                                text(move || format!("亮度 {}%", store.mobile_brightness.get()))
+                                    .test_id("mobile-brightness-label")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tabular_nums()
+                                    .number_of_lines(1)
+                                    .text_color(rgb(0xf4c76b)),
                             )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(stage_icon_btn(
-                                        "mobile-gesture-bright-down",
-                                        "亮度减",
-                                        AppIcon::Minus,
-                                        solid,
-                                        move || {
-                                            store.adjust_mobile_brightness(-10);
-                                            store.flash_mobile_player_hud(true);
-                                        },
-                                    ))
-                                    .child(stage_icon_btn(
-                                        "mobile-gesture-bright-up",
-                                        "亮度加",
-                                        AppIcon::Plus,
-                                        solid,
-                                        move || {
-                                            store.adjust_mobile_brightness(10);
-                                            store.flash_mobile_player_hud(true);
-                                        },
-                                    )),
-                            ),
+                            .child(compact_stage_btn(
+                                "mobile-gesture-bright-down",
+                                "亮度减",
+                                AppIcon::Minus,
+                                solid,
+                                move || {
+                                    store.adjust_mobile_brightness(-10);
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            ))
+                            .child(compact_stage_btn(
+                                "mobile-gesture-bright-up",
+                                "亮度加",
+                                AppIcon::Plus,
+                                solid,
+                                move || {
+                                    store.adjust_mobile_brightness(10);
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            )),
                     )
-                    // 2.0x Speed toggle
+                    // Compact 2.0x Speed capsule
                     .child(
                         view()
+                            .self_start()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex_row()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(8.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(if solid {
+                                rgb(0x16171d)
+                            } else {
+                                rgba(0x16171dd0)
+                            })
+                            .border_1()
+                            .border_color(if solid {
+                                rgb(0x3a3d4c)
+                            } else {
+                                rgba(0xffffff24)
+                            })
                             .child(
                                 text(move || {
                                     if store.mobile_long_press_2x.get() {
@@ -1117,13 +1126,16 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .tabular_nums()
+                                .number_of_lines(1)
                                 .text_color(white()),
                             )
                             .child(
                                 button()
                                     .test_id("mobile-gesture-2x")
-                                    .h(px(44.0))
+                                    .h(px(34.0))
                                     .px_3()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::PILL))
                                     .bg(rgb(0xe5a93c))
                                     .items_center()
@@ -1143,74 +1155,62 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1)
                                         .text_color(rgb(0x0d0b07)),
                                     ),
                             ),
                     )
-                    // Volume panel
+                    // Compact Volume capsule
                     .child(
                         view()
-                            .flex_1()
-                            .p(px(8.0))
-                            .gap(px(6.0))
-                            .rounded(px(Radius::CARD))
+                            .self_start()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(Radius::PILL))
                             .bg(if solid {
                                 rgb(0x16171d)
                             } else {
-                                rgba(0x16171dcc)
+                                rgba(0x16171dd0)
                             })
                             .border_1()
                             .border_color(if solid {
                                 rgb(0x3a3d4c)
                             } else {
-                                rgba(0xffffff22)
+                                rgba(0xffffff24)
                             })
-                            .items_center()
+                            .child(app_icon(AppIcon::Shared(TvIcon::Volume), 14.0, "#F4C76B"))
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(app_icon(
-                                        AppIcon::Shared(TvIcon::Volume),
-                                        14.0,
-                                        "#F4C76B",
-                                    ))
-                                    .child(
-                                        text(move || {
-                                            format!("音量 {}%", store.player_volume.get())
-                                        })
-                                        .test_id("mobile-volume-label")
-                                        .text_xs()
-                                        .tabular_nums()
-                                        .text_color(rgb(0xf4c76b)),
-                                    ),
+                                text(move || format!("音量 {}%", store.player_volume.get()))
+                                    .test_id("mobile-volume-label")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tabular_nums()
+                                    .number_of_lines(1)
+                                    .text_color(rgb(0xf4c76b)),
                             )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(stage_icon_btn(
-                                        "mobile-gesture-vol-down",
-                                        "音量减",
-                                        AppIcon::Minus,
-                                        solid,
-                                        move || {
-                                            store.adjust_volume(-10);
-                                            store.flash_mobile_player_hud(true);
-                                        },
-                                    ))
-                                    .child(stage_icon_btn(
-                                        "mobile-gesture-vol-up",
-                                        "音量加",
-                                        AppIcon::Plus,
-                                        solid,
-                                        move || {
-                                            store.adjust_volume(10);
-                                            store.flash_mobile_player_hud(true);
-                                        },
-                                    )),
-                            ),
+                            .child(compact_stage_btn(
+                                "mobile-gesture-vol-down",
+                                "音量减",
+                                AppIcon::Minus,
+                                solid,
+                                move || {
+                                    store.adjust_volume(-10);
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            ))
+                            .child(compact_stage_btn(
+                                "mobile-gesture-vol-up",
+                                "音量加",
+                                AppIcon::Plus,
+                                solid,
+                                move || {
+                                    store.adjust_volume(10);
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            )),
                     );
 
                 let bottom_bar = view()
@@ -1495,7 +1495,7 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                         real_idx,
                                         format!("mobile-ls-ep-{real_idx}"),
                                         is_active,
-                                        Some(78.0),
+                                        Some(120.0),
                                         is_dark,
                                         move |idx, obj| {
                                             ep_drawer_open.set(false);
@@ -1508,6 +1508,37 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                     apply_liquid_glass(panel, GlassKind::Sidebar, cfg)
                 }))
         }))
+}
+
+fn compact_stage_btn(
+    tid: &str,
+    a11y: &'static str,
+    icon: AppIcon,
+    solid: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(tid)
+        .accessibility_label(a11y)
+        .w(px(34.0))
+        .h(px(34.0))
+        .flex_shrink_0()
+        .rounded(px(Radius::PILL))
+        .bg(if solid {
+            rgb(0x262832)
+        } else {
+            rgba(0xffffff1f)
+        })
+        .border_1()
+        .border_color(if solid {
+            rgb(0x3a3d4c)
+        } else {
+            rgba(0xffffff26)
+        })
+        .items_center()
+        .justify_center()
+        .on_press(on_press)
+        .child(app_icon(icon, 15.0, "#FFFFFF"))
 }
 
 fn stage_icon_btn(

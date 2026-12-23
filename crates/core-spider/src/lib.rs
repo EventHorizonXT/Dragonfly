@@ -45,11 +45,89 @@ pub trait SpiderEngine: Send + Sync {
     async fn resolve_play_url(&self, flag: &str, url: &str) -> Result<PlayableStream, AppError>;
 }
 
+/// Returns `true` if a `SiteType::WebDav` (`type = 4`) entry is an actual WebDAV server
+/// rather than a TVBox T4 remote HTTP JSON spider API.
+pub fn is_webdav_site(site: &SiteConfig) -> bool {
+    if site.site_type != SiteType::WebDav {
+        return false;
+    }
+    let api_lower = site.api.trim().to_ascii_lowercase();
+    if api_lower.starts_with("dav://")
+        || api_lower.starts_with("webdav://")
+        || api_lower.contains("/dav")
+    {
+        return true;
+    }
+    if let Some(serde_json::Value::Object(map)) = &site.ext {
+        if map.contains_key("username")
+            || map.contains_key("password")
+            || map.contains_key("webdav")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if Dragonfly's native Rust / QuickJS engine can execute this site directly
+/// (filtering out Android-only Java JAR `csp_*` spiders that cannot run without a JVM).
+pub fn is_site_runnable(site: &SiteConfig) -> bool {
+    let api = site.api.trim();
+    if api.is_empty() {
+        return false;
+    }
+    let api_lower = api.to_ascii_lowercase();
+    match site.site_type {
+        SiteType::Xml | SiteType::Json => {
+            api_lower.starts_with("http://") || api_lower.starts_with("https://")
+        }
+        SiteType::Js => {
+            if api_lower.starts_with("csp_") || api_lower.ends_with(".jar") {
+                return false;
+            }
+            if api_lower.starts_with("http://")
+                || api_lower.starts_with("https://")
+                || api_lower.starts_with("file://")
+                || api_lower.starts_with("inline://")
+                || api_lower.ends_with(".js")
+            {
+                return true;
+            }
+            if api_lower.contains("drpy") {
+                if let Some(ext_s) = site.ext.as_ref().and_then(|v| v.as_str()) {
+                    let ext_l = ext_s.trim().to_ascii_lowercase();
+                    return ext_l.starts_with("http://")
+                        || ext_l.starts_with("https://")
+                        || ext_l.starts_with("file://");
+                }
+            }
+            false
+        }
+        SiteType::WebDav => {
+            api_lower.starts_with("http://")
+                || api_lower.starts_with("https://")
+                || api_lower.starts_with("dav://")
+                || api_lower.starts_with("webdav://")
+        }
+        SiteType::NetDisk => api_lower.starts_with("http://") || api_lower.starts_with("https://"),
+        SiteType::Unknown(_) => false,
+    }
+}
+
 /// Builds a `SpiderEngine` instance with a caller-supplied `reqwest::Client`.
 pub fn create_spider(
     site: SiteConfig,
     client: reqwest::Client,
 ) -> Result<Arc<dyn SpiderEngine>, AppError> {
+    if !is_site_runnable(&site) {
+        return Err(AppError::Spider {
+            site_key: site.key,
+            message: format!(
+                "站点「{}」使用安卓 JAR/CSP 爬虫（{}），当前原生内核暂不支持直接执行",
+                site.name, site.api
+            ),
+        });
+    }
     match site.site_type {
         SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::with_client(site, client)?)),
         SiteType::Js => Ok(Arc::new(JsSpider::new(
@@ -57,7 +135,13 @@ pub fn create_spider(
             JsSandboxConfig::default(),
             None,
         ))),
-        SiteType::WebDav => Ok(Arc::new(WebDavSpider::with_client(site, client))),
+        SiteType::WebDav => {
+            if is_webdav_site(&site) {
+                Ok(Arc::new(WebDavSpider::with_client(site, client)))
+            } else {
+                Ok(Arc::new(CmsSpider::with_client(site, client)?))
+            }
+        }
         SiteType::NetDisk => Ok(Arc::new(NetDiskSpider::with_client(site, client))),
         other => Err(AppError::Spider {
             site_key: site.key,
@@ -81,6 +165,15 @@ pub fn create_spider_with_storage(
     timeout: Duration,
     storage: Option<Storage>,
 ) -> Result<Arc<dyn SpiderEngine>, AppError> {
+    if !is_site_runnable(&site) {
+        return Err(AppError::Spider {
+            site_key: site.key,
+            message: format!(
+                "站点「{}」使用安卓 JAR/CSP 爬虫（{}），当前原生内核暂不支持直接执行",
+                site.name, site.api
+            ),
+        });
+    }
     match site.site_type {
         SiteType::Xml | SiteType::Json => Ok(Arc::new(CmsSpider::new(site, timeout)?)),
         SiteType::Js => Ok(Arc::new(JsSpider::new(
@@ -91,7 +184,13 @@ pub fn create_spider_with_storage(
             },
             storage,
         ))),
-        SiteType::WebDav => Ok(Arc::new(WebDavSpider::new(site, timeout)?)),
+        SiteType::WebDav => {
+            if is_webdav_site(&site) {
+                Ok(Arc::new(WebDavSpider::new(site, timeout)?))
+            } else {
+                Ok(Arc::new(CmsSpider::new(site, timeout)?))
+            }
+        }
         SiteType::NetDisk => Ok(Arc::new(NetDiskSpider::new(site, timeout)?)),
         other => Err(AppError::Spider {
             site_key: site.key,
@@ -880,5 +979,91 @@ mod tests {
         let cms_site = test_site("cms", SiteType::Json, "https://cms.test/vod", true);
         let spider = create_spider(cms_site, client).unwrap();
         assert!(spider.resolve_play_url("m3u8", "   ").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn site_runnability_null_safe_cms_and_t4_http_spider_work() {
+        // 1. Distinguish Android Java JAR `csp_*` from QuickJS `.js` and TVBox T4 HTTP vs WebDAV
+        let csp_jar = test_site("Douban", SiteType::Js, "csp_Douban", true);
+        assert!(!is_site_runnable(&csp_jar));
+
+        let real_js = test_site(
+            "drpy_ok",
+            SiteType::Js,
+            "https://example.com/drpy2.min.js",
+            true,
+        );
+        assert!(is_site_runnable(&real_js));
+
+        let t4_site = test_site("t4_vod", SiteType::WebDav, "https://t4.test/spider", true);
+        assert!(is_site_runnable(&t4_site));
+        assert!(!is_webdav_site(&t4_site));
+
+        let dav_site = test_site("nas", SiteType::WebDav, "https://nas.test/dav/", true);
+        assert!(is_site_runnable(&dav_site));
+        assert!(is_webdav_site(&dav_site));
+
+        // 2. Null-safe CMS JSON with leading PHP warning
+        let messy_json = "Warning: deprecated\n{\"class\":[{\"type_id\":1,\"type_name\":\"电影\"}],\"list\":[{\"vod_id\":42,\"vod_name\":\"测试片\",\"vod_pic\":null,\"vod_remarks\":null,\"vod_year\":null}]}";
+        let (cats, items) = parse_cms_json_list("messy", messy_json).expect("null-safe cms json");
+        assert_eq!(cats.len(), 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "测试片");
+        assert_eq!(items[0].poster, "");
+
+        // 3. TVBox type=4 remote HTTP spider end-to-end (dispatched as T4, not WebDAV PROPFIND!)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                assert!(
+                    first_line.starts_with("GET "),
+                    "T4 must use GET, got {first_line}"
+                );
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = if path.contains("play=") {
+                    r#"{"url":"https://stream.t4.test/final.m3u8","header":{"Referer":"https://t4.test/"}}"#
+                } else if path.contains("ids=") {
+                    r#"{"list":[{"vod_id":"99","vod_name":"T4大片","vod_pic":"https://img.t4.test/99.jpg","vod_play_from":"T4直连","vod_play_url":"正片$ep_token_99"}]}"#
+                } else {
+                    r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"99","vod_name":"T4大片","vod_pic":"https://img.t4.test/99.jpg","vod_remarks":"4K"}]}"#
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        let t4 = test_site(
+            "t4_demo",
+            SiteType::WebDav,
+            &format!("http://{addr}/t4"),
+            true,
+        );
+        let engine = create_spider_with_timeout(t4, Duration::from_secs(5)).unwrap();
+        let (cats, vods) = engine.home().await.unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(vods[0].title, "T4大片");
+        let detail = engine.detail("99").await.unwrap();
+        assert_eq!(detail.play_sources[0].episodes[0].url, "ep_token_99");
+        let playable = engine
+            .resolve_play_url("T4直连", "ep_token_99")
+            .await
+            .unwrap();
+        assert_eq!(playable.url, "https://stream.t4.test/final.m3u8");
+        assert_eq!(
+            playable.headers.get("Referer").map(String::as_str),
+            Some("https://t4.test/")
+        );
+
+        server.await.unwrap();
     }
 }

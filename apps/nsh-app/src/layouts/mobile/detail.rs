@@ -129,7 +129,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
             let backdrop_h = top_inset + (w * 9.0 / 16.0).round();
             let u = (w - 32.0).max(240.0);
             let ep_gap = 8.0;
-            let ep_cols = if u < 328.0 { 3 } else { 4 };
+            let ep_cols = if u < 400.0 { 3 } else { 4 };
             let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
 
             view()
@@ -296,6 +296,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                         .child(
                             view()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(10.0))
                                 .child(
@@ -303,11 +304,14 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                         .test_id("mobile-btn-play-primary")
                                         .self_start()
                                         .disabled(primary_ep.is_none())
-                                        .h(px(44.0))
+                                        .h(px(42.0))
                                         .px_5()
+                                        .flex_shrink_0()
                                         .flex_row()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(6.0))
+                                        .overflow_hidden()
                                         .rounded(px(Radius::PILL))
                                         .bg(move || {
                                             if is_dark {
@@ -343,6 +347,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                             })
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
                                             .text_color(move || {
                                                 if is_dark {
                                                     theme().primary_foreground
@@ -356,11 +361,14 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                     button()
                                         .test_id("mobile-detail-change-source")
                                         .self_start()
-                                        .h(px(44.0))
+                                        .h(px(42.0))
                                         .px_4()
+                                        .flex_shrink_0()
                                         .flex_row()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(6.0))
+                                        .overflow_hidden()
                                         .rounded(px(Radius::PILL))
                                         .bg(move || theme().card)
                                         .border_1()
@@ -377,6 +385,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                             text("换源搜片")
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1)
                                                 .text_color(move || theme().foreground),
                                         ),
                                 ),
@@ -463,10 +472,13 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                 let set_f = flag.clone();
                                                 button()
                                                     .test_id(&format!("mobile-source-{flag}"))
-                                                    .h(px(40.0))
+                                                    .h(px(38.0))
+                                                    .max_w(px(220.0))
                                                     .px_4()
+                                                    .flex_shrink_0()
                                                     .items_center()
                                                     .justify_center()
+                                                    .overflow_hidden()
                                                     .rounded(px(Radius::PILL))
                                                     .border_1()
                                                     .border_color(move || {
@@ -492,6 +504,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                             .text_xs()
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .tabular_nums()
+                                                            .number_of_lines(1)
                                                             .text_color(move || {
                                                                 if selected {
                                                                     theme().accent_foreground

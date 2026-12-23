@@ -6,12 +6,19 @@ pub mod fetcher;
 pub mod filter;
 pub mod parser;
 
-pub use decoder::{decode_and_parse_value, decode_payload, sanitize_json};
+pub use decoder::{
+    decode_and_parse_value, decode_and_parse_value_with_key, decode_payload,
+    decode_payload_with_key, decrypt_tvbox_ecb_hex, encode_tvbox_cbc_hex, encode_tvbox_ecb_hex,
+    sanitize_json,
+};
 pub use fetcher::ConfigFetcher;
 pub use filter::{
     apply_site_rules, ConfigFilterOptions, SiteFilter, DEFAULT_SPAM_KEYWORDS_PATTERN,
 };
-pub use parser::{parse_subscription_bytes, stable_repo_id, ParsedPayload, ParsedSubscription};
+pub use parser::{
+    parse_subscription_bytes, parse_subscription_bytes_with_key, stable_repo_id, ParsedPayload,
+    ParsedSubscription,
+};
 
 #[cfg(test)]
 mod tests {
@@ -342,5 +349,190 @@ mod tests {
         assert_eq!(repo.lives.len(), 1);
         assert_eq!(repo.lives[0].name, "OldLive");
         assert_eq!(repo.lives[0].url, "https://old.test/live.txt");
+    }
+
+    #[test]
+    fn decode_and_parse_tvbox_aes_cbc_ecb_base64_storehouse_and_messy_json() {
+        // 1. TVBox AES-128-CBC hex (`2423...2324...` + 13-byte IV)
+        let plain_cfg = r#"{
+            "sites": [
+                { "key": "s_cbc", "name": "饭太硬极速源", "type": "1", "api": "https://api.test/vod", "searchable": "1" },
+                { "key": null, "name": "缺key站点", "type": 4, "api": "https://t4.test/spider", "ext": { "flag": "ok" } }
+            ],
+            "lives": [
+                {
+                    "group": "redirect",
+                    "channels": [{
+                        "name": "live",
+                        "urls": ["proxy://do=live&type=txt&ext=aHR0cHM6Ly9saXZlLnRlc3QvbGl2ZS50eHQ="]
+                    }]
+                }
+            ]
+        }"#;
+        let cbc_hex = encode_tvbox_cbc_hex(plain_cfg, "fantaiying", "1700000000123").unwrap();
+        let parsed_cbc = parse_subscription_bytes(
+            cbc_hex.as_bytes(),
+            Some("text/plain"),
+            "http://example.com/tv",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse TVBox AES-128-CBC hex");
+        let ParsedSubscription::SingleRepo(repo) = parsed_cbc.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.sites.len(), 2);
+        assert_eq!(repo.sites[0].site_type, SiteType::Json);
+        assert_eq!(repo.sites[1].key, "缺key站点");
+        assert_eq!(repo.lives.len(), 1);
+        assert_eq!(repo.lives[0].url, "https://live.test/live.txt");
+
+        // 2. Image steganography wrapping TVBox AES-128-CBC hex!
+        let mut stego_cbc = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        stego_cbc.extend_from_slice(b"**");
+        stego_cbc.extend_from_slice(
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                cbc_hex.as_bytes(),
+            )
+            .as_bytes(),
+        );
+        let parsed_stego_cbc = parse_subscription_bytes(
+            &stego_cbc,
+            Some("image/png"),
+            "https://cdn.test/img.png",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse image-wrapped AES-CBC");
+        assert!(matches!(
+            parsed_stego_cbc.subscription,
+            ParsedSubscription::SingleRepo(_)
+        ));
+
+        // 3. TVBox AES-128-ECB hex with explicit key
+        let ecb_hex = encode_tvbox_ecb_hex(plain_cfg, "secretkey").unwrap();
+        let parsed_ecb = parse_subscription_bytes_with_key(
+            ecb_hex.as_bytes(),
+            None,
+            "http://example.com/ecb",
+            None,
+            &ConfigFilterOptions::default(),
+            Some("secretkey"),
+        )
+        .expect("parse AES-128-ECB");
+        assert!(matches!(
+            parsed_ecb.subscription,
+            ParsedSubscription::SingleRepo(_)
+        ));
+
+        // 4. Plain Base64 JSON without `**` prefix
+        let b64_plain = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            plain_cfg.as_bytes(),
+        );
+        let parsed_b64 = parse_subscription_bytes(
+            b64_plain.as_bytes(),
+            None,
+            "https://example.com/b64.txt",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse plain Base64 JSON");
+        assert!(matches!(
+            parsed_b64.subscription,
+            ParsedSubscription::SingleRepo(_)
+        ));
+
+        // 5. TVBox DC multi-repo (`storeHouse`)
+        let dc_json = r#"{
+            "storeHouse": [
+                { "sourceName": "主线仓", "sourceUrl": "./main.json" },
+                { "sourceName": "备用仓", "sourceUrl": "https://mirror.test/sub.json" }
+            ]
+        }"#
+        .as_bytes();
+        let parsed_dc = parse_subscription_bytes(
+            dc_json,
+            None,
+            "https://dc.test/repo/dc.json",
+            Some("DC总仓"),
+            &ConfigFilterOptions::default(),
+        )
+        .expect("parse storeHouse DC multi-repo");
+        let ParsedSubscription::MultiRepo { repos, .. } = parsed_dc.subscription else {
+            panic!("expected MultiRepo for storeHouse");
+        };
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name, "主线仓");
+        assert_eq!(repos[0].url, "https://dc.test/repo/main.json");
+        assert_eq!(repos[1].name, "备用仓");
+
+        // 6. Non-TVBox JSON and HTML anti-bot page both return clear errors
+        assert!(parse_subscription_bytes(
+            br#"{"code":403,"msg":"denied"}"#,
+            Some("application/json"),
+            "https://bad.test/api",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .is_err());
+        let html_err = parse_subscription_bytes(
+            b"<!DOCTYPE html><html><body>Please use TVBox</body></html>",
+            Some("text/html"),
+            "https://bad.test/tv",
+            None,
+            &ConfigFilterOptions::default(),
+        )
+        .unwrap_err();
+        assert!(html_err.to_string().contains("HTML"));
+    }
+
+    #[tokio::test]
+    async fn fetcher_imports_local_json_file_and_inline_json() {
+        let tmp =
+            std::env::temp_dir().join(format!("dragonfly_local_cfg_{}.json", std::process::id()));
+        std::fs::write(
+            &tmp,
+            r#"{
+                "sites": [
+                    { "key": "local_cms", "name": "本地测试站", "type": 1, "api": "https://cms.test/api" }
+                ],
+                "lives": [
+                    { "name": "本地直播", "url": "./live.m3u" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let fetcher = ConfigFetcher::new(Duration::from_secs(5)).unwrap();
+        let opts = ConfigFilterOptions::default();
+
+        // Direct local path
+        let res = fetcher
+            .fetch_subscription(tmp.to_str().unwrap(), None, &opts)
+            .await
+            .expect("fetch local file path");
+        let ParsedSubscription::SingleRepo(repo) = res.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.sites.len(), 1);
+        assert!(repo.lives[0].url.starts_with("file://"));
+
+        // Inline pasted JSON
+        let inline = fetcher
+            .fetch_subscription(
+                r#"{"sites":[{"key":"pasted","name":"粘贴站","type":1,"api":"https://pasted.test/vod"}]}"#,
+                None,
+                &opts,
+            )
+            .await
+            .expect("fetch inline JSON");
+        let ParsedSubscription::SingleRepo(repo2) = inline.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo2.sites[0].key, "pasted");
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

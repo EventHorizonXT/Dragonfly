@@ -751,10 +751,14 @@ dependencies = [
 name = "core-config"
 version = "26.12.23"
 dependencies = [
+ "aes",
  "base64 0.22.1",
+ "cbc",
  "chrono",
  "core-model",
+ "encoding_rs",
  "json5",
+ "md-5",
  "regex",
  "reqwest",
  "serde",

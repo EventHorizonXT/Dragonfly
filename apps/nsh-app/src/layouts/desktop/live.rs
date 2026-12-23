@@ -18,6 +18,7 @@ use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
     apply_liquid_glass, status_badge,
 };
+use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
 
 pub fn live_view(store: AppStore) -> impl IntoElement {
@@ -109,9 +110,12 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                                     .test_id("btn-toggle-live-sidebar")
                                     .h(px(36.0))
                                     .px_3()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap(px(6.0))
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .bg(move || theme().card)
                                     .border_1()
@@ -135,6 +139,7 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
                                         .text_color(move || theme().foreground),
                                     ),
                             )
@@ -167,9 +172,16 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
         // 16:9 black cinema live stage with clean minimal HUD (expands edge-to-edge in fullscreen)
         .child(
             {
+                let content_w = desktop_content_width(store);
+                let live_stage_w = if store.live_sidebar_open.get() && !fullscreen {
+                    (content_w - 320.0).max(480.0)
+                } else {
+                    content_w
+                };
+                let stage_h = (live_stage_w * 9.0 / 16.0).clamp(360.0, 460.0).round();
                 let stage = view()
-                    .min_h(px(if fullscreen { 420.0 } else { 360.0 }))
-                    .h(px(if fullscreen { 720.0 } else { 360.0 }));
+                    .min_h(px(if fullscreen { 420.0 } else { stage_h }))
+                    .h(px(if fullscreen { 720.0 } else { stage_h }));
                 if fullscreen { stage.flex_1() } else { stage }
             }
             .p_5()
@@ -194,7 +206,7 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
-                            .child(status_badge(StatusBadgeKind::Live))
+                            .child(fullscreen.then(|| status_badge(StatusBadgeKind::Live)))
                             .child(fullscreen.then(|| {
                                 text(move || {
                                     store
@@ -534,7 +546,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
 
         let side =
             view()
-                .w(px(336.0))
+                .w(px(304.0))
                 .flex_shrink_0()
                 .p(px(16.0))
                 .gap(px(12.0))
@@ -562,6 +574,95 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 .child(app_icon(AppIcon::Close, 15.0, IconColors::muted(is_dark))),
                         ),
                 )
+                // EPG Current + Next + real clamped progress bar placed directly under header
+                // so sparse channel lists NEVER create a huge empty chasm above EPG!
+                .child(dynamic(move || {
+                    let curr = store.live_epg_current.get();
+                    let next = store.live_epg_next.get();
+                    let progress = curr.as_ref().and_then(|p| epg_progress_ratio(p, now_ts));
+                    view()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(Radius::CONTROL))
+                        .bg(move || theme().muted)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(curr.as_ref().and_then(|e| {
+                                    let range = format_epg_time_range(e, is_demo);
+                                    (!range.is_empty()).then(|| {
+                                        text(range)
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .flex_shrink_0()
+                                            .text_color(move || theme().primary)
+                                    })
+                                }))
+                                .child(
+                                    text(
+                                        curr.as_ref()
+                                            .map(|e| format!("正在播出：{}", e.title))
+                                            .unwrap_or_else(|| "正在播出：暂无节目单".to_string()),
+                                    )
+                                    .test_id("live-epg-current")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(progress.map(|pct| {
+                            view()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(Radius::PILL))
+                                .bg(move || theme().border)
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(pct))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(move || theme().primary),
+                                )
+                        }))
+                        .child(
+                            view()
+                                .test_id("desktop-live-epg-next")
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(next.as_ref().and_then(|e| {
+                                    let range = format_epg_time_range(e, is_demo);
+                                    (!range.is_empty()).then(|| {
+                                        text(range)
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .flex_shrink_0()
+                                            .text_color(move || theme().muted_foreground)
+                                    })
+                                }))
+                                .child(
+                                    text(
+                                        next.as_ref()
+                                            .map(|e| format!("即将播出：{}", e.title))
+                                            .unwrap_or_else(|| "即将播出：暂无预告".to_string()),
+                                    )
+                                    .test_id("live-epg-next")
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                }))
                 // Groups strip
                 .child(dynamic(move || {
                     let groups = store.live_groups.get();
@@ -578,8 +679,10 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                     .test_id(&tid)
                                     .h(px(34.0))
                                     .px_3()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
+                                    .overflow_hidden()
                                     .rounded(px(Radius::PILL))
                                     .border_1()
                                     .border_color(move || {
@@ -604,6 +707,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                         text(name)
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
                                             .text_color(move || {
                                                 if selected {
                                                     theme().primary_foreground
@@ -652,7 +756,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                             let lines_badge = format!("{}线", ch.urls.len());
                             button()
                                 .test_id(&tid)
-                                .h(px(48.0))
+                                .h(px(46.0))
                                 .px_3()
                                 .rounded(px(Radius::CONTROL))
                                 .border_curve(BorderCurve::Continuous)
@@ -660,6 +764,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
+                                .overflow_hidden()
                                 .bg(move || {
                                     if is_curr {
                                         theme().accent
@@ -681,6 +786,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 .on_press(move || store.select_live_channel(ch.clone()))
                                 .child(
                                     text(format!("{:02}", idx + 1))
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .tabular_nums()
                                         .text_color(move || theme().muted_foreground),
@@ -688,6 +794,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 .child(
                                     text(label)
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .text_sm()
                                         .font_weight(if is_curr {
                                             FontWeight::SEMIBOLD
@@ -705,104 +812,21 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
                                 )
                                 .child(
                                     text(lines_badge)
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .tabular_nums()
                                         .text_color(move || theme().muted_foreground),
                                 )
                                 .child(is_curr.then(|| {
-                                    app_icon(
+                                    view().flex_shrink_0().child(app_icon(
                                         AppIcon::Shared(TvIcon::Check),
                                         14.0,
                                         IconColors::primary(is_dark),
-                                    )
+                                    ))
                                 }))
                         }))
                         .into_element()
-                })))
-                // EPG Current + Next + real clamped progress bar
-                .child(dynamic(move || {
-                    let curr = store.live_epg_current.get();
-                    let next = store.live_epg_next.get();
-                    let progress = curr.as_ref().and_then(|p| epg_progress_ratio(p, now_ts));
-                    view()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(Radius::CONTROL))
-                        .bg(move || theme().muted)
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(curr.as_ref().and_then(|e| {
-                                    let range = format_epg_time_range(e, is_demo);
-                                    (!range.is_empty()).then(|| {
-                                        text(range)
-                                            .text_xs()
-                                            .tabular_nums()
-                                            .text_color(move || theme().primary)
-                                    })
-                                }))
-                                .child(
-                                    text(
-                                        curr.as_ref()
-                                            .map(|e| format!("正在播出：{}", e.title))
-                                            .unwrap_or_else(|| "正在播出：暂无节目单".to_string()),
-                                    )
-                                    .test_id("live-epg-current")
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .number_of_lines(1)
-                                    .flex_1()
-                                    .text_color(move || theme().foreground),
-                                ),
-                        )
-                        .child(progress.map(|pct| {
-                            view()
-                                .w_full()
-                                .h(px(4.0))
-                                .rounded(px(Radius::PILL))
-                                .bg(move || theme().border)
-                                .overflow_hidden()
-                                .child(
-                                    view()
-                                        .h_full()
-                                        .w(relative(pct))
-                                        .rounded(px(Radius::PILL))
-                                        .bg(move || theme().primary),
-                                )
-                        }))
-                        .child(
-                            view()
-                                .test_id("desktop-live-epg-next")
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(next.as_ref().and_then(|e| {
-                                    let range = format_epg_time_range(e, is_demo);
-                                    (!range.is_empty()).then(|| {
-                                        text(range)
-                                            .text_xs()
-                                            .tabular_nums()
-                                            .text_color(move || theme().muted_foreground)
-                                    })
-                                }))
-                                .child(
-                                    text(
-                                        next.as_ref()
-                                            .map(|e| format!("即将播出：{}", e.title))
-                                            .unwrap_or_else(|| "即将播出：暂无预告".to_string()),
-                                    )
-                                    .test_id("live-epg-next")
-                                    .text_xs()
-                                    .number_of_lines(1)
-                                    .flex_1()
-                                    .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                }));
+                })));
 
         apply_liquid_glass(side, GlassKind::Sidebar, cfg)
     })

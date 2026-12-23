@@ -249,9 +249,12 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                                 .accessibility_label("展开或收起检查器")
                                                 .h(px(36.0))
                                                 .px_3()
+                                                .flex_shrink_0()
                                                 .flex_row()
                                                 .items_center()
+                                                .justify_center()
                                                 .gap(px(6.0))
+                                                .overflow_hidden()
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || {
                                                     if inspector_open {
@@ -277,6 +280,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                                     text("选集与参数")
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
                                                         .text_color(move || theme().foreground),
                                                 ),
                                         ),
@@ -285,7 +289,6 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                         // Clean 16:9 black cinema stage with subtle widescreen poster backdrop
                         .child(
                             view()
-                                .test_id("desktop-player-stage-hit")
                                 .relative()
                                 .w(px(stage_w))
                                 .h(px(stage_h))
@@ -295,14 +298,6 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 .bg(rgb(0x000000))
                                 .border_1()
                                 .border_color(rgba(0xffffff1a))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let visible = !store.desktop_player_hud_visible.get_untracked();
-                                    store.desktop_player_hud_visible.set(visible);
-                                    if visible {
-                                        store.flash_desktop_player_hud(true);
-                                    }
-                                })
                                 .child(
                                     view()
                                         .test_id("player-video-stage")
@@ -310,37 +305,61 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                         .inset_0()
                                         .pointer_events(PointerEvents::None),
                                 )
-                                .child(view().absolute().inset_0().opacity(0.42).child(
-                                    media_art_frame(
-                                        &store.player_title.get(),
-                                        None,
-                                        stage_w,
-                                        stage_h,
-                                        Radius::CARD,
-                                        false,
-                                    ),
-                                ))
                                 .child(
                                     view()
                                         .absolute()
                                         .inset_0()
+                                        .opacity(0.42)
+                                        .pointer_events(PointerEvents::None)
+                                        .child(media_art_frame(
+                                            &store.player_title.get(),
+                                            None,
+                                            stage_w,
+                                            stage_h,
+                                            Radius::CARD,
+                                            false,
+                                        )),
+                                )
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .inset_0()
+                                        .pointer_events(PointerEvents::None)
                                         .bg_linear_to_b()
                                         .gradient_from(rgba(0x00000066))
                                         .gradient_to(rgba(0x000000dd)),
                                 )
-                                // Floating HUD anchored at bottom of stage
+                                // Stage tap hitbox placed BEHIND HUD host so clicking HUD buttons never toggles HUD off!
+                                .child(
+                                    view()
+                                        .test_id("desktop-player-stage-hit")
+                                        .absolute()
+                                        .inset_0()
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            let visible =
+                                                !store.desktop_player_hud_visible.get_untracked();
+                                            store.desktop_player_hud_visible.set(visible);
+                                            if visible {
+                                                store.flash_desktop_player_hud(true);
+                                            }
+                                        }),
+                                )
+                                // Floating HUD anchored at bottom of stage (sibling above stage hit layer)
                                 .child(when(store.desktop_player_hud_visible, move || {
                                     view()
                                         .test_id("desktop-player-hud-host")
                                         .absolute()
-                                        .left(px(16.0))
-                                        .right(px(16.0))
-                                        .bottom(px(16.0))
+                                        .left(px(14.0))
+                                        .right(px(14.0))
+                                        .bottom(px(14.0))
                                         .items_center()
+                                        .pointer_events(PointerEvents::BoxNone)
                                         .child(
                                             view()
                                                 .w_full()
-                                                .max_w(px((stage_w - 32.0).min(920.0)))
+                                                .max_w(px((stage_w - 28.0).min(920.0)))
+                                                .pointer_events(PointerEvents::Auto)
                                                 .child(player_overlay(store)),
                                         )
                                 })),
@@ -365,6 +384,7 @@ fn player_inspector(store: AppStore) -> impl IntoElement {
         let active_ep = store.active_episode_index.get();
 
         let panel = view()
+            .test_id("desktop-player-inspector")
             .w(px(320.0))
             .flex_shrink_0()
             .p(px(16.0))
@@ -445,6 +465,8 @@ fn player_inspector(store: AppStore) -> impl IntoElement {
                                         button()
                                             .px_3()
                                             .py(px(5.0))
+                                            .flex_shrink_0()
+                                            .overflow_hidden()
                                             .rounded(px(Radius::BADGE))
                                             .bg(move || {
                                                 if selected {
@@ -464,6 +486,7 @@ fn player_inspector(store: AppStore) -> impl IntoElement {
                                                 text(label)
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
                                                     .text_color(move || {
                                                         if selected {
                                                             theme().primary_foreground
@@ -485,7 +508,7 @@ fn player_inspector(store: AppStore) -> impl IntoElement {
                                         idx,
                                         format!("inspector-ep-{idx}"),
                                         idx == active_ep,
-                                        Some(88.0),
+                                        Some(134.0),
                                         is_dark,
                                         move |ep_idx, ep_obj| {
                                             store.play_episode(f.clone(), ep_idx, ep_obj);

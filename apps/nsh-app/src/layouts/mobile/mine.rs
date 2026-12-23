@@ -12,7 +12,7 @@ use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo
 use crate::components::media_art::{friendly_site, media_art_frame};
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
-    segmented_control, segmented_control_enabled, toggle_switch,
+    segmented_control_full_width, toggle_switch,
 };
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
@@ -48,8 +48,8 @@ fn mine_home(
     view()
         .px(px(16.0))
         .pt(px(top_inset + 6.0))
-        .pb(px(bottom_inset + 12.0 + 64.0 + 24.0))
-        .gap(px(16.0))
+        .pb(px(bottom_inset + 112.0))
+        .gap(px(14.0))
         // Header
         .child(
             view()
@@ -76,9 +76,12 @@ fn mine_home(
                         .accessibility_label("仓库配置")
                         .h(px(36.0))
                         .px_3()
+                        .flex_shrink_0()
                         .flex_row()
                         .items_center()
+                        .justify_center()
                         .gap(px(6.0))
+                        .overflow_hidden()
                         .rounded(px(Radius::PILL))
                         .bg(move || {
                             if is_dark {
@@ -104,6 +107,7 @@ fn mine_home(
                             text("仓库配置")
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
                                 .text_color(move || {
                                     if is_dark {
                                         theme().primary_foreground
@@ -378,17 +382,19 @@ fn mine_home(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
-                .child(segmented_control(
+                .child(segmented_control_full_width(
                     layout_opts,
                     move || store.layout_override.get(),
                     move |mode| store.set_layout_override(&mode),
+                    false,
                 ))
-                .child(segmented_control(
+                .child(segmented_control_full_width(
                     appearance_opts,
                     move || store.appearance_mode.get(),
                     move |mode| store.set_appearance_mode(&mode),
+                    false,
                 ))
-                .child(segmented_control_enabled(
+                .child(segmented_control_full_width(
                     glass_opts,
                     move || {
                         let v = store.glass_intensity.get();
@@ -472,10 +478,14 @@ fn mine_home(
                         .flex_row()
                         .justify_between()
                         .items_center()
+                        .gap_2()
                         .child(
                             text("WebDAV 跨端同步")
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .number_of_lines(1)
                                 .text_color(move || theme().foreground),
                         )
                         .child(app_button(

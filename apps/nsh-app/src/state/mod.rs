@@ -22,13 +22,14 @@ use core_live::{
 use core_model::{
     Category, EpgProgram, Episode, FavoriteItem, LiveChannel, LiveGroup, LiveSourceConfig,
     PlayableStream, ProbeResult, RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig,
-    SiteType, VodDetail, VodSummary, WatchHistory, media_record_id,
+    VodDetail, VodSummary, WatchHistory, media_record_id,
 };
 use core_player::{
     DesktopPlayerBackend, MpvConfig, PlaybackSession, PlayerController, PlayerState,
 };
 use core_spider::{
     AggregateSearchConfig, AggregateSearcher, SearchTarget, create_spider_with_storage,
+    is_site_runnable,
 };
 use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
@@ -892,7 +893,7 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let fetcher = match ConfigFetcher::new(Duration::from_secs(10)) {
+                let fetcher = match ConfigFetcher::new(Duration::from_secs(15)) {
                     Ok(f) => f,
                     Err(e) => {
                         let _ = tx.send(Err(e.to_string()));
@@ -950,18 +951,30 @@ impl AppStore {
                     store.repos.set(saved_repos);
                     store.multi_repo_entries.set(Vec::new());
                     store.repo_modal_open.set(false);
-                    store.show_toast(format!(
-                        "已导入「{}」：{} 个站点，{} 个直播源",
-                        repo.name,
-                        repo.sites.len(),
-                        repo.lives.len()
-                    ));
+                    let runnable_count = repo.sites.iter().filter(|s| is_site_runnable(s)).count();
+                    let toast_msg = if runnable_count == 0 && !repo.sites.is_empty() {
+                        format!(
+                            "已导入「{}」：{} 个站点均为安卓 JAR 源（暂不支持），{} 个直播源",
+                            repo.name,
+                            repo.sites.len(),
+                            repo.lives.len()
+                        )
+                    } else {
+                        format!(
+                            "已导入「{}」：{} 个站点，{} 个直播源",
+                            repo.name,
+                            repo.sites.len(),
+                            repo.lives.len()
+                        )
+                    };
+                    store.show_toast(toast_msg);
                     store.log_info(
                         "config",
                         &format!(
-                            "Imported repo '{}' with {} sites and {} live sources",
+                            "Imported repo '{}' with {} sites ({} runnable) and {} live sources",
                             repo.name,
                             repo.sites.len(),
+                            runnable_count,
                             repo.lives.len()
                         ),
                     );
@@ -1084,16 +1097,7 @@ impl AppStore {
         let first_site_key = repo
             .sites
             .iter()
-            .find(|s| {
-                matches!(
-                    s.site_type,
-                    SiteType::Json
-                        | SiteType::Xml
-                        | SiteType::Js
-                        | SiteType::WebDav
-                        | SiteType::NetDisk
-                )
-            })
+            .find(|s| is_site_runnable(s))
             .map(|s| s.key.clone());
         let first_live = repo.lives.first().cloned();
 
@@ -1118,6 +1122,8 @@ impl AppStore {
 
         if let Some(key) = first_site_key {
             self.select_site(key);
+        } else {
+            self.active_site_key.set(None);
         }
 
         if let Some(live_src) = first_live {
@@ -1278,7 +1284,7 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let mut targets = Vec::new();
                 for site in all_sites {
-                    if !site.searchable {
+                    if !site.searchable || !is_site_runnable(&site) {
                         continue;
                     }
                     if let Ok(engine) = create_spider_with_storage(
@@ -2537,7 +2543,7 @@ impl AppStore {
     }
 
     // -------------------------------------------------------------------------
-    // Local File Drop / Open (Video or M3U/TXT)
+    // Local File Drop / Open (TVBox Config JSON, M3U/TXT Live, or Local Video)
     // -------------------------------------------------------------------------
 
     pub fn open_local_file(&self, path: PathBuf) {
@@ -2547,7 +2553,23 @@ impl AppStore {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
-        if matches!(ext.as_str(), "m3u" | "txt") {
+        // Direct TVBox / CatVod JSON config files (or `.txt` files containing JSON / TVBox config)
+        let is_config_file = matches!(ext.as_str(), "json" | "json5" | "cfg" | "tvbox")
+            || (ext == "txt" && looks_like_tvbox_config_file(&path));
+        if is_config_file {
+            let name = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let path_str = path.display().to_string();
+            self.repo_input_url.set(path_str.clone());
+            self.import_repo_url(path_str, name);
+            return;
+        }
+
+        if matches!(ext.as_str(), "m3u" | "m3u8" | "txt") {
             let store = *self;
             self.spawn_app(async move {
                 let (tx, rx) = oneshot::channel();
@@ -3444,6 +3466,26 @@ pub fn format_duration_ms(ms: u64) -> String {
     } else {
         format!("{mins:02}:{secs:02}")
     }
+}
+
+fn looks_like_tvbox_config_file(path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let prefix_len = bytes.len().min(4096);
+    let text = String::from_utf8_lossy(&bytes[..prefix_len]);
+    let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text).trim();
+    if trimmed.starts_with("#EXTM3U") || trimmed.contains(",#genre#") {
+        return false;
+    }
+    trimmed.starts_with('{')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("//")
+        || trimmed.contains("\"sites\"")
+        || trimmed.contains("\"urls\"")
+        || trimmed.contains("\"storeHouse\"")
+        || trimmed.contains("2423")
+        || trimmed.contains("**")
 }
 
 fn apply_color_scheme(mode: &str) {

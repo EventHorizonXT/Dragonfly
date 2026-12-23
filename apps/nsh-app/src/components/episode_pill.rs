@@ -1,4 +1,6 @@
 //! Reusable concentric episode selection pill button with optional vector Play indicator.
+//! Uses tight padding, `overflow_hidden`, and single-line ellipsis so episode names never
+//! overflow button borders across macOS, Windows, iOS, and Android font metrics.
 
 use core_model::Episode;
 use nsh_base::{button, theme};
@@ -37,15 +39,16 @@ pub fn episode_pill_sized(
     on_select: impl Fn(usize, Episode) + 'static,
 ) -> impl IntoElement {
     let label = episode.name.clone();
+    let compact = width.is_some_and(|w| w < 108.0);
     let mut b = button()
         .test_id(&test_id_str)
-        .min_h(px(44.0))
-        .px_3()
-        .py_2()
+        .h(px(42.0))
+        .px_2()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
+        .gap(px(4.0))
+        .overflow_hidden()
         .rounded(px(Radius::CONTROL))
         .border_curve(BorderCurve::Continuous)
         .border_1()
@@ -80,32 +83,39 @@ pub fn episode_pill_sized(
         .on_press(move || on_select(index, episode.clone()));
 
     if let Some(w) = width {
-        b = b.w(px(w));
+        b = b.w(px(w)).flex_shrink_0();
+    } else {
+        b = b.px_3().flex_shrink_0();
     }
 
+    let lbl = if compact {
+        text(label).text_xs()
+    } else {
+        text(label).text_sm()
+    };
+
     b.child(is_active.then(|| {
-        app_icon(
+        view().flex_shrink_0().child(app_icon(
             AppIcon::Shared(TvIcon::Play),
-            12.0,
+            11.0,
             IconColors::primary(is_dark),
-        )
+        ))
     }))
     .child(
-        text(label)
-            .text_sm()
-            .font_weight(if is_active {
-                FontWeight::SEMIBOLD
+        lbl.font_weight(if is_active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .tabular_nums()
+        .number_of_lines(1)
+        .min_w(px(0.0))
+        .text_color(move || {
+            if is_active {
+                theme().accent_foreground
             } else {
-                FontWeight::MEDIUM
-            })
-            .tabular_nums()
-            .number_of_lines(2)
-            .text_color(move || {
-                if is_active {
-                    theme().accent_foreground
-                } else {
-                    theme().card_foreground
-                }
-            }),
+                theme().card_foreground
+            }
+        }),
     )
 }

@@ -254,9 +254,12 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
                             .test_id("desktop-push-open")
                             .h(px(36.0))
                             .px_3()
+                            .flex_shrink_0()
                             .flex_row()
                             .items_center()
+                            .justify_center()
                             .gap(px(6.0))
+                            .overflow_hidden()
                             .rounded(px(Radius::CONTROL))
                             .bg(move || theme().secondary)
                             .border_1()
@@ -272,6 +275,7 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
                                 text("局域网推送")
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1)
                                     .text_color(move || theme().secondary_foreground),
                             ),
                     ),
@@ -295,8 +299,11 @@ fn webdav_card(store: AppStore) -> impl IntoElement {
                     .gap_2()
                     .child(
                         text("WebDAV 跨端同步（加密存储）")
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .number_of_lines(1)
                             .text_color(move || theme().card_foreground),
                     )
                     .child(app_button(
@@ -407,11 +414,14 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
+                            .min_w(px(160.0))
+                            .number_of_lines(1)
                             .text_color(move || theme().card_foreground),
                     )
                     .child(
                         view()
                             .flex_row()
+                            .flex_shrink_0()
                             .gap(px(8.0))
                             .child(app_button(
                                 "btn-refresh-logs",
@@ -424,9 +434,12 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                                     .test_id("btn-export-logs")
                                     .h(px(36.0))
                                     .px_3()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
+                                    .justify_center()
                                     .gap(px(6.0))
+                                    .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .bg(move || {
                                         if is_dark {
@@ -450,6 +463,7 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                                         text("导出日志")
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
                                             .text_color(move || {
                                                 if is_dark {
                                                     theme().primary_foreground
@@ -496,15 +510,9 @@ fn setting_row(
     control: impl IntoElement,
 ) -> impl IntoElement {
     view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .gap(px(8.0))
         .child(
             view()
-                .flex_1()
-                .min_w(px(120.0))
                 .gap(px(2.0))
                 .child(
                     text(title)
@@ -518,7 +526,7 @@ fn setting_row(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(view().flex_wrap().w_full().child(control))
+        .child(control)
 }
 
 fn form_field(label: &'static str, control: impl IntoElement) -> impl IntoElement {

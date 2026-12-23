@@ -156,101 +156,116 @@ pub fn desktop_content_width(store: AppStore) -> f32 {
     (win_w - sidebar_w - h_pad).clamp(240.0, 1536.0)
 }
 
-/// Bottom-right Toast host (spec §2.1): right=24, bottom=24, max_w=400, clears right drawer, mini player, and HUD.
+/// Toast host (spec §2.1 & Kubai Tip 026 Overlay Avoidance):
+/// - On `Route::Player`: anchors cleanly in the upper-right cinema stage (`top=140` windowed / `top=68` fullscreen),
+///   100% clear of Topbar, Player header (`选集与参数`), and the entire bottom Liquid Glass HUD.
+/// - On all other routes: anchors bottom-right (`right=24`, `bottom=24`), clearing Live sidebar and mini player.
 fn desktop_toast(store: AppStore) -> impl IntoElement {
-    view()
-        .absolute()
-        .right(move || {
-            let route = store.route.get();
-            if route == Route::Live
-                && store.live_sidebar_open.get()
-                && !store.player_fullscreen.get()
-                && store.desktop_window_width.get() >= 912.0
-            {
-                px(368.0)
-            } else if route == Route::Player && store.desktop_player_inspector_open.get() {
-                px(360.0)
+    dynamic(move || {
+        if store.repo_modal_open.get() {
+            return None;
+        }
+        let msg = store.status_banner.get()?;
+        let route = store.route.get();
+        let cfg = GlassConfig::from_store(store);
+        let is_dark = cfg.is_dark;
+        let outer_r = Radius::CARD;
+        let inner_r = inner_radius(outer_r, 6.0);
+        let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
+
+        let right_offset = if route == Route::Live
+            && store.live_sidebar_open.get()
+            && !store.player_fullscreen.get()
+            && store.desktop_window_width.get() >= 912.0
+        {
+            336.0
+        } else if route == Route::Player && store.desktop_player_inspector_open.get() {
+            360.0
+        } else if route == Route::Player {
+            36.0
+        } else {
+            24.0
+        };
+
+        let toast_el = view()
+            .test_id("status-banner")
+            .accessibility_live_region(move || LiveRegion::Polite)
+            .min_h(px(48.0))
+            .max_w(px(
+                (store.desktop_window_width.get() - 32.0).clamp(220.0, 400.0)
+            ))
+            .px_3()
+            .py_2()
+            .gap_3()
+            .flex_row()
+            .items_center()
+            .rounded(px(outer_r))
+            .pointer_events(PointerEvents::BoxNone)
+            .on_mouse_enter(move |_: &MouseEvent| store.set_toast_paused(true))
+            .on_mouse_leave(move |_: &MouseEvent| store.set_toast_paused(false))
+            .child(app_icon(
+                if is_err {
+                    AppIcon::Alert
+                } else {
+                    AppIcon::Shared(TvIcon::Check)
+                },
+                18.0,
+                if is_err {
+                    IconColors::warning(is_dark)
+                } else {
+                    IconColors::success(is_dark)
+                },
+            ))
+            .child(
+                text(msg)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_height(px(20.0))
+                    .number_of_lines(2)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                button()
+                    .test_id("btn-dismiss-toast")
+                    .accessibility_label("关闭提示")
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .rounded(px(inner_r))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(move || theme().secondary))
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || store.dismiss_status_banner())
+                    .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
+            );
+
+        let host = view()
+            .absolute()
+            .right(px(right_offset))
+            .z_index(60)
+            .pointer_events(PointerEvents::BoxNone)
+            .child(apply_liquid_glass(toast_el, GlassKind::Toast, cfg));
+
+        if route == Route::Player {
+            let top_offset = if store.player_fullscreen.get() {
+                68.0
             } else {
-                px(24.0)
-            }
-        })
-        .bottom(move || {
-            if store.player_mini_mode.get() && store.route.get() != Route::Player {
-                px(220.0)
-            } else if store.route.get() == Route::Player && store.desktop_player_hud_visible.get() {
-                px(180.0)
+                142.0
+            };
+            Some(host.top(px(top_offset)))
+        } else {
+            let bottom_offset = if store.player_mini_mode.get() {
+                220.0
             } else {
-                px(24.0)
-            }
-        })
-        .z_index(60)
-        .pointer_events(PointerEvents::BoxNone)
-        .child(dynamic(move || {
-            if store.repo_modal_open.get() {
-                return None;
-            }
-            let msg = store.status_banner.get()?;
-            let cfg = GlassConfig::from_store(store);
-            let is_dark = cfg.is_dark;
-            let outer_r = Radius::CARD;
-            let inner_r = inner_radius(outer_r, 6.0);
-            let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
-            let toast_el = view()
-                .test_id("status-banner")
-                .accessibility_live_region(move || LiveRegion::Polite)
-                .min_h(px(48.0))
-                .max_w(px(
-                    (store.desktop_window_width.get() - 32.0).clamp(220.0, 400.0)
-                ))
-                .px_3()
-                .py_2()
-                .gap_3()
-                .flex_row()
-                .items_center()
-                .rounded(px(outer_r))
-                .pointer_events(PointerEvents::BoxNone)
-                .on_mouse_enter(move |_: &MouseEvent| store.set_toast_paused(true))
-                .on_mouse_leave(move |_: &MouseEvent| store.set_toast_paused(false))
-                .child(app_icon(
-                    if is_err {
-                        AppIcon::Alert
-                    } else {
-                        AppIcon::Shared(TvIcon::Check)
-                    },
-                    18.0,
-                    if is_err {
-                        IconColors::warning(is_dark)
-                    } else {
-                        IconColors::success(is_dark)
-                    },
-                ))
-                .child(
-                    text(msg)
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .line_height(px(20.0))
-                        .number_of_lines(2)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    button()
-                        .test_id("btn-dismiss-toast")
-                        .accessibility_label("关闭提示")
-                        .w(px(32.0))
-                        .h(px(32.0))
-                        .rounded(px(inner_r))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(move || theme().secondary))
-                        .pointer_events(PointerEvents::Auto)
-                        .on_press(move || store.dismiss_status_banner())
-                        .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
-                );
-            Some(apply_liquid_glass(toast_el, GlassKind::Toast, cfg))
-        }))
+                24.0
+            };
+            Some(host.bottom(px(bottom_offset)))
+        }
+    })
 }
 
 /// Compact floating mini player card rendered bottom-right when mini mode is active on non-player routes.

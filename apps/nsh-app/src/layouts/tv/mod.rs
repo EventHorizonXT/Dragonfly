@@ -78,11 +78,11 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
                     Route::Settings => settings::tv_settings_view(store, focus).into_element(),
                 })),
         )
-        // Flat floating status toast anchored top-center (clear of Player OSD & posters, zero blur)
+        // Flat floating status toast anchored bottom-center (clear of Home toolbar & Detail title, zero blur)
         .child(
             view()
                 .absolute()
-                .top(px(Spacing::XL))
+                .bottom(px(Spacing::XXL))
                 .left_0()
                 .right_0()
                 .z_index(80)
@@ -93,6 +93,7 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
                     Some(
                         view()
                             .test_id("status-banner")
+                            .max_w(px(720.0))
                             .px_5()
                             .py_2()
                             .rounded(px(Radius::PILL))
@@ -103,6 +104,7 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
                                 text(msg)
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(2)
                                     .text_color(rgb(0xf8fafc)),
                             ),
                     )

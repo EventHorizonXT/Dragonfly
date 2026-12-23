@@ -74,9 +74,12 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                             .accessibility_label("测速")
                                             .h(px(36.0))
                                             .px_3()
+                                            .flex_shrink_0()
                                             .flex_row()
                                             .items_center()
+                                            .justify_center()
                                             .gap(px(4.0))
+                                            .overflow_hidden()
                                             .rounded(px(Radius::PILL))
                                             .bg(rgba(0xffffff22))
                                             .on_press(move || store.probe_active_live_channel())
@@ -94,6 +97,7 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                                     }
                                                 })
                                                 .text_xs()
+                                                .number_of_lines(1)
                                                 .text_color(white()),
                                             ),
                                     )
@@ -103,9 +107,12 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                             .accessibility_label("横屏")
                                             .h(px(36.0))
                                             .px_3()
+                                            .flex_shrink_0()
                                             .flex_row()
                                             .items_center()
+                                            .justify_center()
                                             .gap(px(4.0))
+                                            .overflow_hidden()
                                             .rounded(px(Radius::PILL))
                                             .bg(rgb(0xe5a93c))
                                             .on_press(move || store.mobile_landscape.set(true))
@@ -118,6 +125,7 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                                 text("横屏")
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
+                                                    .number_of_lines(1)
                                                     .text_color(rgb(0x0d0b07)),
                                             ),
                                     ),
@@ -268,8 +276,10 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                         .test_id(&format!("mobile-live-line-{i}"))
                                         .h(px(32.0))
                                         .px_3()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .justify_center()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::PILL))
                                         .border_1()
                                         .border_color(move || {
@@ -292,6 +302,7 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .tabular_nums()
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if active {
                                                         theme().accent_foreground
@@ -378,8 +389,10 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                         .test_id(&format!("mobile-live-group-{i}"))
                                         .h(px(36.0))
                                         .px_3()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .justify_center()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::PILL))
                                         .bg(move || {
                                             if selected {
@@ -401,6 +414,7 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                                             text(g.name)
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if selected {
                                                         theme().primary_foreground
@@ -542,9 +556,12 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                 .test_id("mobile-live-exit-ls")
                                 .h(px(40.0))
                                 .px_3()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
+                                .justify_center()
                                 .gap(px(6.0))
+                                .overflow_hidden()
                                 .rounded(px(Radius::PILL))
                                 .bg(rgba(0x09090ba8))
                                 .border_1()
@@ -554,16 +571,24 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                     store.mobile_landscape.set(false);
                                 })
                                 .child(app_icon(AppIcon::ExitFullscreen, 16.0, "#FFFFFF"))
-                                .child(text("退出横屏").text_xs().text_color(white())),
+                                .child(
+                                    text("退出横屏")
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(white()),
+                                ),
                         )
                         .child(
                             button()
                                 .test_id("mobile-btn-live-drawer")
                                 .h(px(40.0))
                                 .px_4()
+                                .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
+                                .justify_center()
                                 .gap(px(6.0))
+                                .overflow_hidden()
                                 .rounded(px(Radius::PILL))
                                 .bg(rgb(0xe5a93c))
                                 .on_press(move || {
@@ -574,6 +599,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                     text("频道")
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1)
                                         .text_color(rgb(0x0d0b07)),
                                 ),
                         ),
@@ -700,7 +726,10 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                 .child(
                                     button()
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .h(px(36.0))
+                                        .px_2()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
                                         .bg(move || {
                                             if tab == "channels" {
@@ -716,6 +745,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                             text("频道")
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if tab == "channels" {
                                                         theme().accent_foreground
@@ -728,7 +758,10 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                 .child(
                                     button()
                                         .flex_1()
+                                        .min_w(px(0.0))
                                         .h(px(36.0))
+                                        .px_2()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
                                         .bg(move || {
                                             if tab == "epg" {
@@ -744,6 +777,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                             text("节目单与线路")
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
+                                                .number_of_lines(1)
                                                 .text_color(move || {
                                                     if tab == "epg" {
                                                         theme().accent_foreground
@@ -810,6 +844,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                         .test_id("mobile-drawer-probe")
                                         .h(px(40.0))
                                         .px_3()
+                                        .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
                                         .bg(move || theme().primary)
                                         .items_center()
@@ -823,6 +858,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                             })
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
                                             .text_color(move || theme().primary_foreground),
                                         ),
                                 )
@@ -929,6 +965,8 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                                 .test_id(&format!("mobile-drawer-group-{gi}"))
                                                 .h(px(36.0))
                                                 .px_3()
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
                                                 .rounded(px(Radius::PILL))
                                                 .bg(move || {
                                                     if selected {
@@ -946,6 +984,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                                     text(g.name)
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
                                                         .text_color(move || {
                                                             if selected {
                                                                 theme().primary_foreground
@@ -966,6 +1005,7 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                             .test_id(&format!("mobile-drawer-ch-{idx}"))
                                             .h(px(44.0))
                                             .px_3()
+                                            .overflow_hidden()
                                             .rounded(px(Radius::CONTROL))
                                             .bg(move || {
                                                 if is_curr {
@@ -977,16 +1017,24 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
+                                            .gap_2()
                                             .on_press(move || {
                                                 store.select_live_channel(ch.clone());
                                             })
-                                            .child(text(name).text_sm().text_color(move || {
-                                                if is_curr {
-                                                    theme().accent_foreground
-                                                } else {
-                                                    theme().foreground
-                                                }
-                                            }))
+                                            .child(
+                                                text(name)
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_sm()
+                                                    .number_of_lines(1)
+                                                    .text_color(move || {
+                                                        if is_curr {
+                                                            theme().accent_foreground
+                                                        } else {
+                                                            theme().foreground
+                                                        }
+                                                    }),
+                                            )
                                             .child(is_curr.then(|| {
                                                 app_icon(
                                                     AppIcon::Shared(TvIcon::Check),
