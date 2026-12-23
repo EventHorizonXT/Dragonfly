@@ -3547,7 +3547,7 @@ impl AppStore {
             ];
             self.spawn_app(async move {
                 for (name, scheme_url) in candidates {
-                    if nsh_core::open_url(scheme_url).await {
+                    if nsh_core::prelude::open_url(scheme_url).await {
                         store.show_toast(format!("已调用 {name} 打开当前影片"));
                         return;
                     }

@@ -85,6 +85,7 @@ impl MpvApi {
         // Check bundled library alongside executable first!
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
+                let _ = dir;
                 #[cfg(target_os = "macos")]
                 {
                     candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
