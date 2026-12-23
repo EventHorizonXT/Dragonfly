@@ -14,19 +14,106 @@ pub mod search;
 
 use nsh_base::{button, theme};
 use nsh_core::LiveRegion;
+use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::poster_context_menu_overlay;
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
-    cinema_backdrop_layer, inner_radius,
+    cinema_backdrop_layer, hit_slop_touch, inner_radius,
 };
 use crate::router::Route;
 use crate::state::AppStore;
 
-/// Renders the complete Mobile shell (iOS / Android / manual `"mobile"` override).
+/// Renders the complete Mobile & iPad shell (iOS / iPadOS / Android / manual `"mobile"` override).
 pub fn mobile_shell(store: AppStore) -> impl IntoElement {
+    let is_ipad_top_tabs = signal(false);
+
+    // Apple HIG iPadOS Magic Keyboard global shortcuts (matching macOS muscle memory!)
+    let kb_opts = KeyOptions {
+        scope: KeyScope::Window,
+        when: When::NotEditing,
+        repeat: false,
+        pass_through: false,
+        for_focus: false,
+        over_focused: OverFocused::Never,
+    };
+    for key in ["mod+k", "mod+f"] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..kb_opts
+            },
+            move |_| {
+                store.poster_context_menu.set(None);
+                store.mobile_site_picker_open.set(false);
+                store.navigate_root(Route::Search);
+            },
+        );
+    }
+    on_key_with(
+        "mod+,",
+        KeyOptions {
+            when: When::Always,
+            ..kb_opts
+        },
+        move |_| {
+            store.poster_context_menu.set(None);
+            store.mobile_site_picker_open.set(false);
+            store.refresh_library();
+            store.refresh_logs();
+            store.navigate_root(Route::Settings);
+        },
+    );
+    for (key, target) in [
+        ("mod+1", Route::Discover),
+        ("mod+2", Route::Search),
+        ("mod+3", Route::Live),
+        ("mod+4", Route::Settings),
+    ] {
+        let rt_target = target.clone();
+        on_key_with(key, kb_opts, move |_| {
+            if !store.repo_modal_open.get_untracked() {
+                store.poster_context_menu.set(None);
+                store.mobile_site_picker_open.set(false);
+                if matches!(rt_target, Route::Settings) {
+                    store.refresh_library();
+                    store.refresh_logs();
+                }
+                store.mobile_landscape.set(false);
+                store.navigate_root(rt_target.clone());
+            }
+        });
+    }
+    on_key_with("escape", kb_opts, move |_| {
+        if store.poster_context_menu.with(Option::is_some) {
+            store.poster_context_menu.set(None);
+        } else if store.confirm_clear_history_open.get_untracked() {
+            store.confirm_clear_history_open.set(false);
+        } else if store.confirm_delete_history.with(Option::is_some)
+            || store.confirm_remove_favorite.with(Option::is_some)
+        {
+            store.confirm_delete_history.set(None);
+            store.confirm_remove_favorite.set(None);
+        } else if store.repo_modal_open.get_untracked() {
+            store.app_push_modal_open.set(false);
+            store.repo_modal_open.set(false);
+        } else if store.mobile_site_picker_open.get_untracked() {
+            store.mobile_site_picker_open.set(false);
+        } else if store.mobile_live_drawer_open.get_untracked() {
+            store.mobile_live_drawer_open.set(false);
+        } else if matches!(store.route.get_untracked(), Route::Detail { .. }) {
+            store.go_back();
+        }
+    });
+
     on_back_press(move || {
+        if store.poster_context_menu.with(Option::is_some) {
+            store.poster_context_menu.set(None);
+            return true;
+        }
         if store.confirm_clear_history_open.get_untracked() {
             store.confirm_clear_history_open.set(false);
             return true;
@@ -80,6 +167,13 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
         .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            let h = bounds.size.height.0;
+            if w > 120.0 && h > 120.0 {
+                is_ipad_top_tabs.set(w >= 700.0 && h >= 540.0);
+            }
+        })
         .child(when(
             move || {
                 let is_media = matches!(store.route.get(), Route::Player | Route::Live);
@@ -101,11 +195,12 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
                     }
                 })),
         )
-        .child(mobile_toast(store))
-        .child(dock::mobile_dock(store))
+        .child(mobile_toast(store, is_ipad_top_tabs))
+        .child(dock::mobile_dock(store, is_ipad_top_tabs))
         .child(when(store.mobile_site_picker_open, move || {
             discover::mobile_site_picker_sheet(store)
         }))
+        .child(poster_context_menu_overlay(store))
         .child(repo_modal::mobile_repo_modal(store))
         .child(mobile_confirm_clear_dialog(store))
         .child(mobile_confirm_delete_item_dialog(store))
@@ -124,8 +219,8 @@ pub fn is_mobile_dock_visible(store: AppStore) -> bool {
         && !matches!(route, Route::Player | Route::Detail { .. })
 }
 
-/// Toast clearing Dock, visible Player HUD (including landscape middle capsules), keyboard, and safe area (spec §3.1).
-fn mobile_toast(store: AppStore) -> impl IntoElement {
+/// Toast clearing Dock, visible Player HUD, keyboard, and safe area (spec §3.1).
+fn mobile_toast(store: AppStore, is_ipad_top_tabs: Signal<bool>) -> impl IntoElement {
     dynamic(move || {
         if store.repo_modal_open.get() {
             return None;
@@ -139,7 +234,11 @@ fn mobile_toast(store: AppStore) -> impl IntoElement {
         let is_dark = cfg.is_dark;
         let outer_r = Radius::CARD;
         let inner_r = inner_radius(outer_r, 6.0);
-        let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
+        let is_err = msg.contains("失败")
+            || msg.contains("错误")
+            || msg.contains("出错")
+            || msg.contains("异常")
+            || msg.contains("移除");
 
         let toast_el = view()
             .test_id("status-banner")
@@ -179,6 +278,7 @@ fn mobile_toast(store: AppStore) -> impl IntoElement {
                 button()
                     .test_id("btn-dismiss-toast")
                     .accessibility_label("关闭提示")
+                    .hit_slop(hit_slop_touch())
                     .w(px(36.0))
                     .h(px(36.0))
                     .flex_shrink_0()
@@ -207,7 +307,7 @@ fn mobile_toast(store: AppStore) -> impl IntoElement {
             let base = insets.bottom.0.max(kb);
             let bottom_offset = if route == Route::Player && store.mobile_player_hud_visible.get() {
                 insets.bottom.0 + 220.0
-            } else if is_mobile_dock_visible(store) {
+            } else if is_mobile_dock_visible(store) && !is_ipad_top_tabs.get() {
                 insets.bottom.0 + 12.0 + 64.0 + 14.0
             } else {
                 base + 16.0
@@ -253,7 +353,7 @@ fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                         .child(app_button(
                             "btn-confirm-delete-item",
                             ButtonVariant::Destructive,
-                            "确认删除",
+                            "删除",
                             move || {
                                 store.confirm_delete_history.set(None);
                                 store.delete_history_entry(sk.clone(), vid.clone());
@@ -306,7 +406,7 @@ fn mobile_confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                         .child(app_button(
                             "btn-confirm-remove-fav",
                             ButtonVariant::Destructive,
-                            "确认移出",
+                            "移出",
                             move || {
                                 store.confirm_remove_favorite.set(None);
                                 store.remove_favorite_entry(sk.clone(), vid.clone());
@@ -341,7 +441,7 @@ fn mobile_confirm_clear_dialog(store: AppStore) -> impl IntoElement {
             .rounded(px(Radius::MODAL))
             .on_press(|| {})
             .child(
-                text("确认清空观看历史？")
+                text("清空观看历史？")
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(move || theme().foreground),
@@ -365,7 +465,7 @@ fn mobile_confirm_clear_dialog(store: AppStore) -> impl IntoElement {
                     .child(app_button(
                         "btn-confirm-clear-history",
                         ButtonVariant::Destructive,
-                        "确认清空",
+                        "清空",
                         move || store.clear_history(),
                     )),
             );

@@ -6,13 +6,14 @@ use std::sync::RwLock;
 
 use core_model::{EpgProgram, ProbeResult, SiteConfig, SiteType, VodSummary};
 use core_player::LocalMediaProxy;
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
-use crate::components::icons::{AppIcon, IconColors, app_icon};
-use crate::design::{Motion, Radius, middle_truncate};
+use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::design::{Motion, Radius, is_store_dark, middle_truncate, trigger_haptic};
 use crate::layouts::tv::poster::cinema_poster_art_svg;
+use crate::state::{AppStore, PosterContextMenu};
 
 static IMAGE_PROXY: RwLock<Option<LocalMediaProxy>> = RwLock::new(None);
 
@@ -660,13 +661,13 @@ pub fn media_poster_card(
     let badge_bg = if reduce_transparency {
         AdaptiveColor::rgb(0x16171d, 0x16171d)
     } else {
-        AdaptiveColor::new(rgba(0x09090bd9), rgba(0x09090bd9))
+        AdaptiveColor::new(rgba(0x09090bc4), rgba(0x09090bc4))
     };
 
+    // Apple HIG Content-First declutter: only stamp top-left badge for multi-site Search results;
+    // keep Discover posters clean with at most 1 bottom-right quality/episode badge and move year below title.
     let top_badge_text = if !compact && show_site_badge {
         Some((site_label.clone(), true))
-    } else if !compact && !year.is_empty() {
-        Some((year.clone(), false))
     } else {
         None
     };
@@ -701,13 +702,13 @@ pub fn media_poster_card(
                     .rounded(px(Radius::BADGE))
                     .border_curve(BorderCurve::Continuous)
                     .bg(if is_site {
-                        AdaptiveColor::rgb(0x7c5107, 0xe5a93c)
+                        AdaptiveColor::rgb(0x0058b3, 0x4a9eff)
                     } else {
                         badge_bg
                     })
                     .border_1()
                     .border_color(if reduce_transparency || is_site {
-                        AdaptiveColor::rgb(0x2d2e38, 0x2d2e38)
+                        AdaptiveColor::rgb(0x222a3b, 0x222a3b)
                     } else {
                         AdaptiveColor::new(rgba(0xffffff26), rgba(0xffffff1f))
                     })
@@ -719,9 +720,9 @@ pub fn media_poster_card(
                             .tabular_nums()
                             .number_of_lines(1)
                             .text_color(if is_site {
-                                AdaptiveColor::rgb(0xffffff, 0x0d0b07)
+                                AdaptiveColor::rgb(0xffffff, 0x06111e)
                             } else {
-                                AdaptiveColor::rgb(0xf2f2f5, 0xf2f2f5)
+                                AdaptiveColor::rgb(0xf3f6fc, 0xf3f6fc)
                             }),
                     )
             }),
@@ -756,6 +757,7 @@ pub fn media_poster_card(
             }),
         );
 
+    let _ = show_year_below;
     let sub_row = if compact && show_site_badge {
         Some(
             text(site_label)
@@ -763,7 +765,7 @@ pub fn media_poster_card(
                 .number_of_lines(1)
                 .text_color(move || theme().accent_foreground),
         )
-    } else if show_year_below && !year.is_empty() {
+    } else if !year.is_empty() {
         Some(
             text(year)
                 .text_xs()
@@ -780,10 +782,16 @@ pub fn media_poster_card(
         .w(px(card_width))
         .gap(px(8.0))
         .cursor_pointer()
-        .transition_opacity()
-        .duration(Motion::DUR_FAST)
-        .hover(|s| s.opacity(0.92))
-        .active(|s| s.opacity(0.80))
+        .transition_all()
+        .duration(Motion::dur(Motion::DUR_FAST))
+        .ease_bezier(
+            Motion::EASE_OUT_STRONG.0,
+            Motion::EASE_OUT_STRONG.1,
+            Motion::EASE_OUT_STRONG.2,
+            Motion::EASE_OUT_STRONG.3,
+        )
+        .hover(|s| s.scale(1.018))
+        .active(|s| s.scale(0.97).opacity(0.88))
         .on_press(move || on_open(site_key.clone(), vod_id.clone()))
         .child(art)
         .child(
@@ -801,6 +809,220 @@ pub fn media_poster_card(
                 .child(sub_row),
         )
         .into_element()
+}
+
+/// Poster card wrapper adding Apple HIG right-click / long-press context menu
+/// (`立即播放` / `查看详情` / `收藏或取消收藏` / `跨源搜片`) without adding visual chrome to the card.
+#[allow(clippy::too_many_arguments)]
+pub fn media_poster_card_with_menu(
+    store: AppStore,
+    vod: VodSummary,
+    sites: &[SiteConfig],
+    test_id_str: String,
+    card_width: f32,
+    radius: f32,
+    show_site_badge: bool,
+    reduce_transparency: bool,
+    show_year_below: bool,
+    on_open: impl Fn(String, String) + 'static,
+) -> AnyElement {
+    let ctx_sk = vod.site_key.clone();
+    let ctx_vid = vod.vod_id.clone();
+    let ctx_title = vod.title.clone();
+    let ctx_poster = vod.poster.clone();
+    let ctx_remarks = vod.remarks.clone();
+
+    let lp_sk = ctx_sk.clone();
+    let lp_vid = ctx_vid.clone();
+    let lp_title = ctx_title.clone();
+    let lp_poster = ctx_poster.clone();
+    let lp_remarks = ctx_remarks.clone();
+
+    view()
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            store.poster_context_menu.set(Some(PosterContextMenu {
+                site_key: ctx_sk.clone(),
+                vod_id: ctx_vid.clone(),
+                title: ctx_title.clone(),
+                poster: ctx_poster.clone(),
+                remarks: ctx_remarks.clone(),
+                page_x: ev.page_position.x.0,
+                page_y: ev.page_position.y.0,
+            }));
+        })
+        .on_long_press(move || {
+            trigger_haptic(Haptic::Impact(HapticImpact::Medium));
+            let win_w = store
+                .desktop_window_width
+                .get_untracked()
+                .clamp(320.0, 1280.0);
+            store.poster_context_menu.set(Some(PosterContextMenu {
+                site_key: lp_sk.clone(),
+                vod_id: lp_vid.clone(),
+                title: lp_title.clone(),
+                poster: lp_poster.clone(),
+                remarks: lp_remarks.clone(),
+                page_x: (win_w * 0.5 - 104.0).max(16.0),
+                page_y: 220.0,
+            }));
+        })
+        .child(media_poster_card(
+            vod,
+            sites,
+            test_id_str,
+            card_width,
+            radius,
+            show_site_badge,
+            reduce_transparency,
+            show_year_below,
+            on_open,
+        ))
+        .into_element()
+}
+
+/// Clean, restrained 1px-hairline floating context menu for poster cards (zero murky blur/shadow).
+pub fn poster_context_menu_overlay(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let menu = store.poster_context_menu.get()?;
+        let is_dark = is_store_dark(store);
+        let is_fav = store.favorite_items.with(|list| {
+            list.iter()
+                .any(|f| f.site_key == menu.site_key && f.vod_id == menu.vod_id)
+        });
+        let win_w = store.desktop_window_width.get().max(320.0);
+        let menu_w = 208.0;
+        let left = menu.page_x.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
+        let top = menu.page_y.clamp(16.0, 480.0);
+
+        let sk_play = menu.site_key.clone();
+        let vid_play = menu.vod_id.clone();
+        let sk_det = menu.site_key.clone();
+        let vid_det = menu.vod_id.clone();
+        let sk_fav = menu.site_key.clone();
+        let vid_fav = menu.vod_id.clone();
+        let title_fav = menu.title.clone();
+        let poster_fav = menu.poster.clone();
+        let remarks_fav = menu.remarks.clone();
+        let title_search = menu.title.clone();
+        let header_title = menu.title.clone();
+
+        let item_row = |tid: &'static str,
+                        icon: AppIcon,
+                        label: &'static str,
+                        on_tap: Box<dyn Fn() + 'static>| {
+            button()
+                .test_id(tid)
+                .h(px(36.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(Radius::BADGE))
+                .border_curve(BorderCurve::Continuous)
+                .bg(AdaptiveColor::TRANSPARENT)
+                .cursor_pointer()
+                .transition_all()
+                .duration(Motion::dur(Motion::DUR_FAST))
+                .ease_bezier(
+                    Motion::EASE_OUT_STRONG.0,
+                    Motion::EASE_OUT_STRONG.1,
+                    Motion::EASE_OUT_STRONG.2,
+                    Motion::EASE_OUT_STRONG.3,
+                )
+                .hover(|s| s.bg(move || theme().accent))
+                .active(|s| s.scale(0.98).opacity(0.86))
+                .on_press(move || {
+                    store.poster_context_menu.set(None);
+                    on_tap();
+                })
+                .child(app_icon(icon, 15.0, IconColors::fg(is_dark)))
+                .child(
+                    text(label)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .number_of_lines(1)
+                        .text_color(move || theme().popover_foreground),
+                )
+        };
+
+        Some(
+            view()
+                .test_id("poster-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .z_index(80)
+                .bg(rgba(0x00000018))
+                .on_press(move || store.poster_context_menu.set(None))
+                .child(
+                    view()
+                        .test_id("poster-context-menu")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(menu_w))
+                        .p(px(6.0))
+                        .gap(px(2.0))
+                        .rounded(px(Radius::CARD))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().popover)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .on_press(|| {})
+                        .child(
+                            view()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(move || theme().border.opacity(0.7))
+                                .child(
+                                    text(header_title)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1)
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(item_row(
+                            "ctx-poster-play",
+                            AppIcon::Shared(TvIcon::Play),
+                            "立即播放",
+                            Box::new(move || {
+                                store.quick_play_vod(sk_play.clone(), vid_play.clone(), None)
+                            }),
+                        ))
+                        .child(item_row(
+                            "ctx-poster-detail",
+                            AppIcon::Shared(TvIcon::Vod),
+                            "查看详情",
+                            Box::new(move || store.open_detail(sk_det.clone(), vid_det.clone())),
+                        ))
+                        .child(item_row(
+                            "ctx-poster-favorite",
+                            AppIcon::Shared(TvIcon::Favorite),
+                            if is_fav {
+                                "取消收藏"
+                            } else {
+                                "加入收藏"
+                            },
+                            Box::new(move || {
+                                store.toggle_favorite_vod(
+                                    sk_fav.clone(),
+                                    vid_fav.clone(),
+                                    title_fav.clone(),
+                                    poster_fav.clone(),
+                                    remarks_fav.clone(),
+                                )
+                            }),
+                        ))
+                        .child(item_row(
+                            "ctx-poster-search",
+                            AppIcon::Shared(TvIcon::Search),
+                            "跨源搜片",
+                            Box::new(move || store.run_aggregate_search(title_search.clone())),
+                        )),
+                ),
+        )
+    })
 }
 
 /// Renders a crisp vector empty-state icon badge (replaces old single-character glyphs).

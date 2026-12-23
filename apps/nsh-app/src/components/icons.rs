@@ -174,6 +174,7 @@ pub enum AppIcon {
     Alert,
     Export,
     Copy,
+    FavoriteFilled,
 }
 
 impl AppIcon {
@@ -249,6 +250,9 @@ impl AppIcon {
             Self::Copy => format!(
                 r#"<rect x="9" y="9" width="11" height="11" rx="2" stroke="{color}" stroke-width="2" fill="none"/><path d="M6 15H5.5A2.5 2.5 0 0 1 3 12.5v-7A2.5 2.5 0 0 1 5.5 3h7A2.5 2.5 0 0 1 15 5.5V6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
             ),
+            Self::FavoriteFilled => format!(
+                r#"<path d="M12 2.6l2.9 5.9 6.5.95-4.7 4.58 1.1 6.47L12 17.45 6.2 20.5l1.1-6.47-4.7-4.58 6.5-.95L12 2.6z" fill="{color}" stroke="{color}" stroke-width="1.4" stroke-linejoin="round"/>"#
+            ),
         }
     }
 }
@@ -286,35 +290,35 @@ pub struct IconColors;
 impl IconColors {
     #[inline]
     pub fn fg(is_dark: bool) -> &'static str {
-        if is_dark { "#F2F2F5" } else { "#141418" }
+        if is_dark { "#F3F6FC" } else { "#10141C" }
     }
     #[inline]
     pub fn muted(is_dark: bool) -> &'static str {
-        if is_dark { "#9A9BAA" } else { "#5F606C" }
+        if is_dark { "#8E9BB2" } else { "#556278" }
     }
     #[inline]
     pub fn primary(is_dark: bool) -> &'static str {
-        if is_dark { "#E5A93C" } else { "#B87D14" }
+        if is_dark { "#4A9EFF" } else { "#0071E3" }
     }
     #[inline]
     pub fn primary_fg(is_dark: bool) -> &'static str {
-        if is_dark { "#0D0B07" } else { "#FFFFFF" }
+        if is_dark { "#06111E" } else { "#FFFFFF" }
     }
     #[inline]
     pub fn accent_fg(is_dark: bool) -> &'static str {
-        if is_dark { "#F4C76B" } else { "#7C5107" }
+        if is_dark { "#7CC0FF" } else { "#0058B3" }
     }
     #[inline]
     pub fn success(is_dark: bool) -> &'static str {
-        if is_dark { "#30A46C" } else { "#15803D" }
+        if is_dark { "#38D9C0" } else { "#0E9F8B" }
     }
     #[inline]
     pub fn warning(is_dark: bool) -> &'static str {
-        if is_dark { "#F5A623" } else { "#B45309" }
+        if is_dark { "#F5B841" } else { "#B4690E" }
     }
     #[inline]
     pub fn danger(is_dark: bool) -> &'static str {
-        if is_dark { "#E5484D" } else { "#DC2626" }
+        if is_dark { "#F0545C" } else { "#D92D36" }
     }
     #[inline]
     pub fn white() -> &'static str {

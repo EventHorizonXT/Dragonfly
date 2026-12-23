@@ -10,7 +10,7 @@ use crate::components::episode_pill::episode_pill_sized;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{friendly_line_name, media_art_frame, safe_url_summary};
 use crate::components::{native_video_surface, player_overlay};
-use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
+use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass, is_store_dark};
 use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
 
@@ -18,7 +18,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let is_fullscreen = store.player_fullscreen.get();
         let inspector_open = store.desktop_player_inspector_open.get();
-        let is_dark = store.appearance_mode.with(|m| m != "light");
+        let is_dark = is_store_dark(store);
 
         if is_fullscreen {
             return view()
@@ -109,7 +109,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                             text("全屏")
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(0xf4c76b)),
+                                                .text_color(rgb(0x7cc0ff)),
                                         ),
                                 )
                         })),
@@ -143,6 +143,7 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
             .flex_1()
             .flex_row()
             .px(px(24.0))
+            .pt(px(78.0))
             .pb(px(20.0))
             .gap(px(16.0))
             .justify_center()

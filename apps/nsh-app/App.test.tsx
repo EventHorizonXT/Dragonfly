@@ -134,7 +134,7 @@ test("Nocturne Cinema design system: appearance, glass intensity, reduce transpa
 
   // Open Settings and exercise Appearance, Glass preset, Reduce Transparency, and WebDAV controls
   await app.press("id:nav-settings");
-  await app.waitFor("界面形态与外观");
+  await app.waitFor("外观与显示");
   await app.press("id:btn-appearance-light");
   await app.press("id:btn-appearance-dark");
   await app.press("id:btn-glass-light");
@@ -155,8 +155,10 @@ test("TV FongMi remote framework: home tiles & site switch -> 2D grid -> detail 
     platform: "macos",
   });
 
-  // 1. Switch to TV layout from Settings and press Back to land on FongMi TV Home
+  // 1. Switch to TV layout from collapsed developer preview in Settings and press Back to land on FongMi TV Home
   await app.press("id:nav-settings");
+  await app.press("id:btn-toggle-dev-layout");
+  await app.waitFor("id:btn-layout-tv");
   await app.press("id:btn-layout-tv");
   await app.waitFor("id:tv-root");
   await app.keyboard.press("Escape");
@@ -232,11 +234,14 @@ test("TV FongMi remote framework: home tiles & site switch -> 2D grid -> detail 
   await app.waitFor("频道直达: 2");
   await app.waitFor("CCTV-5 体育");
 
-  // 9. Open TV Quick Menu with 'm' and switch back to Desktop cleanly
+  // 9. Open TV Quick Menu with 'm', verify streamlined TV actions (no UI-mode switcher) and close cleanly
   await app.keyboard.press("m");
   await app.waitFor("id:tv-menu-overlay");
-  await app.press("id:tv-menu-layout-desktop");
-  await app.waitFor("id:desktop-root");
+  await app.waitFor("id:tv-menu-push");
+  await app.waitFor("id:tv-menu-repo");
+  expect(app.shows("id:tv-menu-layout-desktop")).toBe(false);
+  await app.press("id:tv-menu-close");
+  await app.waitUntil(() => !app.shows("id:tv-menu-overlay"));
 });
 
 test("Mobile Pocket Liquid Glass flow: auto iOS detection -> 4-tab dock -> portrait/landscape gestures -> live drawer -> mine hub", async () => {
@@ -274,6 +279,8 @@ test("Mobile Pocket Liquid Glass flow: auto iOS detection -> 4-tab dock -> portr
   await app.waitFor("正在搜索局域网投屏设备...");
   await app.press("id:mobile-btn-landscape");
   await app.waitFor("id:mobile-player-landscape");
+  await app.press("id:mobile-ls-tune");
+  await app.waitFor("id:mobile-gesture-bright-up");
   await app.press("id:mobile-gesture-bright-up");
   await app.waitFor("亮度 90%");
   await app.press("id:mobile-gesture-vol-down");
@@ -295,9 +302,11 @@ test("Mobile Pocket Liquid Glass flow: auto iOS detection -> 4-tab dock -> portr
   await app.press("id:mobile-close-live-drawer");
   await app.press("id:mobile-live-exit-ls");
 
-  // Mine tab: verify history, layout controls, and switch to desktop
+  // Mine tab: verify history, developer layout toggle, and switch to desktop
   await app.press("id:mobile-tab-mine");
   await app.waitFor("id:mobile-history-1002");
+  await app.press("id:btn-toggle-dev-layout");
+  await app.waitFor("id:btn-layout-desktop");
   await app.press("id:btn-layout-desktop");
   await app.waitFor("id:desktop-root");
 });
@@ -452,9 +461,11 @@ test("Stage 3 clock timers: 3.6s Toast auto-dismiss and 4s Desktop/Mobile HUD au
   await app.press("id:desktop-player-stage-hit");
   await app.waitFor("id:desktop-player-hud-host");
 
-  // Switch to Mobile shell and verify HUD auto-hide in portrait & landscape
+  // Switch to Mobile shell via developer preview disclosure and verify HUD auto-hide in portrait & landscape
   await app.press("id:btn-player-back");
   await app.press("id:nav-settings");
+  await app.press("id:btn-toggle-dev-layout");
+  await app.waitFor("id:btn-layout-mobile");
   await app.press("id:btn-layout-mobile");
   await app.waitFor("id:mobile-root");
   await app.press("id:mobile-tab-discover");
@@ -537,8 +548,11 @@ test("Stage 3 Mobile: cast toast clears landscape toggle (390x844 & 844x390), st
   await lApp.press("id:mobile-drawer-group-1");
   await lApp.waitFor("卫视频道");
   await lApp.press("id:mobile-drawer-ch-0");
-  await lApp.waitFor("id:mobile-live-drawer");
+  await lApp.waitUntil(() => !lApp.shows("id:mobile-live-drawer"));
+  await lApp.press("id:mobile-btn-live-drawer");
+  await lApp.waitFor("id:mobile-close-live-drawer");
   await lApp.press("id:mobile-close-live-drawer");
+  await lApp.waitUntil(() => !lApp.shows("id:mobile-live-drawer"));
 
   // 4. Desktop 1024x720: auto-collapsed sidebar announces 展开侧栏 & reduced transparency disables glass
   const d1024 = await open(".", {
@@ -560,6 +574,7 @@ test("Stage 3 Mobile: cast toast clears landscape toggle (390x844 & 844x390), st
   });
   await d390.press("id:btn-toggle-sidebar");
   await d390.press("id:nav-settings");
+  await d390.press("id:btn-toggle-dev-layout");
   await d390.waitFor("id:btn-layout-mobile");
   for (const id of [
     "id:btn-layout-auto",
@@ -651,9 +666,117 @@ test("FongMi-grade repo management: custom name import, direct M3U live import, 
 
   // 3. Delete the only saved repo -> cleanly resets active repo back to onboarding state!
   await app.press("label:删除配置");
-  await app.waitFor("未配置仓库");
+  await app.waitFor("配置源");
+  expect(app.texts()).not.toContain("蜂蜜自用直播");
   await app.press("id:btn-close-repo-modal");
   await app.waitFor("已删除配置「蜂蜜自用直播」");
   await app.press("id:nav-discover");
   await app.waitFor("欢迎使用 Dragonfly（蜻蜓）桌面端");
+});
+
+test("iPad 1024x768 responsive layout: top floating tab bar, multi-col Discover, keyboard player shortcuts, 2-col Live split, and progressive disclosure Mine", async () => {
+  const ipad = await open(".", {
+    width: 1024,
+    height: 768,
+    platform: "ios",
+  });
+
+  await ipad.waitFor("id:mobile-root");
+  await ipad.press("id:mobile-btn-load-demo");
+  await ipad.waitFor("id:mobile-vod-1002");
+
+  // Apple HIG iPadOS 26: top-center floating Liquid Glass capsule tab bar (y < 100, centered)
+  const dockBox = ipad.layout("id:mobile-dock");
+  expect(dockBox).not.toBeNull();
+  expect(dockBox!.y).toBeLessThan(100);
+
+  // Verify 5-column tablet poster grid (card 0 & card 4 on the same first row)
+  const card0 = ipad.layout("id:mobile-vod-1001");
+  const card4 = ipad.layout("id:mobile-vod-1005");
+  expect(card0).not.toBeNull();
+  expect(card4).not.toBeNull();
+  expect(Math.abs(card0!.y - card4!.y)).toBeLessThanOrEqual(4);
+
+  // Open Detail on iPad, enter Player, and verify Apple HIG hardware keyboard shortcuts
+  await ipad.press("id:mobile-vod-1002");
+  await ipad.waitFor("id:mobile-detail-title");
+  await ipad.waitFor("id:mobile-episode-0");
+  await ipad.press("id:mobile-episode-0");
+  await ipad.waitFor("id:mobile-player-portrait");
+  await ipad.keyboard.press("ArrowRight");
+  await ipad.waitUntil(() => ipad.texts().some((t) => t.includes("00:15")));
+  await ipad.keyboard.press("Space");
+  await ipad.waitFor("已暂停 · 进度已保存 (00:15)");
+  await ipad.keyboard.press("f");
+  await ipad.waitFor("id:mobile-player-landscape");
+  await ipad.keyboard.press("Escape");
+  await ipad.waitFor("id:mobile-player-portrait");
+  await ipad.keyboard.press("Escape");
+  await ipad.waitFor("id:mobile-detail-title");
+  await ipad.press("id:mobile-detail-back");
+
+  // Open Live on iPad and verify 2-column split (stage left, channel directory right)
+  await ipad.press("id:mobile-tab-live");
+  await ipad.waitFor("id:mobile-live-channel-name");
+  await ipad.waitFor("id:mobile-live-ch-0");
+  const chNameBox = ipad.layout("id:mobile-live-channel-name");
+  const chRowBox = ipad.layout("id:mobile-live-ch-0");
+  expect(chNameBox).not.toBeNull();
+  expect(chRowBox).not.toBeNull();
+  expect(chRowBox!.x).toBeGreaterThan(chNameBox!.x + 200);
+
+  // Open Mine on iPad and verify clean Settings without exposed UI-type switcher + Progressive Disclosure
+  await ipad.press("id:mobile-tab-mine");
+  await ipad.waitFor("外观与显示");
+  await ipad.waitFor("id:btn-appearance-system");
+  expect(ipad.shows("id:btn-layout-tv")).toBe(false);
+  expect(ipad.shows("id:input-cloud-quark")).toBe(false);
+  await ipad.press("id:btn-toggle-cloud-drive-card");
+  await ipad.waitFor("id:input-cloud-quark");
+});
+
+test("Apple HIG honors upgrades: System appearance, Cmd+, / Cmd+1..5 / M / [/], inline search clear, and Live ★ Favorites group", async () => {
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("流浪地球2");
+
+  // 1. Apple HIG Search Fields: inline Clear `×` appears when typing and clears draft
+  expect(app.shows("id:btn-clear-search")).toBe(false);
+  await app.type("id:input-global-search", "奥本海默");
+  await app.waitFor("id:btn-clear-search");
+  await app.press("id:btn-clear-search");
+  await app.waitUntil(() => !app.shows("id:btn-clear-search"));
+
+  // 2. Apple HIG Settings & Dark Mode: Cmd+, opens Settings -> 3-way System/Dark/Light segmented control
+  await app.keyboard.press("Meta+,");
+  await app.waitFor("外观与显示");
+  await app.waitFor("id:btn-appearance-system");
+  await app.press("id:btn-appearance-system");
+  await app.press("id:btn-appearance-dark");
+
+  // 3. Apple HIG Live Viewing Apps: Cmd+3 -> Live -> Star channel -> ★ 收藏 group appears & filters
+  await app.keyboard.press("Meta+3");
+  await app.waitFor("直播：CCTV-1 综合");
+  await app.waitFor("id:live-fav-channel-0");
+  await app.press("id:live-fav-channel-0");
+  await app.waitFor("id:live-group-favorites");
+  await app.press("id:live-group-favorites");
+  await app.waitFor("id:live-channel-0");
+
+  // 4. Apple HIG Keyboard shortcuts: Cmd+1 Discover -> Player -> ] (1.25x) & M (mute)
+  await app.keyboard.press("Meta+1");
+  await app.waitFor("流浪地球2");
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:episode-btn-0");
+  await app.press("id:episode-btn-0");
+  await app.waitFor("id:player-video-stage");
+  await app.keyboard.press("]");
+  await app.waitFor("倍速已切换为 1.25x");
+  await app.keyboard.press("m");
+  await app.waitFor("已静音");
 });

@@ -49,7 +49,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(12.0))
-                        .child(tv_icon(TvIcon::Refresh, 22.0, "#F5A524"))
+                        .child(tv_icon(TvIcon::Refresh, 22.0, "#4A9EFF"))
                         .child(
                             text("正在加载影片详情...")
                                 .text_size(px(18.0))
@@ -61,6 +61,10 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                 let title_for_art = detail.summary.title.clone();
                 let title_for_search = detail.summary.title.clone();
                 let preview_art = cinema_poster_art_svg(&title_for_art, 440, 248);
+                let preview_real_cover = crate::components::media_art::is_fetchable_cover(
+                    &detail.summary.poster,
+                )
+                .then(|| crate::components::media_art::resolve_cover_url(&detail.summary.poster));
                 let synopsis = strip_html_tags(detail.content.as_deref().unwrap_or(""));
 
                 let meta_parts: Vec<String> = [
@@ -130,7 +134,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .outline(px(2.5))
                                     .outline_color(move || {
                                         if preview_focused() {
-                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                         } else {
                                             AdaptiveColor::TRANSPARENT
                                         }
@@ -159,6 +163,14 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .w(px(440.0))
                                             .h(px(248.0)),
                                     )
+                                    .child(preview_real_cover.map(|cover_url| {
+                                        image(cover_url)
+                                            .absolute()
+                                            .inset_0()
+                                            .w(px(440.0))
+                                            .h(px(248.0))
+                                            .object_fit(ResizeMode::Cover)
+                                    }))
                                     .child(
                                         view()
                                             .absolute()
@@ -188,7 +200,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                                 })
                                                                 .text_size(px(11.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(0xfbbf24)),
+                                                                .text_color(rgb(0x7cc0ff)),
                                                             ),
                                                     )
                                                     .child(
@@ -212,13 +224,13 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         .w(px(60.0))
                                                         .h(px(60.0))
                                                         .rounded(px(99.0))
-                                                        .bg(rgba(0xf5a524eb))
+                                                        .bg(rgba(0x4a9effeb))
                                                         .items_center()
                                                         .justify_center()
                                                         .child(tv_icon(
                                                             TvIcon::Play,
                                                             28.0,
-                                                            "#0B0E14",
+                                                            "#06111E",
                                                         )),
                                                 ),
                                             )
@@ -237,7 +249,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         text(detail.summary.remarks.clone())
                                                             .text_size(px(12.0))
                                                             .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgb(0xfbbf24)),
+                                                            .text_color(rgb(0x7cc0ff)),
                                                     ),
                                             ),
                                     ),
@@ -295,7 +307,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         text(meta_line)
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0xfbbf24))
+                                            .text_color(rgb(0x7cc0ff))
                                             .into_element()
                                     } else {
                                         view().into_element()
@@ -507,6 +519,76 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     ),
                             ),
                     )
+                    // Auto-matched cross-site playable alternatives (e.g. from Douban)
+                    .child({
+                        let has_play_sources = !sources_list.is_empty();
+                        dynamic(move || {
+                            let alts = store.detail_alt_sources.get();
+                            let searching_alts = store.detail_alt_searching.get();
+                            if has_play_sources && alts.is_empty() && !searching_alts {
+                                return None;
+                            }
+                            let all_sites = store.sites.get();
+                            Some(
+                                view()
+                                    .test_id("tv-detail-alt-sources")
+                                    .p(px(16.0))
+                                    .gap(px(10.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgb(0x121723))
+                                    .border_1()
+                                    .border_color(rgb(0x232d42))
+                                    .child(
+                                        text(if searching_alts {
+                                            "正在全站自动搜索可播放片源..."
+                                        } else if !alts.is_empty() {
+                                            "全站一键换源（自动匹配到以下可播站点）"
+                                        } else {
+                                            "当前站点无直接播放线路，请按「换源搜片」检索其他站源。"
+                                        })
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x7cc0ff)),
+                                    )
+                                    .child((!alts.is_empty()).then(|| {
+                                        view().flex_row().flex_wrap().gap(px(10.0)).children(
+                                            alts.into_iter().map(move |alt| {
+                                                let sk = alt.site_key.clone();
+                                                let vid = alt.vod_id.clone();
+                                                let sname =
+                                                    crate::components::media_art::friendly_site(
+                                                        &all_sites, &sk,
+                                                    );
+                                                let label = if alt.remarks.is_empty() {
+                                                    format!("{sname} · {}", alt.title)
+                                                } else {
+                                                    format!("{sname} · {}", alt.remarks)
+                                                };
+                                                view()
+                                                    .px(px(14.0))
+                                                    .py(px(8.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(rgb(0x16243a))
+                                                    .border_1()
+                                                    .border_color(rgb(0x4a9eff))
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        store.open_detail(sk.clone(), vid.clone());
+                                                        focus
+                                                            .set_zone(store, TvZone::DetailPreview);
+                                                    })
+                                                    .child(
+                                                        text(label)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xf1f5f9)),
+                                                    )
+                                            }),
+                                        )
+                                    })),
+                            )
+                        })
+                    })
                     // Play Sources Horizontal Strip
                     .child(
                         view()
@@ -516,7 +598,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(tv_icon(TvIcon::Sliders, 16.0, "#FBBF24"))
+                                    .child(tv_icon(TvIcon::Sliders, 16.0, "#7CC0FF"))
                                     .child(
                                         text("播放线路")
                                             .text_size(px(17.0))
@@ -553,7 +635,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     AdaptiveColor::rgb(0xffffff, 0xffffff)
                                                 } else if store.selected_play_flag.get() == flag_bg
                                                 {
-                                                    AdaptiveColor::rgb(0x282012, 0x282012)
+                                                    AdaptiveColor::rgb(0x122238, 0x122238)
                                                 } else {
                                                     AdaptiveColor::rgb(0x141824, 0x141824)
                                                 }
@@ -563,7 +645,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 if is_focused()
                                                     || store.selected_play_flag.get() == flag_border
                                                 {
-                                                    AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                                    AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                                 } else {
                                                     AdaptiveColor::rgb(0x22293b, 0x22293b)
                                                 }
@@ -581,11 +663,11 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(move || {
                                                         if is_focused() {
-                                                            AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                                                            AdaptiveColor::rgb(0x06111e, 0x06111e)
                                                         } else if store.selected_play_flag.get()
                                                             == flag_text
                                                         {
-                                                            AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                            AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                                                         } else {
                                                             AdaptiveColor::rgb(0xe2e8f0, 0xe2e8f0)
                                                         }
@@ -655,7 +737,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         .border_1()
                                         .border_color(move || {
                                             if is_focused() || is_selected() {
-                                                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                             } else {
                                                 AdaptiveColor::rgb(0x232a3c, 0x232a3c)
                                             }
@@ -672,9 +754,9 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 .tabular_nums()
                                                 .text_color(move || {
                                                     if is_focused() {
-                                                        AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                                                        AdaptiveColor::rgb(0x06111e, 0x06111e)
                                                     } else if is_selected() {
-                                                        AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                        AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                                                     } else {
                                                         AdaptiveColor::rgb(0x94a3b8, 0x94a3b8)
                                                     }
@@ -737,7 +819,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     if is_focused() {
                                                         AdaptiveColor::rgb(0xffffff, 0xffffff)
                                                     } else if is_current() {
-                                                        AdaptiveColor::rgb(0x282012, 0x282012)
+                                                        AdaptiveColor::rgb(0x122238, 0x122238)
                                                     } else {
                                                         AdaptiveColor::rgb(0x141824, 0x141824)
                                                     }
@@ -745,7 +827,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 .border_2()
                                                 .border_color(move || {
                                                     if is_focused() || is_current() {
-                                                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                                     } else {
                                                         AdaptiveColor::rgb(0x22293b, 0x22293b)
                                                     }
@@ -768,11 +850,11 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         .text_color(move || {
                                                             if is_focused() {
                                                                 AdaptiveColor::rgb(
-                                                                    0x0b0e14, 0x0b0e14,
+                                                                    0x06111e, 0x06111e,
                                                                 )
                                                             } else if is_current() {
                                                                 AdaptiveColor::rgb(
-                                                                    0xfbbf24, 0xfbbf24,
+                                                                    0x7cc0ff, 0x7cc0ff,
                                                                 )
                                                             } else {
                                                                 AdaptiveColor::rgb(
@@ -816,7 +898,7 @@ fn detail_action_btn(
         .cursor_pointer()
         .bg(move || {
             if primary {
-                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
             } else if is_focused() {
                 AdaptiveColor::rgb(0x263147, 0x263147)
             } else {

@@ -36,7 +36,7 @@ pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(tv_icon(TvIcon::Menu, 20.0, "#FBBF24"))
+                                    .child(tv_icon(TvIcon::Menu, 20.0, "#7CC0FF"))
                                     .child(
                                         text("快捷菜单")
                                             .text_size(px(20.0))
@@ -90,7 +90,7 @@ pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     } else {
                                         TvIcon::Vod
                                     },
-                                    if is_active { "#FBBF24" } else { "#94A3B8" },
+                                    if is_active { "#7CC0FF" } else { "#94A3B8" },
                                     s.name,
                                     move || {
                                         store.select_site(sk.clone());
@@ -99,7 +99,7 @@ pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 )
                             }))
                             .child(
-                                text("快捷功能与形态切换")
+                                text("快捷功能")
                                     .mt(px(10.0))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
@@ -124,63 +124,11 @@ pub fn tv_menu_overlay(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 site_len + 1,
                                 "tv-menu-repo",
                                 TvIcon::Folder,
-                                "#FBBF24",
+                                "#7CC0FF",
                                 "手动配置订阅地址",
                                 move || {
                                     focus.close_menu(store);
                                     focus.open_repo_modal(store);
-                                },
-                            ))
-                            .child(menu_action(
-                                store,
-                                focus,
-                                site_len + 2,
-                                "tv-menu-layout-desktop",
-                                TvIcon::Sliders,
-                                "#C084FC",
-                                "切换至 Desktop 桌面端",
-                                move || {
-                                    focus.close_menu(store);
-                                    store.set_layout_override("desktop");
-                                },
-                            ))
-                            .child(menu_action(
-                                store,
-                                focus,
-                                site_len + 3,
-                                "tv-menu-layout-tv",
-                                TvIcon::Live,
-                                "#38BDF8",
-                                "保持 TV 遥控模式",
-                                move || {
-                                    focus.close_menu(store);
-                                    store.set_layout_override("tv");
-                                },
-                            ))
-                            .child(menu_action(
-                                store,
-                                focus,
-                                site_len + 4,
-                                "tv-menu-layout-mobile",
-                                TvIcon::Vod,
-                                "#FB7185",
-                                "切换至 Mobile 移动端",
-                                move || {
-                                    focus.close_menu(store);
-                                    store.set_layout_override("mobile");
-                                },
-                            ))
-                            .child(menu_action(
-                                store,
-                                focus,
-                                site_len + 5,
-                                "tv-menu-layout-auto",
-                                TvIcon::Refresh,
-                                "#94A3B8",
-                                "恢复自动适配 (Auto)",
-                                move || {
-                                    focus.close_menu(store);
-                                    store.set_layout_override("auto");
                                 },
                             ))
                     }))),
@@ -238,7 +186,7 @@ fn menu_row(
             if is_focused() {
                 AdaptiveColor::rgb(0xffffff, 0xffffff)
             } else if is_active {
-                AdaptiveColor::rgb(0x232014, 0x232014)
+                AdaptiveColor::rgb(0x122238, 0x122238)
             } else {
                 AdaptiveColor::rgb(0x161c2a, 0x161c2a)
             }
@@ -246,14 +194,14 @@ fn menu_row(
         .border_2()
         .border_color(move || {
             if is_focused() || is_active {
-                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
             } else {
                 AdaptiveColor::rgb(0x232c40, 0x232c40)
             }
         })
         .on_press(on_press)
         .child(dynamic(move || {
-            tv_icon(icon, 17.0, if is_focused() { "#0B0E14" } else { icon_hex })
+            tv_icon(icon, 17.0, if is_focused() { "#06111E" } else { icon_hex })
         }))
         .child(
             text(label)
@@ -261,9 +209,9 @@ fn menu_row(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if is_focused() {
-                        AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                        AdaptiveColor::rgb(0x06111e, 0x06111e)
                     } else if is_active {
-                        AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                        AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                     } else {
                         AdaptiveColor::rgb(0xf1f5f9, 0xf1f5f9)
                     }

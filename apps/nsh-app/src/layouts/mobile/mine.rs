@@ -11,114 +11,69 @@ use nsh_core::prelude::*;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{friendly_site, media_art_frame};
 use crate::design::{
-    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
-    segmented_control_full_width, toggle_switch,
+    ButtonVariant, GlassConfig, Radius, app_button, is_store_dark, segmented_control_full_width,
+    toggle_switch,
 };
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
 pub fn mobile_mine_view(store: AppStore) -> impl IntoElement {
-    scroll().flex_1().child(dynamic(move || {
-        let top_inset = safe_area().top.0;
-        let bottom_inset = safe_area().bottom.0;
-        let route = store.route.get();
-        let is_dark = store.appearance_mode.with(|m| m != "light");
+    let win_w = signal(390.0f32);
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
 
-        match route {
-            Route::History => {
-                full_history_subview(store, top_inset, bottom_inset, is_dark).into_element()
+    scroll()
+        .element_ref(&scroll_ref)
+        .flex_1()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            if w > 120.0 {
+                win_w.set(w);
             }
-            Route::Favorites => {
-                full_favorites_subview(store, top_inset, bottom_inset, is_dark).into_element()
+        })
+        .child(dynamic(move || {
+            let top_inset = safe_area().top.0;
+            let bottom_inset = safe_area().bottom.0;
+            let w = win_w.get().max(280.0);
+            let is_tablet = w >= 740.0;
+            let content_w = if is_tablet { w.min(1080.0) } else { w };
+            let side_pad = if is_tablet {
+                ((w - content_w) * 0.5).max(24.0).floor()
+            } else {
+                16.0
+            };
+            let route = store.route.get();
+            let is_dark = is_store_dark(store);
+
+            match route {
+                Route::History => {
+                    full_history_subview(store, top_inset, bottom_inset, side_pad, is_dark)
+                        .into_element()
+                }
+                Route::Favorites => {
+                    full_favorites_subview(store, top_inset, bottom_inset, side_pad, is_dark)
+                        .into_element()
+                }
+                _ => mine_home(store, top_inset, bottom_inset, side_pad, is_tablet, is_dark)
+                    .into_element(),
             }
-            _ => mine_home(store, top_inset, bottom_inset, is_dark).into_element(),
-        }
-    }))
+        }))
 }
 
 fn mine_home(
     store: AppStore,
     top_inset: f32,
     bottom_inset: f32,
+    side_pad: f32,
+    is_tablet: bool,
     is_dark: bool,
 ) -> impl IntoElement {
     let cfg = GlassConfig::from_store(store);
     let solid = cfg.reduce_transparency;
 
-    view()
-        .px(px(16.0))
-        .pt(px(top_inset + 6.0))
-        .pb(px(bottom_inset + 112.0))
+    let primary_col = view()
         .gap(px(14.0))
-        // Header
-        .child(
-            view()
-                .h(px(48.0))
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(brand_logo(32.0))
-                        .child(
-                            text("我的")
-                                .text_size(px(24.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-                .child(
-                    button()
-                        .test_id("mobile-mine-open-repo")
-                        .accessibility_label("仓库配置")
-                        .h(px(36.0))
-                        .px_3()
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .overflow_hidden()
-                        .rounded(px(Radius::PILL))
-                        .bg(move || {
-                            if is_dark {
-                                theme().primary
-                            } else {
-                                theme().accent_foreground
-                            }
-                        })
-                        .on_press(move || {
-                            store.app_push_modal_open.set(false);
-                            store.repo_modal_open.set(true);
-                        })
-                        .child(app_icon(
-                            AppIcon::Shared(TvIcon::Folder),
-                            15.0,
-                            if is_dark {
-                                IconColors::primary_fg(true)
-                            } else {
-                                IconColors::white()
-                            },
-                        ))
-                        .child(
-                            text("仓库配置")
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .number_of_lines(1)
-                                .text_color(move || {
-                                    if is_dark {
-                                        theme().primary_foreground
-                                    } else {
-                                        AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                    }
-                                }),
-                        ),
-                ),
-        )
-        // Compact History summary (keeps Appearance & Layout controls on the FIRST screen!)
+        // Compact History summary
         .child(dynamic(move || {
             let items = store.history_items.get();
             view()
@@ -178,11 +133,11 @@ fn mine_home(
                                 .overflow_hidden()
                                 .child(media_art_frame(
                                     &first.title,
-                                    None,
+                                    first.poster.as_deref(),
                                     96.0,
                                     54.0,
                                     Radius::BADGE,
-                                    false,
+                                    true,
                                 ))
                                 .child((dur > 0).then(|| {
                                     view()
@@ -192,7 +147,7 @@ fn mine_home(
                                         .bottom_0()
                                         .h(px(3.0))
                                         .bg(rgba(0xffffff38))
-                                        .child(view().h_full().w(relative(pct)).bg(rgb(0xe5a93c)))
+                                        .child(view().h_full().w(relative(pct)).bg(rgb(0x4a9eff)))
                                 })),
                         )
                         .child(
@@ -319,31 +274,14 @@ fn mine_home(
                         .into_element()
                 })
         }))
-        // FIRST-SCREEN Layout & Appearance & Liquid Glass Controls
+        // FIRST-SCREEN Appearance & Liquid Glass Controls (clean consumer settings)
         .child({
-            let layout_opts = vec![
-                (
-                    "auto".to_string(),
-                    "自动".to_string(),
-                    "btn-layout-auto".to_string(),
-                ),
-                (
-                    "desktop".to_string(),
-                    "桌面".to_string(),
-                    "btn-layout-desktop".to_string(),
-                ),
-                (
-                    "tv".to_string(),
-                    "TV".to_string(),
-                    "btn-layout-tv".to_string(),
-                ),
-                (
-                    "mobile".to_string(),
-                    "移动".to_string(),
-                    "btn-layout-mobile".to_string(),
-                ),
-            ];
             let appearance_opts = vec![
+                (
+                    "system".to_string(),
+                    "跟随系统".to_string(),
+                    "btn-appearance-system".to_string(),
+                ),
                 (
                     "dark".to_string(),
                     "深色".to_string(),
@@ -372,22 +310,19 @@ fn mine_home(
                     "btn-glass-rich".to_string(),
                 ),
             ];
-            let panel = view()
+            view()
                 .p(px(14.0))
                 .gap(px(10.0))
                 .rounded(px(Radius::CARD))
+                .bg(move || theme().card)
+                .border_1()
+                .border_color(move || theme().border)
                 .child(
-                    text("界面形态与外观")
+                    text("外观与显示")
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
-                .child(segmented_control_full_width(
-                    layout_opts,
-                    move || store.layout_override.get(),
-                    move |mode| store.set_layout_override(&mode),
-                    false,
-                ))
                 .child(segmented_control_full_width(
                     appearance_opts,
                     move || store.appearance_mode.get(),
@@ -424,8 +359,7 @@ fn mine_home(
                     "减弱透明度",
                     "切换为实色高对比面板。",
                     move |enabled| store.set_reduce_transparency(enabled),
-                ));
-            apply_liquid_glass(panel, GlassKind::Panel, cfg)
+                ))
         })
         // LAN Push trigger button
         .child(
@@ -463,12 +397,16 @@ fn mine_home(
                     16.0,
                     IconColors::muted(is_dark),
                 )),
-        )
-        // Cloud-Drive Pre-Configuration (Quark / UC / Aliyun / 115 / Bili) with plaintext toggle
+        );
+
+    let secondary_col = view()
+        .gap(px(14.0))
+        // Android LAN T4 Spider Bridge (Progressive Disclosure standard content card)
         .child({
-            let reveal_secrets = signal(false);
+            let bridge_open = signal(false);
             dynamic(move || {
-                let masked = !reveal_secrets.get();
+                let open = bridge_open.get();
+                let connected = !store.remote_jar_bridge_url.get().trim().is_empty();
                 view()
                     .p(px(14.0))
                     .gap(px(8.0))
@@ -477,24 +415,294 @@ fn mine_home(
                     .border_1()
                     .border_color(move || theme().border)
                     .child(
-                        view()
+                        button()
+                            .test_id("btn-toggle-jar-bridge-card")
+                            .w_full()
                             .flex_row()
                             .justify_between()
                             .items_center()
                             .gap_2()
+                            .on_press(move || bridge_open.update(|v| *v = !*v))
                             .child(
-                                text("网盘预配置（夸克 / UC / 阿里 / 115 / B站）")
+                                view()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .number_of_lines(1)
-                                    .text_color(move || theme().foreground),
+                                    .gap(px(2.0))
+                                    .child(
+                                        text("局域网爬虫桥（T4）")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(move || store.remote_jar_bridge_status.get())
+                                            .test_id("jar-bridge-status")
+                                            .text_xs()
+                                            .number_of_lines(2)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
                             )
                             .child(
                                 view()
                                     .flex_row()
                                     .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        text(if open {
+                                            "收起"
+                                        } else if connected {
+                                            "已配置"
+                                        } else {
+                                            "展开"
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().accent_foreground),
+                                    )
+                                    .child(app_icon(
+                                        if open {
+                                            AppIcon::ChevronDown
+                                        } else {
+                                            AppIcon::Shared(TvIcon::ChevronRight)
+                                        },
+                                        14.0,
+                                        IconColors::muted(is_dark),
+                                    )),
+                            ),
+                    )
+                    .child(open.then(|| {
+                        view()
+                            .pt_1()
+                            .gap(px(8.0))
+                            .child(
+                                input()
+                                    .test_id("input-jar-bridge-url")
+                                    .value(store.remote_jar_bridge_url)
+                                    .on_change(move |v: &str| {
+                                        store.remote_jar_bridge_url.set(v.to_string())
+                                    })
+                                    .placeholder("http://192.168.1.8:9978（安卓端局域网桥地址）")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-jar-bridge-pin")
+                                    .masked(true)
+                                    .value(store.remote_jar_bridge_pin)
+                                    .on_change(move |v: &str| {
+                                        store.remote_jar_bridge_pin.set(v.to_string())
+                                    })
+                                    .placeholder("安全配对码（PIN，选填）")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(app_button(
+                                        "btn-clear-jar-bridge",
+                                        ButtonVariant::Secondary,
+                                        "断开",
+                                        move || {
+                                            store.remote_jar_bridge_url.set(String::new());
+                                            store.remote_jar_bridge_pin.set(String::new());
+                                            store.save_remote_jar_bridge_settings();
+                                        },
+                                    ))
+                                    .child(app_button(
+                                        "btn-save-jar-bridge",
+                                        ButtonVariant::Primary,
+                                        "启用",
+                                        move || store.save_remote_jar_bridge_settings(),
+                                    )),
+                            )
+                    }))
+            })
+        })
+        // Cloud-Drive Pre-Configuration (Progressive Disclosure standard content card)
+        .child({
+            let cloud_open = signal(false);
+            let reveal_secrets = signal(false);
+            dynamic(move || {
+                let open = cloud_open.get();
+                let masked = !reveal_secrets.get();
+                let configured_count = [
+                    store.cloud_quark_cookie.get(),
+                    store.cloud_uc_cookie.get(),
+                    store.cloud_ali_token.get(),
+                    store.cloud_115_cookie.get(),
+                    store.cloud_bili_cookie.get(),
+                ]
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .count();
+                view()
+                    .p(px(14.0))
+                    .gap(px(8.0))
+                    .rounded(px(Radius::CARD))
+                    .bg(move || theme().card)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        button()
+                            .test_id("btn-toggle-cloud-drive-card")
+                            .w_full()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .on_press(move || cloud_open.update(|v| *v = !*v))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text("网盘账号预配置")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(move || store.cloud_drive_status.get())
+                                            .test_id("cloud-drive-status")
+                                            .text_xs()
+                                            .number_of_lines(2)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        text(if open {
+                                            "收起".to_string()
+                                        } else if configured_count > 0 {
+                                            format!("已配 {configured_count} 项")
+                                        } else {
+                                            "展开".to_string()
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
+                                        .text_color(move || theme().accent_foreground),
+                                    )
+                                    .child(app_icon(
+                                        if open {
+                                            AppIcon::ChevronDown
+                                        } else {
+                                            AppIcon::Shared(TvIcon::ChevronRight)
+                                        },
+                                        14.0,
+                                        IconColors::muted(is_dark),
+                                    )),
+                            ),
+                    )
+                    .child(open.then(|| {
+                        view()
+                            .pt_1()
+                            .gap(px(8.0))
+                            .child(
+                                input()
+                                    .test_id("input-cloud-quark")
+                                    .masked(masked)
+                                    .value(store.cloud_quark_cookie)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_quark_cookie.set(v.to_string())
+                                    })
+                                    .placeholder("夸克网盘 Cookie")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-cloud-uc")
+                                    .masked(masked)
+                                    .value(store.cloud_uc_cookie)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_uc_cookie.set(v.to_string())
+                                    })
+                                    .placeholder("UC 网盘 Cookie")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-cloud-ali")
+                                    .masked(masked)
+                                    .value(store.cloud_ali_token)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_ali_token.set(v.to_string())
+                                    })
+                                    .placeholder("阿里云盘 Refresh Token")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-cloud-115")
+                                    .masked(masked)
+                                    .value(store.cloud_115_cookie)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_115_cookie.set(v.to_string())
+                                    })
+                                    .placeholder("115 网盘 Cookie")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-cloud-bili")
+                                    .masked(masked)
+                                    .value(store.cloud_bili_cookie)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_bili_cookie.set(v.to_string())
+                                    })
+                                    .placeholder("哔哩哔哩 Cookie（SESSDATA）")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
                                     .gap(px(6.0))
                                     .child(app_button(
                                         "btn-toggle-cloud-reveal",
@@ -508,84 +716,8 @@ fn mine_home(
                                         "保存",
                                         move || store.save_cloud_drive_settings(),
                                     )),
-                            ),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-cloud-quark")
-                            .masked(masked)
-                            .value(store.cloud_quark_cookie)
-                            .on_change(move |v: &str| store.cloud_quark_cookie.set(v.to_string()))
-                            .placeholder("夸克网盘 Cookie")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-cloud-uc")
-                            .masked(masked)
-                            .value(store.cloud_uc_cookie)
-                            .on_change(move |v: &str| store.cloud_uc_cookie.set(v.to_string()))
-                            .placeholder("UC 网盘 Cookie")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-cloud-ali")
-                            .masked(masked)
-                            .value(store.cloud_ali_token)
-                            .on_change(move |v: &str| store.cloud_ali_token.set(v.to_string()))
-                            .placeholder("阿里云盘 Refresh Token")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-cloud-115")
-                            .masked(masked)
-                            .value(store.cloud_115_cookie)
-                            .on_change(move |v: &str| store.cloud_115_cookie.set(v.to_string()))
-                            .placeholder("115 网盘 Cookie")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        input()
-                            .test_id("input-cloud-bili")
-                            .masked(masked)
-                            .value(store.cloud_bili_cookie)
-                            .on_change(move |v: &str| store.cloud_bili_cookie.set(v.to_string()))
-                            .placeholder("哔哩哔哩 Cookie（SESSDATA）")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        text(move || store.cloud_drive_status.get())
-                            .test_id("cloud-drive-status")
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                    )
+                            )
+                    }))
             })
         })
         // WebDAV sync
@@ -614,7 +746,7 @@ fn mine_home(
                         )
                         .child(app_button(
                             "btn-webdav-sync",
-                            ButtonVariant::Primary,
+                            ButtonVariant::Secondary,
                             "立即同步",
                             move || store.sync_webdav_now(),
                         )),
@@ -711,7 +843,7 @@ fn mine_home(
                                 ))
                                 .child(app_button(
                                     "btn-export-logs",
-                                    ButtonVariant::Primary,
+                                    ButtonVariant::Secondary,
                                     "导出",
                                     move || store.export_logs(),
                                 )),
@@ -727,19 +859,165 @@ fn mine_home(
                     }))
                 })),
         )
+        // Collapsed developer layout preview disclosure (hidden from casual users)
+        .child({
+            let dev_open = signal(false);
+            dynamic(move || {
+                let open = dev_open.get();
+                let layout_opts = vec![
+                    (
+                        "auto".to_string(),
+                        "自动".to_string(),
+                        "btn-layout-auto".to_string(),
+                    ),
+                    (
+                        "desktop".to_string(),
+                        "桌面".to_string(),
+                        "btn-layout-desktop".to_string(),
+                    ),
+                    (
+                        "tv".to_string(),
+                        "TV".to_string(),
+                        "btn-layout-tv".to_string(),
+                    ),
+                    (
+                        "mobile".to_string(),
+                        "移动".to_string(),
+                        "btn-layout-mobile".to_string(),
+                    ),
+                ];
+                view()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    .rounded(px(Radius::CARD))
+                    .bg(move || theme().card.opacity(0.65))
+                    .border_1()
+                    .border_color(move || theme().border.opacity(0.6))
+                    .child(
+                        button()
+                            .test_id("btn-toggle-dev-layout")
+                            .w_full()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .on_press(move || dev_open.update(|v| *v = !*v))
+                            .child(
+                                text("高级 · 开发者布局预览")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(app_icon(
+                                if open {
+                                    AppIcon::ChevronDown
+                                } else {
+                                    AppIcon::Shared(TvIcon::ChevronRight)
+                                },
+                                14.0,
+                                IconColors::muted(is_dark),
+                            )),
+                    )
+                    .child(open.then(|| {
+                        segmented_control_full_width(
+                            layout_opts,
+                            move || store.layout_override.get(),
+                            move |mode| store.set_layout_override(&mode),
+                            false,
+                        )
+                    }))
+            })
+        });
+
+    let body = if is_tablet {
+        view()
+            .flex_row()
+            .items_start()
+            .gap(px(16.0))
+            .child(primary_col.flex_1().min_w(px(0.0)))
+            .child(secondary_col.flex_1().min_w(px(0.0)))
+            .into_element()
+    } else {
+        view()
+            .gap(px(14.0))
+            .child(primary_col)
+            .child(secondary_col)
+            .into_element()
+    };
+
+    view()
+        .px(px(side_pad))
+        .pt(px(top_inset + if is_tablet { 7.0 } else { 6.0 }))
+        .pb(px(bottom_inset + if is_tablet { 28.0 } else { 112.0 }))
+        .gap(px(14.0))
+        // Header
+        .child(
+            view()
+                .h(px(48.0))
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(brand_logo(32.0))
+                        .child(
+                            text("我的")
+                                .text_size(px(24.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().foreground),
+                        ),
+                )
+                .child(
+                    button()
+                        .test_id("mobile-mine-open-repo")
+                        .accessibility_label("仓库配置")
+                        .h(px(36.0))
+                        .px_3()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .rounded(px(Radius::PILL))
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .on_press(move || {
+                            store.app_push_modal_open.set(false);
+                            store.repo_modal_open.set(true);
+                        })
+                        .child(app_icon(
+                            AppIcon::Shared(TvIcon::Folder),
+                            15.0,
+                            IconColors::fg(is_dark),
+                        ))
+                        .child(
+                            text("仓库配置")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .number_of_lines(1)
+                                .text_color(move || theme().foreground),
+                        ),
+                ),
+        )
+        .child(body)
 }
 
 fn full_history_subview(
     store: AppStore,
     top_inset: f32,
     bottom_inset: f32,
+    side_pad: f32,
     is_dark: bool,
 ) -> impl IntoElement {
     let items = store.history_items.get();
     let sites = store.sites.get();
     let mut seen_ids = std::collections::HashSet::new();
     view()
-        .px(px(16.0))
+        .px(px(side_pad))
         .pt(px(top_inset + 6.0))
         .pb(px(bottom_inset + 12.0 + 64.0 + 24.0))
         .gap(px(14.0))
@@ -826,11 +1104,11 @@ fn full_history_subview(
                         .overflow_hidden()
                         .child(media_art_frame(
                             &item.title,
-                            None,
+                            item.poster.as_deref(),
                             96.0,
                             54.0,
                             Radius::BADGE,
-                            false,
+                            true,
                         ))
                         .child((dur > 0).then(|| {
                             view()
@@ -840,7 +1118,7 @@ fn full_history_subview(
                                 .bottom_0()
                                 .h(px(3.0))
                                 .bg(rgba(0xffffff38))
-                                .child(view().h_full().w(relative(pct)).bg(rgb(0xe5a93c)))
+                                .child(view().h_full().w(relative(pct)).bg(rgb(0x4a9eff)))
                         })),
                 )
                 .child(
@@ -903,12 +1181,13 @@ fn full_favorites_subview(
     store: AppStore,
     top_inset: f32,
     bottom_inset: f32,
+    side_pad: f32,
     is_dark: bool,
 ) -> impl IntoElement {
     let items = store.favorite_items.get();
     let mut seen_ids = std::collections::HashSet::new();
     view()
-        .px(px(16.0))
+        .px(px(side_pad))
         .pt(px(top_inset + 6.0))
         .pb(px(bottom_inset + 12.0 + 64.0 + 24.0))
         .gap(px(14.0))
@@ -1004,7 +1283,7 @@ fn full_favorites_subview(
                                                 .child(app_icon(
                                                     AppIcon::Shared(TvIcon::FavoriteFilled),
                                                     13.0,
-                                                    "#F4C76B",
+                                                    "#7CC0FF",
                                                 )),
                                         ),
                                 ),

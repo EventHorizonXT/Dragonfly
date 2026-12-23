@@ -373,6 +373,15 @@ Java_dev_dragonfly_android_core_CoreBridge_nativeLoadLive(JNIEnv *env, jclass cl
 }
 
 JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeProxyImage(JNIEnv *env, jclass cls, jstring url) {
+    (void)cls;
+    char *u = jstring_to_utf8(env, url);
+    char *res = omnibox_proxy_image(u);
+    free(u);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_android_core_CoreBridge_nativeSyncWebdav(JNIEnv *env, jclass cls, jstring cfgJson, jstring deviceId) {
     (void)cls;
     char *c = jstring_to_utf8(env, cfgJson);
@@ -381,4 +390,114 @@ Java_dev_dragonfly_android_core_CoreBridge_nativeSyncWebdav(JNIEnv *env, jclass 
     free(c);
     free(d);
     return take_rust_json(env, res);
+}
+
+/* ============================================================================
+ * Android 4.4 (API 19) Legacy TV Shell JNI aliases (`dev.dragonfly.tv.legacy.CoreBridge`)
+ * Bundled into the SAME `libdragonfly_core.so` so ONE Universal Android TV APK
+ * runs seamlessly on Android 4.4 (API 19, 32-bit) through Android 15 (64/32-bit).
+ * ============================================================================ */
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeInitApp(JNIEnv *env, jclass cls, jstring dataDir) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeInitApp(env, cls, dataDir);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetState(JNIEnv *env, jclass cls) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeGetState(env, cls);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepo(JNIEnv *env, jclass cls, jstring url) {
+    (void)cls;
+    char *u = jstring_to_utf8(env, url);
+    char *res = omnibox_sync_repo(u);
+    free(u);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSyncRepoNamed(JNIEnv *env, jclass cls, jstring url, jstring customName) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeSyncRepoNamed(env, cls, url, customName);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeActivateRepo(JNIEnv *env, jclass cls, jstring repoId) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeActivateRepo(env, cls, repoId);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeRenameRepo(JNIEnv *env, jclass cls, jstring repoId, jstring newName) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeRenameRepo(env, cls, repoId, newName);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeDeleteRepo(JNIEnv *env, jclass cls, jstring repoId) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeDeleteRepo(env, cls, repoId);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSetHomeSite(JNIEnv *env, jclass cls, jstring repoId, jstring siteKey) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeSetHomeSite(env, cls, repoId, siteKey);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeProxyStream(JNIEnv *env, jclass cls, jstring url, jstring headersJson, jboolean isLive) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeProxyStream(env, cls, url, headersJson, isLive);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeProxyImage(JNIEnv *env, jclass cls, jstring url) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeProxyImage(env, cls, url);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetHome(JNIEnv *env, jclass cls, jstring siteKey) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeGetHome(env, cls, siteKey);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetCategory(JNIEnv *env, jclass cls, jstring siteKey, jstring tid, jint page) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeGetCategory(env, cls, siteKey, tid, page);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSearchJson(JNIEnv *env, jclass cls, jstring keyword, jint page) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeSearchJson(env, cls, keyword, page);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeGetDetail(JNIEnv *env, jclass cls, jstring siteKey, jstring vodId) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeGetDetail(env, cls, siteKey, vodId);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeResolvePlay(JNIEnv *env, jclass cls, jstring siteKey, jstring flag, jstring url) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeResolvePlay(env, cls, siteKey, flag, url);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeSaveHistory(JNIEnv *env, jclass cls, jstring historyJson) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeSaveHistory(env, cls, historyJson);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeListHistory(JNIEnv *env, jclass cls, jint limit, jint offset) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeListHistory(env, cls, limit, offset);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeListFavorites(JNIEnv *env, jclass cls, jint limit, jint offset) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeListFavorites(env, cls, limit, offset);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeToggleFavorite(JNIEnv *env, jclass cls, jstring favJson) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeToggleFavorite(env, cls, favJson);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeLoadLive(JNIEnv *env, jclass cls, jstring url) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeLoadLive(env, cls, url);
 }

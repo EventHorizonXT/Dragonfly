@@ -10,24 +10,28 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{
-    content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card,
+    content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card_with_menu,
     site_protocol_short,
 };
-use crate::design::{Motion, Radius};
+use crate::design::{Motion, Radius, is_store_dark, shortcut_badge, ui_tooltip};
 use crate::layouts::desktop::desktop_content_width;
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
 pub fn discover_view(store: AppStore) -> impl IntoElement {
-    scroll().flex_1().child(
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
+
+    scroll().element_ref(&scroll_ref).flex_1().child(
         view()
             .px(px(24.0))
-            .pb(px(24.0))
+            .pt(px(80.0))
+            .pb(px(32.0))
             .gap(px(20.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
-                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let is_dark = is_store_dark(store);
 
                 if store.active_repo.with(Option::is_none) {
                     return view()
@@ -170,22 +174,19 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                                 .border_1()
                                 .border_color(move || {
                                     if is_active {
-                                        theme().primary
+                                        theme().primary.opacity(0.45)
                                     } else {
-                                        theme().border
+                                        AdaptiveColor::TRANSPARENT
                                     }
                                 })
                                 .bg(move || {
                                     if is_active {
-                                        if is_dark {
-                                            theme().primary
-                                        } else {
-                                            theme().accent_foreground
-                                        }
+                                        theme().accent
                                     } else {
-                                        theme().card
+                                        AdaptiveColor::TRANSPARENT
                                     }
                                 })
+                                .hover(|s| s.bg(move || theme().secondary))
                                 .cursor_pointer()
                                 .transition_colors()
                                 .duration(Motion::DUR_FAST)
@@ -194,28 +195,24 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                                     view().flex_shrink_0().child(app_icon(
                                         AppIcon::Shared(TvIcon::Check),
                                         13.0,
-                                        if is_dark {
-                                            IconColors::primary_fg(true)
-                                        } else {
-                                            IconColors::white()
-                                        },
+                                        IconColors::accent_fg(is_dark),
                                     ))
                                 }))
                                 .child(
                                     text(display)
                                         .min_w(px(0.0))
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(if is_active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
                                         .number_of_lines(1)
                                         .text_color(move || {
                                             if is_active {
-                                                if is_dark {
-                                                    theme().primary_foreground
-                                                } else {
-                                                    AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                                }
+                                                theme().accent_foreground
                                             } else {
-                                                theme().foreground
+                                                theme().muted_foreground
                                             }
                                         }),
                                 )
@@ -223,16 +220,9 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                                     text(proto).text_xs().number_of_lines(1).text_color(
                                         move || {
                                             if is_active {
-                                                if is_dark {
-                                                    theme().primary_foreground.opacity(0.75)
-                                                } else {
-                                                    AdaptiveColor::new(
-                                                        rgba(0xffffffcc),
-                                                        rgba(0xffffffcc),
-                                                    )
-                                                }
+                                                theme().accent_foreground.opacity(0.72)
                                             } else {
-                                                theme().muted_foreground
+                                                theme().muted_foreground.opacity(0.7)
                                             }
                                         },
                                     ),
@@ -243,6 +233,10 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                 .child(
                     button()
                         .accessibility_label("刷新当前站点")
+                        .tooltip(ui_tooltip(format!(
+                            "刷新当前站点 ({})",
+                            shortcut_badge("mod+r")
+                        )))
                         .w(px(36.0))
                         .h(px(36.0))
                         .flex_shrink_0()
@@ -253,7 +247,16 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .transition_all()
+                        .duration(Motion::dur(Motion::DUR_FAST))
+                        .ease_bezier(
+                            Motion::EASE_OUT_STRONG.0,
+                            Motion::EASE_OUT_STRONG.1,
+                            Motion::EASE_OUT_STRONG.2,
+                            Motion::EASE_OUT_STRONG.3,
+                        )
                         .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.scale(0.94).opacity(0.86))
                         .on_press(move || store.refresh_active_site())
                         .child(app_icon(
                             AppIcon::Shared(TvIcon::Refresh),
@@ -265,7 +268,7 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
     })
 }
 
-fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoElement {
+fn hero_spotlight(store: AppStore, content_w: f32, is_dark: bool) -> impl IntoElement {
     dynamic(move || {
         let vod = store.poster_items.with(|list| list.first().cloned())?;
         let sk_play = vod.site_key.clone();
@@ -306,8 +309,8 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                         .absolute()
                         .inset_0()
                         .bg_linear_to_r()
-                        .gradient_from(rgba(0x09090be0))
-                        .gradient_to(rgba(0x09090b28)),
+                        .gradient_from(rgba(0x080a0fe6))
+                        .gradient_to(rgba(0x080a0f26)),
                 )
                 // Content column (capped at ~56% width)
                 .child(
@@ -320,9 +323,9 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                         .gap(px(8.0))
                         .child(content_badge(
                             "今日放映",
-                            AdaptiveColor::new(rgba(0xe5a93c33), rgba(0xe5a93c33)),
-                            AdaptiveColor::rgb(0xf4c76b, 0xf4c76b),
-                            Some(AdaptiveColor::new(rgba(0xe5a93c66), rgba(0xe5a93c66))),
+                            AdaptiveColor::new(rgba(0x4a9eff30), rgba(0x4a9eff30)),
+                            AdaptiveColor::rgb(0x80c2ff, 0x80c2ff),
+                            Some(AdaptiveColor::new(rgba(0x4a9eff66), rgba(0x4a9eff66))),
                             Radius::PILL,
                         ))
                         .child(
@@ -338,7 +341,7 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                                 .text_sm()
                                 .tabular_nums()
                                 .number_of_lines(1)
-                                .text_color(rgb(0xd4d4dc)),
+                                .text_color(rgb(0xd4dde9)),
                         )
                         .child(
                             view()
@@ -360,9 +363,9 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                                         .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
                                         .border_curve(BorderCurve::Continuous)
-                                        .bg(rgb(0xe5a93c))
+                                        .bg(move || theme().primary)
                                         .cursor_pointer()
-                                        .active(|s| s.opacity(0.84))
+                                        .active(|s| s.opacity(0.86).scale(0.97))
                                         .on_press(move || {
                                             store.quick_play_vod(
                                                 sk_play.clone(),
@@ -373,14 +376,14 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
                                         .child(app_icon(
                                             AppIcon::Shared(TvIcon::Play),
                                             15.0,
-                                            "#0D0B07",
+                                            IconColors::primary_fg(is_dark),
                                         ))
                                         .child(
                                             text("立即播放")
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .number_of_lines(1)
-                                                .text_color(rgb(0x0d0b07)),
+                                                .text_color(move || theme().primary_foreground),
                                         ),
                                 )
                                 .child({
@@ -426,7 +429,7 @@ fn hero_spotlight(store: AppStore, content_w: f32, _is_dark: bool) -> impl IntoE
     })
 }
 
-fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
+fn continue_watching_row(store: AppStore, is_dark: bool) -> impl IntoElement {
     dynamic(move || {
         let items = store.history_items.get();
         if items.is_empty() {
@@ -538,7 +541,7 @@ fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
                                                             view()
                                                                 .h_full()
                                                                 .w(relative(pct))
-                                                                .bg(rgb(0xe5a93c)),
+                                                                .bg(move || theme().primary),
                                                         )
                                                 })),
                                         )
@@ -577,7 +580,7 @@ fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
                                                 .h(px(32.0))
                                                 .flex_shrink_0()
                                                 .rounded(px(Radius::PILL))
-                                                .bg(rgb(0xe5a93c))
+                                                .bg(move || theme().primary)
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
@@ -591,7 +594,7 @@ fn continue_watching_row(store: AppStore, _is_dark: bool) -> impl IntoElement {
                                                 .child(app_icon(
                                                     AppIcon::Shared(TvIcon::Play),
                                                     13.0,
-                                                    "#0D0B07",
+                                                    if is_dark { "#06111E" } else { "#FFFFFF" },
                                                 )),
                                         )
                                 }),
@@ -824,7 +827,8 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                 .child(view().flex_row().flex_wrap().gap(px(gap_x)).children(
                     items.into_iter().map(move |vod| {
                         let tid = format!("vod-card-{}", vod.vod_id);
-                        media_poster_card(
+                        media_poster_card_with_menu(
+                            store,
                             vod,
                             &sites,
                             tid,

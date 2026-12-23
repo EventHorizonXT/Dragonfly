@@ -55,7 +55,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(tv_icon(TvIcon::Folder, 22.0, "#FBBF24"))
+                                    .child(tv_icon(TvIcon::Folder, 22.0, "#7CC0FF"))
                                     .child(
                                         text(move || {
                                             if store.editing_repo_id.with(Option::is_some) {
@@ -165,7 +165,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         .rounded(px(10.0))
                                         .overflow_hidden()
                                         .cursor_pointer()
-                                        .bg(rgb(0xf5a524))
+                                        .bg(rgb(0x4a9eff))
                                         .border_2()
                                         .border_color(move || {
                                             if focus.is(TvZone::RepoModal, 0) {
@@ -175,13 +175,13 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             }
                                         })
                                         .on_press(move || store.save_repo_edit())
-                                        .child(tv_icon(TvIcon::Check, 17.0, "#0B0E14"))
+                                        .child(tv_icon(TvIcon::Check, 17.0, "#06111E"))
                                         .child(
                                             text("保存修改")
                                                 .text_size(px(15.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
-                                                .text_color(rgb(0x0b0e14)),
+                                                .text_color(rgb(0x06111e)),
                                         ),
                                 )
                                 .child(
@@ -233,7 +233,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         .rounded(px(10.0))
                                         .overflow_hidden()
                                         .cursor_pointer()
-                                        .bg(rgb(0xf5a524))
+                                        .bg(rgb(0x4a9eff))
                                         .border_2()
                                         .border_color(move || {
                                             if focus.is(TvZone::RepoModal, 0) {
@@ -246,13 +246,13 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             let url = store.repo_input_url.get_untracked();
                                             store.import_repo_url(url, None);
                                         })
-                                        .child(tv_icon(TvIcon::Check, 17.0, "#0B0E14"))
+                                        .child(tv_icon(TvIcon::Check, 17.0, "#06111E"))
                                         .child(
                                             text("导入订阅")
                                                 .text_size(px(15.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
-                                                .text_color(rgb(0x0b0e14)),
+                                                .text_color(rgb(0x06111e)),
                                         ),
                                 )
                                 .child(
@@ -281,7 +281,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             focus.close_repo_modal(store);
                                             store.load_demo_subscription();
                                         })
-                                        .child(tv_icon(TvIcon::Sparkles, 17.0, "#FBBF24"))
+                                        .child(tv_icon(TvIcon::Sparkles, 17.0, "#7CC0FF"))
                                         .child(
                                             text("载入测试订阅")
                                                 .text_size(px(15.0))
@@ -391,7 +391,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         .py(px(8.0))
                                                         .rounded(px(10.0))
                                                         .bg(if is_act {
-                                                            rgb(0x282012)
+                                                            rgb(0x122238)
                                                         } else {
                                                             rgb(0x182030)
                                                         })
@@ -403,7 +403,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                                 )
                                                             } else if is_act {
                                                                 AdaptiveColor::rgb(
-                                                                    0xf5a524, 0xf5a524,
+                                                                    0x4a9eff, 0x4a9eff,
                                                                 )
                                                             } else {
                                                                 AdaptiveColor::rgb(
@@ -435,7 +435,7 @@ pub fn tv_repo_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                                     tv_icon(
                                                                         TvIcon::Check,
                                                                         15.0,
-                                                                        "#FBBF24",
+                                                                        "#7CC0FF",
                                                                     )
                                                                 }))
                                                                 .child(

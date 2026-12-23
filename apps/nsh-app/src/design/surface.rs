@@ -22,6 +22,8 @@ pub enum GlassKind {
     Panel,
     /// Floating player transport HUD over deep video canvas.
     Hud,
+    /// Ultra-translucent Apple TV Clear Liquid Glass pills floating directly over live video.
+    MediaGlass,
     /// Modal dialog overlay surface.
     Modal,
     /// Floating top-center toast pill.
@@ -37,7 +39,7 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
         return match kind {
             GlassKind::Sidebar => theme().sidebar,
             GlassKind::Modal => theme().popover,
-            GlassKind::Toast | GlassKind::Hud => surface_elevated(),
+            GlassKind::Toast | GlassKind::Hud | GlassKind::MediaGlass => surface_elevated(),
             GlassKind::Badge => theme().card,
             GlassKind::Chrome | GlassKind::Panel => theme().card,
         };
@@ -48,6 +50,7 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
         GlassKind::Sidebar => 0.78,
         GlassKind::Panel => 0.68,
         GlassKind::Hud => 0.66,
+        GlassKind::MediaGlass => 0.24,
         GlassKind::Modal => 0.84,
         GlassKind::Toast => 0.82,
         GlassKind::Badge => 0.62,
@@ -57,6 +60,7 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
         GlassKind::Sidebar => 0.80,
         GlassKind::Panel => 0.76,
         GlassKind::Hud => 0.78,
+        GlassKind::MediaGlass => 0.30,
         GlassKind::Modal => 0.90,
         GlassKind::Toast => 0.88,
         GlassKind::Badge => 0.72,
@@ -68,12 +72,12 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
     let light_a = (base_light_alpha * scale).clamp(0.10, 0.96);
 
     let (dark_base, light_base) = match kind {
-        GlassKind::Sidebar => (0x0e0f13u32, 0xefece5u32),
-        GlassKind::Modal => (0x16171du32, 0xffffffu32),
-        GlassKind::Toast => (0x181920u32, 0xffffffu32),
-        GlassKind::Hud => (0x101116u32, 0xfaf9f6u32),
-        GlassKind::Badge => (0x0c0d11u32, 0xffffffu32),
-        GlassKind::Chrome | GlassKind::Panel => (0x121218u32, 0xffffffu32),
+        GlassKind::Sidebar => (0x0b0e16u32, 0xe8edf5u32),
+        GlassKind::Modal => (0x121826u32, 0xffffffu32),
+        GlassKind::Toast => (0x141b2bu32, 0xffffffu32),
+        GlassKind::Hud | GlassKind::MediaGlass => (0x0c111du32, 0xf8fafdu32),
+        GlassKind::Badge => (0x0a0e18u32, 0xffffffu32),
+        GlassKind::Chrome | GlassKind::Panel => (0x101522u32, 0xffffffu32),
     };
 
     let light_hsla = rgb(light_base).to_hsla().alpha(light_a);
@@ -92,6 +96,7 @@ pub fn glass_border(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
 
     let (light_a, dark_a) = match kind {
         GlassKind::Toast | GlassKind::Modal | GlassKind::Hud => (0x24u8, 0x26u8),
+        GlassKind::MediaGlass => (0x34u8, 0x3du8),
         GlassKind::Badge => (0x38u8, 0x2au8),
         GlassKind::Chrome | GlassKind::Panel | GlassKind::Sidebar => (0x1cu8, 0x1cu8),
     };
@@ -114,34 +119,37 @@ pub fn glass_shadows(kind: GlassKind, cfg: GlassConfig) -> Vec<BoxShadow> {
     let rim_scale = (0.55 + 0.45 * intensity).clamp(0.4, 1.25);
     let (hi_alpha, lo_alpha, outer_alpha) = if cfg.is_dark {
         (
-            (36.0 * rim_scale) as u8,
-            (12.0 * rim_scale) as u8,
+            (30.0 * rim_scale) as u8,
+            (10.0 * rim_scale) as u8,
             match kind {
-                GlassKind::Modal => 140u8,
-                GlassKind::Toast | GlassKind::Hud => 115u8,
-                GlassKind::Panel | GlassKind::Chrome => 72u8,
-                GlassKind::Sidebar | GlassKind::Badge => 44u8,
+                GlassKind::Modal => 92u8,
+                GlassKind::Toast | GlassKind::Hud => 72u8,
+                GlassKind::MediaGlass => 44u8,
+                GlassKind::Panel | GlassKind::Chrome => 44u8,
+                GlassKind::Sidebar | GlassKind::Badge => 28u8,
             },
         )
     } else {
         (
-            (195.0 * rim_scale) as u8,
-            (95.0 * rim_scale) as u8,
+            (175.0 * rim_scale) as u8,
+            (80.0 * rim_scale) as u8,
             match kind {
-                GlassKind::Modal => 46u8,
-                GlassKind::Toast | GlassKind::Hud => 32u8,
-                GlassKind::Panel | GlassKind::Chrome => 20u8,
-                GlassKind::Sidebar | GlassKind::Badge => 14u8,
+                GlassKind::Modal => 30u8,
+                GlassKind::Toast | GlassKind::Hud => 22u8,
+                GlassKind::MediaGlass => 16u8,
+                GlassKind::Panel | GlassKind::Chrome => 14u8,
+                GlassKind::Sidebar | GlassKind::Badge => 10u8,
             },
         )
     };
 
     let (blur_y, blur_r) = match kind {
-        GlassKind::Modal => (18.0, 40.0),
-        GlassKind::Toast => (12.0, 28.0),
-        GlassKind::Hud => (10.0, 24.0),
-        GlassKind::Panel | GlassKind::Chrome => (6.0, 20.0),
-        GlassKind::Sidebar | GlassKind::Badge => (2.0, 10.0),
+        GlassKind::Modal => (12.0, 28.0),
+        GlassKind::Toast => (8.0, 20.0),
+        GlassKind::Hud => (6.0, 18.0),
+        GlassKind::MediaGlass => (6.0, 16.0),
+        GlassKind::Panel | GlassKind::Chrome => (4.0, 14.0),
+        GlassKind::Sidebar | GlassKind::Badge => (2.0, 8.0),
     };
 
     vec![
@@ -204,20 +212,30 @@ pub fn apply_liquid_glass<E: Styled>(el: E, kind: GlassKind, cfg: GlassConfig) -
 
     let blur_px = match kind {
         GlassKind::Modal => 28.0,
+        GlassKind::MediaGlass => 26.0,
         GlassKind::Toast | GlassKind::Hud => 22.0,
         GlassKind::Sidebar => 20.0,
         GlassKind::Chrome | GlassKind::Panel => 16.0,
         GlassKind::Badge => 10.0,
     };
-    let saturate = if cfg.is_dark { 1.55 } else { 1.75 };
-    let brightness = if cfg.is_dark {
+    let saturate = if matches!(kind, GlassKind::MediaGlass) {
+        1.85
+    } else if cfg.is_dark {
+        1.55
+    } else {
+        1.75
+    };
+    let brightness = if matches!(kind, GlassKind::MediaGlass) {
+        1.06
+    } else if cfg.is_dark {
         0.78 + 0.14 * cfg.intensity.min(1.0)
     } else {
         1.0 + 0.08 * cfg.intensity.min(1.0)
     };
-    let glass_effect = match kind {
-        GlassKind::Badge | GlassKind::Toast => GlassEffect::Clear,
-        _ => GlassEffect::Regular,
+    let glass_effect: nsh_core::Glass = match kind {
+        GlassKind::MediaGlass => GlassEffect::Clear.interactive(),
+        GlassKind::Badge | GlassKind::Toast => GlassEffect::Clear.into(),
+        _ => GlassEffect::Regular.into(),
     };
 
     el.glass_effect(glass_effect)
@@ -286,8 +304,8 @@ pub fn apply_flat_tv_surface<E: Styled>(el: E, focused: bool) -> E {
     }
 }
 
-/// Subtle multi-stop ambient cinema glow rendered behind floating glass chrome
-/// so Liquid Glass genuinely refracts rich amber/slate depth instead of flat gray (Kubai 010 §0).
+/// Subtle multi-stop iridescent Dragonfly aurora backdrop behind floating glass chrome
+/// so Apple Liquid Glass refracts Arctic Sapphire & Dragonfly Teal depth instead of flat gray (Kubai 010 §0).
 pub fn cinema_backdrop_layer() -> impl IntoElement {
     view()
         .absolute()
@@ -295,42 +313,42 @@ pub fn cinema_backdrop_layer() -> impl IntoElement {
         .pointer_events(PointerEvents::None)
         .overflow_hidden()
         .child(
-            // Top-left warm Cinema Amber projector wash
+            // Top-left Apple Arctic Sapphire optical wash
             view()
                 .absolute()
-                .top(px(-140.0))
-                .left(px(-80.0))
-                .w(px(620.0))
+                .top(px(-150.0))
+                .left(px(-90.0))
+                .w(px(640.0))
                 .h(px(460.0))
                 .rounded(px(Radius::PILL))
                 .bg_radial()
-                .gradient_from(AdaptiveColor::new(rgba(0xe5a93c28), rgba(0xe5a93c22)))
+                .gradient_from(AdaptiveColor::new(rgba(0x0071e326), rgba(0x4a9eff26)))
                 .gradient_to(AdaptiveColor::TRANSPARENT),
         )
         .child(
-            // Top-right cool theater slate/sapphire wash
+            // Top-right Dragonfly wing Teal iridescent glint
             view()
                 .absolute()
-                .top(px(-120.0))
-                .right(px(-100.0))
-                .w(px(580.0))
-                .h(px(440.0))
+                .top(px(-110.0))
+                .right(px(-110.0))
+                .w(px(560.0))
+                .h(px(420.0))
                 .rounded(px(Radius::PILL))
                 .bg_radial()
-                .gradient_from(AdaptiveColor::new(rgba(0x3e8ede1f), rgba(0x3e8ede1c)))
+                .gradient_from(AdaptiveColor::new(rgba(0x0e9f8b1f), rgba(0x38d9c01e)))
                 .gradient_to(AdaptiveColor::TRANSPARENT),
         )
         .child(
-            // Lower subtle crimson/amber horizon glow
+            // Lower subtle deep sapphire horizon bloom
             view()
                 .absolute()
-                .bottom(px(-160.0))
-                .left(px(280.0))
+                .bottom(px(-180.0))
+                .left(px(260.0))
                 .w(px(680.0))
                 .h(px(420.0))
                 .rounded(px(Radius::PILL))
                 .bg_radial()
-                .gradient_from(AdaptiveColor::new(rgba(0xb87d1418), rgba(0x7c51071a)))
+                .gradient_from(AdaptiveColor::new(rgba(0x3b82f614), rgba(0x2563eb1a)))
                 .gradient_to(AdaptiveColor::TRANSPARENT),
         )
 }

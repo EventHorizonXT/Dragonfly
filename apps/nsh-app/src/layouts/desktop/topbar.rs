@@ -4,40 +4,25 @@
 //! elastic search bar (`input-global-search` + `⌘K`) -> Search CTA -> open local file -> repo trigger.
 
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
     friendly_site, is_site_playable, site_protocol_label, site_protocol_short,
 };
-use crate::design::{GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, inner_radius};
+use crate::design::{
+    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, inner_radius, shortcut_badge,
+    ui_tooltip,
+};
 use crate::layouts::desktop::is_sidebar_collapsed;
 use crate::router::Route;
 use crate::state::AppStore;
 
 pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
-    let open_local_picker = move || {
-        let picked = pick_paths(
-            OpenDialog::files()
-                .multiple(false)
-                .filter(FileFilter::new(
-                    "配置、视频或直播源",
-                    [
-                        "json", "json5", "cfg", "tvbox", "mp4", "mkv", "mov", "flv", "ts", "webm",
-                        "m3u", "m3u8", "txt",
-                    ],
-                ))
-                .button_label("打开"),
-        );
-        spawn(async move {
-            if let Ok(Some(paths)) = picked.await
-                && let Some(first) = paths.into_iter().next()
-            {
-                store.open_local_file(first);
-            }
-        });
-    };
+    let search_input_ref = element_ref();
+    store.desktop_search_input_ref.set(Some(search_input_ref));
+    let k_hint = shortcut_badge("mod+k");
+    let o_hint = shortcut_badge("mod+o");
 
     let pad_x = if store.desktop_window_width.get_untracked() < 760.0 {
         12.0
@@ -48,6 +33,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
         .px(px(pad_x))
         .pt(px(12.0))
         .pb(px(10.0))
+        .pointer_events(PointerEvents::BoxNone)
         .child(dynamic(move || {
             let cfg = GlassConfig::from_store(store);
             let is_dark = cfg.is_dark;
@@ -59,6 +45,20 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
             let pad = 8.0;
             let inner_r = inner_radius(chrome_r, pad); // 12
 
+            let k_hint_inner = k_hint.clone();
+            let o_hint_inner = o_hint.clone();
+            let sidebar_tip = if narrow {
+                if store.desktop_sidebar_drawer_open.get() {
+                    "收起侧栏"
+                } else {
+                    "展开侧栏"
+                }
+            } else if collapsed {
+                "展开侧栏"
+            } else {
+                "收起侧栏"
+            };
+
             let bar = view()
                 .h(px(56.0))
                 .px(px(pad))
@@ -66,21 +66,13 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .gap(px(if narrow { 6.0 } else { 8.0 }))
                 .rounded(px(chrome_r))
+                .pointer_events(PointerEvents::Auto)
                 // 1. Sidebar collapse/expand button (single source of truth for auto-collapse label!)
                 .child(
                     button()
                         .test_id("btn-toggle-sidebar")
-                        .accessibility_label(if narrow {
-                            if store.desktop_sidebar_drawer_open.get() {
-                                "收起侧栏"
-                            } else {
-                                "展开侧栏"
-                            }
-                        } else if collapsed {
-                            "展开侧栏"
-                        } else {
-                            "收起侧栏"
-                        })
+                        .accessibility_label(sidebar_tip)
+                        .tooltip(ui_tooltip(sidebar_tip))
                         .w(px(40.0))
                         .h(px(40.0))
                         .flex_shrink_0()
@@ -225,11 +217,9 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                             16.0,
                             IconColors::muted(is_dark),
                         ))
-                        .child({
-                            let input_ref = element_ref();
-                            store.desktop_search_input_ref.set(Some(input_ref));
+                        .child(
                             input()
-                                .element_ref(&input_ref)
+                                .element_ref(&search_input_ref)
                                 .test_id("input-global-search")
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -251,25 +241,58 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                                 })
                                 .py(px(6.0))
                                 .text_sm()
-                                .text_color(move || theme().foreground)
-                        })
-                        .child((!compact).then(|| {
-                            view()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(move || theme().card)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .flex_shrink_0()
-                                .child(
-                                    text("⌘K")
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
+                                .text_color(move || theme().foreground),
+                        )
+                        // Apple HIG Search Fields: inline Clear `×` when text is present; shortcut badge when empty
+                        .child(dynamic(move || {
+                            let has_text = !store.search_input_draft.with(String::is_empty);
+                            if has_text {
+                                Some(
+                                    button()
+                                        .test_id("btn-clear-search")
+                                        .accessibility_label("清除搜索内容")
+                                        .tooltip(ui_tooltip("清除"))
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(Radius::PILL))
+                                        .bg(move || theme().secondary)
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .active(|s| s.scale(0.90))
+                                        .on_press(move || store.clear_search_input())
+                                        .child(app_icon(
+                                            AppIcon::Close,
+                                            11.0,
+                                            IconColors::muted(is_dark),
+                                        ))
+                                        .into_element(),
                                 )
+                            } else if !compact {
+                                Some(
+                                    view()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(move || theme().card)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .flex_shrink_0()
+                                        .child(
+                                            text(k_hint_inner.clone())
+                                                .text_xs()
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .into_element(),
+                                )
+                            } else {
+                                None
+                            }
                         })),
                 )
-                // 4. Primary Search button
+                // 4. Calm monochrome Search button (Apple HIG: reserve solid accent fill for Hero primary CTA!)
                 .child(
                     button()
                         .test_id("btn-global-search")
@@ -279,17 +302,14 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                         .flex_shrink_0()
                         .rounded(px(inner_r))
                         .border_curve(BorderCurve::Continuous)
-                        .bg(move || {
-                            if is_dark {
-                                theme().primary
-                            } else {
-                                theme().accent_foreground
-                            }
-                        })
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .active(|s| s.opacity(0.82))
+                        .hover(|s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.86).scale(0.97))
                         .on_press(move || {
                             store.desktop_site_picker_open.set(false);
                             let kw = store.search_input_draft.get_untracked();
@@ -298,14 +318,8 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                         .child(
                             text("搜索")
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || {
-                                    if is_dark {
-                                        theme().primary_foreground
-                                    } else {
-                                        AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                    }
-                                }),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
                         ),
                 )
                 // Spacer pushing utility buttons to the right edge
@@ -317,6 +331,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                         button()
                             .test_id("btn-open-local-file")
                             .accessibility_label("打开本地视频或直播源")
+                            .tooltip(ui_tooltip(format!("打开本地文件… ({o_hint_inner})")))
                             .w(px(40.0))
                             .h(px(40.0))
                             .flex_shrink_0()
@@ -328,8 +343,17 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .transition_all()
+                            .duration(Motion::dur(Motion::DUR_FAST))
+                            .ease_bezier(
+                                Motion::EASE_OUT_STRONG.0,
+                                Motion::EASE_OUT_STRONG.1,
+                                Motion::EASE_OUT_STRONG.2,
+                                Motion::EASE_OUT_STRONG.3,
+                            )
                             .hover(|s| s.bg(move || theme().accent))
-                            .on_press(open_local_picker)
+                            .active(|s| s.scale(0.95).opacity(0.86))
+                            .on_press(move || store.open_local_file_dialog())
                             .child(app_icon(
                                 AppIcon::Shared(TvIcon::Folder),
                                 18.0,
@@ -337,13 +361,14 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                             ))
                     },
                 ))
-                // 6. Repository modal trigger button
+                // 6. Repository modal trigger button (single authoritative repo entry on Desktop)
                 .child(when(
                     move || !narrow,
                     move || {
                         button()
-                            .test_id("btn-topbar-repo")
+                            .test_id("btn-open-repo-modal")
                             .accessibility_label("管理订阅仓库")
+                            .tooltip(ui_tooltip("管理订阅仓库…"))
                             .h(px(40.0))
                             .max_w(px(176.0))
                             .px_3()
@@ -545,7 +570,7 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                                             text(if supported {
                                                 proto.to_string()
                                             } else {
-                                                format!("{proto} · 需安卓版运行")
+                                                format!("{proto} · 需连安卓局域网桥")
                                             })
                                             .text_xs()
                                             .text_color(move || theme().muted_foreground),

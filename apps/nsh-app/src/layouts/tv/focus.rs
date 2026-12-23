@@ -820,7 +820,7 @@ impl TvFocus {
 
             // --- SETTINGS ---
             TvZone::SettingsList => {
-                const SETTINGS_TOTAL: usize = 9;
+                const SETTINGS_TOTAL: usize = 5;
                 if dy != 0 {
                     let next = step_clamped(self.settings_idx.get_untracked(), dy, SETTINGS_TOTAL);
                     self.settings_idx.set(next);
@@ -1273,11 +1273,7 @@ impl TvFocus {
             0 => self.open_push_modal(store),
             1 => self.open_repo_modal(store),
             2 => store.load_demo_subscription(),
-            3 => store.set_layout_override("tv"),
-            4 => store.set_layout_override("desktop"),
-            5 => store.set_layout_override("mobile"),
-            6 => store.set_layout_override("auto"),
-            7 => store.export_logs(),
+            3 => store.export_logs(),
             _ => {
                 store.go_back();
                 let now = store.route.get_untracked();
@@ -1466,7 +1462,7 @@ fn library_item_count(store: AppStore, route: &Route) -> usize {
 }
 
 pub fn menu_item_count(store: AppStore) -> usize {
-    store.sites.with(Vec::len) + 6 // Push + Repo + Desktop + TV + Mobile + Auto
+    store.sites.with(Vec::len) + 2 // Push + Repo
 }
 
 fn activate_menu_item(store: AppStore, focus: TvFocus, idx: usize) {
@@ -1482,25 +1478,9 @@ fn activate_menu_item(store: AppStore, focus: TvFocus, idx: usize) {
             focus.close_menu(store);
             focus.open_push_modal(store);
         }
-        1 => {
-            focus.close_menu(store);
-            focus.open_repo_modal(store);
-        }
-        2 => {
-            focus.close_menu(store);
-            store.set_layout_override("desktop");
-        }
-        3 => {
-            focus.close_menu(store);
-            store.set_layout_override("tv");
-        }
-        4 => {
-            focus.close_menu(store);
-            store.set_layout_override("mobile");
-        }
         _ => {
             focus.close_menu(store);
-            store.set_layout_override("auto");
+            focus.open_repo_modal(store);
         }
     }
 }

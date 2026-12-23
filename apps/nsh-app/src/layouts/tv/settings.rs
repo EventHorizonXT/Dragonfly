@@ -17,7 +17,7 @@ struct SettingRowSpec {
     layout_tag: Option<&'static str>,
 }
 
-const SETTINGS_ROWS: [SettingRowSpec; 9] = [
+const SETTINGS_ROWS: [SettingRowSpec; 5] = [
     SettingRowSpec {
         test_id: "tv-settings-push",
         icon: TvIcon::PushQr,
@@ -29,7 +29,7 @@ const SETTINGS_ROWS: [SettingRowSpec; 9] = [
     SettingRowSpec {
         test_id: "tv-settings-repo",
         icon: TvIcon::Folder,
-        icon_hex: "#FBBF24",
+        icon_hex: "#7CC0FF",
         title: "手动配置订阅接口",
         subtitle: "输入 TVBox / CatVod JSON 仓库地址或切换多仓",
         layout_tag: None,
@@ -41,38 +41,6 @@ const SETTINGS_ROWS: [SettingRowSpec; 9] = [
         title: "载入内置测试订阅片库",
         subtitle: "一键加载多协议点播与央视卫视直播演示数据",
         layout_tag: None,
-    },
-    SettingRowSpec {
-        test_id: "btn-layout-tv",
-        icon: TvIcon::Live,
-        icon_hex: "#38BDF8",
-        title: "TV 遥控大屏模式",
-        subtitle: "当前：蜂蜜TV 风格 10-foot 扁平高对比遥控界面",
-        layout_tag: Some("tv"),
-    },
-    SettingRowSpec {
-        test_id: "btn-layout-desktop",
-        icon: TvIcon::Sliders,
-        icon_hex: "#C084FC",
-        title: "切换至桌面端模式 (Desktop)",
-        subtitle: "适合 macOS / Windows 键鼠窗口操作",
-        layout_tag: Some("desktop"),
-    },
-    SettingRowSpec {
-        test_id: "btn-layout-mobile",
-        icon: TvIcon::Vod,
-        icon_hex: "#FB7185",
-        title: "切换至移动端模式 (Mobile)",
-        subtitle: "适合手机竖屏手势触控操作",
-        layout_tag: Some("mobile"),
-    },
-    SettingRowSpec {
-        test_id: "btn-layout-auto",
-        icon: TvIcon::Refresh,
-        icon_hex: "#94A3B8",
-        title: "恢复自动适配模式 (Auto)",
-        subtitle: "按设备类型与视口尺寸自动选择界面形态",
-        layout_tag: Some("auto"),
     },
     SettingRowSpec {
         test_id: "tv-settings-export-logs",
@@ -106,7 +74,7 @@ pub fn tv_settings_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
             "#CBD5E1",
             "系统设置",
             TvZone::SettingsList,
-            8,
+            4,
         ))
         .child(
             view()
@@ -190,7 +158,7 @@ pub fn tv_settings_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         if let Some(expected) = tag
                                             && store.layout_override.get() == expected
                                         {
-                                            return tv_icon(TvIcon::Check, 18.0, "#FBBF24")
+                                            return tv_icon(TvIcon::Check, 18.0, "#4A9EFF")
                                                 .into_element();
                                         }
                                         tv_icon(TvIcon::ChevronRight, 16.0, "#64748B")

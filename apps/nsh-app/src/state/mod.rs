@@ -332,6 +332,21 @@ impl StoreRuntime {
 /// Shared reactive application state. `Copy` because all fields are NSH `Signal` handles.
 type PendingQuickPlay = (u64, u64, String, String, Option<usize>);
 
+/// Synthetic live group name pinned at the front when the user has favorited channels (Apple HIG Live Viewing).
+pub const LIVE_FAVORITES_GROUP: &str = "★ 收藏";
+
+/// Active right-click / long-press context menu anchor for a VOD poster card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PosterContextMenu {
+    pub site_key: String,
+    pub vod_id: String,
+    pub title: String,
+    pub poster: String,
+    pub remarks: String,
+    pub page_x: f32,
+    pub page_y: f32,
+}
+
 #[derive(Clone, Copy)]
 pub struct AppStore {
     root_owner: Owner,
@@ -407,6 +422,12 @@ pub struct AppStore {
     pub is_headless_runtime: Signal<bool>,
     pub desktop_search_input_ref: Signal<Option<ElementRef>>,
     pub native_video_ref: Signal<Option<ElementRef>>,
+    pub active_scroll_ref: Signal<Option<ElementRef>>,
+    pub desktop_file_dragging: Signal<bool>,
+    pub poster_context_menu: Signal<Option<PosterContextMenu>>,
+    pub live_favorite_channels: Signal<Vec<String>>,
+    pub live_switching_banner: Signal<Option<String>>,
+    live_switch_nonce: Signal<u64>,
     repo_gen: Signal<u64>,
     site_req_seq: Signal<u64>,
     cat_req_seq: Signal<u64>,
@@ -477,6 +498,8 @@ pub struct AppStore {
     pub player_fullscreen: Signal<bool>,
     pub player_always_on_top: Signal<bool>,
     pub player_mini_mode: Signal<bool>,
+    pub player_compat_remux: Signal<bool>,
+    pub player_fallback_attempted: Signal<bool>,
     pub player_notice: Signal<String>,
 
     // Live IPTV
@@ -506,6 +529,10 @@ pub struct AppStore {
     pub cloud_115_cookie: Signal<String>,
     pub cloud_bili_cookie: Signal<String>,
     pub cloud_drive_status: Signal<String>,
+    // Optional Android LAN T4 Spider Bridge (runs Android-only csp_*Guard JAR sites from Mac/Win/iOS/Linux)
+    pub remote_jar_bridge_url: Signal<String>,
+    pub remote_jar_bridge_pin: Signal<String>,
+    pub remote_jar_bridge_status: Signal<String>,
 }
 
 impl AppStore {
@@ -592,6 +619,12 @@ impl AppStore {
             ),
             desktop_search_input_ref: signal(None),
             native_video_ref: signal(None),
+            active_scroll_ref: signal(None),
+            desktop_file_dragging: signal(false),
+            poster_context_menu: signal(None),
+            live_favorite_channels: signal(Vec::new()),
+            live_switching_banner: signal(None),
+            live_switch_nonce: signal(0),
             repo_gen: signal(0),
             site_req_seq: signal(0),
             cat_req_seq: signal(0),
@@ -650,6 +683,8 @@ impl AppStore {
             player_fullscreen: signal(false),
             player_always_on_top: signal(false),
             player_mini_mode: signal(false),
+            player_compat_remux: signal(false),
+            player_fallback_attempted: signal(false),
             player_notice: signal(String::new()),
             live_sources: signal(Vec::new()),
             active_live_source_index: signal(0),
@@ -674,10 +709,82 @@ impl AppStore {
             cloud_115_cookie: signal(String::new()),
             cloud_bili_cookie: signal(String::new()),
             cloud_drive_status: signal("可提前填写夸克 / UC / 阿里 / 115 / B站凭据".to_string()),
+            remote_jar_bridge_url: signal(String::new()),
+            remote_jar_bridge_pin: signal(String::new()),
+            remote_jar_bridge_status: signal(
+                "未连接（可填写同 Wi-Fi 下安卓端局域网爬虫桥地址，运行饭太硬等 JAR 源）"
+                    .to_string(),
+            ),
         };
 
+        store.bind_system_media_session();
         store.bootstrap();
         store
+    }
+
+    /// Connects Dragonfly's active playback to the OS Now Playing / Lock Screen / Control Center /
+    /// AirPods / Mac Media Keys via native `nsh_core::media_session` (Apple HIG Playing Video & AirPlay).
+    fn bind_system_media_session(&self) {
+        let store = *self;
+        self.root_owner.run(move || {
+            set_media_action_handler(MediaSessionAction::Play, move || {
+                if matches!(store.player_state.get_untracked(), PlayerState::Paused) {
+                    store.toggle_play_pause();
+                }
+            });
+            set_media_action_handler(MediaSessionAction::Pause, move || {
+                if matches!(store.player_state.get_untracked(), PlayerState::Playing) {
+                    store.toggle_play_pause();
+                }
+            });
+            set_media_action_handler(MediaSessionAction::Stop, move || {
+                if store.player_is_live.get_untracked() {
+                    store.leave_live_view();
+                } else {
+                    store.leave_player_view();
+                }
+            });
+
+            effect(move || {
+                let state = store.player_state.get();
+                let title = store.player_title.get();
+                let subtitle = store.player_subtitle.get();
+                let is_live = store.player_is_live.get();
+                let route = store.route.get();
+                let mini = store.player_mini_mode.get();
+                let pip = store.player_pip_active.get();
+
+                let active_media = !title.trim().is_empty()
+                    && (matches!(route, Route::Player | Route::Live) || mini || pip);
+                if !active_media
+                    || matches!(
+                        state,
+                        PlayerState::Idle | PlayerState::Ended | PlayerState::Error(_)
+                    )
+                {
+                    set_media_metadata(None);
+                    set_media_playback_state(MediaSessionPlaybackState::None);
+                    return;
+                }
+
+                let mut meta = MediaMetadata::new(title).album(if is_live {
+                    "Dragonfly · 电视直播"
+                } else {
+                    "Dragonfly · 蜻蜓"
+                });
+                if !subtitle.trim().is_empty() {
+                    meta = meta.artist(subtitle);
+                }
+                set_media_metadata(Some(meta));
+                set_media_playback_state(match state {
+                    PlayerState::Playing | PlayerState::Buffering => {
+                        MediaSessionPlaybackState::Playing
+                    }
+                    PlayerState::Paused => MediaSessionPlaybackState::Paused,
+                    _ => MediaSessionPlaybackState::None,
+                });
+            });
+        });
     }
 
     fn rt(&self) -> Arc<StoreRuntime> {
@@ -732,6 +839,17 @@ impl AppStore {
         self.toast_paused.set(false);
         self.toast_remaining_ms.set(delay_ms);
         self.toast_started_at.set(Some(std::time::Instant::now()));
+        let is_err = msg.contains("失败")
+            || msg.contains("错误")
+            || msg.contains("出错")
+            || msg.contains("异常");
+        if is_err {
+            haptic(Haptic::Notification(HapticNotification::Error));
+        } else if msg.contains("已导入") || msg.contains("同步完成") || msg.contains("已保存")
+        {
+            haptic(Haptic::Notification(HapticNotification::Success));
+        }
+        announce_for_accessibility(msg.clone());
         self.status_banner.set(Some(msg));
         let store = *self;
         self.root_owner.run(move || {
@@ -980,9 +1098,25 @@ impl AppStore {
                 if !bridge_url.trim().is_empty() {
                     core_spider::set_remote_jar_bridge(
                         Some(bridge_url.trim().to_string()),
-                        bridge_pin,
+                        bridge_pin.clone(),
                     );
                 }
+
+                let bridge_cfg = (bridge_url.clone(), bridge_pin.unwrap_or_default());
+                let live_favs: Vec<String> = rt
+                    .storage
+                    .get_kv("live_favorite_channels")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|raw| {
+                        raw.lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 let synced_active_id_needing_fetch = active_rec
                     .as_ref()
@@ -1030,6 +1164,8 @@ impl AppStore {
                     logs,
                     webdav_cfg,
                     cloud_creds,
+                    bridge_cfg,
+                    live_favs,
                 ));
             });
 
@@ -1046,9 +1182,12 @@ impl AppStore {
                 logs,
                 webdav_cfg,
                 (c_quark, c_uc, c_ali, c_115, c_bili),
+                (b_url, b_pin),
+                live_favs,
             )) = rx.await
             {
                 store.repos.set(repos);
+                store.live_favorite_channels.set(live_favs);
                 store.history_has_more.set(history.len() >= 50);
                 store.favorites_has_more.set(favorites.len() >= 50);
                 store.history_items.set(history);
@@ -1081,6 +1220,13 @@ impl AppStore {
                     store
                         .cloud_drive_status
                         .set(format!("已预配置 {cloud_n} 项网盘凭据（已持久化）"));
+                }
+                if !b_url.trim().is_empty() {
+                    store.remote_jar_bridge_url.set(b_url.clone());
+                    store.remote_jar_bridge_pin.set(b_pin);
+                    store
+                        .remote_jar_bridge_status
+                        .set(format!("已连接局域网安卓爬虫节点：{b_url}"));
                 }
                 if let Some(ref warn) = store.rt().storage_open_warning {
                     store.log_error("storage", warn);
@@ -1232,6 +1378,19 @@ impl AppStore {
             if self.repo_modal_open.get_untracked() && !self.is_tv_active() {
                 self.repo_modal_error.set(Some(msg));
             } else {
+                let is_err = msg.contains("失败")
+                    || msg.contains("错误")
+                    || msg.contains("出错")
+                    || msg.contains("异常");
+                if is_err {
+                    haptic(Haptic::Notification(HapticNotification::Error));
+                } else if msg.contains("已导入")
+                    || msg.contains("同步完成")
+                    || msg.contains("已保存")
+                {
+                    haptic(Haptic::Notification(HapticNotification::Success));
+                }
+                announce_for_accessibility(msg.clone());
                 self.status_banner.set(Some(msg));
             }
             return;
@@ -2215,9 +2374,11 @@ impl AppStore {
                         ..
                     } => {
                         let count = store.search_results.with(Vec::len);
-                        store.search_status.set(format!(
+                        let summary = format!(
                             "聚合搜索完成：命中 {count} 条结果（{succeeded_sites}/{total_sites} 站点响应，{timed_out_sites} 超时）"
-                        ));
+                        );
+                        announce_for_accessibility(format!("搜索完成，共找到 {count} 条影片"));
+                        store.search_status.set(summary);
                         store.searching.set(false);
                     }
                 }
@@ -2718,6 +2879,8 @@ impl AppStore {
                     store.player_subtitle.set(subtitle);
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
+                    store.player_compat_remux.set(false);
+                    store.player_fallback_attempted.set(false);
                     store.player_is_live.set(false);
                     store.player_state.set(state);
                     store.player_position_ms.set(pos);
@@ -2918,6 +3081,8 @@ impl AppStore {
                         store.player_subtitle.set(format!("{flag} · {ep_name}"));
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_compat_remux.set(false);
+                        store.player_fallback_attempted.set(false);
                         store.player_position_ms.set(pos);
                         store.player_state.set(confirmed_state);
                         store.player_rate.set(confirmed_rate);
@@ -3027,6 +3192,8 @@ impl AppStore {
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
+                    store.player_compat_remux.set(false);
+                    store.player_fallback_attempted.set(false);
                     store.player_position_ms.set(pos);
                     store.history_items.set(history);
                     store.player_notice.set(format!(
@@ -3116,6 +3283,7 @@ impl AppStore {
         if !matches!(self.player_state.get_untracked(), PlayerState::Paused) {
             self.player_state.set(PlayerState::Playing);
         }
+        self.live_switching_banner.set(None);
     }
 
     /// Handles periodic progress callbacks from the native hardware `<video>` element.
@@ -3159,8 +3327,19 @@ impl AppStore {
     }
 
     /// Surfaces native playback decoding/network errors cleanly in the player HUD,
-    /// automatically failing over to the next backup line when watching Live IPTV.
+    /// automatically falling back to in-window FFmpeg compatibility remux (on Desktop)
+    /// and failing over to the next backup line when watching Live IPTV.
     pub fn on_native_video_error(&self, message: &str) {
+        // Tier 1 (Desktop): Automatic in-window FFmpeg remux fallback (MKV/FLV/AC3/DTS -> fMP4+AAC)
+        if !self.is_headless_runtime.get_untracked()
+            && !self.player_fallback_attempted.get_untracked()
+            && core_player::LocalMediaProxy::has_ffmpeg()
+            && self.activate_ffmpeg_compat_remux(true)
+        {
+            return;
+        }
+
+        // Tier 2 (Live IPTV): Automatic backup line failover
         if self.player_is_live.get_untracked()
             && let Some(ch) = self.active_live_channel.get_untracked()
         {
@@ -3179,16 +3358,87 @@ impl AppStore {
         }
         let trimmed = message.trim();
         let notice = if trimmed.is_empty() {
-            "视频流加载失败，可尝试切换线路或使用外部播放器".to_string()
+            "视频流加载失败，可切换「兼容」/「外部播放」或更换线路".to_string()
         } else {
-            format!("播放出错：{trimmed}（可切换线路或外部播放）")
+            format!("播放出错：{trimmed}（可点「兼容」/「外部播放」或换线）")
         };
         self.player_state.set(PlayerState::Error(notice.clone()));
         self.player_notice.set(notice.clone());
         self.log_error("player", &notice);
     }
 
-    /// Launches the active stream URL in a desktop external player (IINA / VLC / MPV / system default).
+    /// Switches the active stream to the local FFmpeg live-remux endpoint (`video copy + AAC -> fMP4`)
+    /// so unsupported containers/audio tracks (MKV/FLV/AC3/DTS) play right inside the native window.
+    fn activate_ffmpeg_compat_remux(&self, auto_triggered: bool) -> bool {
+        let proxy_url = self.player_proxy_url.get_untracked();
+        let raw_url = self.player_stream_url.get_untracked();
+        let start_secs = Some(self.player_position_ms.get_untracked() / 1000);
+        let remux_url = core_player::LocalMediaProxy::remux_url_for(&proxy_url, start_secs)
+            .or_else(|| {
+                if raw_url.trim().is_empty() {
+                    return None;
+                }
+                let proxy = core_player::LocalMediaProxy::global_if_started()?;
+                Some(proxy.register_remux_stream(
+                    &raw_url,
+                    HashMap::new(),
+                    self.player_is_live.get_untracked(),
+                    start_secs,
+                ))
+            });
+        let Some(target_url) = remux_url else {
+            return false;
+        };
+        self.player_fallback_attempted.set(true);
+        self.player_compat_remux.set(true);
+        self.player_proxy_url.set(target_url);
+        self.player_state.set(PlayerState::Buffering);
+        let msg = if auto_triggered {
+            "原生解码不支持该封装/音轨，已自动切换 FFmpeg 兼容转封装播放..."
+        } else {
+            "已切换为 FFmpeg 兼容转封装模式（MKV / AC3 / DTS）"
+        };
+        self.player_notice.set(msg.to_string());
+        self.show_toast(msg);
+        self.log_info("player", msg);
+        true
+    }
+
+    /// User-triggered toggle between native hardware direct stream and FFmpeg compatibility remux.
+    pub fn toggle_compat_remux(&self) {
+        if self.player_compat_remux.get_untracked() {
+            let raw = self.player_stream_url.get_untracked();
+            if let Some(proxy) = core_player::LocalMediaProxy::global_if_started()
+                && !raw.trim().is_empty()
+            {
+                let direct = if raw.starts_with("file://") || raw.starts_with('/') {
+                    raw
+                } else {
+                    proxy.register_stream(&raw, HashMap::new(), self.player_is_live.get_untracked())
+                };
+                self.player_compat_remux.set(false);
+                self.player_fallback_attempted.set(false);
+                self.player_proxy_url.set(direct);
+                self.player_state.set(PlayerState::Buffering);
+                self.player_notice.set("已切回原生硬件直通模式".to_string());
+                self.show_toast("已切回原生硬件直通模式");
+            }
+            return;
+        }
+        if !core_player::LocalMediaProxy::has_ffmpeg() {
+            self.show_toast("本机未检测到 FFmpeg，可直接点击「外部播放」调用 IINA / VLC");
+            return;
+        }
+        if !self.activate_ffmpeg_compat_remux(false) {
+            self.show_toast("当前暂无可转封装的播放流");
+        }
+    }
+
+    /// Launches the active stream URL in a platform external player:
+    /// - macOS: IINA -> Infuse -> VLC -> mpv -> system default
+    /// - Windows: PotPlayer -> mpv -> VLC -> system default
+    /// - Linux: mpv -> VLC -> xdg-open
+    /// - iOS / iPadOS: VLC -> Infuse -> system URL handler (passing LocalMediaProxy URL!)
     pub fn open_in_external_player(&self) {
         let proxy = self.player_proxy_url.get_untracked();
         let raw = self.player_stream_url.get_untracked();
@@ -3201,6 +3451,7 @@ impl AppStore {
         {
             let launched = [
                 ("IINA", &["-a", "IINA", target.as_str()][..]),
+                ("Infuse", &["-a", "Infuse", target.as_str()][..]),
                 ("VLC", &["-a", "VLC", target.as_str()][..]),
                 ("mpv", &["-a", "mpv", target.as_str()][..]),
                 ("系统默认", &[target.as_str()][..]),
@@ -3217,21 +3468,38 @@ impl AppStore {
             if let Some(app_name) = launched {
                 self.show_toast(format!("已调用 {app_name} 外部播放器打开"));
             } else {
-                self.show_toast("未找到可用的外部播放器（推荐安装 IINA 或 VLC）");
+                self.show_toast("未找到可用的外部播放器（推荐安装 IINA / Infuse / VLC）");
             }
         }
         #[cfg(target_os = "windows")]
         {
-            let ok = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &target])
-                .status()
-                .ok()
-                .is_some_and(|s| s.success());
-            self.show_toast(if ok {
-                "已调用系统外部播放器打开"
-            } else {
-                "调用外部播放器失败"
+            let launched = [
+                ("PotPlayer", "PotPlayerMini64.exe", &[target.as_str()][..]),
+                ("mpv", "mpv", &[target.as_str()][..]),
+                ("VLC", "vlc", &[target.as_str()][..]),
+            ]
+            .into_iter()
+            .find_map(|(name, bin, args)| {
+                std::process::Command::new(bin)
+                    .args(args)
+                    .spawn()
+                    .ok()
+                    .map(|_| name)
             });
+            if let Some(app_name) = launched {
+                self.show_toast(format!("已调用 {app_name} 外部播放器打开"));
+            } else {
+                let ok = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &target])
+                    .status()
+                    .ok()
+                    .is_some_and(|s| s.success());
+                self.show_toast(if ok {
+                    "已调用系统外部播放器打开"
+                } else {
+                    "调用外部播放器失败（推荐安装 PotPlayer / mpv / VLC）"
+                });
+            }
         }
         #[cfg(target_os = "linux")]
         {
@@ -3254,7 +3522,45 @@ impl AppStore {
                 self.show_toast("未找到外部播放器（推荐安装 mpv 或 VLC）");
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "ios")]
+        {
+            let store = *self;
+            let encoded: String = target
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    other => format!("%{other:02X}"),
+                })
+                .collect();
+            let candidates = [
+                (
+                    "Infuse",
+                    format!("infuse://x-callback-url/play?url={encoded}"),
+                ),
+                (
+                    "VLC",
+                    format!("vlc-x-callback://x-callback-url/stream?url={encoded}"),
+                ),
+                ("系统播放", target),
+            ];
+            self.spawn_app(async move {
+                for (name, scheme_url) in candidates {
+                    if nsh_core::open_url(scheme_url).await {
+                        store.show_toast(format!("已调用 {name} 打开当前影片"));
+                        return;
+                    }
+                }
+                store.show_toast("未检测到外部播放器（推荐安装 Infuse 或 VLC）");
+            });
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "ios"
+        )))]
         {
             let _ = target;
             self.show_toast("当前平台请直接使用内置硬件播放器");
@@ -3325,6 +3631,205 @@ impl AppStore {
             store
                 .player_notice
                 .set(if next { "已静音" } else { "已取消静音" }.to_string());
+        });
+    }
+
+    /// Steps playback rate across calibrated Apple media steps (`0.75×`..`2.0×`) for `[` / `]` shortcuts.
+    pub fn step_playback_rate(&self, delta: isize) {
+        const STEPS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+        let cur = self.player_rate.get_untracked();
+        let idx = STEPS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(1) as isize;
+        let next = STEPS[(idx + delta).clamp(0, (STEPS.len() - 1) as isize) as usize];
+        self.set_playback_rate(next);
+    }
+
+    /// Steps to the next or previous episode in the active playback source (`N` / `P` shortcuts).
+    pub fn step_episode(&self, delta: isize) {
+        let Some(detail) = self.current_detail.get_untracked() else {
+            return;
+        };
+        let active_flag = self.selected_play_flag.get_untracked();
+        let Some(src) = detail
+            .play_sources
+            .iter()
+            .find(|s| s.flag == active_flag)
+            .or_else(|| detail.play_sources.first())
+        else {
+            return;
+        };
+        if src.episodes.is_empty() {
+            return;
+        }
+        let cur = self.active_episode_index.get_untracked() as isize;
+        let next = cur + delta;
+        if next < 0 || next >= src.episodes.len() as isize {
+            self.show_toast(if delta > 0 {
+                "已经是最后一集"
+            } else {
+                "已经是第一集"
+            });
+            return;
+        }
+        let idx = next as usize;
+        self.play_episode(src.flag.clone(), idx, src.episodes[idx].clone());
+    }
+
+    /// Opens the system file picker for local video / M3U / TVBox configs (`Cmd+O` & Topbar folder).
+    pub fn open_local_file_dialog(&self) {
+        let store = *self;
+        let picked = file_dialog()
+            .filter(FileFilter::new(
+                "配置、视频或直播源",
+                [
+                    "json", "json5", "cfg", "tvbox", "mp4", "mkv", "mov", "flv", "ts", "webm",
+                    "m3u", "m3u8", "txt",
+                ],
+            ))
+            .button_label("打开")
+            .open_file();
+        self.spawn_app(async move {
+            if let Ok(Some(first)) = picked.await {
+                store.open_local_file(first);
+            }
+        });
+    }
+
+    /// Clears the inline search input draft and site filter cleanly (Apple HIG Search Fields `×`).
+    pub fn clear_search_input(&self) {
+        self.search_input_draft.set(String::new());
+        self.search_site_filter.set(None);
+        if self.route.get_untracked() == Route::Search {
+            self.search_query.set(String::new());
+            self.search_results.set(Vec::new());
+            self.search_status.set("输入片名并发起全源搜索".to_string());
+        }
+    }
+
+    /// Toggles favorite status for any VOD poster directly (e.g. from right-click / long-press context menu).
+    pub fn toggle_favorite_vod(
+        &self,
+        site_key: String,
+        vod_id: String,
+        title: String,
+        poster: String,
+        remarks: String,
+    ) {
+        let already = self.favorite_items.with(|list| {
+            list.iter()
+                .any(|f| f.site_key == site_key && f.vod_id == vod_id)
+        });
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            let sk = site_key.clone();
+            let vid = vod_id.clone();
+            let title_clone = title.clone();
+            tokio_rt().spawn(async move {
+                let res = if already {
+                    rt.storage.remove_favorite(&sk, &vid).await.map(|_| false)
+                } else {
+                    rt.storage
+                        .add_favorite(FavoriteItem {
+                            id: media_record_id(&sk, &vid),
+                            site_key: sk,
+                            vod_id: vid,
+                            title: title_clone,
+                            poster: Some(poster),
+                            remarks: Some(remarks),
+                            created_at: Utc::now().timestamp(),
+                        })
+                        .await
+                        .map(|_| true)
+                };
+                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let _ = tx.send((res.map_err(|e| e.to_string()), favorites));
+            });
+            if let Ok((Ok(now_fav), favorites)) = rx.await {
+                store.favorite_items.set(favorites);
+                let same_detail = store.current_detail.with(|d| {
+                    d.as_ref().is_some_and(|det| {
+                        det.summary.site_key == site_key && det.summary.vod_id == vod_id
+                    })
+                });
+                if same_detail {
+                    store.is_current_favorite.set(now_fav);
+                }
+                haptic(Haptic::Selection);
+                store.show_toast(if now_fav {
+                    format!("已收藏「{title}」")
+                } else {
+                    format!("已取消收藏「{title}」")
+                });
+            }
+        });
+    }
+
+    /// Returns whether a live TV channel name is pinned in the user's favorite live channels.
+    pub fn is_live_favorite(&self, channel_name: &str) -> bool {
+        self.live_favorite_channels
+            .with(|list| list.iter().any(|n| n == channel_name))
+    }
+
+    /// Returns deduplicated `LiveChannel` objects matching the user's pinned favorite channels.
+    pub fn favorite_live_channel_list(&self) -> Vec<LiveChannel> {
+        let favs = self.live_favorite_channels.get();
+        if favs.is_empty() {
+            return Vec::new();
+        }
+        let groups = self.live_groups.get();
+        let mut out = Vec::new();
+        for name in favs {
+            if let Some(ch) = groups
+                .iter()
+                .flat_map(|g| g.channels.iter())
+                .find(|c| c.name == name)
+            {
+                out.push(ch.clone());
+            }
+        }
+        out
+    }
+
+    /// Toggles a live TV channel in the SQLite-persisted `★ 收藏` group (Apple HIG Live Viewing).
+    pub fn toggle_live_favorite(&self, channel_name: String) {
+        let mut now_fav = false;
+        self.live_favorite_channels.update(|list| {
+            if let Some(pos) = list.iter().position(|n| n == &channel_name) {
+                list.remove(pos);
+                now_fav = false;
+            } else {
+                list.push(channel_name.clone());
+                now_fav = true;
+            }
+        });
+        let serialized = self.live_favorite_channels.with(|list| list.join("\n"));
+        if !now_fav
+            && self.active_live_group.with(|g| g == LIVE_FAVORITES_GROUP)
+            && self.live_favorite_channels.with(Vec::is_empty)
+            && let Some(first) = self
+                .live_groups
+                .with(|gs| gs.first().map(|g| g.name.clone()))
+        {
+            self.active_live_group.set(first);
+        }
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt
+                .storage
+                .set_kv("live_favorite_channels", serialized)
+                .await;
+        });
+        haptic(Haptic::Selection);
+        self.show_toast(if now_fav {
+            format!("已收藏频道「{channel_name}」")
+        } else {
+            format!("已取消收藏频道「{channel_name}」")
         });
     }
 
@@ -3660,6 +4165,25 @@ impl AppStore {
         };
         let stream_url = channel.urls[clamped_idx].clone();
 
+        // Apple HIG Live Viewing Apps: instant visual channel-switch confirmation while stream connects
+        let sw_nonce = self.live_switch_nonce.get_untracked().wrapping_add(1);
+        self.live_switch_nonce.set(sw_nonce);
+        self.live_switching_banner.set(Some(format!(
+            "正在连接 · {} · 线路 {}/{}",
+            channel.name,
+            clamped_idx + 1,
+            channel.urls.len()
+        )));
+        haptic(Haptic::Selection);
+        let store_sw = *self;
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(2200), move || {
+                if store_sw.live_switch_nonce.get_untracked() == sw_nonce {
+                    store_sw.live_switching_banner.set(None);
+                }
+            });
+        });
+
         let cur_repo_gen = self.repo_gen.get_untracked();
         let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
         self.live_req_seq.set(live_seq);
@@ -3730,9 +4254,12 @@ impl AppStore {
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_compat_remux.set(false);
+                        store.player_fallback_attempted.set(false);
                         store.player_is_live.set(true);
                         store.player_state.set(state);
                         store.player_notice.set(format!("正在直播：{}", ch.name));
+                        announce_for_accessibility(format!("正在播放直播频道 {}", ch.name));
                         store.flash_tv_live_info();
                     }
                     Err(err) => {
@@ -3948,6 +4475,8 @@ impl AppStore {
                 store.player_subtitle.set("本地文件播放".to_string());
                 store.player_stream_url.set(file_url.clone());
                 store.player_proxy_url.set(file_url);
+                store.player_compat_remux.set(false);
+                store.player_fallback_attempted.set(false);
                 store.player_is_live.set(false);
                 store.player_state.set(state);
                 store.navigate(Route::Player);
@@ -3996,7 +4525,11 @@ impl AppStore {
     }
 
     pub fn set_appearance_mode(&self, mode: &str) {
-        let normalized = if mode == "light" { "light" } else { "dark" };
+        let normalized = match mode {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        };
         self.appearance_mode.set(normalized.to_string());
         apply_color_scheme(normalized);
         let value = normalized.to_string();
@@ -4175,6 +4708,19 @@ impl AppStore {
         if total <= 1 {
             let msg = format!("{} · 当前仅 1 条可用线路", ch.name);
             if self.is_tv_active() {
+                let is_err = msg.contains("失败")
+                    || msg.contains("错误")
+                    || msg.contains("出错")
+                    || msg.contains("异常");
+                if is_err {
+                    haptic(Haptic::Notification(HapticNotification::Error));
+                } else if msg.contains("已导入")
+                    || msg.contains("同步完成")
+                    || msg.contains("已保存")
+                {
+                    haptic(Haptic::Notification(HapticNotification::Success));
+                }
+                announce_for_accessibility(msg.clone());
                 self.status_banner.set(Some(msg));
             } else {
                 self.show_toast(msg);
@@ -4225,6 +4771,8 @@ impl AppStore {
                         store.tv_live_line_index.set(next_idx);
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_compat_remux.set(false);
+                        store.player_fallback_attempted.set(false);
                         store.player_state.set(state);
                         store.player_notice.set(format!(
                             "{} · 已切换至线路 {}/{}",
@@ -4780,6 +5328,86 @@ impl AppStore {
         });
     }
 
+    /// Persists and applies an optional Android LAN T4 Spider Bridge URL & PIN.
+    pub fn save_remote_jar_bridge_settings(&self) {
+        let raw_url = self
+            .remote_jar_bridge_url
+            .get_untracked()
+            .trim()
+            .to_string();
+        let raw_pin = self
+            .remote_jar_bridge_pin
+            .get_untracked()
+            .trim()
+            .to_string();
+        let store = *self;
+        let rt = self.rt();
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            let u_bg = raw_url.clone();
+            let p_bg = raw_pin.clone();
+            tokio_rt().spawn(async move {
+                let res = async {
+                    if u_bg.is_empty() {
+                        let _ = rt.storage.delete_kv("remote_jar_bridge_url").await;
+                        let _ = rt.storage.delete_kv("remote_jar_bridge_pin").await;
+                        core_spider::set_remote_jar_bridge(None, None);
+                    } else {
+                        let normalized =
+                            if u_bg.starts_with("http://") || u_bg.starts_with("https://") {
+                                u_bg.clone()
+                            } else {
+                                format!("http://{u_bg}")
+                            };
+                        rt.storage
+                            .set_kv("remote_jar_bridge_url", &normalized)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if p_bg.is_empty() {
+                            let _ = rt.storage.delete_kv("remote_jar_bridge_pin").await;
+                            core_spider::set_remote_jar_bridge(Some(normalized), None);
+                        } else {
+                            rt.storage
+                                .set_secret_kv("remote_jar_bridge_pin", &p_bg)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            core_spider::set_remote_jar_bridge(Some(normalized), Some(p_bg));
+                        }
+                    }
+                    rt.clear_spider_pool();
+                    Ok::<(), String>(())
+                }
+                .await;
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(())) => {
+                    if raw_url.is_empty() {
+                        let msg = "已断开局域网安卓爬虫桥".to_string();
+                        store.remote_jar_bridge_status.set(msg.clone());
+                        store.show_toast(&msg);
+                    } else {
+                        let msg = format!("已启用局域网安卓爬虫桥：{raw_url}");
+                        store.remote_jar_bridge_status.set(msg.clone());
+                        store.show_toast(&msg);
+                    }
+                    // Refresh sites reactive signal so site picker / search reflect newly enabled JAR sites
+                    store.sites.update(|s| {
+                        let cloned = s.clone();
+                        *s = cloned;
+                    });
+                }
+                Ok(Err(err)) => {
+                    store
+                        .remote_jar_bridge_status
+                        .set(format!("保存桥接配置失败：{err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
     /// Saves encrypted WebDAV credentials and runs bidirectional Last-Write-Wins sync.
     pub fn sync_webdav_now(&self) {
         let cfg = WebDavSyncConfig {
@@ -4884,10 +5512,10 @@ fn looks_like_tvbox_config_file(path: &std::path::Path) -> bool {
 }
 
 fn apply_color_scheme(mode: &str) {
-    let appearance = if mode == "light" {
-        Appearance::Light
-    } else {
-        Appearance::Dark
+    let appearance = match mode {
+        "light" => Appearance::Light,
+        "system" => Appearance::System,
+        _ => Appearance::Dark,
     };
     set_color_scheme(appearance);
 }

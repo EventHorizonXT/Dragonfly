@@ -10,6 +10,7 @@ use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{friendly_site, icon_empty_box, media_art_frame};
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Motion, Radius, app_button, apply_liquid_glass,
+    is_store_dark,
 };
 use crate::layouts::desktop::desktop_content_width;
 use crate::router::Route;
@@ -19,11 +20,12 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .px(px(24.0))
+            .pt(px(80.0))
             .pb(px(24.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
-                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let is_dark = is_store_dark(store);
                 let items = store.history_items.get();
                 let sites = store.sites.get();
 
@@ -178,7 +180,7 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                                         view()
                                                             .h_full()
                                                             .w(relative(ratio))
-                                                            .bg(rgb(0xe5a93c)),
+                                                            .bg(rgb(0x4a9eff)),
                                                     )
                                             })),
                                     )
@@ -287,11 +289,12 @@ pub fn favorites_view(store: AppStore) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .px(px(24.0))
+            .pt(px(80.0))
             .pb(px(24.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
-                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let is_dark = is_store_dark(store);
                 let items = store.favorite_items.get();
                 let gap_x = 16.0;
                 let cols = ((content_w + gap_x) / 176.0).floor().clamp(2.0, 8.0) as usize;
@@ -420,7 +423,7 @@ pub fn favorites_view(store: AppStore) -> impl IntoElement {
                                                         .child(app_icon(
                                                             AppIcon::Shared(TvIcon::FavoriteFilled),
                                                             14.0,
-                                                            "#F4C76B",
+                                                            "#7CC0FF",
                                                         )),
                                                 ),
                                         )
@@ -484,7 +487,7 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                         .child(app_button(
                             "btn-confirm-delete-item",
                             ButtonVariant::Destructive,
-                            "确认删除",
+                            "删除",
                             move || {
                                 store.confirm_delete_history.set(None);
                                 store.delete_history_entry(sk.clone(), vid.clone());
@@ -536,7 +539,7 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
                         .child(app_button(
                             "btn-confirm-remove-fav",
                             ButtonVariant::Destructive,
-                            "确认移出",
+                            "移出",
                             move || {
                                 store.confirm_remove_favorite.set(None);
                                 store.remove_favorite_entry(sk.clone(), vid.clone());
@@ -571,7 +574,7 @@ pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
             .rounded(px(Radius::MODAL))
             .on_press(|| {})
             .child(
-                text("确认清空观看历史？")
+                text("清空观看历史？")
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(move || theme().foreground),
@@ -595,7 +598,7 @@ pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
                     .child(app_button(
                         "btn-confirm-clear-history",
                         ButtonVariant::Destructive,
-                        "确认清空",
+                        "清空",
                         move || store.clear_history(),
                     )),
             );

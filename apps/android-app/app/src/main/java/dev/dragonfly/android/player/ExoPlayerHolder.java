@@ -9,12 +9,15 @@ import androidx.annotation.OptIn;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -36,11 +39,36 @@ import dev.dragonfly.android.core.WebViewSniffer;
  * - Automatic HLS / DASH / SmoothStreaming / RTSP / Progressive detection
  */
 public final class ExoPlayerHolder {
+    /** Default: Hardware MediaCodec first + automatic FFmpeg audio/video fallback (AC3/EAC3/DTS/TrueHD/FLAC/HEVC). */
+    public static final int DECODER_AUTO = 0;
+    /** Force FFmpeg software decoders first (fallback for broken hardware codecs or exotic profiles). */
+    public static final int DECODER_FFMPEG_PREFER = 1;
+
     private ExoPlayerHolder() {
+    }
+
+    public static String decoderLabel(int mode) {
+        return mode == DECODER_FFMPEG_PREFER ? "FFmpeg软解" : "智能硬解";
+    }
+
+    public static boolean isDecoderError(PlaybackException error) {
+        if (error == null) return false;
+        int c = error.errorCode;
+        return (c >= PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+                && c <= PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED)
+                || (c >= PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+                && c <= PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED)
+                || (c >= PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                && c <= PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED);
     }
 
     @OptIn(markerClass = UnstableApi.class)
     public static ExoPlayer create(Context context, Map<String, String> headers) {
+        return create(context, headers, DECODER_AUTO);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static ExoPlayer create(Context context, Map<String, String> headers, int decoderMode) {
         Map<String, String> effective = new HashMap<>();
         boolean hasUa = false;
         if (headers != null) {
@@ -60,9 +88,19 @@ public final class ExoPlayerHolder {
         OkHttpDataSource.Factory dsFactory = new OkHttpDataSource.Factory(HttpClients.media())
                 .setDefaultRequestProperties(effective);
 
-        DefaultRenderersFactory renderers = new DefaultRenderersFactory(context)
-                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-                .setEnableDecoderFallback(true);
+        int extMode = decoderMode == DECODER_FFMPEG_PREFER
+                ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
+        DefaultRenderersFactory renderers;
+        try {
+            renderers = new NextRenderersFactory(context)
+                    .setExtensionRendererMode(extMode)
+                    .setEnableDecoderFallback(true);
+        } catch (Throwable ignored) {
+            renderers = new DefaultRenderersFactory(context)
+                    .setExtensionRendererMode(extMode)
+                    .setEnableDecoderFallback(true);
+        }
 
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(10_000, 45_000, 1_500, 3_000)

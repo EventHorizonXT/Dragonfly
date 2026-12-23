@@ -8,22 +8,27 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
-use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_card};
-use crate::design::Radius;
+use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_card_with_menu};
+use crate::design::{ButtonVariant, Radius, app_button, is_store_dark};
 use crate::layouts::desktop::desktop_content_width;
+use crate::router::Route;
 use crate::state::AppStore;
 
 const HOT_KEYWORDS: [&str; 4] = ["三体", "流浪地球2", "沙丘2", "繁花"];
 
 pub fn search_view(store: AppStore) -> impl IntoElement {
-    scroll().flex_1().child(
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
+
+    scroll().element_ref(&scroll_ref).flex_1().child(
         view()
             .px(px(24.0))
+            .pt(px(80.0))
             .pb(px(24.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
-                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let is_dark = is_store_dark(store);
                 let gap_x = 16.0;
                 let cols = ((content_w + gap_x) / 176.0).floor().clamp(2.0, 8.0) as usize;
                 let card_w = ((content_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
@@ -165,40 +170,75 @@ pub fn search_view(store: AppStore) -> impl IntoElement {
                                 .filter(|k| !recent.iter().any(|r| r == k))
                                 .collect();
                             let q = store.search_query.get();
+                            let android_jar_count = store.sites.with(|list| {
+                                list.iter()
+                                    .filter(|s| core_spider::is_android_only_jar_site(s))
+                                    .count()
+                            });
+                            let has_bridge =
+                                !store.remote_jar_bridge_url.get().trim().is_empty();
 
                             return view()
-                                .gap(px(24.0))
+                                .gap(px(20.0))
                                 .pt_2()
                                 .child((!q.is_empty()).then(|| {
                                     view()
                                         .p_5()
                                         .flex_row()
                                         .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
                                         .gap_4()
                                         .rounded(px(Radius::CARD))
                                         .bg(move || theme().card)
                                         .border_1()
                                         .border_color(move || theme().border)
-                                        .child(icon_empty_box(
-                                            AppIcon::Shared(TvIcon::Search),
-                                            is_dark,
-                                            48.0,
-                                        ))
                                         .child(
                                             view()
-                                                .gap_1()
+                                                .flex_1()
+                                                .min_w(px(220.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_4()
+                                                .child(icon_empty_box(
+                                                    AppIcon::Shared(TvIcon::Search),
+                                                    is_dark,
+                                                    48.0,
+                                                ))
                                                 .child(
-                                                    text(format!("未找到与「{q}」匹配的影片"))
-                                                        .text_base()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(move || theme().foreground),
-                                                )
-                                                .child(
-                                                    text("可尝试更换关键词，或点击下方热门推荐快速检索。")
-                                                        .text_xs()
-                                                        .text_color(move || theme().muted_foreground),
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap_1()
+                                                        .child(
+                                                            text(format!(
+                                                                "未找到与「{q}」匹配的影片"
+                                                            ))
+                                                            .text_base()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || theme().foreground),
+                                                        )
+                                                        .child(
+                                                            text(if android_jar_count > 0 && !has_bridge {
+                                                                format!(
+                                                                    "当前订阅包含 {android_jar_count} 个安卓专属 JAR 源（桌面无法直接加载 ARM .so），连接局域网安卓爬虫桥即可全量检索。"
+                                                                )
+                                                            } else {
+                                                                "可尝试更换关键词，或点击下方热门推荐快速检索。".to_string()
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(move || theme().muted_foreground),
+                                                        ),
                                                 ),
                                         )
+                                        .child((android_jar_count > 0 && !has_bridge).then(|| {
+                                            app_button(
+                                                "btn-search-open-bridge",
+                                                ButtonVariant::Primary,
+                                                "配置局域网爬虫桥",
+                                                move || store.navigate_root(Route::Settings),
+                                            )
+                                        }))
                                 }))
                                 .child((!recent.is_empty()).then(|| {
                                     view()
@@ -286,7 +326,8 @@ pub fn search_view(store: AppStore) -> impl IntoElement {
                             .gap(px(gap_x))
                             .children(filtered_items.into_iter().map(move |vod| {
                                 let tid = format!("search-card-{}-{}", vod.site_key, vod.vod_id);
-                                media_poster_card(
+                                media_poster_card_with_menu(
+                                    store,
                                     vod,
                                     &sites,
                                     tid,

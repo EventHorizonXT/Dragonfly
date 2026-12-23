@@ -23,9 +23,11 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::media_art::poster_context_menu_overlay;
 use crate::components::native_video_surface;
 use crate::design::{
-    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer, inner_radius,
+    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer,
+    inner_radius, is_store_dark,
 };
 use crate::router::Route;
 use crate::state::AppStore;
@@ -54,7 +56,16 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                 store.desktop_window_width.set(w);
             }
         })
+        .on_file_drag_enter(move |_: &FileDragEvent| {
+            if !store.repo_modal_open.get_untracked() {
+                store.desktop_file_dragging.set(true);
+            }
+        })
+        .on_file_drag_leave(move |_: &()| {
+            store.desktop_file_dragging.set(false);
+        })
         .on_file_drop(move |ev: &FileDropEvent| {
+            store.desktop_file_dragging.set(false);
             if store.repo_modal_open.get_untracked() {
                 return;
             }
@@ -81,10 +92,8 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                 .relative()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(when(
-                    move || !is_fullscreen_player(),
-                    move || topbar::desktop_topbar(store),
-                ))
+                // Full-height routed content extends BEHIND the floating Liquid Glass Command Bar
+                // (Apple HIG Materials & Layout: content scrolls smoothly under floating chrome!)
                 .child(view().flex_1().min_w(px(0.0)).child(dynamic(
                     move || match store.route.get() {
                         Route::Discover => discover::discover_view(store).into_element(),
@@ -96,7 +105,46 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                         Route::Favorites => library::favorites_view(store).into_element(),
                         Route::Settings => settings::settings_view(store).into_element(),
                     },
-                ))),
+                )))
+                // Subtle top scroll-edge gradient + native ScrollEdgeEffect + floating Liquid Glass Command Bar
+                .child(when(
+                    move || !is_fullscreen_player(),
+                    move || {
+                        let is_dark = is_store_dark(store);
+                        let solid = store.reduce_transparency.get();
+                        let edge_from = if is_dark {
+                            rgba(0x080a0fe6)
+                        } else {
+                            rgba(0xeef2f7eb)
+                        };
+                        let edge_to = if is_dark {
+                            rgba(0x080a0f00)
+                        } else {
+                            rgba(0xeef2f700)
+                        };
+                        view()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .z_index(35)
+                            .pointer_events(PointerEvents::BoxNone)
+                            .scroll_edge_element(store.active_scroll_ref, ScrollEdge::Top)
+                            .child((!solid).then(|| {
+                                view()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(86.0))
+                                    .pointer_events(PointerEvents::None)
+                                    .bg_linear_to_b()
+                                    .gradient_from(edge_from)
+                                    .gradient_to(edge_to)
+                            }))
+                            .child(topbar::desktop_topbar(store))
+                    },
+                )),
         )
         // Floating bottom-right mini player pill when mini mode is active outside Player route
         .child(when(
@@ -118,18 +166,75 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                     .inset_0()
                     .z_index(55)
                     .flex_row()
-                    .bg(rgba(0x00000066))
-                    .on_press(move || store.desktop_sidebar_drawer_open.set(false))
+                    .child(sidebar::desktop_sidebar_drawer(store))
                     .child(
                         view()
-                            .on_press(|| {})
-                            .child(sidebar::desktop_sidebar_drawer(store)),
+                            .flex_1()
+                            .h_full()
+                            .bg(rgba(0x00000066))
+                            .on_press(move || store.desktop_sidebar_drawer_open.set(false)),
                     )
             },
         ))
         // Site picker popover scrim & dropdown anchored under command bar
         .child(when(store.desktop_site_picker_open, move || {
             topbar::site_picker_popover(store)
+        }))
+        .child(poster_context_menu_overlay(store))
+        // Apple HIG Drag-and-Drop: clean sapphire-hairline dropzone shown ONLY while files hover over window
+        .child(when(store.desktop_file_dragging, move || {
+            let is_dark = is_store_dark(store);
+            view()
+                .test_id("desktop-file-dropzone")
+                .absolute()
+                .inset_0()
+                .z_index(78)
+                .p(px(28.0))
+                .bg(if is_dark {
+                    rgba(0x080a0fc4)
+                } else {
+                    rgba(0xeef2f7cc)
+                })
+                .items_center()
+                .justify_center()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .w(px(420.0))
+                        .p(px(28.0))
+                        .gap(px(12.0))
+                        .items_center()
+                        .rounded(px(Radius::MODAL))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(move || theme().card)
+                        .border_2()
+                        .border_color(move || theme().primary.opacity(0.72))
+                        .child(
+                            view()
+                                .w(px(52.0))
+                                .h(px(52.0))
+                                .rounded(px(Radius::CARD))
+                                .bg(move || theme().accent)
+                                .items_center()
+                                .justify_center()
+                                .child(app_icon(
+                                    AppIcon::Shared(TvIcon::Folder),
+                                    24.0,
+                                    IconColors::primary(is_dark),
+                                )),
+                        )
+                        .child(
+                            text("松开以打开或导入")
+                                .text_lg()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text("支持本地视频、M3U/TXT 直播源或 TVBox 订阅配置文件")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
         }))
         .child(repo_modal::repo_config_modal(store))
         .child(library::confirm_clear_history_dialog(store))
@@ -172,7 +277,11 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
         let is_dark = cfg.is_dark;
         let outer_r = Radius::CARD;
         let inner_r = inner_radius(outer_r, 6.0);
-        let is_err = msg.contains("失败") || msg.contains("错误") || msg.contains("移除");
+        let is_err = msg.contains("失败")
+            || msg.contains("错误")
+            || msg.contains("出错")
+            || msg.contains("异常")
+            || msg.contains("移除");
 
         let right_offset = if route == Route::Live
             && store.live_sidebar_open.get()
@@ -410,23 +519,122 @@ fn bind_desktop_shortcuts(store: AppStore) {
         over_focused: OverFocused::Never,
     };
 
-    // Cmd+K (macOS) / Ctrl+K (Windows/Linux): jump directly to aggregate search and focus input
+    // Cmd+K / Cmd+F (macOS) or Ctrl+K / Ctrl+F (Windows/Linux): jump directly to aggregate search and focus input
+    for key in ["mod+k", "mod+f"] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                ..not_editing
+            },
+            move |_| {
+                if !store.repo_modal_open.get_untracked() {
+                    store.desktop_site_picker_open.set(false);
+                    store.poster_context_menu.set(None);
+                    store.navigate_root(Route::Search);
+                    if let Some(el) = store.desktop_search_input_ref.get_untracked() {
+                        el.focus();
+                    }
+                }
+            },
+        );
+    }
+
+    // Apple HIG macOS Settings standard shortcut: Cmd+, (Ctrl+,) opens Settings instantly
     on_key_with(
-        "mod+k",
+        "mod+,",
+        KeyOptions {
+            when: When::Always,
+            ..not_editing
+        },
+        move |_| {
+            store.desktop_site_picker_open.set(false);
+            store.poster_context_menu.set(None);
+            store.repo_modal_open.set(false);
+            store.refresh_logs();
+            store.navigate_root(Route::Settings);
+        },
+    );
+
+    // Apple HIG File Management standard shortcut: Cmd+O opens local media / M3U / config file picker
+    on_key_with(
+        "mod+o",
         KeyOptions {
             when: When::Always,
             ..not_editing
         },
         move |_| {
             if !store.repo_modal_open.get_untracked() {
-                store.desktop_site_picker_open.set(false);
-                store.navigate_root(Route::Search);
-                if let Some(el) = store.desktop_search_input_ref.get_untracked() {
-                    el.focus();
-                }
+                store.open_local_file_dialog();
             }
         },
     );
+
+    // Apple HIG standard reload shortcut: Cmd+R refreshes active VOD site
+    on_key_with("mod+r", not_editing, move |_| {
+        if store.route.get_untracked() == Route::Discover {
+            store.refresh_active_site();
+        }
+    });
+
+    // Cmd+1..5 root navigation shortcuts across primary sidebar destinations
+    for (key, target) in [
+        ("mod+1", Route::Discover),
+        ("mod+2", Route::Search),
+        ("mod+3", Route::Live),
+        ("mod+4", Route::History),
+        ("mod+5", Route::Favorites),
+    ] {
+        let route_target = target.clone();
+        on_key_with(key, not_editing, move |_| {
+            if !store.repo_modal_open.get_untracked() {
+                store.desktop_site_picker_open.set(false);
+                store.poster_context_menu.set(None);
+                if matches!(route_target, Route::History | Route::Favorites) {
+                    store.refresh_library();
+                }
+                store.navigate_root(route_target.clone());
+            }
+        });
+    }
+
+    // M: Mute / Unmute during playback
+    on_key_with("m", not_editing, move |_| {
+        if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
+            store.toggle_mute();
+            store.flash_desktop_player_hud(true);
+        }
+    });
+
+    // [ / ]: Step playback rate down / up in Player
+    on_key_with("[", not_editing, move |_| {
+        if store.route.get_untracked() == Route::Player {
+            store.step_playback_rate(-1);
+            store.flash_desktop_player_hud(true);
+        }
+    });
+    on_key_with("]", not_editing, move |_| {
+        if store.route.get_untracked() == Route::Player {
+            store.step_playback_rate(1);
+            store.flash_desktop_player_hud(true);
+        }
+    });
+
+    // N / P: Next / Previous episode (Player) or channel (Live)
+    on_key_with("n", not_editing, move |_| {
+        match store.route.get_untracked() {
+            Route::Player => store.step_episode(1),
+            Route::Live => store.step_live_channel(1),
+            _ => {}
+        }
+    });
+    on_key_with("p", not_editing, move |_| {
+        match store.route.get_untracked() {
+            Route::Player => store.step_episode(-1),
+            Route::Live => store.step_live_channel(-1),
+            _ => {}
+        }
+    });
 
     // Space: toggle play/pause on Player or Live screens
     on_key_with("space", not_editing, move |_| {
@@ -480,18 +688,22 @@ fn bind_desktop_shortcuts(store: AppStore) {
         }
     });
 
-    // F: toggle fullscreen mode
-    on_key_with("f", not_editing, move |_| {
-        if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
-            let next = !store.player_fullscreen.get_untracked();
-            store.player_fullscreen.set(next);
-            store.flash_desktop_player_hud(true);
-        }
-    });
+    // F / Cmd+Shift+F: toggle fullscreen mode (Apple HIG Going Full Screen)
+    for key in ["f", "mod+shift+f"] {
+        on_key_with(key, not_editing, move |_| {
+            if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
+                let next = !store.player_fullscreen.get_untracked();
+                store.player_fullscreen.set(next);
+                store.flash_desktop_player_hud(true);
+            }
+        });
+    }
 
-    // Escape: close top-most modal/popover/drawer -> exit fullscreen/mini -> navigate back
+    // Escape: close top-most context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
     on_key_with("escape", not_editing, move |_| {
-        if store.confirm_clear_history_open.get_untracked() {
+        if store.poster_context_menu.with(Option::is_some) {
+            store.poster_context_menu.set(None);
+        } else if store.confirm_clear_history_open.get_untracked() {
             store.confirm_clear_history_open.set(false);
         } else if store.confirm_delete_history.with(Option::is_some)
             || store.confirm_remove_favorite.with(Option::is_some)

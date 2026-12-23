@@ -1,24 +1,13 @@
 //! FongMi TV Site Switcher dialog (`OK` on Home site bar or `点播` tile).
 //! Lists all configured VOD sites with protocol badges and active indicator.
 
-use core_model::SiteType;
 use nsh_core::prelude::*;
 
 use crate::components::icons::{TvIcon, tv_icon};
+use crate::components::media_art::site_protocol_label;
 use crate::state::AppStore;
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
-
-fn site_type_label(st: &SiteType) -> &'static str {
-    match st {
-        SiteType::Json => "CMS JSON",
-        SiteType::Xml => "CMS XML",
-        SiteType::Js => "QuickJS",
-        SiteType::WebDav => "WebDAV",
-        SiteType::NetDisk => "网盘",
-        _ => "扩展源",
-    }
-}
 
 pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
     when(store.tv_site_picker_open, move || {
@@ -51,7 +40,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                     .flex_row()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(tv_icon(TvIcon::Vod, 22.0, "#FBBF24"))
+                                    .child(tv_icon(TvIcon::Vod, 22.0, "#7CC0FF"))
                                     .child(
                                         text("切换点播站源")
                                             .text_size(px(20.0))
@@ -79,7 +68,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                 let is_focused = move || focus.is(TvZone::SitePicker, idx);
                                 let row_ref = tv_focus_ref(is_focused);
                                 let sk = site.key.clone();
-                                let kind_lbl = site_type_label(&site.site_type);
+                                let kind_lbl = site_protocol_label(&site);
 
                                 view()
                                     .test_id(&format!("tv-site-option-{}", site.key))
@@ -105,7 +94,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                         if is_focused() {
                                             AdaptiveColor::rgb(0xffffff, 0xffffff)
                                         } else if is_active {
-                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                         } else {
                                             AdaptiveColor::rgb(0x22293b, 0x22293b)
                                         }
@@ -120,7 +109,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                             .items_center()
                                             .gap(px(12.0))
                                             .child(if is_active {
-                                                tv_icon(TvIcon::Check, 18.0, "#FBBF24")
+                                                tv_icon(TvIcon::Check, 18.0, "#7CC0FF")
                                                     .into_element()
                                             } else {
                                                 tv_icon(TvIcon::Folder, 18.0, "#64748B")
@@ -161,7 +150,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                     .cursor_pointer()
                                     .bg(move || {
                                         if push_focused() {
-                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                         } else {
                                             AdaptiveColor::rgb(0x1b2233, 0x1b2233)
                                         }

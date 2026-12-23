@@ -61,7 +61,7 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
         .test_id("tv-root")
         .relative()
         .flex_1()
-        .bg(rgb(0x0b0e14))
+        .bg(rgb(0x080a0f))
         .text_color(rgb(0xf4f6fb))
         .overflow_hidden()
         .child(
@@ -97,9 +97,9 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
                             .px_5()
                             .py_2()
                             .rounded(px(Radius::PILL))
-                            .bg(rgb(0x161b26))
+                            .bg(rgb(0x131926))
                             .border_1()
-                            .border_color(rgb(0xf5a524))
+                            .border_color(rgb(0x4a9eff))
                             .child(
                                 text(msg)
                                     .text_sm()

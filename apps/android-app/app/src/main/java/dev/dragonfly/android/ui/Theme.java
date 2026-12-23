@@ -47,30 +47,30 @@ import com.google.android.material.bottomsheet.BottomSheetDialog;
  * - Clean single-line pill truncation & emoji-stripped compact site labels
  */
 public final class Theme {
-    // OLED Cinema Dark Tokens
-    public static final int BG_CANVAS = 0xFF090B10;
-    public static final int BG_SURFACE = 0xFF11151F;
-    public static final int BG_ELEVATED = 0xFF171C29;
-    public static final int BG_CARD = 0xFF141925;
-    public static final int BG_CARD_FOCUS = 0xFF232E45;
-    public static final int BG_GLASS = 0xCC0D111A;
+    // Iridescent Slate & Arctic Sapphire Dark Tokens (matching Dragonfly 3D Icon)
+    public static final int BG_CANVAS = 0xFF080A0F;
+    public static final int BG_SURFACE = 0xFF10141E;
+    public static final int BG_ELEVATED = 0xFF171E2E;
+    public static final int BG_CARD = 0xFF121723;
+    public static final int BG_CARD_FOCUS = 0xFF1D2C47;
+    public static final int BG_GLASS = 0xD60C101A;
     public static final int BG_PILL_SUBTLE = 0x16FFFFFF;
-    public static final int BG_PILL_ACTIVE = 0x24F5A524;
+    public static final int BG_PILL_ACTIVE = 0x264A9EFF;
 
-    public static final int ACCENT_AMBER = 0xFFF5A524;
-    public static final int ACCENT_AMBER_SOFT = 0xFFFFC15A;
-    public static final int ACCENT_CYAN = 0xFF38BDF8;
-    public static final int ACCENT_GREEN = 0xFF34D399;
+    public static final int ACCENT_AMBER = 0xFF4A9EFF;
+    public static final int ACCENT_AMBER_SOFT = 0xFF7CC0FF;
+    public static final int ACCENT_CYAN = 0xFF38D9C0;
+    public static final int ACCENT_GREEN = 0xFF38D9C0;
     public static final int ACCENT_RED = 0xFFFB7185;
 
-    public static final int TEXT_PRIMARY = 0xFFF4F6FA;
-    public static final int TEXT_SECONDARY = 0xFFC8D2E3;
-    public static final int TEXT_MUTED = 0xFF8D99AE;
-    public static final int TEXT_ON_AMBER = 0xFF090B10;
+    public static final int TEXT_PRIMARY = 0xFFF2F5FA;
+    public static final int TEXT_SECONDARY = 0xFFC5D0E2;
+    public static final int TEXT_MUTED = 0xFF8A97B0;
+    public static final int TEXT_ON_AMBER = 0xFF06111E;
 
     public static final int BORDER_HAIRLINE = 0x1AFFFFFF;
-    public static final int BORDER_SUBTLE = 0x26FFFFFF;
-    public static final int BORDER_ACTIVE = 0x80F5A524;
+    public static final int BORDER_SUBTLE = 0x28FFFFFF;
+    public static final int BORDER_ACTIVE = 0x884A9EFF;
 
     private static Interpolator sEaseOut;
 
@@ -88,6 +88,32 @@ public final class Theme {
     public static int dp(Context ctx, float dp) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
+    }
+
+    public static int screenWidthDp(Context ctx) {
+        return ctx.getResources().getConfiguration().screenWidthDp;
+    }
+
+    public static boolean isTablet(Context ctx) {
+        return ctx.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
+    /** Responsive poster wall columns: TV=5, Android Tablet=4..6, Phone=3. */
+    public static int responsivePosterSpan(Context ctx) {
+        if (dev.dragonfly.android.BuildConfig.IS_TV) return 5;
+        int widthDp = screenWidthDp(ctx);
+        if (widthDp >= 840) return 6;
+        if (widthDp >= 600) return 4;
+        return 3;
+    }
+
+    /** Responsive episode button columns: TV=6, Large Tablet=8, Tablet=6, Phone=4. */
+    public static int responsiveEpisodeCols(Context ctx) {
+        if (dev.dragonfly.android.BuildConfig.IS_TV) return 6;
+        int widthDp = screenWidthDp(ctx);
+        if (widthDp >= 900) return 8;
+        if (widthDp >= 600) return 6;
+        return 4;
     }
 
     /**
@@ -111,6 +137,29 @@ public final class Theme {
         }
     }
 
+    private static void requestApplyInsetsWhenAttached(View view) {
+        if (view.isAttachedToWindow()) {
+            ViewCompat.requestApplyInsets(view);
+        } else {
+            view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(View v) {
+                    v.removeOnAttachStateChangeListener(this);
+                    ViewCompat.requestApplyInsets(v);
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(View v) {
+                }
+            });
+        }
+    }
+
+    private static int fallbackStatusBarHeightPx(Context ctx) {
+        int resId = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return resId > 0 ? ctx.getResources().getDimensionPixelSize(resId) : 0;
+    }
+
     /** Adds status-bar + display-cutout top inset to a header container without compounding on re-dispatch. */
     public static void applyTopInsetPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp) {
         Context ctx = view.getContext();
@@ -118,13 +167,18 @@ public final class Theme {
         int t = dp(ctx, extraTopDp);
         int r = dp(ctx, extraRightDp);
         int b = dp(ctx, extraBottomDp);
-        view.setPadding(l, t, r, b);
+        int initialTop = t + (dev.dragonfly.android.BuildConfig.IS_TV ? 0 : fallbackStatusBarHeightPx(ctx));
+        view.setPadding(l, initialTop, r, b);
         ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b);
+            int topInset = sys.top;
+            if (topInset == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
+                topInset = fallbackStatusBarHeightPx(ctx);
+            }
+            v.setPadding(l + sys.left, t + topInset, r + sys.right, b);
             return insets;
         });
-        ViewCompat.requestApplyInsets(view);
+        requestApplyInsetsWhenAttached(view);
     }
 
     /** Adds navigation-bar + IME bottom inset to a bottom bar or scrolling container. */
@@ -142,7 +196,7 @@ public final class Theme {
             v.setPadding(l + sys.left, t, r + sys.right, b + sys.bottom);
             return insets;
         });
-        ViewCompat.requestApplyInsets(view);
+        requestApplyInsetsWhenAttached(view);
     }
 
     /** Adds full top+bottom+horizontal cutout/systemBar insets to a root container or drawer. */
@@ -158,7 +212,7 @@ public final class Theme {
             v.setPadding(l + sys.left, t + sys.top, r + sys.right, b + sys.bottom);
             return insets;
         });
-        ViewCompat.requestApplyInsets(view);
+        requestApplyInsetsWhenAttached(view);
     }
 
     /** Clips any view (such as ImageView/FrameLayout) cleanly to true smooth rounded corners. */
@@ -234,8 +288,8 @@ public final class Theme {
 
     public static StateListDrawable focusableCardBg(Context ctx, int normalFill, boolean active, float radiusDp) {
         StateListDrawable sld = new StateListDrawable();
-        GradientDrawable focused = roundedRect(active ? 0xFF2B2314 : BG_CARD_FOCUS, 0xFFFFFFFF, 2f, radiusDp, ctx);
-        GradientDrawable pressed = roundedRect(0xFF263147, ACCENT_AMBER, 1.2f, radiusDp, ctx);
+        GradientDrawable focused = roundedRect(active ? 0xFF162742 : BG_CARD_FOCUS, 0xFFFFFFFF, 2f, radiusDp, ctx);
+        GradientDrawable pressed = roundedRect(0xFF1F2D45, ACCENT_AMBER, 1.2f, radiusDp, ctx);
         GradientDrawable normal = roundedRect(
                 active ? BG_PILL_ACTIVE : normalFill,
                 active ? BORDER_ACTIVE : BORDER_HAIRLINE,
@@ -265,7 +319,7 @@ public final class Theme {
         sld.addState(new int[]{android.R.attr.state_focused},
                 roundedRect(ACCENT_AMBER_SOFT, 0xFFFFFFFF, 2f, radiusDp, ctx));
         sld.addState(new int[]{android.R.attr.state_pressed},
-                roundedRect(0xFFD98E14, ACCENT_AMBER_SOFT, 1f, radiusDp, ctx));
+                roundedRect(0xFF2B7CE9, ACCENT_AMBER_SOFT, 1f, radiusDp, ctx));
         sld.addState(new int[]{},
                 roundedRect(ACCENT_AMBER, 0, 0f, radiusDp, ctx));
         return sld;
@@ -479,6 +533,9 @@ public final class Theme {
         dialog.setContentView(sheet);
         dialog.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
         dialog.getBehavior().setSkipCollapsed(true);
+        if (isTablet(ctx)) {
+            dialog.getBehavior().setMaxWidth(dp(ctx, 560));
+        }
         return dialog;
     }
 

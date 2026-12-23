@@ -8,16 +8,22 @@ use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
-use crate::components::media_art::{friendly_site, media_poster_card};
-use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
+use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_card_with_menu};
+use crate::design::{
+    GlassConfig, GlassKind, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
+};
+use crate::router::Route;
 use crate::state::AppStore;
 
 const HOT_KEYWORDS: [&str; 4] = ["三体", "流浪地球2", "沙丘2", "繁花"];
 
 pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
     let win_w = signal(390.0f32);
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
 
     scroll()
+        .element_ref(&scroll_ref)
         .flex_1()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -29,10 +35,22 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_dark = store.appearance_mode.with(|m| m != "light");
-            let u = (w - 32.0).max(240.0);
-            let gap = 12.0;
-            let card_w = ((u - gap) / 2.0).floor();
+            let is_tablet = w >= 700.0;
+            let content_w = if is_tablet { w.min(1180.0) } else { w };
+            let side_pad = if is_tablet {
+                ((w - content_w) * 0.5).max(24.0).floor()
+            } else {
+                16.0
+            };
+            let is_dark = is_store_dark(store);
+            let u = (w - side_pad * 2.0).max(240.0);
+            let gap = if is_tablet { 16.0 } else { 12.0 };
+            let cols = if is_tablet {
+                ((u / 188.0).floor() as usize).clamp(4, 6)
+            } else {
+                2
+            };
+            let card_w = ((u - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             let cfg = GlassConfig::from_store(store);
 
             let bar = view()
@@ -61,6 +79,27 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                         .text_sm()
                         .text_color(move || theme().foreground),
                 )
+                .child(dynamic(move || {
+                    if store.search_input_draft.with(String::is_empty) {
+                        return None;
+                    }
+                    Some(
+                        button()
+                            .test_id("mobile-btn-clear-search")
+                            .accessibility_label("清除搜索内容")
+                            .hit_slop(hit_slop_touch())
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .rounded(px(Radius::PILL))
+                            .bg(move || theme().secondary)
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.scale(0.90))
+                            .on_press(move || store.clear_search_input())
+                            .child(app_icon(AppIcon::Close, 12.0, IconColors::muted(is_dark))),
+                    )
+                }))
                 .child(
                     button()
                         .test_id("mobile-btn-search")
@@ -68,15 +107,10 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                         .px_4()
                         .flex_shrink_0()
                         .rounded(px(14.0))
-                        .bg(move || {
-                            if is_dark {
-                                theme().primary
-                            } else {
-                                theme().accent_foreground
-                            }
-                        })
+                        .bg(move || theme().primary)
                         .items_center()
                         .justify_center()
+                        .active(|s| s.opacity(0.88).scale(0.97))
                         .on_press(move || {
                             store.run_aggregate_search(store.search_input_draft.get_untracked());
                         })
@@ -84,26 +118,27 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                             text("搜索")
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || {
-                                    if is_dark {
-                                        theme().primary_foreground
-                                    } else {
-                                        AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                    }
-                                }),
+                                .text_color(move || theme().primary_foreground),
                         ),
                 );
 
             view()
-                .px(px(16.0))
-                .pt(px(top_inset + 8.0))
-                .pb(px(bottom_inset + 12.0 + 64.0 + 20.0))
+                .px(px(side_pad))
+                .pt(px(top_inset + if is_tablet { 12.0 } else { 8.0 }))
+                .pb(px(bottom_inset
+                    + if is_tablet {
+                        28.0
+                    } else {
+                        12.0 + 64.0 + 20.0
+                    }))
                 .gap(px(14.0))
                 .child(
-                    text("聚合搜索")
-                        .text_size(px(26.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().foreground),
+                    view().h(px(if is_tablet { 44.0 } else { 36.0 })).justify_center().child(
+                        text("聚合搜索")
+                            .text_size(px(26.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().foreground),
+                    ),
                 )
                 .child(apply_liquid_glass(bar, GlassKind::Chrome, cfg))
                 .child(
@@ -157,29 +192,31 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                     let items = store.search_results.get();
                     if items.is_empty() {
                         if store.searching.get() {
+                            let skel_n = if is_tablet { cols } else { 4 };
+                            let reduced = reduce_motion();
                             return view()
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(gap))
-                                .children((0..4).map(|_| {
-                                    view()
-                                        .w(px(card_w))
-                                        .gap(px(8.0))
-                                        .animate_pulse()
-                                        .child(
-                                            view()
-                                                .w(px(card_w))
-                                                .h(px((card_w * 1.5).round()))
-                                                .rounded(px(Radius::CONTROL))
-                                                .bg(move || theme().muted),
-                                        )
-                                        .child(
-                                            view()
-                                                .h(px(14.0))
-                                                .w(px(card_w * 0.7))
-                                                .rounded(px(4.0))
-                                                .bg(move || theme().muted),
-                                        )
+                                .children((0..skel_n).map(move |_| {
+                                    let mut card = view().w(px(card_w)).gap(px(8.0));
+                                    if !reduced {
+                                        card = card.animate_pulse();
+                                    }
+                                    card.child(
+                                        view()
+                                            .w(px(card_w))
+                                            .h(px((card_w * 1.5).round()))
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().muted),
+                                    )
+                                    .child(
+                                        view()
+                                            .h(px(14.0))
+                                            .w(px(card_w * 0.7))
+                                            .rounded(px(4.0))
+                                            .bg(move || theme().muted),
+                                    )
                                 }))
                                 .into_element();
                         }
@@ -189,9 +226,85 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                             .into_iter()
                             .filter(|k| !recent.iter().any(|r| r == k))
                             .collect();
+                        let q = store.search_query.get();
+                        let android_jar_count = store.sites.with(|list| {
+                            list.iter()
+                                .filter(|s| core_spider::is_android_only_jar_site(s))
+                                .count()
+                        });
+                        let has_bridge =
+                            !store.remote_jar_bridge_url.get().trim().is_empty();
 
                         return view()
-                            .gap(px(20.0))
+                            .gap(px(18.0))
+                            .child((!q.is_empty()).then(|| {
+                                view()
+                                    .p_4()
+                                    .gap(px(10.0))
+                                    .rounded(px(Radius::CARD))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .child(icon_empty_box(
+                                                AppIcon::Shared(TvIcon::Search),
+                                                is_dark,
+                                                42.0,
+                                            ))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .gap(px(3.0))
+                                                    .child(
+                                                        text(format!("未找到「{q}」的匹配影片"))
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(move || theme().foreground),
+                                                    )
+                                                    .child(
+                                                        text(if android_jar_count > 0 && !has_bridge {
+                                                            format!(
+                                                                "当前订阅含 {android_jar_count} 个安卓 JAR 站点，可连接局域网安卓爬虫桥解锁全源搜索。"
+                                                            )
+                                                        } else {
+                                                            "请尝试更换关键词，或点击下方热门推荐快速检索。".to_string()
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child((android_jar_count > 0 && !has_bridge).then(|| {
+                                        button()
+                                            .test_id("mobile-search-open-bridge")
+                                            .self_start()
+                                            .h(px(34.0))
+                                            .px_3()
+                                            .rounded(px(Radius::PILL))
+                                            .bg(move || theme().accent)
+                                            .border_1()
+                                            .border_color(move || theme().primary.opacity(0.45))
+                                            .items_center()
+                                            .justify_center()
+                                            .on_press(move || {
+                                                store.refresh_library();
+                                                store.navigate_root(Route::Settings);
+                                            })
+                                            .child(
+                                                text("前往配置局域网爬虫桥")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().accent_foreground),
+                                            )
+                                    }))
+                            }))
                             .child((!recent.is_empty()).then(|| {
                                 view()
                                     .gap(px(10.0))
@@ -274,7 +387,8 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                         .gap(px(gap))
                         .children(filtered.into_iter().map(move |vod| {
                             let tid = format!("mobile-search-card-{}-{}", vod.site_key, vod.vod_id);
-                            media_poster_card(
+                            media_poster_card_with_menu(
+                                store,
                                 vod,
                                 &sites,
                                 tid,

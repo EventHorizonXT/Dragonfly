@@ -1,37 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds our native FongMi-architecture Android APKs (Media3 ExoPlayer + TVBox JAR DexClassLoader + Rust core-ffi):
-#   1. Dragonfly-Mobile-${VER}-android-arm64.apk       (dev.dragonfly.app, arm64-v8a, minSdk 21)
-#   2. Dragonfly-TV-${VER}-android8plus-arm64.apk      (dev.dragonfly.tv, arm64-v8a, minSdk 21)
-#   3. Dragonfly-TV-${VER}-android8plus-armv7.apk      (dev.dragonfly.tv, armeabi-v7a, minSdk 21)
+# Builds Dragonfly's 2 streamlined universal native Android APKs:
+#   1. Dragonfly-Mobile-${VER}-android.apk        (Phone + Tablet, arm64-v8a + armeabi-v7a, minSdk 21)
+#   2. Dragonfly-TV-${VER}-android-universal.apk  (Android TV 4.4 ~ 15, arm64-v8a + armeabi-v7a, minSdk 19)
+#
+# Architecture highlight:
+# - `armeabi-v7a/libdragonfly_core.so` is compiled with NDK 25 (API 19) + `api19_compat.c`
+#   and verified 100% API-19 Bionic-compatible via `llvm-readelf`, while `arm64-v8a/libdragonfly_core.so`
+#   is compiled with NDK 27 (API 21). Both export modern + legacy JNI symbols!
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$APP_ROOT/../.." && pwd)"
-VER="${1:-v26.12.23_fix3}"
+VER="${1:-v26.12.24}"
 VER_NAME="${VER#v}"
-VER_CODE="${2:-2612233}"
+VER_CODE="${2:-2612241}"
 
 SDK="${ANDROID_HOME:-/Volumes/HarmonySSD/DevWorkspace/Toolchains/android-sdk}"
-NDK="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
+NDK27="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
+NDK25="${ANDROID_NDK25_HOME:-$SDK/ndk/25.2.9519653}"
 GRADLE="${GRADLE_BIN:-/Volumes/HarmonySSD/DevWorkspace/Toolchains/gradle-8.11.1/bin/gradle}"
 APKSIGNER="$SDK/build-tools/35.0.0/apksigner"
+AAPT2="$SDK/build-tools/35.0.0/aapt2"
 
 HOST_TAG="darwin-x86_64"
-if [[ ! -d "$NDK/toolchains/llvm/prebuilt/$HOST_TAG" ]]; then
+if [[ ! -d "$NDK27/toolchains/llvm/prebuilt/$HOST_TAG" ]]; then
   HOST_TAG="linux-x86_64"
 fi
-LLVM_BIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
-SYSROOT="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot"
-AR_BIN="$LLVM_BIN/llvm-ar"
-STRIP_BIN="$LLVM_BIN/llvm-strip"
+LLVM27_BIN="$NDK27/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+SYSROOT27="$NDK27/toolchains/llvm/prebuilt/$HOST_TAG/sysroot"
+LLVM25_BIN="$NDK25/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+SYSROOT25="$NDK25/toolchains/llvm/prebuilt/$HOST_TAG/sysroot"
 
 export ANDROID_HOME="$SDK"
 export ANDROID_SDK_ROOT="$SDK"
 export LIBCLANG_PATH="${LIBCLANG_PATH:-/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib}"
 
-echo "=== [1/4] Generating Android launcher icons & 320x180 Leanback TV banner ==="
+echo "=== [1/5] Generating Android launcher icons & 320x180 Sapphire Leanback TV banner ==="
 python3 - "$REPO_ROOT/apps/nsh-app/assets/icon.png" "$APP_ROOT/app/src/main/res" <<'PY'
 import os, sys
 from PIL import Image, ImageDraw
@@ -45,76 +51,121 @@ for name, size in [("mipmap-mdpi", 48), ("mipmap-hdpi", 72), ("mipmap-xhdpi", 96
 
 banner_dir = os.path.join(res_dir, "drawable")
 os.makedirs(banner_dir, exist_ok=True)
-banner = Image.new("RGBA", (320, 180), (11, 14, 20, 255))
+banner = Image.new("RGBA", (320, 180), (8, 10, 15, 255))
 icon_small = im.resize((112, 112), Image.Resampling.LANCZOS)
 banner.alpha_composite(icon_small, (32, 34))
 draw = ImageDraw.Draw(banner)
-draw.rectangle([162, 74, 286, 80], fill=(245, 165, 36, 255))
-draw.rectangle([162, 92, 248, 97], fill=(203, 213, 225, 220))
+# Titanium Sapphire accent bars matching Dragonfly 3D icon
+draw.rectangle([162, 74, 286, 80], fill=(74, 158, 255, 255))
+draw.rectangle([162, 92, 248, 97], fill=(124, 192, 255, 210))
 banner.save(os.path.join(banner_dir, "tv_banner.png"))
 PY
 
-build_jni_so() {
-  local RUST_TARGET="$1"
-  local ABI="$2"
-  local CC_BIN="$3"
-  local CLANG_TARGET="$4"
+echo "=== [2/5] Building arm64-v8a libdragonfly_core.so (NDK 27, API 21) ==="
+(
+  export CC_aarch64_linux_android="$LLVM27_BIN/aarch64-linux-android21-clang"
+  export CXX_aarch64_linux_android="$LLVM27_BIN/aarch64-linux-android21-clang++"
+  export AR_aarch64_linux_android="$LLVM27_BIN/llvm-ar"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM27_BIN/aarch64-linux-android21-clang"
+  export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SYSROOT27 -target aarch64-linux-android21"
+  cd "$REPO_ROOT" && cargo build --release -p core-ffi --target aarch64-linux-android --lib
+)
+STATIC_ARM64="$REPO_ROOT/target/aarch64-linux-android/release/libcore_ffi.a"
+OUT_ARM64="$APP_ROOT/app/src/main/jniLibs/arm64-v8a"
+OBJ_ARM64="$APP_ROOT/.jni-obj/arm64-v8a"
+mkdir -p "$OUT_ARM64" "$OBJ_ARM64"
+"$LLVM27_BIN/aarch64-linux-android21-clang" -O2 -fPIC -Wall -Wextra -c "$APP_ROOT/jni/dragonfly_jni.c" -o "$OBJ_ARM64/dragonfly_jni.o"
+"$LLVM27_BIN/aarch64-linux-android21-clang" -shared -Wl,--gc-sections -Wl,-soname,libdragonfly_core.so \
+  "$OBJ_ARM64/dragonfly_jni.o" \
+  -Wl,--whole-archive "$STATIC_ARM64" -Wl,--no-whole-archive \
+  -llog -ldl -lm -lc -o "$OUT_ARM64/libdragonfly_core.so"
+"$LLVM27_BIN/llvm-strip" --strip-unneeded "$OUT_ARM64/libdragonfly_core.so"
+ls -lh "$OUT_ARM64/libdragonfly_core.so"
 
-  echo "=== Building Rust core-ffi + libdragonfly_core.so for $ABI ($RUST_TARGET) ==="
-  export CC_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android21-clang"
-  export CXX_aarch64_linux_android="$LLVM_BIN/aarch64-linux-android21-clang++"
-  export AR_aarch64_linux_android="$AR_BIN"
-  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM_BIN/aarch64-linux-android21-clang"
-  export CC_armv7_linux_androideabi="$LLVM_BIN/armv7a-linux-androideabi21-clang"
-  export CXX_armv7_linux_androideabi="$LLVM_BIN/armv7a-linux-androideabi21-clang++"
-  export AR_armv7_linux_androideabi="$AR_BIN"
-  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$LLVM_BIN/armv7a-linux-androideabi21-clang"
-  export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SYSROOT -target $CLANG_TARGET"
+echo "=== [3/5] Building armeabi-v7a libdragonfly_core.so (NDK 25, API 19 + api19_compat.c) ==="
+CC19="$LLVM25_BIN/armv7a-linux-androideabi19-clang"
+CXX19="$LLVM25_BIN/armv7a-linux-androideabi19-clang++"
+(
+  export CC_armv7_linux_androideabi="$CC19"
+  export CXX_armv7_linux_androideabi="$CXX19"
+  export AR_armv7_linux_androideabi="$LLVM25_BIN/llvm-ar"
+  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC19"
+  export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SYSROOT25 -target armv7a-linux-androideabi19"
+  export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$SYSROOT25 -target armv7a-linux-androideabi19"
+  cd "$REPO_ROOT" && cargo build --release -p core-ffi --target armv7-linux-androideabi --lib
+)
+STATIC_ARMV7="$REPO_ROOT/target/armv7-linux-androideabi/release/libcore_ffi.a"
+OUT_ARMV7="$APP_ROOT/app/src/main/jniLibs/armeabi-v7a"
+OBJ_ARMV7="$APP_ROOT/.jni-obj/armeabi-v7a"
+mkdir -p "$OUT_ARMV7" "$OBJ_ARMV7"
+"$CC19" -O2 -fPIC -Wall -Wextra -c "$REPO_ROOT/apps/android-tv-legacy/jni/api19_compat.c" -o "$OBJ_ARMV7/api19_compat.o"
+"$CC19" -O2 -fPIC -Wall -Wextra -c "$APP_ROOT/jni/dragonfly_jni.c" -o "$OBJ_ARMV7/dragonfly_jni.o"
+"$CC19" -shared -Wl,--gc-sections -Wl,-soname,libdragonfly_core.so \
+  "$OBJ_ARMV7/dragonfly_jni.o" \
+  "$STATIC_ARMV7" \
+  "$OBJ_ARMV7/api19_compat.o" \
+  -llog -ldl -lm -lc -o "$OUT_ARMV7/libdragonfly_core.so"
+"$LLVM25_BIN/llvm-strip" --strip-unneeded "$OUT_ARMV7/libdragonfly_core.so"
+ls -lh "$OUT_ARMV7/libdragonfly_core.so"
 
-  (cd "$REPO_ROOT" && cargo build --release -p core-ffi --target "$RUST_TARGET" --lib)
+echo "=== Verifying 100% Android 4.4 (API 19) dynamic symbol compatibility for armeabi-v7a ==="
+python3 - "$LLVM25_BIN/llvm-readelf" "$OUT_ARMV7/libdragonfly_core.so" "$SYSROOT25/usr/lib/arm-linux-androideabi/19" << 'PY'
+import subprocess, sys
+readelf, so, api19_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 
-  local STATIC_LIB="$REPO_ROOT/target/$RUST_TARGET/release/libcore_ffi.a"
-  local OUT_DIR="$APP_ROOT/app/src/main/jniLibs/$ABI"
-  local OBJ_DIR="$APP_ROOT/.jni-obj/$ABI"
-  mkdir -p "$OUT_DIR" "$OBJ_DIR"
+def get_needed(p):
+    out = subprocess.check_output([readelf, "-d", p], text=True)
+    return [l.split("[")[1].split("]")[0] for l in out.splitlines() if "NEEDED" in l and "[" in l]
 
-  "$CC_BIN" -O2 -fPIC -Wall -Wextra -c "$APP_ROOT/jni/dragonfly_jni.c" -o "$OBJ_DIR/dragonfly_jni.o"
-  "$CC_BIN" -shared -Wl,--gc-sections \
-    "$OBJ_DIR/dragonfly_jni.o" \
-    -Wl,--whole-archive "$STATIC_LIB" -Wl,--no-whole-archive \
-    -llog -ldl -lm -lc -o "$OUT_DIR/libdragonfly_core.so"
-  "$STRIP_BIN" --strip-unneeded "$OUT_DIR/libdragonfly_core.so"
-  ls -lh "$OUT_DIR/libdragonfly_core.so"
-}
+def syms(p, want_undef):
+    out = subprocess.check_output([readelf, "--dyn-syms", p], text=True)
+    s = set()
+    for l in out.splitlines():
+        parts = l.split()
+        if len(parts) >= 8:
+            is_und = (parts[6] == "UND")
+            if want_undef and is_und and parts[4] != "WEAK":
+                s.add(parts[7].split("@")[0])
+            elif not want_undef and not is_und:
+                s.add(parts[7].split("@")[0])
+    return s
 
-echo "=== [2/4] Building shared Rust core-ffi JNI libs (arm64-v8a + armeabi-v7a) ==="
-build_jni_so "aarch64-linux-android" "arm64-v8a" "$LLVM_BIN/aarch64-linux-android21-clang" "aarch64-linux-android21"
-build_jni_so "armv7-linux-androideabi" "armeabi-v7a" "$LLVM_BIN/armv7a-linux-androideabi21-clang" "armv7a-linux-androideabi21"
+needed = get_needed(so)
+avail = set()
+for lib in needed:
+    avail |= syms(f"{api19_dir}/{lib}", False)
+undef = syms(so, True)
+missing = sorted(undef - avail)
+print(f"NEEDED={needed} | strong_UND={len(undef)} | missing_from_API19={len(missing)}")
+if missing:
+    print("FAIL: Missing symbols on Android 4.4 (API 19):", missing, file=sys.stderr)
+    sys.exit(1)
+print("OK: 100% of dynamic symbols exist in Android 4.4 (API 19) Bionic!")
+PY
 
-echo "=== [3/4] Running Android JVM Unit Tests (JarLoader / LocalProxy / Models / Sniffer) ==="
+echo "=== [4/5] Running Android JVM Unit Tests (JarLoader / LocalProxy / Models / Sniffer) ==="
 mkdir -p "$REPO_ROOT/dist"
 (cd "$APP_ROOT" && "$GRADLE" --no-daemon testMobileDebugUnitTest)
 
-echo "=== [4/4] Assembling all 3 native Android APKs (Mobile arm64, TV arm64, TV armv7) ==="
+echo "=== [5/5] Assembling 2 Universal Android APKs (Phone+Tablet & Universal TV 4.4-15) ==="
 (cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleMobileRelease \
-  -PdragonflyAbi=arm64-v8a -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
-cp "$APP_ROOT/app/build/outputs/apk/mobile/release/app-mobile-release.apk" \
-   "$REPO_ROOT/dist/Dragonfly-Mobile-${VER}-android-arm64.apk"
+  -PdragonflyAbis="arm64-v8a,armeabi-v7a" \
+  -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
+MOBILE_APK="$REPO_ROOT/dist/Dragonfly-Mobile-${VER}-android.apk"
+cp "$APP_ROOT/app/build/outputs/apk/mobile/release/app-mobile-release.apk" "$MOBILE_APK"
 
 (cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleTvRelease \
-  -PdragonflyAbi=arm64-v8a -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
-cp "$APP_ROOT/app/build/outputs/apk/tv/release/app-tv-release.apk" \
-   "$REPO_ROOT/dist/Dragonfly-TV-${VER}-android8plus-arm64.apk"
+  -PdragonflyAbis="arm64-v8a,armeabi-v7a" \
+  -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
+TV_APK="$REPO_ROOT/dist/Dragonfly-TV-${VER}-android-universal.apk"
+cp "$APP_ROOT/app/build/outputs/apk/tv/release/app-tv-release.apk" "$TV_APK"
 
-(cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleTvRelease \
-  -PdragonflyAbi=armeabi-v7a -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
-cp "$APP_ROOT/app/build/outputs/apk/tv/release/app-tv-release.apk" \
-   "$REPO_ROOT/dist/Dragonfly-TV-${VER}-android8plus-armv7.apk"
+"$APKSIGNER" verify --min-sdk-version 21 --print-certs "$MOBILE_APK"
+"$APKSIGNER" verify --min-sdk-version 19 --print-certs "$TV_APK"
 
-for apk in \
-  "$REPO_ROOT/dist/Dragonfly-Mobile-${VER}-android-arm64.apk" \
-  "$REPO_ROOT/dist/Dragonfly-TV-${VER}-android8plus-arm64.apk" \
-  "$REPO_ROOT/dist/Dragonfly-TV-${VER}-android8plus-armv7.apk"; do
-  "$APKSIGNER" verify --print-certs "$apk"
+echo "=== Badging Verification ==="
+for apk in "$MOBILE_APK" "$TV_APK"; do
+  echo "--- $apk ($(du -h "$apk" | cut -f1)) ---"
+  "$AAPT2" dump badging "$apk" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|leanback|application-label"
 done
-echo "NATIVE_ANDROID_APKS_READY"
+echo "UNIVERSAL_ANDROID_APKS_READY"

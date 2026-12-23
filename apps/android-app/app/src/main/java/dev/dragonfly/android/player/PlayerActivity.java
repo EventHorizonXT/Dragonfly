@@ -76,6 +76,8 @@ public class PlayerActivity extends AppCompatActivity {
     private String currentResolvedUrl = "";
     private HashMap<String, String> currentHeaders = new HashMap<>();
     private boolean forceLocalProxy = false;
+    private int decoderMode = ExoPlayerHolder.DECODER_AUTO;
+    private boolean autoSwitchedFfmpeg = false;
     private int scalingModeIdx = 0;
     private float currentSpeed = 1.0f;
 
@@ -92,6 +94,7 @@ public class PlayerActivity extends AppCompatActivity {
     private Button playPauseBtn;
     private Button speedBtn;
     private Button scaleBtn;
+    private Button decoderBtn;
     private Button proxyBtn;
     private Button qualityBtn;
     private Button lockBtn;
@@ -247,34 +250,48 @@ public class PlayerActivity extends AppCompatActivity {
         osd.setOrientation(LinearLayout.VERTICAL);
         osdRoot = osd;
 
-        // Top Bar (Eased Top Scrim + Cutout-Safe Padding)
+        // Top Bar (Apple TV floating translucent pills — leaves middle top open!)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackground(Theme.easedScrimTop());
-        Theme.applyTopInsetPadding(topBar, 20, 12, 20, 18);
+        Theme.applyTopInsetPadding(topBar, 18, 10, 18, 8);
 
-        ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x700B0E14, "返回");
+        LinearLayout leftPill = new LinearLayout(this);
+        leftPill.setOrientation(LinearLayout.HORIZONTAL);
+        leftPill.setGravity(Gravity.CENTER_VERTICAL);
+        leftPill.setBackground(Theme.roundedRect(0x620C101A, 0x36FFFFFF, 0.75f, 22f, this));
+        leftPill.setPadding(Theme.dp(this, 4), Theme.dp(this, 4), Theme.dp(this, 14), Theme.dp(this, 4));
+
+        ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x22FFFFFF, "返回");
         backBtn.setOnClickListener(v -> finish());
-        topBar.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
+        leftPill.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleView = Theme.makeTitle(this, detail.title, 17f);
+        titleView = Theme.makeTitle(this, detail.title, 14.5f);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
-        subtitleView = Theme.makeMuted(this, currentEpisodeLabel(), 12f);
+        subtitleView = Theme.makeMuted(this, currentEpisodeLabel(), 11f);
+        subtitleView.setTextColor(0xCCFFFFFF);
         subtitleView.setSingleLine(true);
         subtitleView.setEllipsize(TextUtils.TruncateAt.END);
         Theme.applyTabularNums(subtitleView);
         titleCol.addView(titleView);
         titleCol.addView(subtitleView);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tlp.leftMargin = Theme.dp(this, 12);
-        tlp.rightMargin = Theme.dp(this, 12);
-        topBar.addView(titleCol, tlp);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = Theme.dp(this, 10);
+        leftPill.addView(titleCol, tlp);
+
+        LinearLayout.LayoutParams lpLeft = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lpLeft.rightMargin = Theme.dp(this, 12);
+        FrameLayout leftHolder = new FrameLayout(this);
+        leftHolder.addView(leftPill, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
+        topBar.addView(leftHolder, lpLeft);
 
         LinearLayout extPill = Theme.makeIconPill(this, Icons.Name.EXTERNAL, "外部播放", null, false);
+        extPill.setBackground(Theme.roundedRect(0x620C101A, 0x36FFFFFF, 0.75f, 20f, this));
         extPill.setOnClickListener(v -> ExoPlayerHolder.openExternalPlayer(this, currentResolvedUrl, detail.title));
         topBar.addView(extPill);
 
@@ -285,11 +302,14 @@ public class PlayerActivity extends AppCompatActivity {
         midSpacer.setClickable(false);
         osd.addView(midSpacer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Bottom Controls Bar (Eased Bottom Scrim + Safe Insets + HorizontalScrollable Controls)
+        // Bottom Floating Apple TV Translucent Liquid Glass Capsule Dock (maximizes video viewport!)
+        FrameLayout bottomHost = new FrameLayout(this);
+        Theme.applyBottomInsetPadding(bottomHost, 16, 4, 16, 12, false);
+
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.VERTICAL);
-        bottomBar.setBackground(Theme.easedScrimBottom());
-        Theme.applyBottomInsetPadding(bottomBar, 20, 16, 20, 14, false);
+        bottomBar.setBackground(Theme.roundedRect(0x660C101A, 0x38FFFFFF, 0.85f, 24f, this));
+        bottomBar.setPadding(Theme.dp(this, 14), Theme.dp(this, 8), Theme.dp(this, 14), Theme.dp(this, 8));
 
         // Timeline row with tabular numerals (zero jitter!)
         LinearLayout timeRow = new LinearLayout(this);
@@ -378,6 +398,10 @@ public class PlayerActivity extends AppCompatActivity {
         scaleBtn.setOnClickListener(v -> cycleScaling());
         addActionBtn(actions, scaleBtn);
 
+        decoderBtn = Theme.makeChipButton(this, ExoPlayerHolder.decoderLabel(decoderMode), false);
+        decoderBtn.setOnClickListener(v -> toggleDecoderMode());
+        addActionBtn(actions, decoderBtn);
+
         proxyBtn = Theme.makeChipButton(this, "直连", false);
         proxyBtn.setOnClickListener(v -> toggleProxyMode());
         addActionBtn(actions, proxyBtn);
@@ -396,10 +420,18 @@ public class PlayerActivity extends AppCompatActivity {
         actScroll.addView(actions);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = Theme.dp(this, 10);
+        alp.topMargin = Theme.dp(this, 6);
         bottomBar.addView(actScroll, alp);
 
-        osd.addView(bottomBar, new LinearLayout.LayoutParams(
+        int maxDockPx = Theme.dp(this, 760);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int dockW = screenW > maxDockPx + Theme.dp(this, 48)
+                ? maxDockPx
+                : ViewGroup.LayoutParams.MATCH_PARENT;
+        bottomHost.addView(bottomBar, new FrameLayout.LayoutParams(
+                dockW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM));
+
+        osd.addView(bottomHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(osd, new FrameLayout.LayoutParams(
@@ -522,7 +554,7 @@ public class PlayerActivity extends AppCompatActivity {
         releasePlayer();
         hasPreparedCurrent = false;
         loadingSpinner.setVisibility(View.VISIBLE);
-        player = ExoPlayerHolder.create(this, headers);
+        player = ExoPlayerHolder.create(this, headers, decoderMode);
         playerView.setPlayer(player);
         playerView.setResizeMode(ExoPlayerHolder.videoScalingToResizeMode(scalingModeIdx));
         player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
@@ -552,18 +584,42 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
-                if (!forceLocalProxy && !url.startsWith("http://127.0.0.1") && !url.startsWith("proxy://")) {
-                    forceLocalProxy = true;
-                    proxyBtn.setText("代理去壳");
-                    Theme.styleChip(PlayerActivity.this, proxyBtn, true);
-                    showCenterBanner("直连异常，自动切换本地代理重试...");
-                    long retryPos = hasPreparedCurrent && player != null ? Math.max(0L, player.getCurrentPosition()) : resumeMs;
+                long retryPos = hasPreparedCurrent && player != null ? Math.max(0L, player.getCurrentPosition()) : resumeMs;
+
+                // Tier 1: Hardware decoder / audio / container issue -> automatic FFmpeg software fallback!
+                if (decoderMode == ExoPlayerHolder.DECODER_AUTO && !autoSwitchedFfmpeg && ExoPlayerHolder.isDecoderError(error)) {
+                    decoderMode = ExoPlayerHolder.DECODER_FFMPEG_PREFER;
+                    autoSwitchedFfmpeg = true;
+                    updateDecoderBtnVisual();
+                    showCenterBanner("硬解异常，已自动切换 FFmpeg 软解重试...");
                     handler.post(() -> {
                         if (!isFinishing()) startExoPlayback(url, headers, retryPos);
                     });
                     return;
                 }
-                showCenterBanner("播放失败(" + error.errorCode + ")，请切换线路或使用外部播放");
+                // Tier 2: Direct network/CDN issue -> automatic local media proxy retry!
+                if (!forceLocalProxy && !url.startsWith("http://127.0.0.1") && !url.startsWith("proxy://")) {
+                    forceLocalProxy = true;
+                    proxyBtn.setText("代理去壳");
+                    Theme.styleChip(PlayerActivity.this, proxyBtn, true);
+                    showCenterBanner("直连异常，自动切换本地代理重试...");
+                    handler.post(() -> {
+                        if (!isFinishing()) startExoPlayback(url, headers, retryPos);
+                    });
+                    return;
+                }
+                // Tier 3: Last-chance FFmpeg software fallback if not yet attempted
+                if (decoderMode == ExoPlayerHolder.DECODER_AUTO && !autoSwitchedFfmpeg) {
+                    decoderMode = ExoPlayerHolder.DECODER_FFMPEG_PREFER;
+                    autoSwitchedFfmpeg = true;
+                    updateDecoderBtnVisual();
+                    showCenterBanner("尝试切换 FFmpeg 软解兜底...");
+                    handler.post(() -> {
+                        if (!isFinishing()) startExoPlayback(url, headers, retryPos);
+                    });
+                    return;
+                }
+                showCenterBanner("播放失败(" + error.errorCode + ")，请切换线路或使用右上角外部播放");
                 setOsdVisible(true);
             }
         });
@@ -593,6 +649,38 @@ public class PlayerActivity extends AppCompatActivity {
         scheduleHideOsd();
     }
 
+    private void resetPerStreamFallbackFlags() {
+        forceLocalProxy = false;
+        autoSwitchedFfmpeg = false;
+        decoderMode = ExoPlayerHolder.DECODER_AUTO;
+        if (proxyBtn != null) {
+            proxyBtn.setText("直连");
+            Theme.styleChip(this, proxyBtn, false);
+        }
+        updateDecoderBtnVisual();
+    }
+
+    private void updateDecoderBtnVisual() {
+        if (decoderBtn != null) {
+            boolean sw = decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER;
+            decoderBtn.setText(ExoPlayerHolder.decoderLabel(decoderMode));
+            Theme.styleChip(this, decoderBtn, sw);
+        }
+    }
+
+    private void toggleDecoderMode() {
+        decoderMode = (decoderMode == ExoPlayerHolder.DECODER_AUTO)
+                ? ExoPlayerHolder.DECODER_FFMPEG_PREFER
+                : ExoPlayerHolder.DECODER_AUTO;
+        autoSwitchedFfmpeg = (decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER);
+        updateDecoderBtnVisual();
+        showCenterBanner("解码引擎：" + ExoPlayerHolder.decoderLabel(decoderMode));
+        long cur = player != null ? Math.max(0L, player.getCurrentPosition()) : 0L;
+        if (!currentResolvedUrl.isEmpty()) {
+            startExoPlayback(currentResolvedUrl, currentHeaders, cur);
+        }
+    }
+
     private void stepEpisode(int delta) {
         Models.PlayLine line = detail.playLines.get(lineIndex);
         int next = episodeIndex + delta;
@@ -601,9 +689,7 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
         episodeIndex = next;
-        forceLocalProxy = false;
-        proxyBtn.setText("直连");
-        Theme.styleChip(this, proxyBtn, false);
+        resetPerStreamFallbackFlags();
         resolveAndPlayCurrent(0L);
     }
 
@@ -617,9 +703,7 @@ public class PlayerActivity extends AppCompatActivity {
                 .setTitle("选择剧集（" + line.flag + "）")
                 .setItems(names, (d, which) -> {
                     episodeIndex = which;
-                    forceLocalProxy = false;
-                    proxyBtn.setText("直连");
-                    Theme.styleChip(this, proxyBtn, false);
+                    resetPerStreamFallbackFlags();
                     resolveAndPlayCurrent(0L);
                 })
                 .show();
@@ -638,9 +722,7 @@ public class PlayerActivity extends AppCompatActivity {
                     lineIndex = which;
                     Models.PlayLine nextLine = detail.playLines.get(lineIndex);
                     if (episodeIndex >= nextLine.episodes.size()) episodeIndex = 0;
-                    forceLocalProxy = false;
-                    proxyBtn.setText("直连");
-                    Theme.styleChip(this, proxyBtn, false);
+                    resetPerStreamFallbackFlags();
                     resolveAndPlayCurrent(curPos);
                 })
                 .show();

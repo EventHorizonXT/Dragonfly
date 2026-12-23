@@ -144,7 +144,7 @@ pub fn tv_push_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .py(px(13.0))
                                     .rounded(px(12.0))
                                     .cursor_pointer()
-                                    .bg(rgb(0xf5a524))
+                                    .bg(rgb(0x4a9eff))
                                     .border_2()
                                     .border_color(move || {
                                         if focus.is(TvZone::PushModal, 0) {
@@ -157,12 +157,12 @@ pub fn tv_push_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         focus.close_push_modal(store);
                                         store.load_demo_subscription();
                                     })
-                                    .child(tv_icon(TvIcon::Sparkles, 18.0, "#0B0E14"))
+                                    .child(tv_icon(TvIcon::Sparkles, 18.0, "#06111E"))
                                     .child(
                                         text("载入测试订阅")
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0x0b0e14)),
+                                            .text_color(rgb(0x06111e)),
                                     ),
                             )
                             .child(

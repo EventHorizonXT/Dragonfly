@@ -346,16 +346,16 @@ const MOBILE_PUSH_HTML: &str = r#"<!doctype html>
 <title>Dragonfly · 手机扫码推送</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;padding:24px 18px;background:#0e1117;color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
-.card{max-width:480px;margin:0 auto;background:#181c26;border:1px solid #262c3b;border-radius:16px;padding:20px}
+body{margin:0;padding:24px 18px;background:#080a0f;color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+.card{max-width:480px;margin:0 auto;background:#10141e;border:1px solid #262c3b;border-radius:16px;padding:20px}
 h1{margin:0 0 6px;font-size:20px}
 p{margin:0 0 18px;color:#9ca3af;font-size:13px}
 .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
 .tab{padding:10px 6px;border-radius:10px;border:1px solid #2a3142;background:#121620;color:#cbd5e1;font-size:13px;cursor:pointer}
-.tab.active{background:#38bdf8;color:#081018;border-color:#38bdf8;font-weight:700}
+.tab.active{background:#38d9c0;color:#06111e;border-color:#38d9c0;font-weight:700}
 textarea{width:100%;min-height:92px;padding:12px;border-radius:12px;border:1px solid #2a3142;background:#0c0f15;color:#fff;font-size:15px;resize:vertical}
-button.send{width:100%;margin-top:12px;padding:13px;border-radius:12px;border:none;background:#f5a524;color:#0a0c10;font-size:16px;font-weight:700;cursor:pointer}
-#msg{margin-top:12px;font-size:13px;color:#38bdf8;min-height:20px}
+button.send{width:100%;margin-top:12px;padding:13px;border-radius:12px;border:none;background:#4a9eff;color:#06111e;font-size:16px;font-weight:700;cursor:pointer}
+#msg{margin-top:12px;font-size:13px;color:#7cc0ff;min-height:20px}
 </style>
 </head>
 <body>

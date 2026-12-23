@@ -7,11 +7,22 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::design::{
-    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
-    segmented_control, segmented_control_enabled, toggle_switch,
+    ButtonVariant, GlassConfig, Radius, app_button, is_store_dark, segmented_control,
+    segmented_control_enabled, toggle_switch,
 };
 use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
+
+fn settings_card() -> View {
+    view()
+        .p(px(18.0))
+        .gap(px(12.0))
+        .rounded(px(Radius::CARD))
+        .border_curve(BorderCurve::Continuous)
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+}
 
 pub fn settings_view(store: AppStore) -> impl IntoElement {
     scroll().flex_1().child(
@@ -23,7 +34,8 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                     px(24.0)
                 }
             })
-            .pb(px(24.0))
+            .pt(px(80.0))
+            .pb(px(32.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
@@ -38,7 +50,9 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                     .w(px(col_w))
                     .gap(px(20.0))
                     .child(appearance_card(store))
-                    .child(status_and_push_card(store));
+                    .child(status_and_push_card(store))
+                    .child(lan_jar_bridge_card(store))
+                    .child(dev_layout_preview_card(store));
 
                 let right_col = view()
                     .w(px(col_w))
@@ -75,37 +89,20 @@ fn appearance_card(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let cfg = GlassConfig::from_store(store);
         let solid = cfg.reduce_transparency;
-        let layout_opts = vec![
-            (
-                "auto".to_string(),
-                "自动".to_string(),
-                "btn-layout-auto".to_string(),
-            ),
-            (
-                "desktop".to_string(),
-                "桌面端".to_string(),
-                "btn-layout-desktop".to_string(),
-            ),
-            (
-                "tv".to_string(),
-                "TV 大屏".to_string(),
-                "btn-layout-tv".to_string(),
-            ),
-            (
-                "mobile".to_string(),
-                "移动端".to_string(),
-                "btn-layout-mobile".to_string(),
-            ),
-        ];
         let appearance_opts = vec![
             (
+                "system".to_string(),
+                "跟随系统".to_string(),
+                "btn-appearance-system".to_string(),
+            ),
+            (
                 "dark".to_string(),
-                "深色影院".to_string(),
+                "深空钛黑".to_string(),
                 "btn-appearance-dark".to_string(),
             ),
             (
                 "light".to_string(),
-                "浅色画廊".to_string(),
+                "冰雾浅色".to_string(),
                 "btn-appearance-light".to_string(),
             ),
         ];
@@ -127,29 +124,17 @@ fn appearance_card(store: AppStore) -> impl IntoElement {
             ),
         ];
 
-        let card = view()
-            .p(px(18.0))
+        settings_card()
             .gap(px(14.0))
-            .rounded(px(Radius::CARD))
             .child(
-                text("界面形态与外观")
+                text("外观与显示")
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || theme().card_foreground),
             )
             .child(setting_row(
-                "界面形态",
-                "自动识别或手动切换桌面 / TV / 移动壳。",
-                segmented_control(
-                    layout_opts,
-                    move || store.layout_override.get(),
-                    move |mode| store.set_layout_override(&mode),
-                ),
-            ))
-            .child(view().h(px(1.0)).bg(move || theme().border.opacity(0.6)))
-            .child(setting_row(
                 "外观主题",
-                "深色影院或浅色画廊。",
+                "跟随系统自动昼夜切换，或手动锁定深空钛黑 / 冰雾浅色。",
                 segmented_control(
                     appearance_opts,
                     move || store.appearance_mode.get(),
@@ -191,8 +176,7 @@ fn appearance_card(store: AppStore) -> impl IntoElement {
                 "减弱透明度（实色高对比）",
                 "移除全部模糊、阴影与原生半透明侧栏。",
                 move |enabled| store.set_reduce_transparency(enabled),
-            ));
-        apply_liquid_glass(card, GlassKind::Panel, cfg)
+            ))
     })
 }
 
@@ -209,10 +193,7 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
             .active_repo
             .with(|r| r.as_ref().map(|x| x.lives.len()).unwrap_or(0));
 
-        let card = view()
-            .p(px(18.0))
-            .gap(px(12.0))
-            .rounded(px(Radius::CARD))
+        settings_card()
             .child(
                 text("播放器与订阅状态")
                     .text_base()
@@ -280,39 +261,332 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
                                     .text_color(move || theme().secondary_foreground),
                             ),
                     ),
-            );
-        apply_liquid_glass(card, GlassKind::Panel, cfg)
+            )
     })
 }
 
-fn cloud_drive_card(store: AppStore) -> impl IntoElement {
-    let reveal_secrets = signal(false);
+fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
+    let expanded = signal(false);
     dynamic(move || {
-        let cfg = GlassConfig::from_store(store);
-        let masked = !reveal_secrets.get();
-        let card = view()
-            .p(px(18.0))
-            .gap(px(10.0))
-            .rounded(px(Radius::CARD))
+        let is_open = expanded.get();
+        let is_dark = is_store_dark(store);
+        let connected = !store.remote_jar_bridge_url.get().trim().is_empty();
+        settings_card()
             .child(
-                view()
+                button()
+                    .test_id("btn-toggle-jar-bridge-card")
+                    .w_full()
                     .flex_row()
                     .justify_between()
                     .items_center()
                     .gap_2()
+                    .cursor_pointer()
+                    .on_press(move || expanded.update(|v| *v = !*v))
                     .child(
-                        text("网盘账号预配置（夸克 / UC / 阿里 / 115 / B站）")
+                        view()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .number_of_lines(1)
-                            .text_color(move || theme().card_foreground),
+                            .gap(px(3.0))
+                            .child(
+                                text("局域网安卓爬虫桥（T4 Bridge）")
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(move || store.remote_jar_bridge_status.get())
+                                    .test_id("jar-bridge-status")
+                                    .text_xs()
+                                    .number_of_lines(2)
+                                    .text_color(move || theme().muted_foreground),
+                            ),
                     )
                     .child(
                         view()
                             .flex_row()
                             .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                text(if is_open {
+                                    "收起"
+                                } else if connected {
+                                    "已配置"
+                                } else {
+                                    "展开配置"
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().accent_foreground),
+                            )
+                            .child(app_icon(
+                                if is_open {
+                                    AppIcon::ChevronDown
+                                } else {
+                                    AppIcon::Shared(TvIcon::ChevronRight)
+                                },
+                                14.0,
+                                IconColors::muted(is_dark),
+                            )),
+                    ),
+            )
+            .child(is_open.then(|| {
+                view()
+                    .pt_1()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(form_field(
+                                "安卓端桥接地址",
+                                input()
+                                    .test_id("input-jar-bridge-url")
+                                    .value(store.remote_jar_bridge_url)
+                                    .on_change(move |v: &str| {
+                                        store.remote_jar_bridge_url.set(v.to_string())
+                                    })
+                                    .placeholder("http://192.168.1.8:9978")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            ))
+                            .child(form_field(
+                                "安全配对码（PIN，选填）",
+                                input()
+                                    .test_id("input-jar-bridge-pin")
+                                    .masked(true)
+                                    .value(store.remote_jar_bridge_pin)
+                                    .on_change(move |v: &str| {
+                                        store.remote_jar_bridge_pin.set(v.to_string())
+                                    })
+                                    .placeholder("安卓端显示的 6 位 PIN")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(app_button(
+                                "btn-clear-jar-bridge",
+                                ButtonVariant::Secondary,
+                                "断开",
+                                move || {
+                                    store.remote_jar_bridge_url.set(String::new());
+                                    store.remote_jar_bridge_pin.set(String::new());
+                                    store.save_remote_jar_bridge_settings();
+                                },
+                            ))
+                            .child(app_button(
+                                "btn-save-jar-bridge",
+                                ButtonVariant::Primary,
+                                "保存并启用",
+                                move || store.save_remote_jar_bridge_settings(),
+                            )),
+                    )
+            }))
+    })
+}
+
+fn cloud_drive_card(store: AppStore) -> impl IntoElement {
+    let expanded = signal(false);
+    let reveal_secrets = signal(false);
+    dynamic(move || {
+        let is_open = expanded.get();
+        let is_dark = is_store_dark(store);
+        let masked = !reveal_secrets.get();
+        let configured_count = [
+            store.cloud_quark_cookie.get(),
+            store.cloud_uc_cookie.get(),
+            store.cloud_ali_token.get(),
+            store.cloud_115_cookie.get(),
+            store.cloud_bili_cookie.get(),
+        ]
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .count();
+
+        settings_card()
+            .gap(px(10.0))
+            .child(
+                button()
+                    .test_id("btn-toggle-cloud-drive-card")
+                    .w_full()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_press(move || expanded.update(|v| *v = !*v))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(3.0))
+                            .child(
+                                text("网盘账号预配置")
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(move || store.cloud_drive_status.get())
+                                    .test_id("cloud-drive-status")
+                                    .text_xs()
+                                    .number_of_lines(2)
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                text(if is_open {
+                                    "收起".to_string()
+                                } else if configured_count > 0 {
+                                    format!("已配置 {configured_count} 项")
+                                } else {
+                                    "展开配置".to_string()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .tabular_nums()
+                                .text_color(move || theme().accent_foreground),
+                            )
+                            .child(app_icon(
+                                if is_open {
+                                    AppIcon::ChevronDown
+                                } else {
+                                    AppIcon::Shared(TvIcon::ChevronRight)
+                                },
+                                14.0,
+                                IconColors::muted(is_dark),
+                            )),
+                    ),
+            )
+            .child(is_open.then(|| {
+                view()
+                    .pt_1()
+                    .gap(px(10.0))
+                    .child(form_field(
+                        "夸克网盘 Cookie",
+                        input()
+                            .test_id("input-cloud-quark")
+                            .masked(masked)
+                            .value(store.cloud_quark_cookie)
+                            .on_change(move |v: &str| store.cloud_quark_cookie.set(v.to_string()))
+                            .placeholder("粘贴夸克网页端 Cookie（含 __pus / __kp）")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    ))
+                    .child(form_field(
+                        "UC 网盘 Cookie",
+                        input()
+                            .test_id("input-cloud-uc")
+                            .masked(masked)
+                            .value(store.cloud_uc_cookie)
+                            .on_change(move |v: &str| store.cloud_uc_cookie.set(v.to_string()))
+                            .placeholder("粘贴 UC 网盘 Cookie")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(form_field(
+                                "阿里云盘 Refresh Token",
+                                input()
+                                    .test_id("input-cloud-ali")
+                                    .masked(masked)
+                                    .value(store.cloud_ali_token)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_ali_token.set(v.to_string())
+                                    })
+                                    .placeholder("32位 Refresh Token")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            ))
+                            .child(form_field(
+                                "115 网盘 Cookie",
+                                input()
+                                    .test_id("input-cloud-115")
+                                    .masked(masked)
+                                    .value(store.cloud_115_cookie)
+                                    .on_change(move |v: &str| {
+                                        store.cloud_115_cookie.set(v.to_string())
+                                    })
+                                    .placeholder("UID / CID / SEID")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().input)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )),
+                    )
+                    .child(form_field(
+                        "哔哩哔哩 Cookie（SESSDATA）",
+                        input()
+                            .test_id("input-cloud-bili")
+                            .masked(masked)
+                            .value(store.cloud_bili_cookie)
+                            .on_change(move |v: &str| store.cloud_bili_cookie.set(v.to_string()))
+                            .placeholder("粘贴 B站 Cookie（解锁高画质）")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().muted)
+                            .border_1()
+                            .border_color(move || theme().input)
+                            .text_sm()
+                            .text_color(move || theme().foreground),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
                             .gap_2()
                             .child(app_button(
                                 "btn-toggle-cloud-reveal",
@@ -330,116 +604,14 @@ fn cloud_drive_card(store: AppStore) -> impl IntoElement {
                                 "保存凭据",
                                 move || store.save_cloud_drive_settings(),
                             )),
-                    ),
-            )
-            .child(
-                text(move || store.cloud_drive_status.get())
-                    .test_id("cloud-drive-status")
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(form_field(
-                "夸克网盘 Cookie",
-                input()
-                    .test_id("input-cloud-quark")
-                    .masked(masked)
-                    .value(store.cloud_quark_cookie)
-                    .on_change(move |v: &str| store.cloud_quark_cookie.set(v.to_string()))
-                    .placeholder("粘贴夸克网页端 Cookie（含 __pus / __kp）")
-                    .px_3()
-                    .py_2()
-                    .rounded(px(Radius::BADGE))
-                    .bg(move || theme().muted)
-                    .border_1()
-                    .border_color(move || theme().input)
-                    .text_sm()
-                    .text_color(move || theme().foreground),
-            ))
-            .child(form_field(
-                "UC 网盘 Cookie",
-                input()
-                    .test_id("input-cloud-uc")
-                    .masked(masked)
-                    .value(store.cloud_uc_cookie)
-                    .on_change(move |v: &str| store.cloud_uc_cookie.set(v.to_string()))
-                    .placeholder("粘贴 UC 网盘 Cookie")
-                    .px_3()
-                    .py_2()
-                    .rounded(px(Radius::BADGE))
-                    .bg(move || theme().muted)
-                    .border_1()
-                    .border_color(move || theme().input)
-                    .text_sm()
-                    .text_color(move || theme().foreground),
-            ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(10.0))
-                    .child(form_field(
-                        "阿里云盘 Refresh Token",
-                        input()
-                            .test_id("input-cloud-ali")
-                            .masked(masked)
-                            .value(store.cloud_ali_token)
-                            .on_change(move |v: &str| store.cloud_ali_token.set(v.to_string()))
-                            .placeholder("32位 Refresh Token")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .border_1()
-                            .border_color(move || theme().input)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    ))
-                    .child(form_field(
-                        "115 网盘 Cookie",
-                        input()
-                            .test_id("input-cloud-115")
-                            .masked(masked)
-                            .value(store.cloud_115_cookie)
-                            .on_change(move |v: &str| store.cloud_115_cookie.set(v.to_string()))
-                            .placeholder("UID / CID / SEID")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(Radius::BADGE))
-                            .bg(move || theme().muted)
-                            .border_1()
-                            .border_color(move || theme().input)
-                            .text_sm()
-                            .text_color(move || theme().foreground),
-                    )),
-            )
-            .child(form_field(
-                "哔哩哔哩 Cookie（SESSDATA）",
-                input()
-                    .test_id("input-cloud-bili")
-                    .masked(masked)
-                    .value(store.cloud_bili_cookie)
-                    .on_change(move |v: &str| store.cloud_bili_cookie.set(v.to_string()))
-                    .placeholder("粘贴 B站 Cookie（解锁高画质）")
-                    .px_3()
-                    .py_2()
-                    .rounded(px(Radius::BADGE))
-                    .bg(move || theme().muted)
-                    .border_1()
-                    .border_color(move || theme().input)
-                    .text_sm()
-                    .text_color(move || theme().foreground),
-            ));
-        apply_liquid_glass(card, GlassKind::Panel, cfg)
+                    )
+            }))
     })
 }
 
 fn webdav_card(store: AppStore) -> impl IntoElement {
     dynamic(move || {
-        let cfg = GlassConfig::from_store(store);
-        let card = view()
-            .p(px(18.0))
-            .gap(px(12.0))
-            .rounded(px(Radius::CARD))
+        settings_card()
             .child(
                 view()
                     .flex_row()
@@ -457,7 +629,7 @@ fn webdav_card(store: AppStore) -> impl IntoElement {
                     )
                     .child(app_button(
                         "btn-webdav-sync",
-                        ButtonVariant::Primary,
+                        ButtonVariant::Secondary,
                         "立即同步",
                         move || store.sync_webdav_now(),
                     )),
@@ -538,19 +710,14 @@ fn webdav_card(store: AppStore) -> impl IntoElement {
                             .text_sm()
                             .text_color(move || theme().foreground),
                     )),
-            );
-        apply_liquid_glass(card, GlassKind::Panel, cfg)
+            )
     })
 }
 
 fn logs_card(store: AppStore) -> impl IntoElement {
     dynamic(move || {
-        let cfg = GlassConfig::from_store(store);
-        let is_dark = cfg.is_dark;
-        let card = view()
-            .p(px(18.0))
-            .gap(px(12.0))
-            .rounded(px(Radius::CARD))
+        let is_dark = is_store_dark(store);
+        settings_card()
             .child(
                 view()
                     .flex_row()
@@ -590,36 +757,18 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                                     .gap(px(6.0))
                                     .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
-                                    .bg(move || {
-                                        if is_dark {
-                                            theme().primary
-                                        } else {
-                                            theme().accent_foreground
-                                        }
-                                    })
+                                    .bg(move || theme().secondary)
+                                    .border_1()
+                                    .border_color(move || theme().border)
                                     .cursor_pointer()
                                     .on_press(move || store.export_logs())
-                                    .child(app_icon(
-                                        AppIcon::Export,
-                                        15.0,
-                                        if is_dark {
-                                            IconColors::primary_fg(true)
-                                        } else {
-                                            IconColors::white()
-                                        },
-                                    ))
+                                    .child(app_icon(AppIcon::Export, 15.0, IconColors::fg(is_dark)))
                                     .child(
                                         text("导出日志")
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .number_of_lines(1)
-                                            .text_color(move || {
-                                                if is_dark {
-                                                    theme().primary_foreground
-                                                } else {
-                                                    AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                                }
-                                            }),
+                                            .text_color(move || theme().secondary_foreground),
                                     ),
                             ),
                     ),
@@ -648,8 +797,7 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                             .text_color(move || theme().muted_foreground)
                     })))
                     .into_element()
-            }));
-        apply_liquid_glass(card, GlassKind::Panel, cfg)
+            }))
     })
 }
 
@@ -676,6 +824,75 @@ fn setting_row(
                 ),
         )
         .child(control)
+}
+
+fn dev_layout_preview_card(store: AppStore) -> impl IntoElement {
+    let expanded = signal(false);
+    dynamic(move || {
+        let is_open = expanded.get();
+        let is_dark = is_store_dark(store);
+        let layout_opts = vec![
+            (
+                "auto".to_string(),
+                "自动".to_string(),
+                "btn-layout-auto".to_string(),
+            ),
+            (
+                "desktop".to_string(),
+                "桌面端".to_string(),
+                "btn-layout-desktop".to_string(),
+            ),
+            (
+                "tv".to_string(),
+                "TV 大屏".to_string(),
+                "btn-layout-tv".to_string(),
+            ),
+            (
+                "mobile".to_string(),
+                "移动端".to_string(),
+                "btn-layout-mobile".to_string(),
+            ),
+        ];
+        view()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .rounded(px(Radius::CARD))
+            .bg(move || theme().card.opacity(0.65))
+            .border_1()
+            .border_color(move || theme().border.opacity(0.6))
+            .child(
+                button()
+                    .test_id("btn-toggle-dev-layout")
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_press(move || expanded.update(|v| *v = !*v))
+                    .child(
+                        text("高级 · 开发者布局预览（默认自动识别设备）")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(app_icon(
+                        if is_open {
+                            AppIcon::ChevronDown
+                        } else {
+                            AppIcon::Shared(TvIcon::ChevronRight)
+                        },
+                        14.0,
+                        IconColors::muted(is_dark),
+                    )),
+            )
+            .child(is_open.then(|| {
+                segmented_control(
+                    layout_opts,
+                    move || store.layout_override.get(),
+                    move |mode| store.set_layout_override(&mode),
+                )
+            }))
+    })
 }
 
 fn form_field(label: &'static str, control: impl IntoElement) -> impl IntoElement {

@@ -6,10 +6,7 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
-use crate::design::{
-    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, apply_native_sidebar_backdrop,
-    inner_radius,
-};
+use crate::design::{GlassConfig, Motion, Radius, apply_native_sidebar_backdrop};
 use crate::layouts::desktop::is_sidebar_collapsed;
 use crate::router::Route;
 use crate::state::AppStore;
@@ -48,93 +45,97 @@ fn desktop_sidebar_inner(store: AppStore, collapsed: bool, is_drawer: bool) -> i
             }
         })
         .child(
-            view()
-                .gap(px(20.0))
-                .child(
-                    // Top brand header row (h=48): 3D Dragonfly logo + wordmark
-                    view()
-                        .h(px(48.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.0))
-                        .px(px(if collapsed { 0.0 } else { 4.0 }))
-                        .child(brand_logo(32.0))
-                        .child((!collapsed).then(|| {
-                            view().flex_1().min_w(px(0.0)).child(
-                                text("Dragonfly · 蜻蜓")
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .number_of_lines(1)
-                                    .text_color(move || theme().foreground),
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
+                    .gap(px(20.0))
+                    .child(
+                        // Top brand header row (h=48): 3D Dragonfly logo + wordmark
+                        view()
+                            .h(px(48.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
+                            .px(px(if collapsed { 0.0 } else { 4.0 }))
+                            .child(brand_logo(32.0))
+                            .child((!collapsed).then(|| {
+                                view().flex_1().min_w(px(0.0)).child(
+                                    text("Dragonfly · 蜻蜓")
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .number_of_lines(1)
+                                        .text_color(move || theme().foreground),
+                                )
+                            })),
+                    )
+                    .child(
+                        view()
+                            .gap(px(16.0))
+                            .child(
+                                // Primary navigation group
+                                view()
+                                    .gap(px(4.0))
+                                    .child(nav_item(
+                                        store,
+                                        "nav-discover",
+                                        "发现",
+                                        AppIcon::Shared(TvIcon::Vod),
+                                        Route::Discover,
+                                        collapsed,
+                                        is_dark,
+                                    ))
+                                    .child(nav_item(
+                                        store,
+                                        "nav-search",
+                                        "聚合搜索",
+                                        AppIcon::Shared(TvIcon::Search),
+                                        Route::Search,
+                                        collapsed,
+                                        is_dark,
+                                    ))
+                                    .child(nav_item(
+                                        store,
+                                        "nav-live",
+                                        "电视直播",
+                                        AppIcon::Shared(TvIcon::Live),
+                                        Route::Live,
+                                        collapsed,
+                                        is_dark,
+                                    )),
                             )
-                        })),
-                )
-                .child(
-                    view()
-                        .gap(px(16.0))
-                        .child(
-                            // Primary navigation group
-                            view()
-                                .gap(px(4.0))
-                                .child(nav_item(
-                                    store,
-                                    "nav-discover",
-                                    "发现",
-                                    AppIcon::Shared(TvIcon::Vod),
-                                    Route::Discover,
-                                    collapsed,
-                                    is_dark,
-                                ))
-                                .child(nav_item(
-                                    store,
-                                    "nav-search",
-                                    "聚合搜索",
-                                    AppIcon::Shared(TvIcon::Search),
-                                    Route::Search,
-                                    collapsed,
-                                    is_dark,
-                                ))
-                                .child(nav_item(
-                                    store,
-                                    "nav-live",
-                                    "电视直播",
-                                    AppIcon::Shared(TvIcon::Live),
-                                    Route::Live,
-                                    collapsed,
-                                    is_dark,
-                                )),
-                        )
-                        .child(view().h(px(1.0)).bg(move || theme().sidebar_border))
-                        .child(
-                            // Library group
-                            view()
-                                .gap(px(4.0))
-                                .child(nav_item(
-                                    store,
-                                    "nav-history",
-                                    "观看历史",
-                                    AppIcon::Shared(TvIcon::History),
-                                    Route::History,
-                                    collapsed,
-                                    is_dark,
-                                ))
-                                .child(nav_item(
-                                    store,
-                                    "nav-favorites",
-                                    "我的收藏",
-                                    AppIcon::Shared(TvIcon::Favorite),
-                                    Route::Favorites,
-                                    collapsed,
-                                    is_dark,
-                                )),
-                        ),
-                ),
+                            .child(view().h(px(1.0)).bg(move || theme().sidebar_border))
+                            .child(
+                                // Library group
+                                view()
+                                    .gap(px(4.0))
+                                    .child(nav_item(
+                                        store,
+                                        "nav-history",
+                                        "观看历史",
+                                        AppIcon::Shared(TvIcon::History),
+                                        Route::History,
+                                        collapsed,
+                                        is_dark,
+                                    ))
+                                    .child(nav_item(
+                                        store,
+                                        "nav-favorites",
+                                        "我的收藏",
+                                        AppIcon::Shared(TvIcon::Favorite),
+                                        Route::Favorites,
+                                        collapsed,
+                                        is_dark,
+                                    )),
+                            ),
+                    ),
+            ),
         )
         .child(
-            // Bottom section: Settings + Active Repo card
+            // Bottom section (Apple HIG macOS Sidebar: keep bottom edge calm — no bulky blue primary card;
+            // subscription management lives cleanly in the floating top Command Bar).
             view()
-                .gap(px(10.0))
+                .gap(px(6.0))
+                .child(view().h(px(1.0)).bg(move || theme().sidebar_border))
                 .child(nav_item(
                     store,
                     "nav-settings",
@@ -143,101 +144,7 @@ fn desktop_sidebar_inner(store: AppStore, collapsed: bool, is_drawer: bool) -> i
                     Route::Settings,
                     collapsed,
                     is_dark,
-                ))
-                .child(if collapsed {
-                    button()
-                        .test_id("btn-open-repo-modal")
-                        .accessibility_label("管理订阅")
-                        .w(px(44.0))
-                        .h(px(44.0))
-                        .rounded(px(Radius::CONTROL))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || theme().primary)
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_press(move || {
-                            store.app_push_modal_open.set(false);
-                            store.repo_modal_open.set(true);
-                        })
-                        .child(app_icon(
-                            AppIcon::Shared(TvIcon::Folder),
-                            20.0,
-                            IconColors::primary_fg(is_dark),
-                        ))
-                        .into_element()
-                } else {
-                    let card_r = Radius::CARD;
-                    let pad = 10.0;
-                    let btn_r = inner_radius(card_r, pad);
-                    let repo_card = view()
-                        .p(px(pad))
-                        .gap_2()
-                        .rounded(px(card_r))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(app_icon(
-                                    AppIcon::Shared(TvIcon::Folder),
-                                    16.0,
-                                    IconColors::accent_fg(is_dark),
-                                ))
-                                .child(
-                                    text(move || {
-                                        store
-                                            .active_repo
-                                            .with(|r| r.as_ref().map(|repo| repo.name.clone()))
-                                            .unwrap_or_else(|| "未配置仓库".to_string())
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .number_of_lines(1)
-                                    .flex_1()
-                                    .text_color(move || theme().foreground),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("btn-open-repo-modal")
-                                .accessibility_label("管理订阅")
-                                .h(px(36.0))
-                                .px_3()
-                                .rounded(px(btn_r))
-                                .border_curve(BorderCurve::Continuous)
-                                .bg(move || {
-                                    if is_dark {
-                                        theme().primary
-                                    } else {
-                                        theme().accent_foreground
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .transition_colors()
-                                .duration(Motion::DUR_FAST)
-                                .active(|s| s.opacity(0.82))
-                                .on_press(move || {
-                                    store.app_push_modal_open.set(false);
-                                    store.repo_modal_open.set(true);
-                                })
-                                .child(
-                                    text("管理订阅")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || {
-                                            if is_dark {
-                                                theme().primary_foreground
-                                            } else {
-                                                AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                            }
-                                        }),
-                                ),
-                        );
-                    apply_liquid_glass(repo_card, GlassKind::Panel, cfg).into_element()
-                }),
+                )),
         );
 
     if is_drawer {

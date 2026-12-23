@@ -45,13 +45,13 @@ const KB_ACTION_KEYS: [ActionKeySpec; 6] = [
     ActionKeySpec {
         test_id: "tv-kb-hot",
         icon: TvIcon::Sparkles,
-        icon_hex: "#FBBF24",
+        icon_hex: "#7CC0FF",
         accent: false,
     },
     ActionKeySpec {
         test_id: "tv-kb-search",
         icon: TvIcon::Search,
-        icon_hex: "#0B0E14",
+        icon_hex: "#06111E",
         accent: true,
     },
     ActionKeySpec {
@@ -122,7 +122,7 @@ fn fongmi_keyboard_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         if store.search_query.with(String::is_empty) {
                             AdaptiveColor::rgb(0x64748b, 0x64748b)
                         } else {
-                            AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                            AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                         }
                     }),
                 )
@@ -131,7 +131,7 @@ fn fongmi_keyboard_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .w(px(3.0))
                         .h(px(22.0))
                         .rounded(px(2.0))
-                        .bg(rgb(0xf5a524)),
+                        .bg(rgb(0x4a9eff)),
                 ),
         )
         // Row 0: 6 Vector Icon Action Keys
@@ -156,7 +156,7 @@ fn fongmi_keyboard_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             if is_focused() {
                                 AdaptiveColor::rgb(0xffffff, 0xffffff)
                             } else if spec.accent {
-                                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                             } else {
                                 AdaptiveColor::rgb(0x161c2b, 0x161c2b)
                             }
@@ -164,7 +164,7 @@ fn fongmi_keyboard_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .border_2()
                         .border_color(move || {
                             if is_focused() {
-                                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                             } else {
                                 AdaptiveColor::rgb(0x252f45, 0x252f45)
                             }
@@ -219,7 +219,7 @@ fn fongmi_keyboard_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .border_2()
                                 .border_color(move || {
                                     if is_focused() {
-                                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                     } else {
                                         AdaptiveColor::rgb(0x222a3d, 0x222a3d)
                                     }
@@ -274,12 +274,12 @@ fn fongmi_results_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(tv_icon(TvIcon::Refresh, 15.0, "#F5A524"))
+                            .child(tv_icon(TvIcon::Refresh, 15.0, "#4A9EFF"))
                             .child(
                                 text("并发查询中")
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xf5a524)),
+                                    .text_color(rgb(0x7cc0ff)),
                             )
                     })),
             )
@@ -297,7 +297,7 @@ fn fongmi_results_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(tv_icon(TvIcon::Sparkles, 16.0, "#FBBF24"))
+                                .child(tv_icon(TvIcon::Sparkles, 16.0, "#7CC0FF"))
                                 .child(
                                     text("热门与最近搜索（按 OK 一键聚合搜片）")
                                         .text_size(px(15.0))
@@ -328,7 +328,7 @@ fn fongmi_results_pane(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .border_2()
                                     .border_color(move || {
                                         if is_focused() {
-                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                         } else {
                                             AdaptiveColor::rgb(0x263047, 0x263047)
                                         }

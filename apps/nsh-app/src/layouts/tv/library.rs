@@ -96,6 +96,11 @@ pub fn tv_history_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         let sk = item.site_key.clone();
                         let vid = item.vod_id.clone();
                         let art = cinema_poster_art_svg(&item.title, 282, 160);
+                        let real_cover = item
+                            .poster
+                            .as_deref()
+                            .filter(|u| crate::components::media_art::is_fetchable_cover(u))
+                            .map(crate::components::media_art::resolve_cover_url);
                         let progress_ratio = if item.duration_ms > 0 {
                             (item.position_ms.max(0) as f32 / item.duration_ms as f32)
                                 .clamp(0.05, 1.0)
@@ -129,7 +134,7 @@ pub fn tv_history_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             .outline(px(2.5))
                             .outline_color(move || {
                                 if is_focused() {
-                                    AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                    AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                 } else {
                                     AdaptiveColor::TRANSPARENT
                                 }
@@ -152,6 +157,14 @@ pub fn tv_history_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .w(px(282.0))
                                             .h(px(156.0)),
                                     )
+                                    .child(real_cover.map(|cover_url| {
+                                        image(cover_url)
+                                            .absolute()
+                                            .inset_0()
+                                            .w(px(282.0))
+                                            .h(px(156.0))
+                                            .object_fit(ResizeMode::Cover)
+                                    }))
                                     .child(
                                         view()
                                             .absolute()
@@ -164,7 +177,7 @@ pub fn tv_history_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 view()
                                                     .h_full()
                                                     .w(relative(progress_ratio))
-                                                    .bg(rgb(0xf5a524)),
+                                                    .bg(rgb(0x4a9eff)),
                                             ),
                                     ),
                             )
@@ -235,6 +248,11 @@ pub fn tv_favorites_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         let sk = item.site_key.clone();
                         let vid = item.vod_id.clone();
                         let art = cinema_poster_art_svg(&item.title, 282, 160);
+                        let real_cover = item
+                            .poster
+                            .as_deref()
+                            .filter(|u| crate::components::media_art::is_fetchable_cover(u))
+                            .map(crate::components::media_art::resolve_cover_url);
                         let remarks = item.remarks.unwrap_or_else(|| "已收藏".to_string());
 
                         view()
@@ -257,7 +275,7 @@ pub fn tv_favorites_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             .outline(px(2.5))
                             .outline_color(move || {
                                 if is_focused() {
-                                    AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                    AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                 } else {
                                     AdaptiveColor::TRANSPARENT
                                 }
@@ -269,13 +287,25 @@ pub fn tv_favorites_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 focus.set_zone(store, TvZone::DetailPreview);
                             })
                             .child(
-                                view().relative().w(px(282.0)).h(px(156.0)).child(
-                                    svg(ImageSrc::svg_markup(&art))
-                                        .absolute()
-                                        .inset_0()
-                                        .w(px(282.0))
-                                        .h(px(156.0)),
-                                ),
+                                view()
+                                    .relative()
+                                    .w(px(282.0))
+                                    .h(px(156.0))
+                                    .child(
+                                        svg(ImageSrc::svg_markup(&art))
+                                            .absolute()
+                                            .inset_0()
+                                            .w(px(282.0))
+                                            .h(px(156.0)),
+                                    )
+                                    .child(real_cover.map(|cover_url| {
+                                        image(cover_url)
+                                            .absolute()
+                                            .inset_0()
+                                            .w(px(282.0))
+                                            .h(px(156.0))
+                                            .object_fit(ResizeMode::Cover)
+                                    })),
                             )
                             .child(
                                 view()

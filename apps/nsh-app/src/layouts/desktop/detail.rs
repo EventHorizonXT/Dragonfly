@@ -14,22 +14,25 @@ use crate::components::media_art::{
     content_badge, episode_range_label, format_vod_meta, friendly_line_name, friendly_site,
     media_art_frame, plain_synopsis,
 };
-use crate::design::{ButtonVariant, Motion, Radius, app_button, skeleton_rows};
+use crate::design::{ButtonVariant, Motion, Radius, app_button, is_store_dark, skeleton_rows};
 use crate::layouts::desktop::desktop_content_width;
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::AppStore;
 
 pub fn detail_view(store: AppStore) -> impl IntoElement {
     let synopsis_expanded = signal(false);
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
 
-    scroll().flex_1().child(
+    scroll().element_ref(&scroll_ref).flex_1().child(
         view()
             .px(px(24.0))
+            .pt(px(80.0))
             .pb(px(32.0))
             .items_center()
             .child(dynamic(move || {
                 let content_w = desktop_content_width(store);
-                let is_dark = store.appearance_mode.with(|m| m != "light");
+                let is_dark = is_store_dark(store);
 
                 if let Some(err) = store.detail_load_error.get() {
                     return view()
@@ -159,9 +162,9 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                     .gap(px(10.0))
                     .child(content_badge(
                         site_label,
-                        AdaptiveColor::new(rgba(0xe5a93c33), rgba(0xe5a93c33)),
-                        AdaptiveColor::rgb(0xf4c76b, 0xf4c76b),
-                        Some(AdaptiveColor::new(rgba(0xe5a93c66), rgba(0xe5a93c66))),
+                        AdaptiveColor::new(rgba(0x4a9eff30), rgba(0x4a9eff30)),
+                        AdaptiveColor::rgb(0x80c2ff, 0x80c2ff),
+                        Some(AdaptiveColor::new(rgba(0x4a9eff66), rgba(0x4a9eff66))),
                         Radius::BADGE,
                     ))
                     .child(
@@ -214,7 +217,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xf4c76b)),
+                                        .text_color(rgb(0x7cc0ff)),
                                     )
                             })),
                     )
@@ -225,16 +228,16 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                 .px_3()
                                 .py(px(4.0))
                                 .rounded(px(Radius::BADGE))
-                                .bg(rgba(0xe5a93c28))
+                                .bg(rgba(0x4a9eff28))
                                 .border_1()
-                                .border_color(rgba(0xe5a93c55))
+                                .border_color(rgba(0x4a9eff55))
                                 .child(
                                     text(hint)
                                         .test_id("detail-resume-hint")
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .tabular_nums()
-                                        .text_color(rgb(0xf4c76b)),
+                                        .text_color(rgb(0x7cc0ff)),
                                 )
                         })
                     }))
@@ -260,10 +263,10 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     .overflow_hidden()
                                     .rounded(px(Radius::CONTROL))
                                     .border_curve(BorderCurve::Continuous)
-                                    .bg(rgb(0xe5a93c))
+                                    .bg(rgb(0x4a9eff))
                                     .opacity(if primary_ep.is_some() { 1.0 } else { 0.45 })
                                     .cursor_pointer()
-                                    .active(|s| s.opacity(0.82))
+                                    .active(|s| s.opacity(0.86).scale(0.97))
                                     .on_press({
                                         let pf = play_flag.clone();
                                         let ep_opt = primary_ep.clone();
@@ -273,7 +276,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                             }
                                         }
                                     })
-                                    .child(app_icon(AppIcon::Shared(TvIcon::Play), 16.0, "#0D0B07"))
+                                    .child(app_icon(AppIcon::Shared(TvIcon::Play), 16.0, "#06111E"))
                                     .child(
                                         text(if has_resume {
                                             "继续播放"
@@ -283,7 +286,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .number_of_lines(1)
-                                        .text_color(rgb(0x0d0b07)),
+                                        .text_color(rgb(0x06111e)),
                                     ),
                             )
                             .child(
@@ -313,7 +316,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                                 TvIcon::Favorite
                                             }),
                                             16.0,
-                                            if fav { "#F4C76B" } else { "#FFFFFF" },
+                                            if fav { "#7CC0FF" } else { "#FFFFFF" },
                                         )
                                     }))
                                     .child(

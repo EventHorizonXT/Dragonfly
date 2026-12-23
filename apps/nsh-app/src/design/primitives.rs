@@ -66,15 +66,15 @@ pub fn app_button_content<C: IntoElement, F: Fn() + 'static>(
         .border_curve(BorderCurve::Continuous)
         .border_1()
         .cursor_pointer()
-        .transition_colors()
-        .duration(Motion::DUR_FAST)
+        .transition_all()
+        .duration(Motion::dur(Motion::DUR_FAST))
         .ease_bezier(
             Motion::EASE_OUT_STRONG.0,
             Motion::EASE_OUT_STRONG.1,
             Motion::EASE_OUT_STRONG.2,
             Motion::EASE_OUT_STRONG.3,
         )
-        .active(|s| s.opacity(0.82))
+        .active(|s| s.opacity(0.88).scale(0.97))
         .on_press(on_press);
 
     let styled = match variant {
@@ -180,14 +180,15 @@ fn segmented_control_inner(
                 .border_curve(BorderCurve::Continuous)
                 .cursor_pointer()
                 .opacity(if disabled { 0.55 } else { 1.0 })
-                .transition_colors()
-                .duration(Motion::DUR_FAST)
+                .transition_all()
+                .duration(Motion::dur(Motion::DUR_FAST))
                 .ease_bezier(
-                    Motion::EASE_IN_OUT.0,
-                    Motion::EASE_IN_OUT.1,
-                    Motion::EASE_IN_OUT.2,
-                    Motion::EASE_IN_OUT.3,
+                    Motion::EASE_OUT_STRONG.0,
+                    Motion::EASE_OUT_STRONG.1,
+                    Motion::EASE_OUT_STRONG.2,
+                    Motion::EASE_OUT_STRONG.3,
                 )
+                .active(|s| s.scale(0.97))
                 .bg(move || {
                     if active_fn() == val_cmp {
                         theme().primary
@@ -197,6 +198,7 @@ fn segmented_control_inner(
                 })
                 .on_press(move || {
                     if !disabled {
+                        haptic(Haptic::Selection);
                         select_fn(val_click.clone());
                     }
                 });
@@ -274,14 +276,17 @@ pub fn toggle_switch(
                 })
                 .cursor_pointer()
                 .transition_colors()
-                .duration(Motion::DUR_FAST)
+                .duration(Motion::dur(Motion::DUR_FAST))
                 .ease_bezier(
                     Motion::EASE_OUT_STRONG.0,
                     Motion::EASE_OUT_STRONG.1,
                     Motion::EASE_OUT_STRONG.2,
                     Motion::EASE_OUT_STRONG.3,
                 )
-                .on_press(move || on_toggle(!checked()))
+                .on_press(move || {
+                    haptic(Haptic::Selection);
+                    on_toggle(!checked());
+                })
                 .child(
                     view()
                         .w(px(18.0))
@@ -289,7 +294,7 @@ pub fn toggle_switch(
                         .rounded(px(Radius::PILL))
                         .bg(AdaptiveColor::rgb(0xffffff, 0xffffff))
                         .transition_transform()
-                        .duration(Motion::DUR_SM)
+                        .duration(Motion::dur(Motion::DUR_SM))
                         .ease_bezier(
                             Motion::EASE_OVERSHOOT.0,
                             Motion::EASE_OVERSHOOT.1,
@@ -386,21 +391,24 @@ fn floating_toast_at(store: AppStore, anchor_top: bool, offset_px: f32) -> impl 
 
 /// Kubai 017 skeleton poster grid matching exact `poster_card` dimensions (zero CLS).
 pub fn skeleton_poster_grid(count: usize) -> impl IntoElement {
+    let reduced = reduce_motion();
     view()
         .flex_row()
         .flex_wrap()
         .gap_4()
-        .children((0..count).map(|_| {
-            view()
+        .children((0..count).map(move |_| {
+            let mut card = view()
                 .w(px(176.0))
                 .rounded(px(Radius::CARD))
                 .border_curve(BorderCurve::Continuous)
                 .bg(move || theme().card)
                 .border_1()
                 .border_color(move || theme().border)
-                .overflow_hidden()
-                .animate_pulse()
-                .child(view().h(px(210.0)).bg(move || theme().muted))
+                .overflow_hidden();
+            if !reduced {
+                card = card.animate_pulse();
+            }
+            card.child(view().h(px(210.0)).bg(move || theme().muted))
                 .child(
                     view()
                         .p_3()
@@ -425,31 +433,34 @@ pub fn skeleton_poster_grid(count: usize) -> impl IntoElement {
 
 /// Kubai 017 skeleton list rows for history / detail / logs loading states.
 pub fn skeleton_rows(count: usize) -> impl IntoElement {
-    view().gap_3().children((0..count).map(|idx| {
+    let reduced = reduce_motion();
+    view().gap_3().children((0..count).map(move |idx| {
         let title_w = if idx % 2 == 0 { 220.0 } else { 170.0 };
-        view()
+        let mut row = view()
             .p_4()
             .gap_2()
             .rounded(px(Radius::CARD))
             .border_curve(BorderCurve::Continuous)
             .bg(move || theme().card)
             .border_1()
-            .border_color(move || theme().border)
-            .animate_pulse()
-            .child(
-                view()
-                    .h(px(14.0))
-                    .w(px(title_w))
-                    .rounded(px(4.0))
-                    .bg(move || theme().muted),
-            )
-            .child(
-                view()
-                    .h(px(10.0))
-                    .w(px(300.0))
-                    .rounded(px(4.0))
-                    .bg(move || theme().muted.opacity(0.6)),
-            )
+            .border_color(move || theme().border);
+        if !reduced {
+            row = row.animate_pulse();
+        }
+        row.child(
+            view()
+                .h(px(14.0))
+                .w(px(title_w))
+                .rounded(px(4.0))
+                .bg(move || theme().muted),
+        )
+        .child(
+            view()
+                .h(px(10.0))
+                .w(px(300.0))
+                .rounded(px(4.0))
+                .bg(move || theme().muted.opacity(0.6)),
+        )
     }))
 }
 

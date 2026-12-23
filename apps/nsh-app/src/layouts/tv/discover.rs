@@ -31,8 +31,8 @@ const HOME_TILES: [TileSpec; 7] = [
         test_id: "tv-tile-vod",
         label: "点播",
         icon: TvIcon::Vod,
-        icon_hex: "#FBBF24",
-        badge_bg: 0x2a2114,
+        icon_hex: "#4A9EFF",
+        badge_bg: 0x11253e,
     },
     TileSpec {
         test_id: "tv-tile-live",
@@ -82,10 +82,10 @@ pub fn tv_discover_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
     scroll().flex_1().child(
         view()
             .test_id("tv-home-scroll-content")
-            .px(px(36.0))
-            .pt(px(18.0))
-            .pb(px(40.0))
-            .gap(px(15.0))
+            .px(px(48.0))
+            .pt(px(26.0))
+            .pb(px(48.0))
+            .gap(px(20.0))
             .child(fongmi_top_toolbar(store, focus))
             .child(fongmi_function_tiles(store, focus))
             .child(fongmi_empty_or_history(store, focus))
@@ -184,12 +184,12 @@ fn fongmi_top_toolbar(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .py(px(5.0))
                         .rounded(px(8.0))
                         .bg(rgb(0x161d2b))
-                        .child(tv_icon(TvIcon::Refresh, 14.0, "#F5A524"))
+                        .child(tv_icon(TvIcon::Refresh, 14.0, "#4A9EFF"))
                         .child(
                             text("加载中")
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf5a524)),
+                                .text_color(rgb(0x7cc0ff)),
                         )
                 }))
                 .child(
@@ -252,7 +252,7 @@ fn fongmi_function_tiles(store: AppStore, focus: TvFocus) -> impl IntoElement {
                 .outline(px(2.5))
                 .outline_color(move || {
                     if is_focused() {
-                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                     } else {
                         AdaptiveColor::TRANSPARENT
                     }
@@ -346,7 +346,7 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                     .py(px(14.0))
                                     .rounded(px(12.0))
                                     .cursor_pointer()
-                                    .bg(rgb(0xf5a524))
+                                    .bg(rgb(0x4a9eff))
                                     .border_2()
                                     .border_color(move || {
                                         if focus.is(TvZone::HomeEmptyActions, 0) {
@@ -356,12 +356,12 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                         }
                                     })
                                     .on_press(move || focus.open_push_modal(store))
-                                    .child(tv_icon(TvIcon::PushQr, 20.0, "#0B0E14"))
+                                    .child(tv_icon(TvIcon::PushQr, 20.0, "#06111E"))
                                     .child(
                                         text("手机扫码推送")
                                             .text_size(px(16.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0x0b0e14)),
+                                            .text_color(rgb(0x06111e)),
                                     ),
                             )
                             .child(
@@ -385,7 +385,7 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                         }
                                     })
                                     .on_press(move || store.load_demo_subscription())
-                                    .child(tv_icon(TvIcon::Sparkles, 18.0, "#FBBF24"))
+                                    .child(tv_icon(TvIcon::Sparkles, 18.0, "#7CC0FF"))
                                     .child(
                                         text("载入演示片库")
                                             .text_size(px(16.0))
@@ -439,6 +439,13 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                         0.15
                                     };
                                     let art = cinema_poster_art_svg(&item.title, 216, 102);
+                                    let real_cover = item
+                                        .poster
+                                        .as_deref()
+                                        .filter(|u| {
+                                            crate::components::media_art::is_fetchable_cover(u)
+                                        })
+                                        .map(crate::components::media_art::resolve_cover_url);
                                     let sub_line = format!(
                                         "{} · {}",
                                         item.episode_name,
@@ -467,7 +474,7 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                         .outline(px(2.5))
                                         .outline_color(move || {
                                             if is_focused() {
-                                                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                             } else {
                                                 AdaptiveColor::TRANSPARENT
                                             }
@@ -484,6 +491,14 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                                 .w(px(216.0))
                                                 .h(px(102.0)),
                                         )
+                                        .child(real_cover.map(|cover_url| {
+                                            image(cover_url)
+                                                .absolute()
+                                                .inset_0()
+                                                .w(px(216.0))
+                                                .h(px(102.0))
+                                                .object_fit(ResizeMode::Cover)
+                                        }))
                                         .child(
                                             view()
                                                 .absolute()
@@ -533,7 +548,7 @@ fn fongmi_empty_or_history(store: AppStore, focus: TvFocus) -> impl IntoElement 
                                                                     view()
                                                                         .h_full()
                                                                         .w(relative(progress_ratio))
-                                                                        .bg(rgb(0xf5a524)),
+                                                                        .bg(rgb(0x4a9eff)),
                                                                 ),
                                                         ),
                                                 ),
@@ -602,7 +617,7 @@ fn fongmi_category_strip(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         if is_focused()
                                             || store.active_category_id.get() == tid_border
                                         {
-                                            AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                            AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                         } else {
                                             AdaptiveColor::rgb(0x202636, 0x202636)
                                         }
@@ -619,10 +634,10 @@ fn fongmi_category_strip(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(move || {
                                                 if is_focused() {
-                                                    AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                                                    AdaptiveColor::rgb(0x06111e, 0x06111e)
                                                 } else if store.active_category_id.get() == tid_text
                                                 {
-                                                    AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                    AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                                                 } else {
                                                     AdaptiveColor::rgb(0xcbd5e1, 0xcbd5e1)
                                                 }
@@ -656,8 +671,8 @@ fn fongmi_poster_wall(store: AppStore, focus: TvFocus) -> impl IntoElement {
                     let is_focused = move || focus.is(TvZone::HomeGrid, idx);
                     fongmi_poster_card(
                         vod,
-                        220.0,
-                        262.0,
+                        218.0,
+                        260.0,
                         test_id_str,
                         None,
                         is_focused,

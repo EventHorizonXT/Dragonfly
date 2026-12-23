@@ -13,7 +13,7 @@ use crate::components::media_art::{
     content_badge, episode_range_label, format_vod_meta, friendly_line_name, friendly_site,
     media_art_frame, plain_synopsis,
 };
-use crate::design::{Radius, skeleton_rows};
+use crate::design::{Radius, is_store_dark, skeleton_rows};
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::AppStore;
 
@@ -33,7 +33,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_dark = store.appearance_mode.with(|m| m != "light");
+            let is_dark = is_store_dark(store);
             let solid = store.reduce_transparency.get();
 
             if let Some(err) = store.detail_load_error.get() {
@@ -126,10 +126,31 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
             let range_count = episode_range_count(total_eps);
             let visible_eps = visible_detail_episodes(store);
 
-            let backdrop_h = top_inset + (w * 9.0 / 16.0).round();
-            let u = (w - 32.0).max(240.0);
-            let ep_gap = 8.0;
-            let ep_cols = if u < 400.0 { 3 } else { 4 };
+            let is_tablet = w >= 720.0;
+            let content_w = if is_tablet { w.min(1120.0) } else { w };
+            let side_pad = if is_tablet {
+                ((w - content_w) * 0.5).max(28.0).floor()
+            } else {
+                16.0
+            };
+            let backdrop_h = if is_tablet {
+                top_inset + (w * 0.34).clamp(240.0, 340.0).round()
+            } else {
+                top_inset + (w * 9.0 / 16.0).round()
+            };
+            let poster_w = if is_tablet { 124.0 } else { 88.0 };
+            let poster_h = if is_tablet { 186.0 } else { 132.0 };
+            let u = (w - side_pad * 2.0).max(240.0);
+            let ep_gap = if is_tablet { 10.0 } else { 8.0 };
+            let ep_cols = if w >= 1000.0 {
+                8
+            } else if is_tablet {
+                6
+            } else if u < 400.0 {
+                3
+            } else {
+                4
+            };
             let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
 
             view()
@@ -145,27 +166,27 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                         .bg(rgb(0x0b0e17))
                         .child(view().absolute().inset_0().child(media_art_frame(
                             &title_for_art,
-                            None,
+                            Some(&poster_url),
                             w,
                             backdrop_h,
                             0.0,
-                            false,
+                            true,
                         )))
                         .child(
                             view()
                                 .absolute()
                                 .inset_0()
                                 .bg_linear_to_b()
-                                .gradient_from(rgba(0x09090b44))
-                                .gradient_to(rgba(0x09090bee)),
+                                .gradient_from(rgba(0x080a0f44))
+                                .gradient_to(rgba(0x080a0ff0)),
                         )
                         // Top Back & Favorite buttons
                         .child(
                             view()
                                 .absolute()
                                 .top(px(top_inset + 6.0))
-                                .left(px(12.0))
-                                .right(px(12.0))
+                                .left(px(if is_tablet { side_pad } else { 12.0 }))
+                                .right(px(if is_tablet { side_pad } else { 12.0 }))
                                 .flex_row()
                                 .justify_between()
                                 .items_center()
@@ -230,26 +251,26 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                     TvIcon::Favorite
                                                 }),
                                                 20.0,
-                                                if fav { "#F4C76B" } else { "#FFFFFF" },
+                                                if fav { "#7CC0FF" } else { "#FFFFFF" },
                                             )
                                         })),
                                 ),
                         )
-                        // Bottom-left 88×132 portrait poster + info beside it
+                        // Bottom-left portrait poster + info beside it (scaled up cleanly on iPad)
                         .child(
                             view()
                                 .absolute()
-                                .left(px(16.0))
-                                .right(px(16.0))
-                                .bottom(px(12.0))
+                                .left(px(side_pad))
+                                .right(px(side_pad))
+                                .bottom(px(if is_tablet { 18.0 } else { 12.0 }))
                                 .flex_row()
                                 .items_end()
-                                .gap(px(12.0))
+                                .gap(px(if is_tablet { 18.0 } else { 12.0 }))
                                 .child(media_art_frame(
                                     &title_for_art,
                                     Some(&poster_url),
-                                    88.0,
-                                    132.0,
+                                    poster_w,
+                                    poster_h,
                                     Radius::CONTROL,
                                     true,
                                 ))
@@ -261,19 +282,23 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                         .gap(px(6.0))
                                         .child(content_badge(
                                             site_label,
-                                            AdaptiveColor::new(rgba(0xe5a93c33), rgba(0xe5a93c33)),
-                                            AdaptiveColor::rgb(0xf4c76b, 0xf4c76b),
+                                            AdaptiveColor::new(rgba(0x4a9eff33), rgba(0x4a9eff33)),
+                                            AdaptiveColor::rgb(0x80c2ff, 0x80c2ff),
                                             Some(AdaptiveColor::new(
-                                                rgba(0xe5a93c66),
-                                                rgba(0xe5a93c66),
+                                                rgba(0x4a9eff66),
+                                                rgba(0x4a9eff66),
                                             )),
                                             Radius::BADGE,
                                         ))
                                         .child(
                                             text(detail.summary.title.clone())
                                                 .test_id("mobile-detail-title")
-                                                .text_size(px(22.0))
-                                                .line_height(px(28.0))
+                                                .text_size(px(if is_tablet { 28.0 } else { 22.0 }))
+                                                .line_height(px(if is_tablet {
+                                                    34.0
+                                                } else {
+                                                    28.0
+                                                }))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(2)
                                                 .text_color(white()),
@@ -291,7 +316,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                 // 2. Primary Play & Change-Source action row + synopsis + sources + episodes
                 .child(
                     view()
-                        .px(px(16.0))
+                        .px(px(side_pad))
                         .gap(px(14.0))
                         .child(
                             view()
@@ -321,6 +346,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                             }
                                         })
                                         .opacity(if primary_ep.is_some() { 1.0 } else { 0.45 })
+                                        .active(|s| s.opacity(0.86).scale(0.97))
                                         .on_press({
                                             let pf = play_flag.clone();
                                             let ep_opt = primary_ep.clone();
@@ -448,6 +474,88 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                         )
                                 })),
                         )
+                        // Inline FongMi cross-site alternative source switcher
+                        .child({
+                            let has_play_sources = !detail.play_sources.is_empty();
+                            dynamic(move || {
+                                let alts = store.detail_alt_sources.get();
+                                let searching_alts = store.detail_alt_searching.get();
+                                if has_play_sources && alts.is_empty() && !searching_alts {
+                                    return None;
+                                }
+                                let all_sites = store.sites.get();
+                                Some(
+                                    view()
+                                        .test_id("mobile-detail-alt-sources")
+                                        .p_3()
+                                        .gap(px(8.0))
+                                        .rounded(px(Radius::CARD))
+                                        .bg(move || theme().card)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .child(
+                                            text(if searching_alts {
+                                                "正在全站自动匹配可播片源..."
+                                            } else if !alts.is_empty() {
+                                                "全站一键换源（自动匹配同名片源）"
+                                            } else {
+                                                "当前站点无直播线路；可在「我的 → 局域网安卓爬虫桥」接入安卓 JAR 站点，或点击上方换源搜片。"
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child((!alts.is_empty()).then(|| {
+                                            scroll().horizontal().child(
+                                                view().flex_row().gap(px(8.0)).children(
+                                                    alts.into_iter().map(move |alt| {
+                                                        let sk = alt.site_key.clone();
+                                                        let vid = alt.vod_id.clone();
+                                                        let sname = friendly_site(&all_sites, &sk);
+                                                        let label = if alt.remarks.is_empty() {
+                                                            format!("{sname} · {}", alt.title)
+                                                        } else {
+                                                            format!("{sname} · {}", alt.remarks)
+                                                        };
+                                                        button()
+                                                            .h(px(36.0))
+                                                            .max_w(px(220.0))
+                                                            .px_3()
+                                                            .flex_shrink_0()
+                                                            .overflow_hidden()
+                                                            .rounded(px(Radius::PILL))
+                                                            .bg(move || theme().accent)
+                                                            .border_1()
+                                                            .border_color(move || {
+                                                                theme().primary.opacity(0.45)
+                                                            })
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .active(|s| s.opacity(0.84).scale(0.97))
+                                                            .on_press(move || {
+                                                                store.open_detail(
+                                                                    sk.clone(),
+                                                                    vid.clone(),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                text(label)
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .number_of_lines(1)
+                                                                    .text_color(move || {
+                                                                        theme().accent_foreground
+                                                                    }),
+                                                            )
+                                                    }),
+                                                ),
+                                            )
+                                        })),
+                                )
+                            })
+                        })
                         // Play sources horizontal strip
                         .child(
                             view()

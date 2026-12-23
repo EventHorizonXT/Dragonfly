@@ -62,7 +62,7 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         text(move || store.player_subtitle.get())
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xfbbf24)),
+                                            .text_color(rgb(0x7cc0ff)),
                                     ),
                             ),
                     )
@@ -132,10 +132,10 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .rounded(px(99.0))
                                 .bg(rgba(0x121826e6))
                                 .border_2()
-                                .border_color(rgb(0xf5a524))
+                                .border_color(rgb(0x4a9eff))
                                 .items_center()
                                 .justify_center()
-                                .child(tv_icon(TvIcon::Pause, 32.0, "#FBBF24"))
+                                .child(tv_icon(TvIcon::Pause, 32.0, "#7CC0FF"))
                                 .into_element()
                         } else {
                             view().into_element()
@@ -225,7 +225,7 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .text_sm()
                                 .font_weight(FontWeight::BOLD)
                                 .tabular_nums()
-                                .text_color(rgb(0xfbbf24)),
+                                .text_color(rgb(0x7cc0ff)),
                         )
                         .child(
                             view()
@@ -238,7 +238,7 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     view()
                                         .h_full()
                                         .rounded(px(Radius::PILL))
-                                        .bg(rgb(0xf5a524))
+                                        .bg(rgb(0x4a9eff))
                                         .w(move || {
                                             let dur = store.player_duration_ms.get();
                                             let pos = store.player_position_ms.get();
@@ -349,7 +349,7 @@ fn osd_action_btn(
         .border_2()
         .border_color(move || {
             if is_focused() {
-                AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
             } else {
                 AdaptiveColor::rgb(0x263047, 0x263047)
             }

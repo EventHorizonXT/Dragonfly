@@ -296,7 +296,7 @@ pub fn fongmi_poster_card(
                 .outline(px(2.5))
                 .outline_color(move || {
                     if is_focused() {
-                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                     } else {
                         AdaptiveColor::TRANSPARENT
                     }
@@ -342,26 +342,13 @@ pub fn fongmi_poster_card(
                                         .px_2()
                                         .py(px(3.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(0xf5a524))
+                                        .bg(rgb(0x4a9eff))
                                         .child(
                                             text(badge)
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
-                                                .text_color(rgb(0x0b0e14)),
-                                        )
-                                } else if !year.is_empty() {
-                                    view()
-                                        .px_2()
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgba(0x0a0d14cc))
-                                        .child(
-                                            text(year)
-                                                .text_size(px(10.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .tabular_nums()
-                                                .text_color(rgb(0xd1d5db)),
+                                                .text_color(rgb(0x06111e)),
                                         )
                                 } else {
                                     view()
@@ -371,13 +358,13 @@ pub fn fongmi_poster_card(
                                         .px_2()
                                         .py(px(3.0))
                                         .rounded(px(6.0))
-                                        .bg(rgba(0x0a0d14d9))
+                                        .bg(rgba(0x0a0d14cc))
                                         .child(
                                             text(remarks)
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
-                                                .text_color(rgb(0xfbbf24)),
+                                                .text_color(rgb(0x7cc0ff)),
                                         )
                                 } else {
                                     view()
@@ -386,19 +373,31 @@ pub fn fongmi_poster_card(
                 ),
         )
         .child(
-            // Clean FongMi single/two-line poster title below artwork
-            view().px(px(2.0)).h(px(36.0)).justify_start().child(
-                text(title)
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .number_of_lines(2)
-                    .text_color(move || {
-                        if is_focused() {
-                            AdaptiveColor::rgb(0xffffff, 0xffffff)
-                        } else {
-                            AdaptiveColor::rgb(0xd6d9e2, 0xd6d9e2)
-                        }
-                    }),
-            ),
+            // Clean FongMi poster title + optional subtle year caption below artwork
+            view()
+                .px(px(2.0))
+                .h(px(40.0))
+                .justify_start()
+                .gap(px(2.0))
+                .child(
+                    text(title)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_color(move || {
+                            if is_focused() {
+                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                            } else {
+                                AdaptiveColor::rgb(0xd6d9e2, 0xd6d9e2)
+                            }
+                        }),
+                )
+                .child((!year.is_empty()).then(|| {
+                    text(year)
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .text_color(rgb(0x8a97b0))
+                })),
         )
 }

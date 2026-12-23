@@ -6,20 +6,20 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 
 /**
- * Nocturne Cinema TV Editorial Flat design tokens (strictly 0 blur, 0 shadow)
+ * Iridescent Slate & Arctic Sapphire TV Editorial Flat design tokens (strictly 0 blur, 0 shadow)
  * optimized for 10-foot D-Pad clarity on Android 4.4+ TV boxes.
  */
 public final class TvTheme {
-    public static final int BG_CANVAS    = 0xFF090A0D;
-    public static final int BG_SURFACE   = 0xFF14171F;
-    public static final int BG_ELEVATED  = 0xFF1D222E;
-    public static final int BG_ACTIVE    = 0xFF282012;
-    public static final int BORDER_SUB   = 0xFF272C3A;
-    public static final int ACCENT_AMBER = 0xFFF5A524;
-    public static final int ACCENT_CYAN  = 0xFF38BDF8;
-    public static final int TEXT_PRIMARY = 0xFFF4F5F7;
-    public static final int TEXT_MUTED   = 0xFF9CA3AF;
-    public static final int TEXT_DARK    = 0xFF090A0D;
+    public static final int BG_CANVAS    = 0xFF080A0F;
+    public static final int BG_SURFACE   = 0xFF10141E;
+    public static final int BG_ELEVATED  = 0xFF171E2E;
+    public static final int BG_ACTIVE    = 0xFF122238;
+    public static final int BORDER_SUB   = 0xFF232C3F;
+    public static final int ACCENT_AMBER = 0xFF4A9EFF;
+    public static final int ACCENT_CYAN  = 0xFF38D9C0;
+    public static final int TEXT_PRIMARY = 0xFFF2F5FA;
+    public static final int TEXT_MUTED   = 0xFF8A97B0;
+    public static final int TEXT_DARK    = 0xFF06111E;
     public static final int LIVE_RED     = 0xFFEF4444;
 
     public static int dp(Context ctx, int dp) {

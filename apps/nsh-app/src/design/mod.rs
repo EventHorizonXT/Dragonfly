@@ -17,6 +17,7 @@ pub use surface::{
     cinema_backdrop_layer,
 };
 pub use tokens::{
-    GlassConfig, Motion, Radius, Spacing, inner_radius, signal_info, signal_live, signal_success,
-    signal_warning, surface_elevated,
+    GlassConfig, Motion, Radius, Spacing, hit_slop_touch, inner_radius, is_store_dark,
+    shortcut_badge, signal_info, signal_live, signal_success, signal_warning, surface_elevated,
+    trigger_haptic, ui_tooltip,
 };

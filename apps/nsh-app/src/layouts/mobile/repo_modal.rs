@@ -3,13 +3,14 @@
 //! in-place edit / refresh / delete for saved configs, multi-repo/DC sub-list, and LAN QR Push.
 
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, qr_code_view};
 use crate::components::media_art::safe_url_summary;
 use crate::design::{
-    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass, inner_radius,
+    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass, hit_slop_touch,
+    inner_radius,
 };
 use crate::state::AppStore;
 
@@ -33,19 +34,15 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
         };
 
         let pick_local_config = move || {
-            let picked = pick_paths(
-                OpenDialog::files()
-                    .multiple(false)
-                    .filter(FileFilter::new(
-                        "TVBox / 直播配置文件",
-                        ["json", "json5", "txt", "m3u", "m3u8", "cfg", "tvbox"],
-                    ))
-                    .button_label("导入配置"),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new(
+                    "TVBox / 直播配置文件",
+                    ["json", "json5", "txt", "m3u", "m3u8", "cfg", "tvbox"],
+                ))
+                .button_label("导入配置")
+                .open_file();
             spawn(async move {
-                if let Ok(Some(paths)) = picked.await
-                    && let Some(first) = paths.into_iter().next()
-                {
+                if let Ok(Some(first)) = picked.await {
                     let custom = store.repo_input_name.get_untracked().trim().to_string();
                     let name = if !custom.is_empty() {
                         Some(custom)
@@ -102,6 +99,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                 "btn-close-repo-modal"
                             })
                             .accessibility_label("关闭")
+                            .hit_slop(hit_slop_touch())
                             .w(px(38.0))
                             .h(px(38.0))
                             .flex_shrink_0()

@@ -5,7 +5,7 @@
 //! - Multi-repo / DC (`storeHouse`) sub-list + inline LAN QR Push toggle
 
 use nsh_base::{button, input, theme};
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, qr_code_view};
@@ -36,19 +36,15 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
         };
 
         let pick_local_config = move || {
-            let picked = pick_paths(
-                OpenDialog::files()
-                    .multiple(false)
-                    .filter(FileFilter::new(
-                        "TVBox / 直播配置文件",
-                        ["json", "json5", "txt", "m3u", "m3u8", "cfg", "tvbox"],
-                    ))
-                    .button_label("导入配置"),
-            );
+            let picked = file_dialog()
+                .filter(FileFilter::new(
+                    "TVBox / 直播配置文件",
+                    ["json", "json5", "txt", "m3u", "m3u8", "cfg", "tvbox"],
+                ))
+                .button_label("导入配置")
+                .open_file();
             spawn(async move {
-                if let Ok(Some(paths)) = picked.await
-                    && let Some(first) = paths.into_iter().next()
-                {
+                if let Ok(Some(first)) = picked.await {
                     let custom = store.repo_input_name.get_untracked().trim().to_string();
                     let name = if !custom.is_empty() {
                         Some(custom)

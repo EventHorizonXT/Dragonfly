@@ -510,9 +510,9 @@ public final class LocalProxyServer extends NanoHTTPD {
             setLanBridgeConfig(enabled, pin);
             String state = enabled ? "已开启局域网 T4 爬虫节点" : "已关闭局域网 T4 爬虫节点";
             return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8",
-                    "<html><body style='background:#090b10;color:#34d399;font-family:sans-serif;padding:24px'><h3>" + state
+                    "<html><body style='background:#080a0f;color:#38d9c0;font-family:sans-serif;padding:24px'><h3>" + state
                             + "</h3><p style='color:#cbd5e1'>节点地址：" + getLanBaseUrl(sAppContext) + "/t4</p>"
-                            + "<a href='/' style='color:#f5a524'>返回推送中心</a></body></html>");
+                            + "<a href='/' style='color:#4a9eff'>返回推送中心</a></body></html>");
         } else if ("cloud".equalsIgnoreCase(doAction)) {
             boolean replaceAll = "1".equals(params.get("replace"));
             CloudDriveStore.Config cfg = new CloudDriveStore.Config();
@@ -529,7 +529,7 @@ public final class LocalProxyServer extends NanoHTTPD {
             if (listener != null) {
                 listener.onPushCloudDrive(cfg);
                 return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8",
-                        "<html><body style='background:#090b10;color:#34d399;font-family:sans-serif;padding:24px'><h3>已推送并同步网盘凭据</h3><a href='/' style='color:#f5a524'>返回推送中心</a></body></html>");
+                        "<html><body style='background:#080a0f;color:#38d9c0;font-family:sans-serif;padding:24px'><h3>已推送并同步网盘凭据</h3><a href='/' style='color:#4a9eff'>返回推送中心</a></body></html>");
             }
         }
         return newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", "ok");
@@ -547,9 +547,9 @@ public final class LocalProxyServer extends NanoHTTPD {
 
     private Response serveLanPushHtml() {
         String html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                + "<title>Dragonfly 局域网推送</title><style>body{background:#090b10;color:#f4f6fa;font-family:-apple-system,sans-serif;padding:20px;max-width:540px;margin:auto}"
-                + "h2,h3{margin:16px 0 8px}input,textarea,button{width:100%;box-sizing:border-box;padding:11px 12px;margin:6px 0;border-radius:10px;border:1px solid #253047;background:#141925;color:#fff;font-size:14px}"
-                + "button{background:#f5a524;color:#090b10;font-weight:700;border:none;cursor:pointer}hr{border:none;border-top:1px solid #1d2536;margin:20px 0}</style></head><body>"
+                + "<title>Dragonfly 局域网推送</title><style>body{background:#080a0f;color:#f2f5fa;font-family:-apple-system,sans-serif;padding:20px;max-width:540px;margin:auto}"
+                + "h2,h3{margin:16px 0 8px}input,textarea,button{width:100%;box-sizing:border-box;padding:11px 12px;margin:6px 0;border-radius:10px;border:1px solid #253047;background:#10141e;color:#fff;font-size:14px}"
+                + "button{background:#4a9eff;color:#06111e;font-weight:700;border:none;cursor:pointer}hr{border:none;border-top:1px solid #1d2536;margin:20px 0}</style></head><body>"
                 + "<h2>Dragonfly（蜻蜓）推送中心</h2>"
                 + "<h3>1. 推送点播 / 直播配置</h3>"
                 + "<form method='post' action='/action'><input type='hidden' name='do' value='config'>"

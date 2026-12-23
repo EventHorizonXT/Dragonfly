@@ -10,17 +10,22 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{
-    content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card,
+    content_badge, friendly_site, is_site_playable, media_art_frame, media_poster_card_with_menu,
     site_protocol_label,
 };
-use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass};
+use crate::design::{
+    GlassConfig, GlassKind, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
+};
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
 pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
     let win_w = signal(390.0f32);
+    let scroll_ref = element_ref();
+    store.active_scroll_ref.set(Some(scroll_ref));
 
     scroll()
+        .element_ref(&scroll_ref)
         .flex_1()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -32,17 +37,26 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_dark = store.appearance_mode.with(|m| m != "light");
+            let is_tablet = w >= 700.0;
+            let content_w = if is_tablet { w.min(1180.0) } else { w };
+            let side_pad = if is_tablet {
+                ((w - content_w) * 0.5).max(24.0).floor()
+            } else {
+                16.0
+            };
+            let is_dark = is_store_dark(store);
 
             view()
-                .pt(px(top_inset + 4.0))
-                .pb(px(bottom_inset + 12.0 + 64.0 + 20.0))
+                .pt(px(top_inset + if is_tablet { 7.0 } else { 4.0 }))
+                .pb(px(
+                    bottom_inset + if is_tablet { 28.0 } else { 12.0 + 64.0 + 20.0 }
+                ))
                 .gap(px(16.0))
                 // 1. Header bar (h=52)
                 .child(
                     view()
                         .h(px(52.0))
-                        .px(px(16.0))
+                        .px(px(side_pad))
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -78,6 +92,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                     button()
                                         .test_id("mobile-site-picker")
                                         .accessibility_label(format!("切换站点：{label}"))
+                                        .hit_slop(hit_slop_touch())
                                         .h(px(36.0))
                                         .max_w(px(156.0))
                                         .px_3()
@@ -215,7 +230,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             )
                     },
                 ))
-                // 3. Full-bleed 16:9 Hero banner (content-hugging badge & CTA!)
+                // 3. Responsive 16:9 Hero banner (full-bleed on phone, framed showcase card on iPad)
                 .child(dynamic(move || {
                     if store.active_repo.with(Option::is_none) {
                         return None;
@@ -225,107 +240,124 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     let vid = vod.vod_id.clone();
                     let sk_play = vod.site_key.clone();
                     let vid_play = vod.vod_id.clone();
-                    let hero_h = (w * 0.48).clamp(176.0, 212.0).round();
+                    let hero_w = if is_tablet {
+                        (w - side_pad * 2.0).max(280.0)
+                    } else {
+                        w
+                    };
+                    let hero_h = if is_tablet {
+                        (hero_w * 0.22).clamp(196.0, 224.0).round()
+                    } else {
+                        (w * 0.48).clamp(176.0, 212.0).round()
+                    };
+                    let hero_r = if is_tablet { Radius::MODAL } else { 0.0 };
                     let meta = [vod.year.clone().unwrap_or_default(), vod.remarks.clone()]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join(" · ");
 
-                    Some(
+                    let banner = view()
+                        .relative()
+                        .w(px(hero_w))
+                        .h(px(hero_h))
+                        .rounded(px(hero_r))
+                        .overflow_hidden()
+                        .bg(rgb(0x0b0e17))
+                        .on_press(move || store.open_detail(sk.clone(), vid.clone()))
+                        .child(view().absolute().inset_0().child(media_art_frame(
+                            &vod.title,
+                            Some(vod.poster.as_str()),
+                            hero_w,
+                            hero_h,
+                            hero_r,
+                            true,
+                        )))
+                        .child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .bg_linear_to_b()
+                                .gradient_from(rgba(0x080a0f22))
+                                .gradient_to(rgba(0x080a0feb)),
+                        )
+                        .child(
+                            view()
+                                .absolute()
+                                .left(px(if is_tablet { 24.0 } else { 16.0 }))
+                                .right(px(if is_tablet { 24.0 } else { 16.0 }))
+                                .bottom(px(if is_tablet { 20.0 } else { 14.0 }))
+                                .items_start()
+                                .gap(px(6.0))
+                                .child(content_badge(
+                                    "精选推荐",
+                                    AdaptiveColor::new(rgba(0x4a9eff33), rgba(0x4a9eff33)),
+                                    AdaptiveColor::rgb(0x80c2ff, 0x80c2ff),
+                                    Some(AdaptiveColor::new(rgba(0x4a9eff66), rgba(0x4a9eff66))),
+                                    Radius::PILL,
+                                ))
+                                .child(
+                                    text(vod.title)
+                                        .text_size(px(if is_tablet { 32.0 } else { 26.0 }))
+                                        .line_height(px(if is_tablet { 38.0 } else { 32.0 }))
+                                        .font_weight(FontWeight::BOLD)
+                                        .number_of_lines(2)
+                                        .text_color(white()),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(
+                                            button()
+                                                .test_id("mobile-hero-play")
+                                                .self_start()
+                                                .h(px(40.0))
+                                                .px_4()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .rounded(px(Radius::PILL))
+                                                .bg(move || theme().primary)
+                                                .active(|s| s.opacity(0.86).scale(0.97))
+                                                .on_press(move || {
+                                                    store.quick_play_vod(
+                                                        sk_play.clone(),
+                                                        vid_play.clone(),
+                                                        None,
+                                                    );
+                                                })
+                                                .child(app_icon(
+                                                    AppIcon::Shared(TvIcon::Play),
+                                                    14.0,
+                                                    IconColors::primary_fg(is_dark),
+                                                ))
+                                                .child(
+                                                    text("立即播放")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || {
+                                                            theme().primary_foreground
+                                                        }),
+                                                ),
+                                        )
+                                        .child((!meta.is_empty()).then(|| {
+                                            text(meta)
+                                                .text_xs()
+                                                .tabular_nums()
+                                                .text_color(rgb(0xd4d4dc))
+                                        })),
+                                ),
+                        );
+
+                    Some(if is_tablet {
                         view()
-                            .relative()
-                            .w(px(w))
-                            .h(px(hero_h))
-                            .overflow_hidden()
-                            .bg(rgb(0x0b0e17))
-                            .on_press(move || store.open_detail(sk.clone(), vid.clone()))
-                            .child(view().absolute().inset_0().child(media_art_frame(
-                                &vod.title,
-                                Some(vod.poster.as_str()),
-                                w,
-                                hero_h,
-                                0.0,
-                                true,
-                            )))
-                            .child(
-                                view()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg_linear_to_b()
-                                    .gradient_from(rgba(0x09090b22))
-                                    .gradient_to(rgba(0x09090be8)),
-                            )
-                            .child(
-                                view()
-                                    .absolute()
-                                    .left(px(16.0))
-                                    .right(px(16.0))
-                                    .bottom(px(14.0))
-                                    .items_start()
-                                    .gap(px(6.0))
-                                    .child(content_badge(
-                                        "精选推荐",
-                                        AdaptiveColor::new(rgba(0xe5a93c33), rgba(0xe5a93c33)),
-                                        AdaptiveColor::rgb(0xf4c76b, 0xf4c76b),
-                                        Some(AdaptiveColor::new(
-                                            rgba(0xe5a93c66),
-                                            rgba(0xe5a93c66),
-                                        )),
-                                        Radius::PILL,
-                                    ))
-                                    .child(
-                                        text(vod.title)
-                                            .text_size(px(26.0))
-                                            .line_height(px(32.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .number_of_lines(2)
-                                            .text_color(white()),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .child(
-                                                button()
-                                                    .test_id("mobile-hero-play")
-                                                    .self_start()
-                                                    .h(px(40.0))
-                                                    .px_4()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .rounded(px(Radius::PILL))
-                                                    .bg(rgb(0xe5a93c))
-                                                    .on_press(move || {
-                                                        store.quick_play_vod(
-                                                            sk_play.clone(),
-                                                            vid_play.clone(),
-                                                            None,
-                                                        );
-                                                    })
-                                                    .child(app_icon(
-                                                        AppIcon::Shared(TvIcon::Play),
-                                                        14.0,
-                                                        "#0D0B07",
-                                                    ))
-                                                    .child(
-                                                        text("立即播放")
-                                                            .text_sm()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(0x0d0b07)),
-                                                    ),
-                                            )
-                                            .child((!meta.is_empty()).then(|| {
-                                                text(meta)
-                                                    .text_xs()
-                                                    .tabular_nums()
-                                                    .text_color(rgb(0xd4d4dc))
-                                            })),
-                                    ),
-                            ),
-                    )
+                            .px(px(side_pad))
+                            .child(banner.border_1().border_color(rgba(0xffffff1c)))
+                    } else {
+                        banner
+                    })
                 }))
                 // 4. Conditional Continue Watching horizontal row
                 .child(dynamic(move || {
@@ -333,13 +365,15 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     if items.is_empty() {
                         return None;
                     }
+                    let cw_w = if is_tablet { 192.0 } else { 160.0 };
+                    let cw_h = if is_tablet { 108.0 } else { 90.0 };
                     Some(
                         view()
                             .test_id("mobile-continue-row")
                             .gap(px(10.0))
                             .child(
                                 view()
-                                    .px(px(16.0))
+                                    .px(px(side_pad))
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
@@ -364,7 +398,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                     ),
                             )
                             .child(scroll().horizontal().child(
-                                view().px(px(16.0)).flex_row().gap(px(12.0)).children(
+                                view().px(px(side_pad)).flex_row().gap(px(12.0)).children(
                                     items.into_iter().take(10).enumerate().map(
                                         move |(idx, hist)| {
                                             let sk = hist.site_key.clone();
@@ -390,7 +424,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                             };
                                             view()
                                                 .test_id(&tid)
-                                                .w(px(160.0))
+                                                .w(px(cw_w))
                                                 .gap(px(5.0))
                                                 .flex_shrink_0()
                                                 .on_press(move || {
@@ -399,17 +433,17 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                 .child(
                                                     view()
                                                         .relative()
-                                                        .w(px(160.0))
-                                                        .h(px(90.0))
+                                                        .w(px(cw_w))
+                                                        .h(px(cw_h))
                                                         .rounded(px(Radius::CONTROL))
                                                         .overflow_hidden()
                                                         .child(media_art_frame(
                                                             &hist.title,
-                                                            None,
-                                                            160.0,
-                                                            90.0,
+                                                            hist.poster.as_deref(),
+                                                            cw_w,
+                                                            cw_h,
                                                             Radius::CONTROL,
-                                                            false,
+                                                            true,
                                                         ))
                                                         .child(
                                                             button()
@@ -446,7 +480,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                                         .w(px(30.0))
                                                                         .h(px(30.0))
                                                                         .rounded(px(Radius::PILL))
-                                                                        .bg(rgb(0xe5a93c))
+                                                                        .bg(rgb(0x4a9eff))
                                                                         .items_center()
                                                                         .justify_center()
                                                                         .child(app_icon(
@@ -454,7 +488,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                                                 TvIcon::Play,
                                                                             ),
                                                                             13.0,
-                                                                            "#0D0B07",
+                                                                            "#06111E",
                                                                         )),
                                                                 ),
                                                         )
@@ -470,7 +504,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                                     view()
                                                                         .h_full()
                                                                         .w(relative(pct))
-                                                                        .bg(rgb(0xe5a93c)),
+                                                                        .bg(rgb(0x4a9eff)),
                                                                 )
                                                         })),
                                                 )
@@ -510,7 +544,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     Some(
                         view()
                             .h(px(44.0))
-                            .px(px(16.0))
+                            .px(px(side_pad))
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
@@ -572,16 +606,23 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             ),
                     )
                 }))
-                // 6. Responsive 2-col or 3-col poster wall
+                // 6. Responsive phone (2/3-col) & iPad (4-6-col) poster wall
                 .child(dynamic(move || {
                     let items = store.poster_items.get();
                     if items.is_empty() {
                         return None;
                     }
-                    let u = (w - 32.0).max(240.0);
-                    let gap = 12.0;
+                    let u = (w - side_pad * 2.0).max(240.0);
+                    let gap = if is_tablet { 16.0 } else { 12.0 };
                     let cols = if u < 280.0 {
                         1
+                    } else if is_tablet {
+                        let base = ((u / 188.0).floor() as usize).clamp(4, 6);
+                        if store.mobile_grid_cols.get() == 3 {
+                            (base + 1).min(6)
+                        } else {
+                            base
+                        }
                     } else {
                         store.mobile_grid_cols.get().clamp(2, 3)
                     };
@@ -598,13 +639,14 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             .gap(px(14.0))
                             .child(
                                 view()
-                                    .px(px(16.0))
+                                    .px(px(side_pad))
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(px(gap))
                                     .children(items.into_iter().map(move |vod| {
                                         let tid = format!("mobile-vod-{}", vod.vod_id);
-                                        media_poster_card(
+                                        media_poster_card_with_menu(
+                                            store,
                                             vod,
                                             &sites,
                                             tid,
@@ -695,6 +737,7 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
         .z_index(70)
         .bg(rgba(0x00000066))
         .justify_end()
+        .items_center()
         .on_press(move || store.mobile_site_picker_open.set(false))
         .child(dynamic(move || {
             let cfg = GlassConfig::from_store(store);
@@ -705,6 +748,7 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
 
             let sheet = view()
                 .w_full()
+                .max_w(px(560.0))
                 .max_h(px(460.0))
                 .px(px(16.0))
                 .pt(px(16.0))
@@ -793,13 +837,21 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
                                             .text_color(move || theme().muted_foreground),
                                     ),
                             )
-                            .child(selected.then(|| {
+                            .child(if selected {
                                 app_icon(
                                     AppIcon::Shared(TvIcon::Check),
                                     16.0,
                                     IconColors::primary(is_dark),
                                 )
-                            }))
+                                .into_element()
+                            } else if !supported {
+                                text("需连安卓局域网桥")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            })
                     }),
                 )));
 

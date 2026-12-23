@@ -295,6 +295,132 @@ impl LocalMediaProxy {
         format!("{}/stream/{token}/{file_name}", self.base_url())
     }
 
+    /// Locates an installed or bundled `ffmpeg` executable on desktop platforms for
+    /// transparent in-window remux/audio-transcode fallback (MKV/FLV/AC3/DTS -> fMP4+AAC).
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn find_ffmpeg_binary() -> Option<std::path::PathBuf> {
+        use std::path::PathBuf;
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit) = std::env::var("DRAGONFLY_FFMPEG_PATH") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                #[cfg(target_os = "macos")]
+                {
+                    candidates.push(dir.join("../Resources/ffmpeg"));
+                    candidates.push(dir.join("../Frameworks/ffmpeg"));
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    candidates.push(dir.join("ffmpeg.exe"));
+                }
+                candidates.push(dir.join("ffmpeg"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+            candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            candidates.push(PathBuf::from("/usr/bin/ffmpeg"));
+            candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            let bin_name = if cfg!(target_os = "windows") {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            };
+            for dir in std::env::split_paths(&path_var) {
+                candidates.push(dir.join(bin_name));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub fn find_ffmpeg_binary() -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Returns `true` when `ffmpeg` is available for in-window compatibility remuxing.
+    pub fn has_ffmpeg() -> bool {
+        Self::find_ffmpeg_binary().is_some()
+    }
+
+    /// Converts an already-registered local proxy URL (`/stream/{token}/...` or
+    /// `/live-hls/{token}/...`) into its FFmpeg compatibility remux endpoint `/remux/{token}/stream.mp4`.
+    pub fn remux_url_for(proxy_url: &str, start_secs: Option<u64>) -> Option<String> {
+        let parsed = Url::parse(proxy_url).ok()?;
+        if parsed.host_str() != Some("127.0.0.1") {
+            return None;
+        }
+        let port = parsed.port()?;
+        let path = parsed.path();
+        if path.starts_with("/remux/") {
+            return None;
+        }
+        let token = path
+            .strip_prefix("/stream/")
+            .or_else(|| path.strip_prefix("/live-hls/"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|t| !t.is_empty())?;
+        let base = format!("http://127.0.0.1:{port}/remux/{token}/stream.mp4");
+        match start_secs.filter(|s| *s > 1) {
+            Some(ss) => Some(format!("{base}?ss={ss}")),
+            None => Some(base),
+        }
+    }
+
+    /// Registers any stream (including local `file://` MKV/FLV paths) specifically for
+    /// in-window FFmpeg compatibility remuxing (`video copy + AAC audio -> fragmented MP4`).
+    pub fn register_remux_stream(
+        &self,
+        url: &str,
+        headers: HashMap<String, String>,
+        is_live: bool,
+        start_secs: Option<u64>,
+    ) -> String {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let id = self.state.next_token.fetch_add(1, Ordering::Relaxed);
+        let token = format!("r{id}");
+        if let Ok(mut map) = self.state.streams.write() {
+            map.insert(
+                token.clone(),
+                RegisteredStream {
+                    url: trimmed.to_string(),
+                    headers,
+                    is_live,
+                    detected_kind: Some(DetectedStreamKind::DirectMedia),
+                },
+            );
+        }
+        if let Ok(mut order) = self.state.stream_order.write() {
+            order.push_back(token.clone());
+            while order.len() > MAX_REGISTERED_STREAMS {
+                if let Some(old) = order.pop_front() {
+                    if let Ok(mut map) = self.state.streams.write() {
+                        map.remove(&old);
+                    }
+                }
+            }
+        }
+        let base = format!("{}/remux/{token}/stream.mp4", self.base_url());
+        match start_secs.filter(|s| *s > 1) {
+            Some(ss) => format!("{base}?ss={ss}"),
+            None => base,
+        }
+    }
+
     /// Publishes pre-configured cloud-drive credentials (5 core fields, backward-compatible).
     pub fn set_cloud_credentials(
         &self,
@@ -720,6 +846,12 @@ async fn handle_connection(mut socket: TcpStream, state: Arc<ProxyState>) -> Res
         let token = segs.next().unwrap_or("");
         let item = segs.next().unwrap_or("");
         return handle_live_hls(&mut socket, &state, token, item, head_only).await;
+    }
+
+    if let Some(rest) = path.strip_prefix("/remux/") {
+        let token = rest.split('/').next().unwrap_or("");
+        let start_secs = query.get("ss").and_then(|s| s.parse::<u64>().ok());
+        return handle_ffmpeg_remux(&mut socket, &state, token, start_secs, head_only).await;
     }
 
     send_simple(&mut socket, "404 Not Found", "text/plain", b"not found").await
@@ -1751,6 +1883,206 @@ fn is_ts_keyframe_packet(pkt: &[u8; 188], pusi: bool, afc: u8) -> bool {
     false
 }
 
+async fn handle_ffmpeg_remux(
+    socket: &mut TcpStream,
+    state: &Arc<ProxyState>,
+    token: &str,
+    start_secs: Option<u64>,
+    head_only: bool,
+) -> Result<(), String> {
+    let reg = {
+        let map = state.streams.read().map_err(|_| "streams lock poisoned")?;
+        map.get(token).cloned()
+    };
+    let Some(reg) = reg else {
+        return send_simple(socket, "404 Not Found", "text/plain", b"unknown token").await;
+    };
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (reg, start_secs, head_only);
+        return send_simple(
+            socket,
+            "501 Not Implemented",
+            "text/plain",
+            b"ffmpeg remux unavailable on mobile",
+        )
+        .await;
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let Some(ffmpeg_bin) = LocalMediaProxy::find_ffmpeg_binary() else {
+            return send_simple(
+                socket,
+                "503 Service Unavailable",
+                "text/plain",
+                b"ffmpeg not found",
+            )
+            .await;
+        };
+
+        if head_only {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            socket
+                .write_all(hdr.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+
+        let input_src = if let Some(stripped) = reg.url.strip_prefix("file://") {
+            url::Url::parse(&reg.url)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| stripped.to_string())
+        } else {
+            let (rewritten, _) = core_model::hosts::resolve_host_override(&reg.url);
+            rewritten
+        };
+
+        let mut cmd = tokio::process::Command::new(&ffmpeg_bin);
+        cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+
+        let is_http = input_src.starts_with("http://") || input_src.starts_with("https://");
+        if is_http {
+            cmd.args([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "3",
+            ]);
+            let mut hdr_block = String::new();
+            let mut has_ua = false;
+            for (k, v) in &reg.headers {
+                let ck = k.replace(['\r', '\n'], "").trim().to_string();
+                let cv = v.replace(['\r', '\n'], "").trim().to_string();
+                if ck.is_empty() || cv.is_empty() {
+                    continue;
+                }
+                if ck.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                }
+                hdr_block.push_str(&ck);
+                hdr_block.push_str(": ");
+                hdr_block.push_str(&cv);
+                hdr_block.push_str("\r\n");
+            }
+            if !has_ua {
+                hdr_block.push_str("User-Agent: ");
+                hdr_block.push_str(DEFAULT_MEDIA_UA);
+                hdr_block.push_str("\r\n");
+            }
+            if !hdr_block.is_empty() {
+                cmd.args(["-headers", &hdr_block]);
+            }
+        }
+
+        if let Some(ss) = start_secs.filter(|s| *s > 1 && !reg.is_live) {
+            cmd.args(["-ss", &ss.to_string()]);
+        }
+
+        cmd.args([
+            "-i",
+            &input_src,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-sn",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawn ffmpeg remux failed: {e}"))?;
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return send_simple(
+                socket,
+                "500 Internal Server Error",
+                "text/plain",
+                b"no stdout",
+            )
+            .await;
+        };
+
+        // Read first non-empty chunk before committing 200 OK so broken inputs fail cleanly!
+        let mut first_buf = vec![0u8; 32 * 1024];
+        let first_n = tokio::time::timeout(Duration::from_secs(12), stdout.read(&mut first_buf))
+            .await
+            .map_err(|_| "ffmpeg remux startup timeout".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))?;
+        if first_n == 0 {
+            let _ = child.kill().await;
+            return send_simple(
+                socket,
+                "502 Bad Gateway",
+                "text/plain",
+                b"ffmpeg remux produced empty output",
+            )
+            .await;
+        }
+
+        let resp_hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        socket
+            .write_all(resp_hdr.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        write_http_chunk(socket, &first_buf[..first_n]).await?;
+
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if write_http_chunk(socket, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+        let _ = child.kill().await;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn write_http_chunk(socket: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{:x}\r\n", data.len());
+    socket
+        .write_all(prefix.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    socket.write_all(data).await.map_err(|e| e.to_string())?;
+    socket.write_all(b"\r\n").await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn ensure_live_hls_session_with_initial(
     state: &Arc<ProxyState>,
     token: &str,
@@ -2490,5 +2822,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ssrf_seg.status(), 403);
+    }
+
+    #[test]
+    fn remux_url_rewrites_stream_and_live_hls_without_double_wrapping() {
+        assert_eq!(
+            LocalMediaProxy::remux_url_for("http://127.0.0.1:41234/stream/s7/video.mkv", None)
+                .as_deref(),
+            Some("http://127.0.0.1:41234/remux/s7/stream.mp4")
+        );
+        assert_eq!(
+            LocalMediaProxy::remux_url_for("http://127.0.0.1:41234/stream/s7/video.mkv", Some(42))
+                .as_deref(),
+            Some("http://127.0.0.1:41234/remux/s7/stream.mp4?ss=42")
+        );
+        assert_eq!(
+            LocalMediaProxy::remux_url_for("http://127.0.0.1:41234/live-hls/s9/index.m3u8", None)
+                .as_deref(),
+            Some("http://127.0.0.1:41234/remux/s9/stream.mp4")
+        );
+        assert!(
+            LocalMediaProxy::remux_url_for("http://127.0.0.1:41234/remux/s7/stream.mp4", None)
+                .is_none()
+        );
+        assert!(LocalMediaProxy::remux_url_for("https://example.com/a.mkv", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn remux_endpoint_streams_valid_fmp4_when_ffmpeg_available() {
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let not_found = client
+            .get(format!("{}/remux/missing/stream.mp4", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), 404);
+
+        let Some(ffmpeg_bin) = LocalMediaProxy::find_ffmpeg_binary() else {
+            return;
+        };
+
+        let tmp_mkv =
+            std::env::temp_dir().join(format!("dragonfly_remux_test_{}.mkv", std::process::id()));
+        let gen = std::process::Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "ac3",
+                tmp_mkv.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(gen.status.success(), "failed generating synthetic ac3 mkv");
+
+        let remux_url = proxy.register_remux_stream(
+            &format!("file://{}", tmp_mkv.display()),
+            HashMap::new(),
+            false,
+            None,
+        );
+        let head = client.head(&remux_url).send().await.unwrap();
+        assert_eq!(head.status(), 200);
+
+        let resp = client.get(&remux_url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.bytes().await.unwrap();
+        let _ = std::fs::remove_file(&tmp_mkv);
+        assert!(
+            body.len() > 64 && body.windows(4).any(|w| w == b"ftyp"),
+            "expected valid fragmented MP4 stream starting with ftyp, got {} bytes",
+            body.len()
+        );
     }
 }

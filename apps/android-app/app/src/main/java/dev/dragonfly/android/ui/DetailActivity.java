@@ -264,23 +264,25 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
 
-        if (BuildConfig.IS_TV) {
-            Theme.applyAllInsetsPadding(outer, 26, 14, 26, 28);
+        boolean useWideHero = BuildConfig.IS_TV || Theme.screenWidthDp(this) >= 700;
+        if (useWideHero) {
+            Theme.applyAllInsetsPadding(outer, BuildConfig.IS_TV ? 26 : 22, 14, BuildConfig.IS_TV ? 26 : 22, 28);
 
-            // TV top nav row
+            // TV / Tablet top nav row
             LinearLayout navRow = new LinearLayout(this);
             navRow.setOrientation(LinearLayout.HORIZONTAL);
             navRow.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout backPill = Theme.makeIconPill(this, Icons.Name.CHEVRON_LEFT, "返回", null, false);
             backPill.setOnClickListener(v -> finish());
             navRow.addView(backPill);
-            TextView pageHdr = Theme.makeMuted(this, "影片详情 · 确认键全屏播放", 13f);
+            TextView pageHdr = Theme.makeMuted(this,
+                    BuildConfig.IS_TV ? "影片详情 · 确认键全屏播放" : "影片详情 · 点击画面全屏播放", 13f);
             LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             phLp.leftMargin = Theme.dp(this, 14);
             navRow.addView(pageHdr, phLp);
             outer.addView(navRow);
 
-            // TV side-by-side hero
+            // Side-by-side cinema hero for TV and Android Tablets
             LinearLayout hero = new LinearLayout(this);
             hero.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
@@ -288,7 +290,11 @@ public class DetailActivity extends AppCompatActivity {
             hlp.topMargin = Theme.dp(this, 16);
 
             Theme.clipRounded(previewFrame, 14f);
-            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(Theme.dp(this, 430), Theme.dp(this, 242));
+            int stageW = BuildConfig.IS_TV
+                    ? Theme.dp(this, 430)
+                    : Math.min(Theme.dp(this, 460), Math.round(getResources().getDisplayMetrics().widthPixels * 0.44f));
+            int stageH = Math.round(stageW * 9f / 16f);
+            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(stageW, stageH);
             pfLp.rightMargin = Theme.dp(this, 22);
             hero.addView(previewFrame, pfLp);
 
@@ -710,7 +716,7 @@ public class DetailActivity extends AppCompatActivity {
 
         int start = rangeIdx * pageSize;
         int end = Math.min(total, start + pageSize);
-        int cols = BuildConfig.IS_TV ? 6 : 4;
+        int cols = Theme.responsiveEpisodeCols(this);
 
         LinearLayout currentRow = null;
         int col = 0;

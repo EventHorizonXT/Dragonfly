@@ -11,6 +11,7 @@
 use nsh_core::prelude::*;
 
 use crate::components::icons::{TvIcon, tv_icon};
+use crate::components::media_art::format_epg_time_range;
 use crate::components::native_video_surface;
 use crate::state::AppStore;
 
@@ -69,13 +70,13 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .rounded(px(12.0))
                                     .bg(rgb(0x131824))
                                     .border_2()
-                                    .border_color(rgb(0xf5a524))
+                                    .border_color(rgb(0x4a9eff))
                                     .child(
                                         text(format!("频道直达: {buf}"))
                                             .text_size(px(22.0))
                                             .font_weight(FontWeight::BOLD)
                                             .tabular_nums()
-                                            .text_color(rgb(0xfbbf24)),
+                                            .text_color(rgb(0x7cc0ff)),
                                     ),
                             )
                         }))
@@ -212,23 +213,40 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             )
                             .child(
                                 text(move || {
+                                    let is_demo = store.live_epg_is_demo.get();
                                     store
                                         .live_epg_current
                                         .with(|p| {
-                                            p.as_ref().map(|e| format!("正在播出：{}", e.title))
+                                            p.as_ref().map(|e| {
+                                                let range = format_epg_time_range(e, is_demo);
+                                                if range.is_empty() {
+                                                    format!("正在播出：{}", e.title)
+                                                } else {
+                                                    format!("正在播出：{range} {}", e.title)
+                                                }
+                                            })
                                         })
                                         .unwrap_or_else(|| "正在播出：暂无 EPG 节目单".to_string())
                                 })
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xfbbf24)),
+                                .tabular_nums()
+                                .text_color(rgb(0x7cc0ff)),
                             )
                             .child(
                                 text(move || {
+                                    let is_demo = store.live_epg_is_demo.get();
                                     store
                                         .live_epg_next
                                         .with(|p| {
-                                            p.as_ref().map(|e| format!("即将播出：{}", e.title))
+                                            p.as_ref().map(|e| {
+                                                let range = format_epg_time_range(e, is_demo);
+                                                if range.is_empty() {
+                                                    format!("即将播出：{}", e.title)
+                                                } else {
+                                                    format!("即将播出：{range} {}", e.title)
+                                                }
+                                            })
                                         })
                                         .unwrap_or_else(|| {
                                             "↑/↓ 切台  ·  ←/→ 切备用线路  ·  0-9 数字选台  ·  OK 节目单"
@@ -236,6 +254,7 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         })
                                 })
                                 .text_size(px(13.0))
+                                .tabular_nums()
                                 .text_color(rgb(0x94a3b8)),
                             ),
                     )
@@ -249,17 +268,17 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             .py(px(11.0))
                             .rounded(px(10.0))
                             .cursor_pointer()
-                            .bg(rgb(0xf5a524))
+                            .bg(rgb(0x4a9eff))
                             .on_press(move || {
                                 store.tv_live_drawer_open.set(true);
                                 focus.set_zone(store, TvZone::LiveChannels);
                             })
-                            .child(tv_icon(TvIcon::Menu, 17.0, "#0B0E14"))
+                            .child(tv_icon(TvIcon::Menu, 17.0, "#06111E"))
                             .child(
                                 text("节目单 (OK)")
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0x0b0e14)),
+                                    .text_color(rgb(0x06111e)),
                             ),
                     )
             },
@@ -338,7 +357,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .border_1()
                                 .border_color(move || {
                                     if is_focused() || is_active {
-                                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                     } else {
                                         AdaptiveColor::TRANSPARENT
                                     }
@@ -356,9 +375,9 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         .number_of_lines(1)
                                         .text_color(move || {
                                             if is_focused() {
-                                                AdaptiveColor::rgb(0x0b0e14, 0x0b0e14)
+                                                AdaptiveColor::rgb(0x06111e, 0x06111e)
                                             } else if is_active {
-                                                AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                                             } else {
                                                 AdaptiveColor::rgb(0xdbe2f0, 0xdbe2f0)
                                             }
@@ -437,7 +456,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     if is_focused() {
                                         AdaptiveColor::rgb(0xffffff, 0xffffff)
                                     } else if is_curr {
-                                        AdaptiveColor::rgb(0x282012, 0x282012)
+                                        AdaptiveColor::rgb(0x122238, 0x122238)
                                     } else {
                                         AdaptiveColor::rgb(0x141926, 0x141926)
                                     }
@@ -445,7 +464,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .border_2()
                                 .border_color(move || {
                                     if is_focused() || is_curr {
-                                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                     } else {
                                         AdaptiveColor::rgb(0x1e2638, 0x1e2638)
                                     }
@@ -469,9 +488,9 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 .tabular_nums()
                                                 .text_color(move || {
                                                     if is_focused() {
-                                                        AdaptiveColor::rgb(0xd97706, 0xd97706)
+                                                        AdaptiveColor::rgb(0x0058b3, 0x0058b3)
                                                     } else {
-                                                        AdaptiveColor::rgb(0xfbbf24, 0xfbbf24)
+                                                        AdaptiveColor::rgb(0x7cc0ff, 0x7cc0ff)
                                                     }
                                                 }),
                                         )
@@ -518,7 +537,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(tv_icon(TvIcon::Clock, 16.0, "#FBBF24"))
+                        .child(tv_icon(TvIcon::Clock, 16.0, "#7CC0FF"))
                         .child(
                             text("节目单与备用线路")
                                 .text_size(px(15.0))
@@ -537,23 +556,45 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .gap(px(8.0))
                         .child(
                             text(move || {
+                                let is_demo = store.live_epg_is_demo.get();
                                 store
                                     .live_epg_current
-                                    .with(|p| p.as_ref().map(|e| format!("正在播出：{}", e.title)))
+                                    .with(|p| {
+                                        p.as_ref().map(|e| {
+                                            let range = format_epg_time_range(e, is_demo);
+                                            if range.is_empty() {
+                                                format!("正在播出：{}", e.title)
+                                            } else {
+                                                format!("正在播出：{range} {}", e.title)
+                                            }
+                                        })
+                                    })
                                     .unwrap_or_else(|| "正在播出：暂无节目预告".to_string())
                             })
                             .text_size(px(15.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xfbbf24)),
+                            .tabular_nums()
+                            .text_color(rgb(0x7cc0ff)),
                         )
                         .child(
                             text(move || {
+                                let is_demo = store.live_epg_is_demo.get();
                                 store
                                     .live_epg_next
-                                    .with(|p| p.as_ref().map(|e| format!("即将播出：{}", e.title)))
+                                    .with(|p| {
+                                        p.as_ref().map(|e| {
+                                            let range = format_epg_time_range(e, is_demo);
+                                            if range.is_empty() {
+                                                format!("即将播出：{}", e.title)
+                                            } else {
+                                                format!("即将播出：{range} {}", e.title)
+                                            }
+                                        })
+                                    })
                                     .unwrap_or_else(|| "即将播出：—".to_string())
                             })
                             .text_size(px(13.0))
+                            .tabular_nums()
                             .text_color(rgb(0x94a3b8)),
                         ),
                 )
@@ -641,7 +682,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .cursor_pointer()
                                 .bg(move || {
                                     if probe_focused() {
-                                        AdaptiveColor::rgb(0xf5a524, 0xf5a524)
+                                        AdaptiveColor::rgb(0x4a9eff, 0x4a9eff)
                                     } else {
                                         AdaptiveColor::rgb(0x1a2234, 0x1a2234)
                                     }

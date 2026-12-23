@@ -354,6 +354,10 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void playChannel(int gIdx, int cIdx, int lineIdx) {
+        playChannelWithDecoder(gIdx, cIdx, lineIdx, ExoPlayerHolder.DECODER_AUTO, false);
+    }
+
+    private void playChannelWithDecoder(int gIdx, int cIdx, int lineIdx, int decoderMode, boolean triedFfmpeg) {
         if (gIdx < 0 || gIdx >= groups.size()) return;
         Models.LiveGroupItem g = groups.get(gIdx);
         if (cIdx < 0 || cIdx >= g.channels.size()) return;
@@ -365,11 +369,12 @@ public class LiveActivity extends AppCompatActivity {
         activeLineIdx = Math.max(0, Math.min(lineIdx, ch.urls.size() - 1));
         activeStreamUrl = ch.urls.get(activeLineIdx);
 
-        showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size());
+        String modeTag = decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER ? " · FFmpeg软解" : "";
+        showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size() + modeTag);
         loadingSpinner.setVisibility(View.VISIBLE);
 
         releasePlayer();
-        player = ExoPlayerHolder.create(this, ch.headers);
+        player = ExoPlayerHolder.create(this, ch.headers, decoderMode);
         playerView.setPlayer(player);
         player.addListener(new Player.Listener() {
             @Override
@@ -384,11 +389,17 @@ public class LiveActivity extends AppCompatActivity {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
+                if (!triedFfmpeg && ExoPlayerHolder.isDecoderError(error)) {
+                    showInfo(ch.name + " 硬解异常，自动切换 FFmpeg 软解...");
+                    playChannelWithDecoder(activeGroupIdx, activeChannelIdx, activeLineIdx,
+                            ExoPlayerHolder.DECODER_FFMPEG_PREFER, true);
+                    return;
+                }
                 if (activeLineIdx + 1 < ch.urls.size()) {
                     showInfo(ch.name + " 切至备用线路 " + (activeLineIdx + 2) + "...");
                     playChannel(activeGroupIdx, activeChannelIdx, activeLineIdx + 1);
                 } else {
-                    showInfo("「" + ch.name + "」暂不可播，点击屏幕切换频道");
+                    showInfo("「" + ch.name + "」暂不可播，点击屏幕切换频道或外部播放");
                 }
             }
         });

@@ -461,13 +461,31 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         startPlayback();
                         return true;
                     }
-                    showToast("解码或网络失败 (" + what + "/" + extra + ")，可按右键换线或返回换源");
+                    showToast("解码或网络失败 (" + what + "/" + extra + ")，按菜单键可调用外部播放器，或返回换源");
                     return true;
                 }
             });
             mediaPlayer.prepareAsync();
         } catch (Throwable t) {
             showToast("起播失败：" + t.getMessage());
+        }
+    }
+
+    private void openExternalPlayer() {
+        String target = currentUrl != null ? currentUrl.trim() : "";
+        if (target.length() == 0) {
+            showToast("当前没有可外部播放的地址");
+            return;
+        }
+        try {
+            String proxied = CoreBridge.proxyStreamSync(target, headersToJson(currentHeaders), isLive);
+            String finalUrl = (proxied != null && proxied.length() > 0) ? proxied : target;
+            Intent ext = new Intent(Intent.ACTION_VIEW);
+            ext.setDataAndType(Uri.parse(finalUrl), "video/*");
+            ext.putExtra("title", currentTitle);
+            startActivity(Intent.createChooser(ext, "选择外部播放器（MX Player / VLC / Kodi）"));
+        } catch (Throwable t) {
+            showToast("未找到可用的外部播放器");
         }
     }
 
@@ -614,7 +632,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     openLiveDrawer();
                     return true;
                 }
-                showOsd();
+                openExternalPlayer();
                 return true;
             case KeyEvent.KEYCODE_DPAD_LEFT:
                 if (isLive) {
