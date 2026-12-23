@@ -2,7 +2,7 @@
   "name": "Dragonfly",
   "id": "dev.dragonfly.app",
   "version": "26.12.23",
-  "build": 261223,
+  "build": 2612231,
   "rust": ".",
   "root": "App",
   "icon": "assets/icon.png",
