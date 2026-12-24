@@ -22,6 +22,8 @@
     <!-- Focusable, API 21-35 safe dialog button with clear TV D-pad focus ring. -->
     <style name="Widget.Dragonfly.DialogButton" parent="@android:style/Widget.DeviceDefault.Button.Borderless">
         <item name="android:background">@drawable/bg_dialog_btn</item>
+        <item name="backgroundTint">@null</item>
+        <item name="android:backgroundTint">@null</item>
         <item name="android:textColor">#FF7CC0FF</item>
         <item name="android:textAllCaps">false</item>
         <item name="android:minHeight">40dp</item>
@@ -47,9 +49,10 @@
     </style>
 
     <!-- AppCompat AlertDialog theme for Dragonfly's own androidx.appcompat.app.AlertDialog.Builder dialogs.
-         Uses Theme.AppCompat.Dialog.Alert + explicit focusable button style to avoid MaterialComponents
-         API 21-22 ColorStateList crashes while keeping centered gray-scrim modal styling & TV D-pad focus rings. -->
+         Uses Theme.AppCompat.Dialog.Alert + AppCompatViewInflater + explicit focusable button style to avoid
+         MaterialComponents API 21-22 crashes and MaterialButton SRC_IN tinting that would hide TV focus rings. -->
     <style name="Theme.Dragonfly.Dialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="viewInflaterClass">androidx.appcompat.app.AppCompatViewInflater</item>
         <item name="android:windowIsFloating">true</item>
         <item name="android:windowIsTranslucent">false</item>
         <item name="android:windowCloseOnTouchOutside">true</item>
