@@ -18,6 +18,7 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::jar_qr_auth_modal;
 use crate::components::media_art::poster_context_menu_overlay;
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
@@ -88,6 +89,10 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
         });
     }
     on_key_with("escape", kb_opts, move |_| {
+        if store.pending_jar_qr.with(Option::is_some) {
+            store.dismiss_jar_qr();
+            return;
+        }
         if store.poster_context_menu.with(Option::is_some) {
             store.poster_context_menu.set(None);
         } else if store.confirm_clear_history_open.get_untracked() {
@@ -110,6 +115,10 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
     });
 
     on_back_press(move || {
+        if store.pending_jar_qr.with(Option::is_some) {
+            store.dismiss_jar_qr();
+            return true;
+        }
         if store.poster_context_menu.with(Option::is_some) {
             store.poster_context_menu.set(None);
             return true;
@@ -202,6 +211,7 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
         }))
         .child(poster_context_menu_overlay(store))
         .child(repo_modal::mobile_repo_modal(store))
+        .child(jar_qr_auth_modal(store))
         .child(mobile_confirm_clear_dialog(store))
         .child(mobile_confirm_delete_item_dialog(store))
 }

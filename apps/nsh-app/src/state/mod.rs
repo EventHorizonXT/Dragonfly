@@ -245,6 +245,12 @@ impl StoreRuntime {
 
     fn new() -> Self {
         let data_root = nsh_core::data_dir();
+        if let Some(ref dir) = data_root {
+            core_spider::set_jar_runtime_dirs(
+                dir.join("javahost").join("cache"),
+                dir.join("javahost").join("data"),
+            );
+        }
         let is_headless = data_root.is_none()
             || std::env::var("OMNIBOX_HEADLESS_PLAYER")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -534,10 +540,12 @@ pub struct AppStore {
     pub cloud_115_cookie: Signal<String>,
     pub cloud_bili_cookie: Signal<String>,
     pub cloud_drive_status: Signal<String>,
-    // Optional Android LAN T4 Spider Bridge (runs Android-only csp_*Guard JAR sites from Mac/Win/iOS/Linux)
+    // Optional Android LAN T4 Spider Bridge (fallback if local JavaHost runtime is unavailable)
     pub remote_jar_bridge_url: Signal<String>,
     pub remote_jar_bridge_pin: Signal<String>,
     pub remote_jar_bridge_status: Signal<String>,
+    // Captured NetDisk QR authorization prompt from local JavaHost JAR spiders
+    pub pending_jar_qr: Signal<Option<core_spider::PendingJarQr>>,
 }
 
 impl AppStore {
@@ -721,10 +729,12 @@ impl AppStore {
             cloud_drive_status: signal("可提前填写夸克 / UC / 阿里 / 115 / B站凭据".to_string()),
             remote_jar_bridge_url: signal(String::new()),
             remote_jar_bridge_pin: signal(String::new()),
-            remote_jar_bridge_status: signal(
-                "未连接（可填写同 Wi-Fi 下安卓端局域网爬虫桥地址，运行饭太硬等 JAR 源）"
-                    .to_string(),
-            ),
+            remote_jar_bridge_status: signal(if core_spider::is_local_jar_runtime_available() {
+                core_spider::local_jar_runtime_summary()
+            } else {
+                "未连接（可填写同 Wi-Fi 下安卓端局域网爬虫桥地址，运行饭太硬等 JAR 源）".to_string()
+            }),
+            pending_jar_qr: signal(None),
         };
 
         store.bind_system_media_session();
@@ -1083,6 +1093,7 @@ impl AppStore {
                     cookie_115: cloud_creds.3.clone(),
                     bili_cookie: cloud_creds.4.clone(),
                 });
+                core_spider::sync_jar_cloud_credentials();
                 if let Some(ref proxy) = rt.media_proxy {
                     proxy.set_cloud_credentials(
                         &cloud_creds.0,
@@ -1806,6 +1817,7 @@ impl AppStore {
             std::sync::atomic::Ordering::Release,
         );
         self.rt().clear_spider_pool();
+        core_spider::set_active_spider_jar(None);
         core_model::hosts::set_host_overrides(&[]);
         self.active_repo.set(None);
         self.sites.set(Vec::new());
@@ -1964,6 +1976,10 @@ impl AppStore {
             Utc::now().timestamp()
         });
 
+        // Activate repo-level spider JAR BEFORE computing first runnable site so all `csp_*` sites
+        // in TVBox / 影视仓 / 蜂蜜影视 configs work immediately with zero setup!
+        core_spider::set_active_spider_jar(repo.spider_jar.clone());
+
         let first_site_key = repo
             .sites
             .iter()
@@ -2121,6 +2137,7 @@ impl AppStore {
                 return;
             }
             store.loading.set(false);
+            store.refresh_pending_jar_qr();
             match result {
                 Ok(Ok((cats, items))) => {
                     let has_more = !cats.is_empty() && items.len() >= 12;
@@ -2187,6 +2204,7 @@ impl AppStore {
                 return;
             }
             store.loading.set(false);
+            store.refresh_pending_jar_qr();
             match result {
                 Ok(Ok(items)) => {
                     store.category_has_more.set(items.len() >= 12);
@@ -2249,6 +2267,7 @@ impl AppStore {
                 return;
             }
             store.loading.set(false);
+            store.refresh_pending_jar_qr();
             match result {
                 Ok(Ok(items)) => {
                     let mut added = 0usize;
@@ -2525,6 +2544,7 @@ impl AppStore {
                 return;
             }
             store.loading.set(false);
+            store.refresh_pending_jar_qr();
             match result {
                 Ok((Ok(detail), is_fav, history)) => {
                     let default_flag = history
@@ -2876,6 +2896,7 @@ impl AppStore {
             });
 
             let result = rx.await;
+            store.refresh_pending_jar_qr();
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.play_req_seq.get_untracked() != play_seq
             {
@@ -3093,6 +3114,7 @@ impl AppStore {
             });
 
             if let Ok(result) = rx.await {
+                store.refresh_pending_jar_qr();
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.play_req_seq.get_untracked() != play_seq
                 {
@@ -3228,7 +3250,9 @@ impl AppStore {
                 );
             });
 
-            match rx.await {
+            let switch_res = rx.await;
+            store.refresh_pending_jar_qr();
+            match switch_res {
                 Ok(Ok((flag, ep_name, url, proxied_url, headers, subtitles, pos, history))) => {
                     if store.repo_gen.get_untracked() != cur_repo_gen
                         || store.play_req_seq.get_untracked() != play_seq
@@ -5477,6 +5501,7 @@ impl AppStore {
                         cookie_115: c115.clone(),
                         bili_cookie: bili.clone(),
                     });
+                    core_spider::sync_jar_cloud_credentials();
                     if let Some(ref proxy) = rt.media_proxy {
                         proxy.set_cloud_credentials(&quark, &uc, &ali, &c115, &bili);
                     }
@@ -5504,6 +5529,22 @@ impl AppStore {
     }
 
     /// Persists and applies an optional Android LAN T4 Spider Bridge URL & PIN.
+    pub fn refresh_pending_jar_qr(&self) {
+        if let Some(qr) = core_spider::pending_jar_qr() {
+            let same = self
+                .pending_jar_qr
+                .with(|cur| cur.as_ref().is_some_and(|c| c.id == qr.id));
+            if !same {
+                self.pending_jar_qr.set(Some(qr));
+            }
+        }
+    }
+
+    pub fn dismiss_jar_qr(&self) {
+        core_spider::clear_pending_jar_qr();
+        self.pending_jar_qr.set(None);
+    }
+
     pub fn save_remote_jar_bridge_settings(&self) {
         let raw_url = self
             .remote_jar_bridge_url

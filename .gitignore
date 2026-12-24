@@ -1,5 +1,9 @@
 /target
 /dist
+/third_party/ios-jvm
+/third_party/desktop-jre
+runtime/java-host/.gradle/
+runtime/java-host/build/
 .nsh/
 apps/android-tv-legacy/.build/
 .DS_Store

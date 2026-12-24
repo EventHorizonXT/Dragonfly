@@ -1,0 +1,69 @@
+plugins {
+    id 'java'
+}
+
+group = 'dev.dragonfly'
+version = '26.12.24'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+repositories {
+    mavenCentral()
+    maven { url 'https://jitpack.io' }
+}
+
+dependencies {
+    // On-demand Android DEX -> JVM .class converter (Apache-2.0)
+    implementation 'de.femtopedia.dex2jar:dex-translator:2.4.28'
+
+    // Standard TVBox / FongMi / CatVod host libraries expected on spider classpath
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0'
+    implementation 'com.google.code.gson:gson:2.10.1'
+    implementation 'org.jsoup:jsoup:1.18.1'
+    implementation 'com.alibaba:fastjson:1.2.83'
+    implementation 'com.vaadin.external.google:android-json:0.0.20131108.vaadin1'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'commons-codec:commons-codec:1.17.1'
+    implementation 'commons-io:commons-io:2.16.1'
+    implementation 'org.slf4j:slf4j-nop:2.0.16'
+
+    // Native Android ARM64/ARM32 .so guard emulation (FishGuard / ftyguard / etc.)
+    implementation('com.github.zhkl0228:unidbg-android:0.9.8') {
+        exclude group: 'org.slf4j', module: 'slf4j-log4j12'
+        exclude group: 'log4j', module: 'log4j'
+    }
+
+    testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
+
+tasks.register('fatJar', Jar) {
+    archiveBaseName.set('dragonfly-javahost')
+    archiveClassifier.set('')
+    archiveVersion.set('')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes 'Main-Class': 'dev.dragonfly.javahost.DragonflyJavaHostMain'
+    }
+    from sourceSets.main.output
+    dependsOn configurations.runtimeClasspath
+    from({
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    }) {
+        exclude 'META-INF/*.SF'
+        exclude 'META-INF/*.DSA'
+        exclude 'META-INF/*.RSA'
+        exclude 'META-INF/LICENSE*'
+        exclude 'META-INF/NOTICE*'
+        exclude 'module-info.class'
+    }
+}

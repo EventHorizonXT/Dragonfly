@@ -2,6 +2,7 @@
 
 pub mod episode_pill;
 pub mod icons;
+pub mod jar_qr_modal;
 pub mod media_art;
 pub mod player_overlay;
 pub mod poster_card;
@@ -9,6 +10,7 @@ pub mod video_surface;
 
 pub use episode_pill::episode_pill;
 pub use icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo, qr_code_view, tv_icon};
+pub use jar_qr_modal::jar_qr_auth_modal;
 pub use media_art::{
     content_badge, epg_progress_ratio, episode_range_label, extract_episode_number_strict,
     format_epg_time_range, format_vod_meta, friendly_line_name, friendly_site, icon_empty_box,

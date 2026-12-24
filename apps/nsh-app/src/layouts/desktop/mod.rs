@@ -23,6 +23,7 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::jar_qr_auth_modal;
 use crate::components::media_art::poster_context_menu_overlay;
 use crate::components::native_video_surface;
 use crate::design::{
@@ -237,6 +238,7 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                 )
         }))
         .child(repo_modal::repo_config_modal(store))
+        .child(jar_qr_auth_modal(store))
         .child(library::confirm_clear_history_dialog(store))
         .child(library::confirm_delete_item_dialog(store))
 }
@@ -699,9 +701,11 @@ fn bind_desktop_shortcuts(store: AppStore) {
         });
     }
 
-    // Escape: close top-most context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
+    // Escape: close top-most QR modal/context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
     on_key_with("escape", not_editing, move |_| {
-        if store.poster_context_menu.with(Option::is_some) {
+        if store.pending_jar_qr.with(Option::is_some) {
+            store.dismiss_jar_qr();
+        } else if store.poster_context_menu.with(Option::is_some) {
             store.poster_context_menu.set(None);
         } else if store.confirm_clear_history_open.get_untracked() {
             store.confirm_clear_history_open.set(false);

@@ -8,6 +8,9 @@
 //! - Concurrent streaming aggregate search (`AggregateSearcher`)
 
 pub mod cms;
+#[cfg(target_os = "ios")]
+pub mod ios_jvm;
+pub mod jar;
 pub mod js;
 pub mod netdisk;
 pub mod search;
@@ -25,6 +28,12 @@ use core_storage::Storage;
 pub use cms::{
     parse_cms_json_detail, parse_cms_json_list, parse_cms_xml_detail, parse_cms_xml_list,
     parse_play_sources, CmsFormat, CmsSpider,
+};
+pub use jar::{
+    active_spider_jar, clear_pending_jar_qr, effective_jar_for_site,
+    is_local_jar_runtime_available, jar_runtime_dirs, local_jar_runtime_summary,
+    parse_jar_player_response, pending_jar_qr, set_active_spider_jar, set_jar_runtime_dirs,
+    sync_jar_cloud_credentials, JarSpider, PendingJarQr,
 };
 pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
 pub use netdisk::{
@@ -132,16 +141,40 @@ pub fn is_webdav_site(site: &SiteConfig) -> bool {
     false
 }
 
-/// Returns `true` if `site` is an Android-only DEX/JAR spider (`csp_*` without a native Rust engine).
+/// Returns `true` if `site` is a DEX/JAR spider (`csp_*` or `.jar`) that does not use a pure
+/// native Rust fallback (or requires its JAR guard when available).
 pub fn is_android_only_jar_site(site: &SiteConfig) -> bool {
     if site.site_type != SiteType::Js {
+        return false;
+    }
+    let api_lower = site.api.trim().to_ascii_lowercase();
+    if !(api_lower.starts_with("csp_") || api_lower.contains(".jar")) {
         return false;
     }
     if detect_native_csp(site).is_some() {
         return false;
     }
+    true
+}
+
+/// Returns `true` when `site` should run through the local cross-platform `JarSpider` runtime.
+pub fn should_run_via_local_jar(site: &SiteConfig) -> bool {
+    if site.site_type != SiteType::Js || !is_local_jar_runtime_available() {
+        return false;
+    }
     let api_lower = site.api.trim().to_ascii_lowercase();
-    api_lower.starts_with("csp_") || api_lower.contains(".jar")
+    let api_path = api_lower
+        .split(['?', '#', ';'])
+        .next()
+        .unwrap_or(&api_lower);
+    let is_jar_api = api_lower.starts_with("csp_") || api_path.ends_with(".jar");
+    if !is_jar_api || effective_jar_for_site(site).is_none() {
+        return false;
+    }
+    // Always run non-native `csp_*` spiders through local JavaHost; for `*Guard` sites (like
+    // `csp_BiliGuard` / `csp_DouDouGuard`) also prefer local JavaHost when a repo JAR is present
+    // so guard decryption & loopback `/proxy` work identically to Android TVBox/FongMi!
+    detect_native_csp(site).is_none() || api_lower.ends_with("guard")
 }
 
 /// Returns `true` if `site` should participate in aggregate search (skips catalog-only Douban sites).
@@ -181,7 +214,9 @@ pub fn is_site_runnable(site: &SiteConfig) -> bool {
                 return false;
             }
             if api_lower.starts_with("csp_") || api_path.ends_with(".jar") {
-                return remote_jar_bridge().is_some();
+                return (is_local_jar_runtime_available()
+                    && effective_jar_for_site(site).is_some())
+                    || remote_jar_bridge().is_some();
             }
             if api_lower.starts_with("assets://") {
                 if api_lower.contains("drpy") {
@@ -231,6 +266,15 @@ pub fn create_spider(
             Ok(Arc::new(CmsSpider::with_client(site, client)?))
         }
         SiteType::Js => {
+            if should_run_via_local_jar(&site) {
+                if let Some(jar_url) = effective_jar_for_site(&site) {
+                    return Ok(Arc::new(JarSpider::new(
+                        site,
+                        jar_url,
+                        Duration::from_secs(30),
+                    )?));
+                }
+            }
             if let Some(kind) = detect_native_csp(&site) {
                 return create_native_csp_spider(kind, site, Duration::from_secs(10));
             }
@@ -319,6 +363,11 @@ pub fn create_spider_with_storage(
             Ok(Arc::new(CmsSpider::new(site, timeout)?))
         }
         SiteType::Js => {
+            if should_run_via_local_jar(&site) {
+                if let Some(jar_url) = effective_jar_for_site(&site) {
+                    return Ok(Arc::new(JarSpider::new(site, jar_url, timeout)?));
+                }
+            }
             if let Some(kind) = detect_native_csp(&site) {
                 return create_native_csp_spider(kind, site, timeout);
             }
