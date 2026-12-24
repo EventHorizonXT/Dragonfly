@@ -211,6 +211,29 @@ public class JarAndProxyUnitTest {
                 dev.dragonfly.android.player.ExoPlayerHolder.ENGINE_SYSTEM,
                 dev.dragonfly.android.player.ExoPlayerHolder.DECODER_AUTO));
         assertEquals("简体中文", dev.dragonfly.android.player.ExoPlayerHolder.friendlyLanguage("zh-Hans"));
+        assertEquals("", dev.dragonfly.android.player.ExoPlayerHolder.friendlyLanguage("null"));
         assertEquals("ASS", dev.dragonfly.android.player.ExoPlayerHolder.friendlySubtitleCodec("text/x-ssa"));
+    }
+
+    @Test
+    public void auditRegressionQrDetectionAndNullSubtitleJsonFields() {
+        // P0-2: Real Quark/UC/Aliyun/qrserver/data-uri QR URLs must all match; video URLs must NOT
+        assertTrue(ImageHelper.looksLikeQrImageUrl("http://127.0.0.1:9978/proxy?do=quark&type=qrcode"));
+        assertTrue(ImageHelper.looksLikeQrImageUrl("proxy://do=uc&type=qr"));
+        assertTrue(ImageHelper.looksLikeQrImageUrl("https://cdn.example/qrcode.png?t=12345"));
+        assertTrue(ImageHelper.looksLikeQrImageUrl("https://api.qrserver.com/v1/create-qr-code/?size=240x240&data=abc"));
+        assertTrue(ImageHelper.looksLikeQrImageUrl("data:image/png;base64,iVBORw0KGgo="));
+        assertFalse(ImageHelper.looksLikeQrImageUrl("https://cdn.example/movie.m3u8?qrcode=1"));
+        assertFalse(ImageHelper.looksLikeQrImageUrl("https://cdn.example/movie.mp4?do=qr"));
+        assertFalse(ImageHelper.looksLikeQrImageUrl("https://cdn.example/poster.jpg"));
+
+        // P1-4: Explicit JSON `null` in subtitle `lang`/`format`/`name` must never serialize as literal "null"
+        String nullSubsJson = "{\"url\":\"https://cdn.example/video.mp4\","
+                + "\"subs\":[{\"name\":null,\"url\":\"https://cdn.example/a.srt\",\"format\":null,\"lang\":null}]}";
+        Models.PlayResolved pr = Models.parseSpiderPlay(nullSubsJson);
+        assertEquals(1, pr.subtitles.size());
+        assertEquals("字幕1", pr.subtitles.get(0).name);
+        assertEquals("", pr.subtitles.get(0).format);
+        assertEquals("", pr.subtitles.get(0).lang);
     }
 }

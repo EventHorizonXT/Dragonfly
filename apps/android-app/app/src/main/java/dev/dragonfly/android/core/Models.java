@@ -572,19 +572,20 @@ public final class Models {
                 for (int i = 0; i < subsArr.length(); i++) {
                     JSONObject so = subsArr.optJSONObject(i);
                     if (so == null) continue;
-                    String su = so.optString("url", "").trim();
+                    String su = so.isNull("url") ? "" : so.optString("url", "").trim();
                     if (isPlayableScheme(su)) {
                         SubtitleItem sub = new SubtitleItem();
-                        sub.name = so.optString("name", "字幕" + (i + 1));
+                        String rawName = so.isNull("name") ? "" : so.optString("name", "").trim();
+                        sub.name = rawName.isEmpty() ? ("字幕" + (i + 1)) : rawName;
                         sub.url = su;
-                        sub.format = so.optString("format", "");
-                        sub.lang = so.optString("lang", "");
+                        sub.format = so.isNull("format") ? "" : so.optString("format", "").trim();
+                        sub.lang = so.isNull("lang") ? "" : so.optString("lang", "").trim();
                         r.subtitles.add(sub);
                     }
                 }
             }
             // Many Chinese Quark/Aliyun/UC CatVod spiders return single external subtitle in `"subt"`!
-            String singleSubt = root.optString("subt", "").trim();
+            String singleSubt = root.isNull("subt") ? "" : root.optString("subt", "").trim();
             if (isPlayableScheme(singleSubt)) {
                 boolean dup = false;
                 for (SubtitleItem ex : r.subtitles) {

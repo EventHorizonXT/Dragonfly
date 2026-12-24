@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Framework AlertDialog theme for Android 5.0+ (API 21+):
+         used by third-party CatVod/Quark/UC/Aliyun JAR spiders calling `new android.app.AlertDialog.Builder(Init.getActivity())`.
+         Strictly uses framework Material attributes (NEVER MaterialComponents ColorStateList selectors that crash on API 21-22). -->
+    <style name="Theme.Dragonfly.Dialog.Framework" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowIsTranslucent">false</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.72</item>
+        <item name="android:windowBackground">@drawable/bg_dialog_card_inset</item>
+        <item name="android:colorBackground">@color/bg_surface</item>
+        <item name="android:colorPrimary">@color/accent_amber</item>
+        <item name="android:colorAccent">@color/accent_amber</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_muted</item>
+        <item name="android:buttonBarButtonStyle">@style/Widget.Dragonfly.DialogButton</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/Widget.Dragonfly.DialogButton</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/Widget.Dragonfly.DialogButton</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/Widget.Dragonfly.DialogButton</item>
+    </style>
+</resources>

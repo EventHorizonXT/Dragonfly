@@ -429,7 +429,9 @@ public class LiveActivity extends AppCompatActivity {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 loadingSpinner.setVisibility(View.GONE);
-                if (!triedFfmpeg && ExoPlayerHolder.isDecoderError(error)) {
+                if (decoderMode == ExoPlayerHolder.DECODER_AUTO
+                        && !triedFfmpeg
+                        && ExoPlayerHolder.isDecoderError(error)) {
                     showInfo(ch.name + " 硬解异常，自动切换 FFmpeg 软解...");
                     playChannelWithDecoder(activeGroupIdx, activeChannelIdx, activeLineIdx,
                             ExoPlayerHolder.DECODER_FFMPEG_PREFER, true);

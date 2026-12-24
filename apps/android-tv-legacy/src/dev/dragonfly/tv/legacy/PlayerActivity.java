@@ -799,6 +799,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                             @Override
                             public void run() {
                                 try {
+                                    if (subtitleHud != null) {
+                                        subtitleHud.setText("");
+                                        subtitleHud.setVisibility(View.GONE);
+                                    }
                                     mediaPlayer.selectTrack(trackId);
                                     selectedTimedTextTrack = trackId;
                                     showToast("已切换：" + subName);

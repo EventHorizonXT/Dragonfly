@@ -504,6 +504,7 @@ pub struct AppStore {
     pub player_subtitles: Signal<Vec<core_model::SubtitleTrack>>,
     pub player_active_subtitle_index: Signal<Option<usize>>,
     pub player_subtitle_cues: Signal<Vec<core_player::SubtitleCue>>,
+    pub subtitle_req_seq: Signal<u64>,
     pub player_notice: Signal<String>,
 
     // Live IPTV
@@ -693,6 +694,7 @@ impl AppStore {
             player_subtitles: signal(Vec::new()),
             player_active_subtitle_index: signal(None),
             player_subtitle_cues: signal(Vec::new()),
+            subtitle_req_seq: signal(0),
             player_notice: signal(String::new()),
             live_sources: signal(Vec::new()),
             active_live_source_index: signal(0),
@@ -2903,6 +2905,7 @@ impl AppStore {
                     store.player_proxy_url.set(proxied_url);
                     store.player_stream_headers.set(headers);
                     let has_subs = !subtitles.is_empty();
+                    store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
                     store.player_subtitles.set(subtitles);
                     store.player_active_subtitle_index.set(None);
                     store.player_subtitle_cues.set(Vec::new());
@@ -3077,6 +3080,8 @@ impl AppStore {
                             target_ep.name,
                             stream.url,
                             proxied_url,
+                            stream.headers,
+                            stream.subtitles,
                             pos,
                             confirmed_state,
                             confirmed_rate,
@@ -3100,6 +3105,8 @@ impl AppStore {
                         ep_name,
                         url,
                         proxied_url,
+                        headers,
+                        subtitles,
                         pos,
                         confirmed_state,
                         confirmed_rate,
@@ -3111,6 +3118,15 @@ impl AppStore {
                         store.player_subtitle.set(format!("{flag} · {ep_name}"));
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_stream_headers.set(headers);
+                        let has_subs = !subtitles.is_empty();
+                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.player_subtitles.set(subtitles);
+                        store.player_active_subtitle_index.set(None);
+                        store.player_subtitle_cues.set(Vec::new());
+                        if has_subs {
+                            store.select_subtitle_track(Some(0));
+                        }
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_position_ms.set(pos);
@@ -3202,6 +3218,8 @@ impl AppStore {
                             target_ep.name,
                             stream.url,
                             proxied_url,
+                            stream.headers,
+                            stream.subtitles,
                             pos,
                             history,
                         )
@@ -3211,7 +3229,7 @@ impl AppStore {
             });
 
             match rx.await {
-                Ok(Ok((flag, ep_name, url, proxied_url, pos, history))) => {
+                Ok(Ok((flag, ep_name, url, proxied_url, headers, subtitles, pos, history))) => {
                     if store.repo_gen.get_untracked() != cur_repo_gen
                         || store.play_req_seq.get_untracked() != play_seq
                     {
@@ -3222,6 +3240,15 @@ impl AppStore {
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
+                    store.player_stream_headers.set(headers);
+                    let has_subs = !subtitles.is_empty();
+                    store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                    store.player_subtitles.set(subtitles);
+                    store.player_active_subtitle_index.set(None);
+                    store.player_subtitle_cues.set(Vec::new());
+                    if has_subs {
+                        store.select_subtitle_track(Some(0));
+                    }
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_position_ms.set(pos);
@@ -3411,7 +3438,7 @@ impl AppStore {
                 let proxy = core_player::LocalMediaProxy::global_if_started()?;
                 Some(proxy.register_remux_stream(
                     &raw_url,
-                    HashMap::new(),
+                    self.player_stream_headers.get_untracked(),
                     self.player_is_live.get_untracked(),
                     start_secs,
                 ))
@@ -3486,6 +3513,8 @@ impl AppStore {
 
     /// Switches or disables the active external subtitle track and parses SRT/VTT/ASS cues asynchronously.
     pub fn select_subtitle_track(&self, index: Option<usize>) {
+        let req_seq = self.subtitle_req_seq.get_untracked().wrapping_add(1);
+        self.subtitle_req_seq.set(req_seq);
         let Some(idx) = index else {
             self.player_active_subtitle_index.set(None);
             self.player_subtitle_cues.set(Vec::new());
@@ -3511,6 +3540,9 @@ impl AppStore {
             });
             match rx.await {
                 Ok(Ok(cues)) => {
+                    if store.subtitle_req_seq.get_untracked() != req_seq {
+                        return;
+                    }
                     let count = cues.len();
                     store.player_subtitle_cues.set(cues);
                     store
@@ -3518,6 +3550,9 @@ impl AppStore {
                         .set(format!("已启用字幕：{name}（{count} 条）"));
                 }
                 Ok(Err(err)) => {
+                    if store.subtitle_req_seq.get_untracked() != req_seq {
+                        return;
+                    }
                     store.player_subtitle_cues.set(Vec::new());
                     store.show_toast(format!("字幕加载失败：{err}"));
                 }
@@ -4377,6 +4412,11 @@ impl AppStore {
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_stream_headers.set(ch.headers.clone());
+                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.player_subtitles.set(Vec::new());
+                        store.player_active_subtitle_index.set(None);
+                        store.player_subtitle_cues.set(Vec::new());
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_is_live.set(true);
@@ -4598,6 +4638,11 @@ impl AppStore {
                 store.player_subtitle.set("本地文件播放".to_string());
                 store.player_stream_url.set(file_url.clone());
                 store.player_proxy_url.set(file_url);
+                store.player_stream_headers.set(HashMap::new());
+                store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                store.player_subtitles.set(Vec::new());
+                store.player_active_subtitle_index.set(None);
+                store.player_subtitle_cues.set(Vec::new());
                 store.player_compat_remux.set(false);
                 store.player_fallback_attempted.set(false);
                 store.player_is_live.set(false);
@@ -4864,10 +4909,12 @@ impl AppStore {
             .store(live_seq, std::sync::atomic::Ordering::Release);
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
+            let live_headers = ch.headers.clone();
+            let live_headers_bg = live_headers.clone();
             tokio_rt().spawn(async move {
                 let stream = PlayableStream {
                     url: next_url.clone(),
-                    headers: ch.headers.clone(),
+                    headers: live_headers_bg.clone(),
                     subtitles: Vec::new(),
                     is_live: true,
                 };
@@ -4880,7 +4927,7 @@ impl AppStore {
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
                 let state = ctrl.state();
                 drop(ctrl);
-                let proxied_url = rt.proxy_stream_url(&next_url, ch.headers.clone(), true);
+                let proxied_url = rt.proxy_stream_url(&next_url, live_headers_bg, true);
                 let _ = tx.send((res, state, next_url, proxied_url));
             });
             if let Ok((res, state, url, proxied_url)) = rx.await {
@@ -4894,6 +4941,11 @@ impl AppStore {
                         store.tv_live_line_index.set(next_idx);
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
+                        store.player_stream_headers.set(live_headers);
+                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.player_subtitles.set(Vec::new());
+                        store.player_active_subtitle_index.set(None);
+                        store.player_subtitle_cues.set(Vec::new());
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_state.set(state);

@@ -469,6 +469,16 @@ public final class HybridSpiderService {
                     Models.PlayResolved fromParse = tryJsonParses(repo.parses, resolved.url);
                     if (cancelled.get()) return;
                     if (fromParse != null && !fromParse.url.isEmpty()) {
+                        fromParse.url = LocalProxyServer.normalizeProxyScheme(fromParse.url);
+                        for (Models.QualityVariant q : fromParse.variants) {
+                            q.url = LocalProxyServer.normalizeProxyScheme(q.url);
+                        }
+                        for (Models.SubtitleItem sub : fromParse.subtitles) {
+                            sub.url = LocalProxyServer.normalizeProxyScheme(sub.url);
+                        }
+                        if (fromParse.subtitles.isEmpty() && !resolved.subtitles.isEmpty()) {
+                            fromParse.subtitles.addAll(resolved.subtitles);
+                        }
                         main.post(() -> {
                             if (!cancelled.get()) cb.onSuccess(fromParse);
                         });
@@ -498,6 +508,9 @@ public final class HybridSpiderService {
                             Models.PlayResolved out = new Models.PlayResolved();
                             out.url = streamUrl;
                             out.headers = headers;
+                            if (!resolved.subtitles.isEmpty()) {
+                                out.subtitles.addAll(resolved.subtitles);
+                            }
                             cb.onSuccess(out);
                         }
 

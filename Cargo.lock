@@ -839,6 +839,7 @@ dependencies = [
  "chrono",
  "core-model",
  "core-storage",
+ "encoding_rs",
  "libloading",
  "reqwest",
  "serde",

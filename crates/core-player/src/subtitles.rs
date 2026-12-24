@@ -13,8 +13,29 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
+/// Decodes raw subtitle bytes supporting UTF-8 (with or without BOM), UTF-16LE/BE BOM,
+/// and Chinese legacy GBK / GB2312 / GB18030 encodings without mojibake.
+pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        return cow.into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        return cow.into_owned();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+    cow.into_owned()
+}
+
 /// Loads a subtitle file from a local path or HTTP(S) URL (with optional headers)
-/// and returns its UTF-8 text (lossily decoded if GBK/Latin-1 bytes appear).
+/// and returns properly decoded UTF-8 text (UTF-8 / UTF-16 / GB18030 / GBK).
 pub async fn fetch_subtitle_text(
     url_or_path: &str,
     headers: &HashMap<String, String>,
@@ -49,7 +70,7 @@ pub async fn fetch_subtitle_text(
             .bytes()
             .await
             .map_err(|e| AppError::Network(e.to_string()))?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return Ok(decode_subtitle_bytes(&bytes));
     }
     let path = trimmed
         .strip_prefix("file://")
@@ -59,13 +80,17 @@ pub async fn fetch_subtitle_text(
         .await
         .map_err(|e| AppError::Storage(format!("字幕读取任务中止: {e}")))?
         .map_err(|e| AppError::Storage(format!("读取本地字幕失败: {e}")))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(decode_subtitle_bytes(&bytes))
 }
 
 /// Parses SRT, WebVTT, or ASS/SSA subtitle text into time-sorted cues.
 pub fn parse_subtitle_cues(raw: &str) -> Vec<SubtitleCue> {
     let cleaned = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut cues = if cleaned.contains("[Events]") || cleaned.contains("Dialogue:") {
+    let is_ass = cleaned.lines().any(|line| {
+        let t = line.trim();
+        t.eq_ignore_ascii_case("[Events]") || t.starts_with("Dialogue:")
+    });
+    let mut cues = if is_ass {
         parse_ass_cues(cleaned)
     } else {
         parse_srt_or_vtt_cues(cleaned)
@@ -101,41 +126,47 @@ pub fn active_subtitle_at(cues: &[SubtitleCue], pos_ms: u64) -> Option<String> {
 fn parse_srt_or_vtt_cues(raw: &str) -> Vec<SubtitleCue> {
     let mut out = Vec::new();
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    for block in normalized.split("\n\n") {
-        let mut lines = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .peekable();
-        let Some(first) = lines.peek().copied() else {
-            continue;
-        };
-        if first.starts_with("WEBVTT") || first.starts_with("NOTE") || first.starts_with("STYLE") {
-            continue;
-        }
-        // Optional numeric cue index line
-        if !first.contains("-->") {
-            let _ = lines.next();
-        }
-        let Some(time_line) = lines.next() else {
-            continue;
-        };
-        let Some((start_ms, end_ms)) = parse_arrow_timespan(time_line) else {
-            continue;
-        };
-        let body: Vec<String> = lines
-            .map(strip_subtitle_markup)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !body.is_empty() && end_ms > start_ms {
-            out.push(SubtitleCue {
-                start_ms,
-                end_ms,
-                text: body.join("\n"),
-            });
+    let mut block: Vec<&str> = Vec::new();
+    for line in normalized.lines().chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !block.is_empty() {
+                parse_srt_vtt_block(&block, &mut out);
+                block.clear();
+            }
+        } else {
+            block.push(trimmed);
         }
     }
     out
+}
+
+fn parse_srt_vtt_block(lines: &[&str], out: &mut Vec<SubtitleCue>) {
+    let Some(&first) = lines.first() else {
+        return;
+    };
+    if first.starts_with("WEBVTT") || first.starts_with("NOTE") || first.starts_with("STYLE") {
+        return;
+    }
+    let time_idx = if first.contains("-->") { 0 } else { 1 };
+    let Some(&time_line) = lines.get(time_idx) else {
+        return;
+    };
+    let Some((start_ms, end_ms)) = parse_arrow_timespan(time_line) else {
+        return;
+    };
+    let body: Vec<String> = lines[time_idx + 1..]
+        .iter()
+        .map(|l| strip_subtitle_markup(l))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !body.is_empty() && end_ms > start_ms {
+        out.push(SubtitleCue {
+            start_ms,
+            end_ms,
+            text: body.join("\n"),
+        });
+    }
 }
 
 fn parse_ass_cues(raw: &str) -> Vec<SubtitleCue> {
@@ -207,16 +238,30 @@ fn parse_timestamp_ms(raw: &str) -> Option<u64> {
 
 fn strip_subtitle_markup(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut in_angle = false;
-    let mut in_brace = false;
-    for ch in line.chars() {
-        match ch {
-            '<' => in_angle = true,
-            '>' if in_angle => in_angle = false,
-            '{' => in_brace = true,
-            '}' if in_brace => in_brace = false,
-            _ if !in_angle && !in_brace => out.push(ch),
-            _ => {}
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '<' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                    i += rel_end + 2;
+                    continue;
+                }
+                out.push('<');
+                i += 1;
+            }
+            '{' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    i += rel_end + 2;
+                    continue;
+                }
+                out.push('{');
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
         }
     }
     out.trim().to_string()
@@ -262,6 +307,38 @@ mod tests {
         assert_eq!(
             active_subtitle_at(&ac, 11_000).as_deref(),
             Some("中文特效\nEnglish")
+        );
+    }
+
+    #[test]
+    fn decodes_gb18030_and_utf16_and_handles_whitespace_blocks_and_literal_lt() {
+        let sample = "1\n00:00:01,000 --> 00:00:03,000\n你好世界 x < 5 和 <3\n   \n2\n00:00:04,000 --> 00:00:06,000\nMovie Dialogue: Test\n";
+
+        // GB18030 / GBK Chinese SRT decoding
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode(sample);
+        let decoded_gbk = decode_subtitle_bytes(&gbk_bytes);
+        let cues = parse_subtitle_cues(&decoded_gbk);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(
+            active_subtitle_at(&cues, 2_000).as_deref(),
+            Some("你好世界 x < 5 和 <3")
+        );
+        assert_eq!(
+            active_subtitle_at(&cues, 5_000).as_deref(),
+            Some("Movie Dialogue: Test")
+        );
+
+        // UTF-16LE BOM Chinese SRT decoding
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in sample.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded_u16 = decode_subtitle_bytes(&utf16le);
+        let u16_cues = parse_subtitle_cues(&decoded_u16);
+        assert_eq!(u16_cues.len(), 2);
+        assert_eq!(
+            active_subtitle_at(&u16_cues, 2_000).as_deref(),
+            Some("你好世界 x < 5 和 <3")
         );
     }
 }

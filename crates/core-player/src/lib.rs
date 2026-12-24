@@ -16,7 +16,10 @@ pub use controller::{
 };
 pub use mpv::{DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend};
 pub use proxy::{maybe_strip_fake_image_ts_prefix, rewrite_m3u8, LocalMediaProxy};
-pub use subtitles::{active_subtitle_at, fetch_subtitle_text, parse_subtitle_cues, SubtitleCue};
+pub use subtitles::{
+    active_subtitle_at, decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues,
+    SubtitleCue,
+};
 
 /// Normalized playback lifecycle state shared across all platform backends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

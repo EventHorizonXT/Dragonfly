@@ -363,6 +363,38 @@ fn portrait_player(store: AppStore) -> impl IntoElement {
                 // Background gesture responder layer BEHIND the HUD buttons so tapping HUD
                 // controls NEVER triggers the stage tap-to-hide handler!
                 .child(stage_gesture_layer)
+                // Real-time external subtitle overlay in portrait mode (lifts above HUD when visible)
+                .child(dynamic(move || {
+                    let line = store.active_subtitle_line()?;
+                    let bottom_off = if store.mobile_player_hud_visible.get() {
+                        42.0
+                    } else {
+                        10.0
+                    };
+                    Some(
+                        view()
+                            .test_id("mobile-subtitle-overlay")
+                            .absolute()
+                            .left(px(14.0))
+                            .right(px(14.0))
+                            .bottom(px(bottom_off))
+                            .items_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                view()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0x080b12c4))
+                                    .child(
+                                        text(line)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf8fafc)),
+                                    ),
+                            ),
+                    )
+                }))
                 // Live gesture feedback pill (seek / brightness / volume / 2x)
                 .child(when(
                     move || gesture_hint.with(Option::is_some),
@@ -732,6 +764,93 @@ fn portrait_player(store: AppStore) -> impl IntoElement {
                                         .text_xs()
                                         .tabular_nums()
                                         .text_color(move || theme().muted_foreground),
+                                ),
+                        ),
+                )
+                // Portrait subtitle track switcher + local subtitle file import
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            button()
+                                .test_id("mobile-portrait-subtitle")
+                                .h(px(34.0))
+                                .px_3()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(Radius::PILL))
+                                .bg(move || {
+                                    if store.player_active_subtitle_index.get().is_some() {
+                                        theme().accent
+                                    } else {
+                                        theme().card
+                                    }
+                                })
+                                .border_1()
+                                .border_color(move || {
+                                    if store.player_active_subtitle_index.get().is_some() {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .on_press(move || {
+                                    let total = store.player_subtitles.with(|v| v.len());
+                                    if total == 0 {
+                                        store.pick_local_subtitle_file();
+                                    } else {
+                                        let cur =
+                                            store.player_active_subtitle_index.get_untracked();
+                                        let next = match cur {
+                                            None => Some(0),
+                                            Some(i) if i + 1 < total => Some(i + 1),
+                                            _ => None,
+                                        };
+                                        store.select_subtitle_track(next);
+                                    }
+                                })
+                                .child(
+                                    text(move || {
+                                        let cur = store.player_active_subtitle_index.get();
+                                        let total = store.player_subtitles.with(|v| v.len());
+                                        match cur {
+                                            Some(i) => format!("字幕 {}/{}", i + 1, total),
+                                            None if total > 0 => format!("字幕关（{}轨）", total),
+                                            None => "暂无字幕".to_string(),
+                                        }
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if store.player_active_subtitle_index.get().is_some() {
+                                            theme().accent_foreground
+                                        } else {
+                                            theme().foreground
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .test_id("mobile-portrait-subtitle-import")
+                                .h(px(34.0))
+                                .px_3()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(Radius::PILL))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .on_press(move || store.pick_local_subtitle_file())
+                                .child(
+                                    text("+ 导入本地字幕")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
                                 ),
                         ),
                 )
@@ -1261,8 +1380,9 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                                 let total =
                                                     store.player_subtitles.with(|v| v.len());
                                                 if total == 0 {
-                                                    tune_panel_open.set(false);
-                                                    store.pick_local_subtitle_file();
+                                                    store.show_toast(
+                                                        "当前无字幕轨，请点击下方导入本地字幕",
+                                                    );
                                                 } else {
                                                     let cur = store
                                                         .player_active_subtitle_index
@@ -1291,12 +1411,38 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                                         None if total > 0 => {
                                                             format!("字幕：已关（共 {} 轨）", total)
                                                         }
-                                                        None => "字幕：+ 导入本地字幕".to_string(),
+                                                        None => "字幕：当前无轨道".to_string(),
                                                     }
                                                 })
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(white()),
+                                            ),
+                                    )
+                                    .child(
+                                        button()
+                                            .test_id("mobile-ls-subtitle-import")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(Radius::PILL))
+                                            .bg(if solid {
+                                                rgb(0x262832)
+                                            } else {
+                                                rgba(0xffffff1f)
+                                            })
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .on_press(move || {
+                                                tune_panel_open.set(false);
+                                                store.pick_local_subtitle_file();
+                                            })
+                                            .child(
+                                                text("+ 导入本地字幕 (.srt / .ass / .vtt)")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0x7cc0ff)),
                                             ),
                                     )
                                     .child(

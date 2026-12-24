@@ -10,6 +10,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 core-model = { workspace = true }
 core-storage = { workspace = true }
+encoding_rs = { workspace = true }
 libloading = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

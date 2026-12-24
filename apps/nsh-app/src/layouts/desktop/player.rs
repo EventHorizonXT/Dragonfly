@@ -47,6 +47,38 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 .pointer_events(PointerEvents::None)
                                 .child(native_video_surface(store)),
                         )
+                        // Real-time external subtitle overlay in fullscreen (lifts cleanly above HUD)
+                        .child(dynamic(move || {
+                            let line = store.active_subtitle_line()?;
+                            let bottom_pad = if store.desktop_player_hud_visible.get() {
+                                158.0
+                            } else {
+                                28.0
+                            };
+                            Some(
+                                view()
+                                    .test_id("desktop-subtitle-overlay")
+                                    .absolute()
+                                    .left(px(44.0))
+                                    .right(px(44.0))
+                                    .bottom(px(bottom_pad))
+                                    .items_center()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(
+                                        view()
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba(0x080b12b8))
+                                            .child(
+                                                text(line)
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xf8fafc)),
+                                            ),
+                                    ),
+                            )
+                        }))
                         .child(when(store.desktop_player_hud_visible, move || {
                             view()
                                 .absolute()
@@ -128,6 +160,19 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 .child(player_overlay(store)),
                         )
                 }))
+                .child(when(
+                    move || inspector_open,
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(64.0))
+                            .right(px(20.0))
+                            .bottom(px(164.0))
+                            .w(px(320.0))
+                            .pointer_events(PointerEvents::Auto)
+                            .child(scroll().flex_1().child(player_inspector(store)))
+                    },
+                ))
                 .into_element();
         }
 

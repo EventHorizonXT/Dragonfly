@@ -335,7 +335,10 @@ public final class ExoPlayerHolder {
                 Format fmt = group.getTrackFormat(tIdx);
                 boolean isExt = fmt.id != null && fmt.id.startsWith("ext_sub_");
                 String langName = friendlyLanguage(fmt.language);
-                String codecTag = friendlySubtitleCodec(fmt.sampleMimeType);
+                String codecMime = MimeTypes.APPLICATION_MEDIA3_CUES.equals(fmt.sampleMimeType)
+                        ? fmt.codecs
+                        : fmt.sampleMimeType;
+                String codecTag = friendlySubtitleCodec(codecMime);
                 String rawLabel = fmt.label != null ? fmt.label.trim() : "";
                 String title;
                 if (!rawLabel.isEmpty()) {
@@ -453,10 +456,12 @@ public final class ExoPlayerHolder {
     }
 
     public static String friendlyLanguage(String lang) {
-        if (lang == null || lang.trim().isEmpty() || "und".equalsIgnoreCase(lang.trim())) {
+        if (lang == null) return "";
+        String trimmed = lang.trim();
+        if (trimmed.isEmpty() || "und".equalsIgnoreCase(trimmed) || "null".equalsIgnoreCase(trimmed)) {
             return "";
         }
-        String l = lang.trim().toLowerCase(Locale.ROOT);
+        String l = trimmed.toLowerCase(Locale.ROOT);
         if (l.startsWith("zh-hant") || l.startsWith("zh-tw") || l.startsWith("zh-hk") || l.equals("cht")) {
             return "繁体中文";
         }

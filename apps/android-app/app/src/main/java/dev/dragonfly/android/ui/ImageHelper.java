@@ -6,6 +6,7 @@ import android.widget.ImageView;
 
 import com.bumptech.glide.Glide;
 import com.bumptech.glide.RequestBuilder;
+import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.bumptech.glide.load.model.GlideUrl;
 import com.bumptech.glide.load.model.LazyHeaders;
 import com.bumptech.glide.load.resource.drawable.DrawableTransitionOptions;
@@ -177,6 +178,102 @@ public final class ImageHelper {
             req.into(target);
         } catch (Throwable ignored) {
             target.setImageDrawable(placeholder);
+        }
+    }
+
+    /**
+     * Detects whether a resolved spider playback URL is actually a netdisk (Quark/UC/Aliyun/115)
+     * QR login image rather than a media stream:
+     * - Accepts inline `data:image/...` URIs
+     * - Strips `@Headers` and query/fragment when checking video extensions (rejects `.m3u8/.mp4/.mkv/.ts/.flv/.mpd`)
+     * - Matches real CatVod proxy QR endpoints (`proxy?do=quark&type=qrcode`), query-suffixed PNGs
+     *   (`qrcode.png?t=...`), and QR generator URLs (`create-qr-code/?data=...`).
+     */
+    public static boolean looksLikeQrImageUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) return false;
+        String lowerFull = trimmed.toLowerCase(Locale.ROOT);
+        if (lowerFull.startsWith("data:image/")) {
+            return true;
+        }
+        String base = trimmed.split("@", 2)[0].trim();
+        String low = base.toLowerCase(Locale.ROOT);
+        String pathOnly = low.split("[?#]", 2)[0];
+        if (pathOnly.endsWith(".m3u8") || pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mkv")
+                || pathOnly.endsWith(".ts") || pathOnly.endsWith(".flv") || pathOnly.endsWith(".mpd")
+                || pathOnly.endsWith(".avi") || pathOnly.endsWith(".mov") || pathOnly.endsWith(".webm")
+                || pathOnly.endsWith(".m4v")) {
+            return false;
+        }
+        return low.contains("qrcode")
+                || low.contains("qr_code")
+                || low.contains("type=qr")
+                || low.contains("do=qr")
+                || low.contains("create-qr-code")
+                || low.contains("qrserver")
+                || low.contains("loginqr")
+                || low.contains("login_qr")
+                || low.contains("getqr");
+    }
+
+    /**
+     * Loads a netdisk authorization QR image uncropped (`fitCenter`) with ALL disk/memory caching
+     * disabled so retries ALWAYS fetch a fresh QR code, preserving resolved spider HTTP headers.
+     */
+    public static void loadQrImage(ImageView target, String rawUrl, Map<String, String> extraHeaders) {
+        ParsedPoster parsed = parsePosterSpec(rawUrl);
+        if (parsed.url.isEmpty()) {
+            try {
+                Glide.with(target.getContext()).clear(target);
+            } catch (Throwable ignored) {
+            }
+            target.setImageDrawable(null);
+            return;
+        }
+        Map<String, String> mergedHeaders = new HashMap<>();
+        if (extraHeaders != null) {
+            mergedHeaders.putAll(extraHeaders);
+        }
+        mergedHeaders.putAll(parsed.headers);
+
+        try {
+            if (parsed.isDataUri) {
+                int comma = parsed.url.indexOf(',');
+                if (comma > 0) {
+                    byte[] bytes = Base64.decode(parsed.url.substring(comma + 1), Base64.DEFAULT);
+                    Glide.with(target.getContext())
+                            .load(bytes)
+                            .diskCacheStrategy(DiskCacheStrategy.NONE)
+                            .skipMemoryCache(true)
+                            .fitCenter()
+                            .into(target);
+                }
+                return;
+            }
+            String cleanUrl = parsed.url;
+            if (!(cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://"))) {
+                return;
+            }
+            GlideUrl primary = buildGlideUrl(cleanUrl, mergedHeaders);
+            RequestBuilder<Drawable> req = Glide.with(target.getContext())
+                    .load(primary)
+                    .diskCacheStrategy(DiskCacheStrategy.NONE)
+                    .skipMemoryCache(true)
+                    .fitCenter();
+            if (!cleanUrl.startsWith(LocalProxyServer.getBaseUrl())) {
+                String proxyUrl = LocalProxyServer.imageProxyUrl(cleanUrl, mergedHeaders);
+                if (!proxyUrl.isEmpty() && !proxyUrl.equals(cleanUrl)) {
+                    RequestBuilder<Drawable> fallback = Glide.with(target.getContext())
+                            .load(proxyUrl)
+                            .diskCacheStrategy(DiskCacheStrategy.NONE)
+                            .skipMemoryCache(true)
+                            .fitCenter();
+                    req = req.error(fallback);
+                }
+            }
+            req.into(target);
+        } catch (Throwable ignored) {
         }
     }
 }

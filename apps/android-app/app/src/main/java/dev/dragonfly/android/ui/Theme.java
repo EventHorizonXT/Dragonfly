@@ -2,7 +2,6 @@ package dev.dragonfly.android.ui;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Outline;
@@ -29,6 +28,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.appcompat.app.AlertDialog;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -167,15 +167,10 @@ public final class Theme {
         int t = dp(ctx, extraTopDp);
         int r = dp(ctx, extraRightDp);
         int b = dp(ctx, extraBottomDp);
-        int initialTop = t + (dev.dragonfly.android.BuildConfig.IS_TV ? 0 : fallbackStatusBarHeightPx(ctx));
-        view.setPadding(l, initialTop, r, b);
+        view.setPadding(l, t, r, b);
         ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-            int topInset = sys.top;
-            if (topInset == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
-                topInset = fallbackStatusBarHeightPx(ctx);
-            }
-            v.setPadding(l + sys.left, t + topInset, r + sys.right, b);
+            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b);
             return insets;
         });
         requestApplyInsetsWhenAttached(view);
@@ -206,15 +201,10 @@ public final class Theme {
         int t = dp(ctx, extraTopDp);
         int r = dp(ctx, extraRightDp);
         int b = dp(ctx, extraBottomDp);
-        int initialTop = t + (dev.dragonfly.android.BuildConfig.IS_TV ? 0 : fallbackStatusBarHeightPx(ctx));
-        view.setPadding(l, initialTop, r, b);
+        view.setPadding(l, t, r, b);
         ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-            int topInset = sys.top;
-            if (topInset == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
-                topInset = fallbackStatusBarHeightPx(ctx);
-            }
-            v.setPadding(l + sys.left, t + topInset, r + sys.right, b + sys.bottom);
+            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b + sys.bottom);
             return insets;
         });
         requestApplyInsetsWhenAttached(view);
@@ -223,6 +213,8 @@ public final class Theme {
     /**
      * Binds a pure-height status-bar + display-cutout safe spacer View above a non-fullscreen
      * player stage so the Android status bar / punch-hole NEVER covers the top of the video frame.
+     * Uses system status_bar_height only as initial pre-inset height, then strictly trusts real
+     * WindowInsets (including 0 in split-screen / fullscreen).
      */
     public static void bindStatusBarSpacer(View spacer) {
         Context ctx = spacer.getContext();
@@ -234,10 +226,7 @@ public final class Theme {
         }
         ViewCompat.setOnApplyWindowInsetsListener(spacer, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout());
-            int h = sys.top;
-            if (h == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
-                h = fallbackStatusBarHeightPx(ctx);
-            }
+            int h = Math.max(0, sys.top);
             ViewGroup.LayoutParams lp = v.getLayoutParams();
             if (lp != null && lp.height != h) {
                 lp.height = h;

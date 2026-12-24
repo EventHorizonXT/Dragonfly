@@ -3,6 +3,7 @@ package dev.dragonfly.android.ui;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.TextUtils;
@@ -87,7 +88,11 @@ public class DetailActivity extends AppCompatActivity {
     private PlayerView previewView;
     private ImageView previewBackdrop;
     private FrameLayout activityRoot;
+    private ViewGroup mainContentContainer;
+    private FrameLayout previewFrameRef;
+    private boolean isWideHeroLayout = false;
     private FrameLayout qrOverlayScrim;
+    private View qrReturnFocusView;
     private String previewResolvedUrl = "";
     private HashMap<String, String> previewHeaders = new HashMap<>();
     private ArrayList<Models.QualityVariant> previewVariants = new ArrayList<>();
@@ -212,6 +217,7 @@ public class DetailActivity extends AppCompatActivity {
 
         // Preview Stage Builder
         FrameLayout previewFrame = new FrameLayout(this);
+        previewFrameRef = previewFrame;
         previewFrame.setBackgroundColor(0xFF000000);
         previewFrame.setFocusable(true);
         previewFrame.setClickable(true);
@@ -276,6 +282,7 @@ public class DetailActivity extends AppCompatActivity {
         body.setOrientation(LinearLayout.VERTICAL);
 
         boolean useWideHero = BuildConfig.IS_TV || Theme.screenWidthDp(this) >= 700;
+        isWideHeroLayout = useWideHero;
         if (useWideHero) {
             Theme.applyAllInsetsPadding(outer, BuildConfig.IS_TV ? 26 : 22, 14, BuildConfig.IS_TV ? 26 : 22, 28);
 
@@ -314,14 +321,6 @@ public class DetailActivity extends AppCompatActivity {
             outer.addView(hero, hlp);
             outer.addView(body);
         } else {
-            // Mobile non-fullscreen: pure black status-bar + cutout safe spacer ABOVE the 16:9 stage
-            // so Android's status bar / punch-hole NEVER covers the top of the video frame!
-            View statusBarSpacer = new View(this);
-            statusBarSpacer.setBackgroundColor(0xFF000000);
-            outer.addView(statusBarSpacer, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
-            Theme.bindStatusBarSpacer(statusBarSpacer);
-
             LinearLayout topSafeOverlay = new LinearLayout(this);
             topSafeOverlay.setOrientation(LinearLayout.HORIZONTAL);
             topSafeOverlay.setGravity(Gravity.CENTER_VERTICAL);
@@ -333,11 +332,9 @@ public class DetailActivity extends AppCompatActivity {
             previewFrame.addView(topSafeOverlay, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-            int screenW = getResources().getDisplayMetrics().widthPixels;
-            int screenH = getResources().getDisplayMetrics().heightPixels;
-            int stageH = Math.min(Math.round(screenW * 9f / 16f), Math.round(screenH * 0.40f));
+            int stageH = computeMobilePreviewHeightPx();
             outer.addView(previewFrame, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(Theme.dp(this, 200), stageH)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, stageH));
 
             Theme.applyBottomInsetPadding(body, 14, 16, 14, 28, false);
             body.addView(buildEditorialInfoColumn());
@@ -398,11 +395,53 @@ public class DetailActivity extends AppCompatActivity {
         body.addView(episodesGrid, egLp);
 
         scroll.addView(outer);
-        activityRoot.addView(scroll, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (useWideHero) {
+            mainContentContainer = scroll;
+            activityRoot.addView(scroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            // Pin the status-bar + display-cutout safe spacer ABOVE the ScrollView so scrolling
+            // NEVER lets video or detail content slide behind Android's status bar / punch-hole!
+            LinearLayout pinnedCol = new LinearLayout(this);
+            pinnedCol.setOrientation(LinearLayout.VERTICAL);
+            pinnedCol.setBackgroundColor(Theme.BG_CANVAS);
+
+            View statusBarSpacer = new View(this);
+            statusBarSpacer.setBackgroundColor(0xFF000000);
+            pinnedCol.addView(statusBarSpacer, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
+            Theme.bindStatusBarSpacer(statusBarSpacer);
+
+            pinnedCol.addView(scroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+            mainContentContainer = pinnedCol;
+            activityRoot.addView(pinnedCol, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
         setContentView(activityRoot);
         if (BuildConfig.IS_TV && fullscreenBtnRef != null) {
             fullscreenBtnRef.requestFocus();
+        }
+    }
+
+    private int computeMobilePreviewHeightPx() {
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int sixteenNine = Math.round(screenW * 9f / 16f);
+        int maxH = Math.round(screenH * 0.40f);
+        return Math.max(Theme.dp(this, 180), Math.min(sixteenNine, maxH));
+    }
+
+    @Override
+    public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (previewFrameRef != null && !isWideHeroLayout) {
+            ViewGroup.LayoutParams lp = previewFrameRef.getLayoutParams();
+            if (lp != null) {
+                lp.height = computeMobilePreviewHeightPx();
+                previewFrameRef.setLayoutParams(lp);
+            }
         }
     }
 
@@ -805,10 +844,10 @@ public class DetailActivity extends AppCompatActivity {
                 previewHeaders = data.headers != null ? data.headers : new HashMap<>();
                 previewVariants = data.variants != null ? new ArrayList<>(data.variants) : new ArrayList<>();
                 previewSubtitles = data.subtitles != null ? new ArrayList<>(data.subtitles) : new ArrayList<>();
-                if (looksLikeQrImageUrl(previewResolvedUrl)) {
+                if (ImageHelper.looksLikeQrImageUrl(previewResolvedUrl)) {
                     previewLoading.setVisibility(View.GONE);
                     previewHint.setText("需要网盘扫码授权 · 请扫描屏幕居中二维码");
-                    showCenteredQrOverlay(previewResolvedUrl, "网盘扫码授权", "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载");
+                    showCenteredQrOverlay(previewResolvedUrl, previewHeaders, "网盘扫码授权", "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载");
                     return;
                 }
                 dismissCenteredQrOverlay();
@@ -825,26 +864,24 @@ public class DetailActivity extends AppCompatActivity {
         });
     }
 
-    private static boolean looksLikeQrImageUrl(String url) {
-        if (url == null) return false;
-        String low = url.toLowerCase(java.util.Locale.ROOT);
-        boolean isImg = low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp");
-        boolean isQr = low.contains("qrcode") || low.contains("qr_code") || low.contains("type=qr") || low.contains("do=qr");
-        return isImg && isQr;
-    }
-
     /**
      * Full-screen centered QR modal overlay with a clearly visible gray translucent scrim
-     * mounted at `activityRoot` (never confined to the small top preview player).
+     * mounted at `activityRoot` (never confined to the small top preview player),
+     * with strict TV D-pad focus containment and uncached uncropped QR rendering.
      */
-    private void showCenteredQrOverlay(String imageUrl, String title, String hint) {
+    private void showCenteredQrOverlay(String imageUrl, HashMap<String, String> headers, String title, String hint) {
         dismissCenteredQrOverlay();
         if (activityRoot == null) return;
+
+        qrReturnFocusView = getCurrentFocus();
+        if (mainContentContainer != null) {
+            mainContentContainer.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        }
 
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xCC1A1D26);
         scrim.setClickable(true);
-        scrim.setFocusable(true);
+        scrim.setFocusable(false);
         scrim.setOnClickListener(v -> dismissCenteredQrOverlay());
 
         LinearLayout card = new LinearLayout(this);
@@ -870,7 +907,7 @@ public class DetailActivity extends AppCompatActivity {
         qrFrame.setPadding(Theme.dp(this, 12), Theme.dp(this, 12), Theme.dp(this, 12), Theme.dp(this, 12));
         ImageView qrImg = new ImageView(this);
         qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        ImageHelper.loadPoster(qrImg, imageUrl, "QR");
+        ImageHelper.loadQrImage(qrImg, imageUrl, headers);
         int qrPx = Theme.dp(this, BuildConfig.IS_TV ? 240 : 216);
         qrFrame.addView(qrImg, new FrameLayout.LayoutParams(qrPx, qrPx, Gravity.CENTER));
         card.addView(qrFrame, new LinearLayout.LayoutParams(
@@ -884,6 +921,7 @@ public class DetailActivity extends AppCompatActivity {
         brLp.topMargin = Theme.dp(this, 16);
 
         Button retryBtn = Theme.makePrimaryButton(this, "已扫码 · 重新加载");
+        retryBtn.setId(View.generateViewId());
         retryBtn.setOnClickListener(v -> {
             dismissCenteredQrOverlay();
             resolveAndStartPreview();
@@ -891,11 +929,22 @@ public class DetailActivity extends AppCompatActivity {
         btnRow.addView(retryBtn);
 
         Button closeBtn = Theme.makeChipButton(this, "关闭", false);
+        closeBtn.setId(View.generateViewId());
         closeBtn.setOnClickListener(v -> dismissCenteredQrOverlay());
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.leftMargin = Theme.dp(this, 10);
         btnRow.addView(closeBtn, clp);
+
+        // Strict TV D-pad focus containment inside QR modal
+        retryBtn.setNextFocusLeftId(retryBtn.getId());
+        retryBtn.setNextFocusRightId(closeBtn.getId());
+        retryBtn.setNextFocusUpId(retryBtn.getId());
+        retryBtn.setNextFocusDownId(retryBtn.getId());
+        closeBtn.setNextFocusLeftId(retryBtn.getId());
+        closeBtn.setNextFocusRightId(closeBtn.getId());
+        closeBtn.setNextFocusUpId(closeBtn.getId());
+        closeBtn.setNextFocusDownId(closeBtn.getId());
 
         card.addView(btnRow, brLp);
 
@@ -906,7 +955,7 @@ public class DetailActivity extends AppCompatActivity {
         qrOverlayScrim = scrim;
         activityRoot.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        retryBtn.requestFocus();
+        retryBtn.post(retryBtn::requestFocus);
     }
 
     private void dismissCenteredQrOverlay() {
@@ -914,6 +963,13 @@ public class DetailActivity extends AppCompatActivity {
             activityRoot.removeView(qrOverlayScrim);
             qrOverlayScrim = null;
         }
+        if (mainContentContainer != null) {
+            mainContentContainer.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        }
+        if (BuildConfig.IS_TV && qrReturnFocusView != null) {
+            qrReturnFocusView.requestFocus();
+        }
+        qrReturnFocusView = null;
     }
 
     @Override
