@@ -962,6 +962,38 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                     )
             },
         ))
+        // Real-time external subtitle overlay in landscape (lifts when HUD is visible)
+        .child(dynamic(move || {
+            let line = store.active_subtitle_line()?;
+            let bottom_off = if store.mobile_player_hud_visible.get() {
+                104.0
+            } else {
+                22.0
+            };
+            Some(
+                view()
+                    .test_id("mobile-subtitle-overlay")
+                    .absolute()
+                    .left(px(28.0))
+                    .right(px(28.0))
+                    .bottom(px(bottom_off))
+                    .items_center()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        view()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0x080b12b8))
+                            .child(
+                                text(line)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(white()),
+                            ),
+                    ),
+            )
+        }))
         // HUD Overlay (auto-hides after 4s while playing!)
         .child(when(store.mobile_player_hud_visible, move || {
             dynamic(move || {
@@ -1209,6 +1241,63 @@ fn landscape_player(store: AppStore) -> impl IntoElement {
                                                     store.flash_mobile_player_hud(true);
                                                 },
                                             )),
+                                    )
+                                    .child(
+                                        button()
+                                            .test_id("mobile-ls-subtitle")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(Radius::PILL))
+                                            .bg(if solid {
+                                                rgb(0x262832)
+                                            } else {
+                                                rgba(0xffffff1f)
+                                            })
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .on_press(move || {
+                                                let total =
+                                                    store.player_subtitles.with(|v| v.len());
+                                                if total == 0 {
+                                                    tune_panel_open.set(false);
+                                                    store.pick_local_subtitle_file();
+                                                } else {
+                                                    let cur = store
+                                                        .player_active_subtitle_index
+                                                        .get_untracked();
+                                                    let next = match cur {
+                                                        None => Some(0),
+                                                        Some(i) if i + 1 < total => Some(i + 1),
+                                                        _ => None,
+                                                    };
+                                                    store.select_subtitle_track(next);
+                                                }
+                                                store.flash_mobile_player_hud(true);
+                                            })
+                                            .child(
+                                                text(move || {
+                                                    let cur =
+                                                        store.player_active_subtitle_index.get();
+                                                    let total =
+                                                        store.player_subtitles.with(|v| v.len());
+                                                    match cur {
+                                                        Some(i) => format!(
+                                                            "字幕：轨 {}/{}（点切换）",
+                                                            i + 1,
+                                                            total
+                                                        ),
+                                                        None if total > 0 => {
+                                                            format!("字幕：已关（共 {} 轨）", total)
+                                                        }
+                                                        None => "字幕：+ 导入本地字幕".to_string(),
+                                                    }
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(white()),
+                                            ),
                                     )
                                     .child(
                                         button()

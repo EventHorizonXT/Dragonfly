@@ -178,4 +178,39 @@ public class JarAndProxyUnitTest {
         assertTrue(LocalProxyServer.isLoopbackRemoteIp("::1"));
         assertFalse(LocalProxyServer.isLoopbackRemoteIp("192.168.1.55"));
     }
+
+    @Test
+    public void subtitleParsingMimeDetectionAndEngineBadgesWork() {
+        // Parse both `subs` array (with lang/format) and single `subt` string used by Quark/Ali spiders
+        String json = "{\"url\":\"https://cdn.example/movie.mkv\","
+                + "\"subs\":[{\"name\":\"简中特效\",\"url\":\"proxy://do=quark&sub=1\",\"format\":\"ass\",\"lang\":\"zh-Hans\"}],"
+                + "\"subt\":\"https://cdn.example/en.vtt\"}";
+        Models.PlayResolved pr = Models.parseSpiderPlay(json);
+        assertEquals(2, pr.subtitles.size());
+        assertEquals("简中特效", pr.subtitles.get(0).name);
+        assertEquals("zh-Hans", pr.subtitles.get(0).lang);
+        assertEquals("https://cdn.example/en.vtt", pr.subtitles.get(1).url);
+
+        // Subtitle MIME detection (URL extension, explicit format, SAF displayName fallback)
+        assertEquals("text/vtt", dev.dragonfly.android.player.ExoPlayerHolder.detectSubtitleMime("https://x/a.vtt?t=1", ""));
+        assertEquals("text/x-ssa", dev.dragonfly.android.player.ExoPlayerHolder.detectSubtitleMime("content://docs/123", "", "双语特效.ass"));
+        assertEquals("application/ttml+xml", dev.dragonfly.android.player.ExoPlayerHolder.detectSubtitleMime("https://x/a.ttml", ""));
+        assertEquals("application/x-subrip", dev.dragonfly.android.player.ExoPlayerHolder.detectSubtitleMime("content://docs/456", "", "movie.srt"));
+
+        // Unified Player Engine + Decoder labels & language tags
+        assertEquals("Media3 · 智能硬解", dev.dragonfly.android.player.ExoPlayerHolder.engineAndDecoderBadge(
+                dev.dragonfly.android.player.ExoPlayerHolder.ENGINE_EXO,
+                dev.dragonfly.android.player.ExoPlayerHolder.DECODER_AUTO));
+        assertEquals("Media3 · 纯硬解", dev.dragonfly.android.player.ExoPlayerHolder.engineAndDecoderBadge(
+                dev.dragonfly.android.player.ExoPlayerHolder.ENGINE_EXO,
+                dev.dragonfly.android.player.ExoPlayerHolder.DECODER_HW_ONLY));
+        assertEquals("Media3 · FFmpeg软解", dev.dragonfly.android.player.ExoPlayerHolder.engineAndDecoderBadge(
+                dev.dragonfly.android.player.ExoPlayerHolder.ENGINE_EXO,
+                dev.dragonfly.android.player.ExoPlayerHolder.DECODER_FFMPEG_PREFER));
+        assertEquals("系统原生", dev.dragonfly.android.player.ExoPlayerHolder.engineAndDecoderBadge(
+                dev.dragonfly.android.player.ExoPlayerHolder.ENGINE_SYSTEM,
+                dev.dragonfly.android.player.ExoPlayerHolder.DECODER_AUTO));
+        assertEquals("简体中文", dev.dragonfly.android.player.ExoPlayerHolder.friendlyLanguage("zh-Hans"));
+        assertEquals("ASS", dev.dragonfly.android.player.ExoPlayerHolder.friendlySubtitleCodec("text/x-ssa"));
+    }
 }

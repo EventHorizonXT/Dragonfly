@@ -110,541 +110,592 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
             })
         };
 
-        let hud =
-            view()
-                .test_id("desktop-player-hud")
-                .p(px(pad))
-                .gap(px(6.0))
-                .rounded(px(dock_r))
-                .on_press(move || {
-                    // Keep HUD alive on interaction inside HUD
-                    store.flash_desktop_player_hud(true);
-                })
-                .child(
-                    // Interactive scrubbable progress track (preview during drag, single commit on release)
-                    view()
-                        .test_id("desktop-player-scrub")
-                        .w_full()
-                        .h(px(22.0))
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_layout(move |b: &Bounds<Points>| {
-                            if b.size.width.0 > 40.0 {
-                                scrub_width.set(b.size.width.0);
-                            }
-                        })
-                        .claim_touches(TouchClaim::on_start())
-                        .on_responder_grant(move |ev: &ResponderEvent| {
-                            let dur = store.player_duration_ms.get_untracked();
-                            if dur == 0 {
-                                return;
-                            }
-                            store.desktop_hud_interacting.set(true);
-                            let w = scrub_width.get_untracked().max(1.0);
-                            let ratio = (ev.location.x.0 / w).clamp(0.0, 1.0);
-                            scrub_preview_ms.set(Some((dur as f32 * ratio).round() as u64));
-                        })
-                        .on_responder_move(move |ev: &ResponderEvent| {
-                            let dur = store.player_duration_ms.get_untracked();
-                            if dur == 0 {
-                                return;
-                            }
+        let hud = view()
+            .test_id("desktop-player-hud")
+            .p(px(pad))
+            .gap(px(6.0))
+            .rounded(px(dock_r))
+            .on_press(move || {
+                // Keep HUD alive on interaction inside HUD
+                store.flash_desktop_player_hud(true);
+            })
+            .child(
+                // Interactive scrubbable progress track (preview during drag, single commit on release)
+                view()
+                    .test_id("desktop-player-scrub")
+                    .w_full()
+                    .h(px(22.0))
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if b.size.width.0 > 40.0 {
+                            scrub_width.set(b.size.width.0);
+                        }
+                    })
+                    .claim_touches(TouchClaim::on_start())
+                    .on_responder_grant(move |ev: &ResponderEvent| {
+                        let dur = store.player_duration_ms.get_untracked();
+                        if dur == 0 {
+                            return;
+                        }
+                        store.desktop_hud_interacting.set(true);
+                        let w = scrub_width.get_untracked().max(1.0);
+                        let ratio = (ev.location.x.0 / w).clamp(0.0, 1.0);
+                        scrub_preview_ms.set(Some((dur as f32 * ratio).round() as u64));
+                    })
+                    .on_responder_move(move |ev: &ResponderEvent| {
+                        let dur = store.player_duration_ms.get_untracked();
+                        if dur == 0 {
+                            return;
+                        }
+                        let w = scrub_width.get_untracked().max(1.0);
+                        let ratio = (ev.location.x.0 / w).clamp(0.0, 1.0);
+                        let target = (dur as f32 * ratio).round() as u64;
+                        scrub_preview_ms.set(Some(target));
+                        store
+                            .player_notice
+                            .set(format!("跳转预览：{}", format_duration_ms(target)));
+                    })
+                    .on_responder_release(move |ev: &ResponderEvent| {
+                        store.desktop_hud_interacting.set(false);
+                        let dur = store.player_duration_ms.get_untracked();
+                        if dur > 0 {
                             let w = scrub_width.get_untracked().max(1.0);
                             let ratio = (ev.location.x.0 / w).clamp(0.0, 1.0);
                             let target = (dur as f32 * ratio).round() as u64;
-                            scrub_preview_ms.set(Some(target));
-                            store
-                                .player_notice
-                                .set(format!("跳转预览：{}", format_duration_ms(target)));
-                        })
-                        .on_responder_release(move |ev: &ResponderEvent| {
-                            store.desktop_hud_interacting.set(false);
-                            let dur = store.player_duration_ms.get_untracked();
-                            if dur > 0 {
-                                let w = scrub_width.get_untracked().max(1.0);
-                                let ratio = (ev.location.x.0 / w).clamp(0.0, 1.0);
-                                let target = (dur as f32 * ratio).round() as u64;
-                                scrub_preview_ms.set(None);
-                                store.seek_to_ms(target);
-                            } else {
-                                scrub_preview_ms.set(None);
-                            }
-                            store.flash_desktop_player_hud(true);
-                        })
-                        .on_responder_terminate(move |_: &ResponderEvent| {
-                            store.desktop_hud_interacting.set(false);
                             scrub_preview_ms.set(None);
-                        })
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(4.0))
-                                .rounded(px(Radius::PILL))
-                                .bg(if cfg.reduce_transparency {
-                                    AdaptiveColor::rgb(0xd4d0c7, 0x2c2e3a)
-                                } else {
-                                    AdaptiveColor::new(rgba(0x14141822), rgba(0xffffff22))
-                                })
-                                .overflow_hidden()
-                                .child(
-                                    view()
-                                        .h_full()
-                                        .rounded(px(Radius::PILL))
-                                        .bg(move || theme().primary)
-                                        .w(move || {
-                                            let dur = store.player_duration_ms.get();
-                                            let pos = scrub_preview_ms
-                                                .get()
-                                                .unwrap_or_else(|| store.player_position_ms.get());
-                                            let pct = if dur > 0 {
-                                                (pos as f32 / dur as f32).clamp(0.0, 1.0)
-                                            } else {
-                                                0.0
-                                            };
-                                            relative(pct)
-                                        }),
-                                ),
-                        ),
-                )
-                .child(
-                    // Progress readout + notice (tabular numerals -> zero jitter)
-                    view()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            text(move || {
-                                let pos = scrub_preview_ms
-                                    .get()
-                                    .unwrap_or_else(|| store.player_position_ms.get());
-                                let state_label = match store.player_state.get() {
-                                    PlayerState::Idle => "就绪".to_string(),
-                                    PlayerState::Buffering => "缓冲中".to_string(),
-                                    PlayerState::Playing => "播放中".to_string(),
-                                    PlayerState::Paused => "已暂停".to_string(),
-                                    PlayerState::Ended => "已播完".to_string(),
-                                    PlayerState::Error(msg) => {
-                                        if msg.trim().is_empty() {
-                                            "播放异常".to_string()
-                                        } else {
-                                            format!("播放异常：{msg}")
-                                        }
-                                    }
-                                };
-                                format!(
-                                    "进度 {} / {} · 状态 {state_label}",
-                                    format_duration_ms(pos),
-                                    format_duration_ms(store.player_duration_ms.get()),
-                                )
+                            store.seek_to_ms(target);
+                        } else {
+                            scrub_preview_ms.set(None);
+                        }
+                        store.flash_desktop_player_hud(true);
+                    })
+                    .on_responder_terminate(move |_: &ResponderEvent| {
+                        store.desktop_hud_interacting.set(false);
+                        scrub_preview_ms.set(None);
+                    })
+                    .child(
+                        view()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(if cfg.reduce_transparency {
+                                AdaptiveColor::rgb(0xd4d0c7, 0x2c2e3a)
+                            } else {
+                                AdaptiveColor::new(rgba(0x14141822), rgba(0xffffff22))
                             })
-                            .test_id("player-progress-label")
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .tabular_nums()
-                            .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text(move || store.player_notice.get())
-                                .test_id("player-notice-label")
-                                .text_xs()
-                                .number_of_lines(1)
-                                .text_color(move || theme().accent_foreground),
-                        ),
-                )
-                .child(
-                    // Main transport row with crisp vector icons
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(hud_icon_btn(
-                                    "desktop-player-prev",
-                                    "上一集",
-                                    AppIcon::Shared(TvIcon::SkipPrev),
-                                    is_dark,
-                                    !has_prev,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.step_vod_episode(-1);
-                                    },
-                                ))
-                                .child(hud_icon_btn(
-                                    "btn-player-seek-back",
-                                    "快退 10 秒",
-                                    AppIcon::Shared(TvIcon::Rewind),
-                                    is_dark,
-                                    false,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.seek_relative(-10_000);
-                                    },
-                                ))
-                                .child(
-                                    button()
-                                        .test_id("btn-player-toggle")
-                                        .accessibility_label(match store.player_state.get() {
-                                            PlayerState::Playing => "暂停",
-                                            _ => "播放",
-                                        })
-                                        .w(px(40.0))
-                                        .h(px(40.0))
-                                        .rounded(px(Radius::PILL))
-                                        .bg(move || {
-                                            if is_dark {
-                                                theme().primary
-                                            } else {
-                                                theme().accent_foreground
-                                            }
-                                        })
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .transition_opacity()
-                                        .duration(Motion::DUR_FAST)
-                                        .active(|s| s.opacity(0.82))
-                                        .on_press(move || {
-                                            store.toggle_play_pause();
-                                            store.flash_desktop_player_hud(true);
-                                        })
-                                        .child(dynamic(move || {
-                                            let playing = matches!(
-                                                store.player_state.get(),
-                                                PlayerState::Playing
-                                            );
-                                            let color = if is_dark {
-                                                IconColors::primary_fg(true)
-                                            } else {
-                                                IconColors::white()
-                                            };
-                                            app_icon(
-                                                AppIcon::Shared(if playing {
-                                                    TvIcon::Pause
-                                                } else {
-                                                    TvIcon::Play
-                                                }),
-                                                20.0,
-                                                color,
-                                            )
-                                        })),
-                                )
-                                .child(hud_icon_btn(
-                                    "btn-player-seek-forward",
-                                    "快进 30 秒",
-                                    AppIcon::Shared(TvIcon::FastForward),
-                                    is_dark,
-                                    false,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.seek_relative(30_000);
-                                    },
-                                ))
-                                .child(hud_icon_btn(
-                                    "desktop-player-next",
-                                    "下一集",
-                                    AppIcon::Shared(TvIcon::SkipNext),
-                                    is_dark,
-                                    !has_next,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.step_vod_episode(1);
-                                    },
-                                ))
-                                .child(view().w(px(1.0)).h(px(20.0)).bg(move || theme().border))
-                                .child(hud_icon_btn(
-                                    "btn-player-vol-down",
-                                    "音量减",
-                                    AppIcon::Minus,
-                                    is_dark,
-                                    false,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.adjust_volume(-10);
-                                    },
-                                ))
-                                .child(
-                                    button()
-                                        .test_id("btn-player-mute")
-                                        .accessibility_label(if store.player_muted.get() {
-                                            "取消静音"
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .h_full()
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || theme().primary)
+                                    .w(move || {
+                                        let dur = store.player_duration_ms.get();
+                                        let pos = scrub_preview_ms
+                                            .get()
+                                            .unwrap_or_else(|| store.player_position_ms.get());
+                                        let pct = if dur > 0 {
+                                            (pos as f32 / dur as f32).clamp(0.0, 1.0)
                                         } else {
-                                            "静音"
-                                        })
-                                        .h(px(36.0))
-                                        .px_2()
-                                        .gap(px(4.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(inner_r))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(move || theme().secondary)
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .cursor_pointer()
-                                        .on_press(move || {
-                                            store.flash_desktop_player_hud(true);
-                                            store.toggle_mute();
-                                        })
-                                        .child(dynamic(move || {
-                                            let muted = store.player_muted.get();
-                                            app_icon(
-                                                if muted {
-                                                    AppIcon::VolumeMuted
-                                                } else {
-                                                    AppIcon::Shared(TvIcon::Volume)
-                                                },
-                                                16.0,
-                                                IconColors::fg(is_dark),
-                                            )
-                                        }))
-                                        .child(
-                                            text(move || {
-                                                if store.player_muted.get() {
-                                                    "静音".to_string()
-                                                } else {
-                                                    format!("{}%", store.player_volume.get())
-                                                }
-                                            })
-                                            .text_xs()
-                                            .tabular_nums()
-                                            .text_color(move || theme().secondary_foreground),
-                                        ),
-                                )
-                                .child(hud_icon_btn(
-                                    "btn-player-vol-up",
-                                    "音量加",
-                                    AppIcon::Plus,
-                                    is_dark,
-                                    false,
-                                    move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.adjust_volume(10);
-                                    },
-                                )),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(segmented_control(
-                                    rate_options,
-                                    move || format!("{:.1}", store.player_rate.get()),
-                                    move |val| {
-                                        store.flash_desktop_player_hud(true);
-                                        if let Ok(r) = val.parse::<f32>() {
-                                            store.set_playback_rate(r);
+                                            0.0
+                                        };
+                                        relative(pct)
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                // Progress readout + notice (tabular numerals -> zero jitter)
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        text(move || {
+                            let pos = scrub_preview_ms
+                                .get()
+                                .unwrap_or_else(|| store.player_position_ms.get());
+                            let state_label = match store.player_state.get() {
+                                PlayerState::Idle => "就绪".to_string(),
+                                PlayerState::Buffering => "缓冲中".to_string(),
+                                PlayerState::Playing => "播放中".to_string(),
+                                PlayerState::Paused => "已暂停".to_string(),
+                                PlayerState::Ended => "已播完".to_string(),
+                                PlayerState::Error(msg) => {
+                                    if msg.trim().is_empty() {
+                                        "播放异常".to_string()
+                                    } else {
+                                        format!("播放异常：{msg}")
+                                    }
+                                }
+                            };
+                            format!(
+                                "进度 {} / {} · 状态 {state_label}",
+                                format_duration_ms(pos),
+                                format_duration_ms(store.player_duration_ms.get()),
+                            )
+                        })
+                        .test_id("player-progress-label")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(move || store.player_notice.get())
+                            .test_id("player-notice-label")
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(move || theme().accent_foreground),
+                    ),
+            )
+            .child(
+                // Main transport row with crisp vector icons
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(hud_icon_btn(
+                                "desktop-player-prev",
+                                "上一集",
+                                AppIcon::Shared(TvIcon::SkipPrev),
+                                is_dark,
+                                !has_prev,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.step_vod_episode(-1);
+                                },
+                            ))
+                            .child(hud_icon_btn(
+                                "btn-player-seek-back",
+                                "快退 10 秒",
+                                AppIcon::Shared(TvIcon::Rewind),
+                                is_dark,
+                                false,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.seek_relative(-10_000);
+                                },
+                            ))
+                            .child(
+                                button()
+                                    .test_id("btn-player-toggle")
+                                    .accessibility_label(match store.player_state.get() {
+                                        PlayerState::Playing => "暂停",
+                                        _ => "播放",
+                                    })
+                                    .w(px(40.0))
+                                    .h(px(40.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || {
+                                        if is_dark {
+                                            theme().primary
+                                        } else {
+                                            theme().accent_foreground
                                         }
-                                    },
-                                ))
-                                .child(
-                                    button()
-                                        .test_id("btn-player-compat-remux")
-                                        .accessibility_label("切换兼容转封装解码")
-                                        .h(px(32.0))
-                                        .px(px(10.0))
-                                        .rounded(px(inner_r))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(move || {
-                                            if store.player_compat_remux.get() {
-                                                theme().primary
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .transition_opacity()
+                                    .duration(Motion::DUR_FAST)
+                                    .active(|s| s.opacity(0.82))
+                                    .on_press(move || {
+                                        store.toggle_play_pause();
+                                        store.flash_desktop_player_hud(true);
+                                    })
+                                    .child(dynamic(move || {
+                                        let playing = matches!(
+                                            store.player_state.get(),
+                                            PlayerState::Playing
+                                        );
+                                        let color = if is_dark {
+                                            IconColors::primary_fg(true)
+                                        } else {
+                                            IconColors::white()
+                                        };
+                                        app_icon(
+                                            AppIcon::Shared(if playing {
+                                                TvIcon::Pause
                                             } else {
-                                                theme().secondary
+                                                TvIcon::Play
+                                            }),
+                                            20.0,
+                                            color,
+                                        )
+                                    })),
+                            )
+                            .child(hud_icon_btn(
+                                "btn-player-seek-forward",
+                                "快进 30 秒",
+                                AppIcon::Shared(TvIcon::FastForward),
+                                is_dark,
+                                false,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.seek_relative(30_000);
+                                },
+                            ))
+                            .child(hud_icon_btn(
+                                "desktop-player-next",
+                                "下一集",
+                                AppIcon::Shared(TvIcon::SkipNext),
+                                is_dark,
+                                !has_next,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.step_vod_episode(1);
+                                },
+                            ))
+                            .child(view().w(px(1.0)).h(px(20.0)).bg(move || theme().border))
+                            .child(hud_icon_btn(
+                                "btn-player-vol-down",
+                                "音量减",
+                                AppIcon::Minus,
+                                is_dark,
+                                false,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.adjust_volume(-10);
+                                },
+                            ))
+                            .child(
+                                button()
+                                    .test_id("btn-player-mute")
+                                    .accessibility_label(if store.player_muted.get() {
+                                        "取消静音"
+                                    } else {
+                                        "静音"
+                                    })
+                                    .h(px(36.0))
+                                    .px_2()
+                                    .gap(px(4.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().secondary)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        store.flash_desktop_player_hud(true);
+                                        store.toggle_mute();
+                                    })
+                                    .child(dynamic(move || {
+                                        let muted = store.player_muted.get();
+                                        app_icon(
+                                            if muted {
+                                                AppIcon::VolumeMuted
+                                            } else {
+                                                AppIcon::Shared(TvIcon::Volume)
+                                            },
+                                            16.0,
+                                            IconColors::fg(is_dark),
+                                        )
+                                    }))
+                                    .child(
+                                        text(move || {
+                                            if store.player_muted.get() {
+                                                "静音".to_string()
+                                            } else {
+                                                format!("{}%", store.player_volume.get())
                                             }
                                         })
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_press(move || {
-                                            store.flash_desktop_player_hud(true);
-                                            store.toggle_compat_remux();
+                                        .text_xs()
+                                        .tabular_nums()
+                                        .text_color(move || theme().secondary_foreground),
+                                    ),
+                            )
+                            .child(hud_icon_btn(
+                                "btn-player-vol-up",
+                                "音量加",
+                                AppIcon::Plus,
+                                is_dark,
+                                false,
+                                move || {
+                                    store.flash_desktop_player_hud(true);
+                                    store.adjust_volume(10);
+                                },
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(segmented_control(
+                                rate_options,
+                                move || format!("{:.1}", store.player_rate.get()),
+                                move |val| {
+                                    store.flash_desktop_player_hud(true);
+                                    if let Ok(r) = val.parse::<f32>() {
+                                        store.set_playback_rate(r);
+                                    }
+                                },
+                            ))
+                            .child(
+                                button()
+                                    .test_id("btn-player-compat-remux")
+                                    .accessibility_label("切换兼容转封装解码")
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || {
+                                        if store.player_compat_remux.get() {
+                                            theme().primary
+                                        } else {
+                                            theme().secondary
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        store.flash_desktop_player_hud(true);
+                                        store.toggle_compat_remux();
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if store.player_compat_remux.get() {
+                                                "FFmpeg兼容"
+                                            } else {
+                                                "原生硬解"
+                                            }
                                         })
-                                        .child(
-                                            text(move || {
-                                                if store.player_compat_remux.get() {
-                                                    "FFmpeg兼容"
-                                                } else {
-                                                    "原生硬解"
-                                                }
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .number_of_lines(1)
-                                            .text_color(move || {
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(
+                                            move || {
                                                 if store.player_compat_remux.get() {
                                                     theme().primary_foreground
                                                 } else {
                                                     theme().secondary_foreground
                                                 }
-                                            }),
+                                            },
                                         ),
-                                )
-                                .child(
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .test_id("btn-player-subtitles")
+                                    .accessibility_label("字幕选择")
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || {
+                                        if store.player_active_subtitle_index.get().is_some() {
+                                            theme().primary
+                                        } else {
+                                            theme().secondary
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        store.desktop_player_inspector_open.set(true);
+                                        store.flash_desktop_player_hud(true);
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if store.player_active_subtitle_index.get().is_some() {
+                                                "字幕·开"
+                                            } else {
+                                                "字幕"
+                                            }
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(
+                                            move || {
+                                                if store
+                                                    .player_active_subtitle_index
+                                                    .get()
+                                                    .is_some()
+                                                {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().secondary_foreground
+                                                }
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .test_id("btn-player-external")
+                                    .accessibility_label("外部播放器打开")
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().secondary)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        store.flash_desktop_player_hud(true);
+                                        store.open_in_external_player();
+                                    })
+                                    .child(
+                                        text("外部播放")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().secondary_foreground),
+                                    ),
+                            )
+                            .child(hud_icon_btn(
+                                "btn-player-ontop",
+                                "窗口置顶",
+                                AppIcon::Pin,
+                                is_dark,
+                                false,
+                                toggle_ontop,
+                            ))
+                            .child(hud_icon_btn(
+                                "btn-player-mini",
+                                "小窗播放",
+                                AppIcon::MiniPlayer,
+                                is_dark,
+                                false,
+                                toggle_mini,
+                            ))
+                            .child(hud_icon_btn(
+                                "btn-player-inspector",
+                                "剧集与参数",
+                                AppIcon::Playlist,
+                                is_dark,
+                                false,
+                                move || {
+                                    store.desktop_player_inspector_open.update(|v| *v = !*v);
+                                    store.flash_desktop_player_hud(true);
+                                },
+                            ))
+                            .child(hud_icon_btn(
+                                "btn-player-fullscreen",
+                                if store.player_fullscreen.get() {
+                                    "退出全屏"
+                                } else {
+                                    "全屏"
+                                },
+                                if store.player_fullscreen.get() {
+                                    AppIcon::ExitFullscreen
+                                } else {
+                                    AppIcon::Shared(TvIcon::Maximize)
+                                },
+                                is_dark,
+                                false,
+                                toggle_fullscreen,
+                            )),
+                    ),
+            )
+            .child(
+                // Inline source-switch row carrying over episode, position_ms, paused state, and rate
+                dynamic(move || {
+                    let detail = store.current_detail.get()?;
+                    if detail.play_sources.len() <= 1 || store.player_is_live.get() {
+                        return None;
+                    }
+                    let active_flag = store.selected_play_flag.get();
+                    Some(
+                        view()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(move || theme().border.opacity(0.5))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(app_icon(
+                                AppIcon::Shared(TvIcon::SwitchSource),
+                                14.0,
+                                IconColors::muted(is_dark),
+                            ))
+                            .child(
+                                text("线路")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .children(detail.play_sources.into_iter().enumerate().map(
+                                move |(idx, src)| {
+                                    let flag = src.flag.clone();
+                                    let label = friendly_line_name(&flag, idx);
+                                    let is_active = flag == active_flag;
+                                    let tid = format!("player-switch-source-{flag}");
+                                    let click_flag = flag;
                                     button()
-                                        .test_id("btn-player-external")
-                                        .accessibility_label("外部播放器打开")
-                                        .h(px(32.0))
-                                        .px(px(10.0))
-                                        .rounded(px(inner_r))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .bg(move || theme().secondary)
-                                        .border_1()
-                                        .border_color(move || theme().border)
+                                        .test_id(&tid)
+                                        .max_w(px(180.0))
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .flex_shrink_0()
                                         .items_center()
                                         .justify_center()
+                                        .overflow_hidden()
+                                        .rounded(px(Radius::BADGE))
+                                        .border_curve(BorderCurve::Continuous)
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_active {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_active {
+                                                theme().primary
+                                            } else {
+                                                theme().secondary
+                                            }
+                                        })
                                         .cursor_pointer()
                                         .on_press(move || {
                                             store.flash_desktop_player_hud(true);
-                                            store.open_in_external_player();
+                                            store.switch_player_source_preserve_episode(
+                                                click_flag.clone(),
+                                            );
                                         })
                                         .child(
-                                            text("外部播放")
+                                            text(label)
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .number_of_lines(1)
-                                                .text_color(move || theme().secondary_foreground),
-                                        ),
-                                )
-                                .child(hud_icon_btn(
-                                    "btn-player-ontop",
-                                    "窗口置顶",
-                                    AppIcon::Pin,
-                                    is_dark,
-                                    false,
-                                    toggle_ontop,
-                                ))
-                                .child(hud_icon_btn(
-                                    "btn-player-mini",
-                                    "小窗播放",
-                                    AppIcon::MiniPlayer,
-                                    is_dark,
-                                    false,
-                                    toggle_mini,
-                                ))
-                                .child(hud_icon_btn(
-                                    "btn-player-inspector",
-                                    "剧集与参数",
-                                    AppIcon::Playlist,
-                                    is_dark,
-                                    false,
-                                    move || {
-                                        store.desktop_player_inspector_open.update(|v| *v = !*v);
-                                        store.flash_desktop_player_hud(true);
-                                    },
-                                ))
-                                .child(hud_icon_btn(
-                                    "btn-player-fullscreen",
-                                    if store.player_fullscreen.get() {
-                                        "退出全屏"
-                                    } else {
-                                        "全屏"
-                                    },
-                                    if store.player_fullscreen.get() {
-                                        AppIcon::ExitFullscreen
-                                    } else {
-                                        AppIcon::Shared(TvIcon::Maximize)
-                                    },
-                                    is_dark,
-                                    false,
-                                    toggle_fullscreen,
-                                )),
-                        ),
-                )
-                .child(
-                    // Inline source-switch row carrying over episode, position_ms, paused state, and rate
-                    dynamic(move || {
-                        let detail = store.current_detail.get()?;
-                        if detail.play_sources.len() <= 1 || store.player_is_live.get() {
-                            return None;
-                        }
-                        let active_flag = store.selected_play_flag.get();
-                        Some(
-                            view()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(move || theme().border.opacity(0.5))
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(app_icon(
-                                    AppIcon::Shared(TvIcon::SwitchSource),
-                                    14.0,
-                                    IconColors::muted(is_dark),
-                                ))
-                                .child(
-                                    text("线路")
-                                        .text_xs()
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .children(detail.play_sources.into_iter().enumerate().map(
-                                    move |(idx, src)| {
-                                        let flag = src.flag.clone();
-                                        let label = friendly_line_name(&flag, idx);
-                                        let is_active = flag == active_flag;
-                                        let tid = format!("player-switch-source-{flag}");
-                                        let click_flag = flag;
-                                        button()
-                                            .test_id(&tid)
-                                            .max_w(px(180.0))
-                                            .px_3()
-                                            .py(px(4.0))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .justify_center()
-                                            .overflow_hidden()
-                                            .rounded(px(Radius::BADGE))
-                                            .border_curve(BorderCurve::Continuous)
-                                            .border_1()
-                                            .border_color(move || {
-                                                if is_active {
-                                                    theme().primary
-                                                } else {
-                                                    theme().border
-                                                }
-                                            })
-                                            .bg(move || {
-                                                if is_active {
-                                                    theme().primary
-                                                } else {
-                                                    theme().secondary
-                                                }
-                                            })
-                                            .cursor_pointer()
-                                            .on_press(move || {
-                                                store.flash_desktop_player_hud(true);
-                                                store.switch_player_source_preserve_episode(
-                                                    click_flag.clone(),
-                                                );
-                                            })
-                                            .child(
-                                                text(label)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .number_of_lines(1)
-                                                    .text_color(move || {
-                                                        if is_active {
-                                                            theme().primary_foreground
-                                                        } else {
-                                                            theme().secondary_foreground
-                                                        }
-                                                    }),
-                                            )
-                                    },
-                                )),
-                        )
-                    }),
-                );
+                                                .text_color(move || {
+                                                    if is_active {
+                                                        theme().primary_foreground
+                                                    } else {
+                                                        theme().secondary_foreground
+                                                    }
+                                                }),
+                                        )
+                                },
+                            )),
+                    )
+                }),
+            );
 
         apply_liquid_glass(hud, GlassKind::Hud, cfg)
     })

@@ -439,6 +439,9 @@ public final class HybridSpiderService {
                 for (Models.QualityVariant q : resolved.variants) {
                     q.url = LocalProxyServer.normalizeProxyScheme(q.url);
                 }
+                for (Models.SubtitleItem sub : resolved.subtitles) {
+                    sub.url = LocalProxyServer.normalizeProxyScheme(sub.url);
+                }
 
                 // Localhost JAR proxy (/proxy?...) or local media proxy (/media/...) is always directly playable!
                 if (WebViewSniffer.isLocalProxyUrl(resolved.url)) {

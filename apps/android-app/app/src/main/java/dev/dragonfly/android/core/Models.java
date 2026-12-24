@@ -266,6 +266,7 @@ public final class Models {
         public String name = "";
         public String url = "";
         public String format = "";
+        public String lang = "";
     }
 
     public static final class PlayResolved implements Serializable {
@@ -577,8 +578,26 @@ public final class Models {
                         sub.name = so.optString("name", "字幕" + (i + 1));
                         sub.url = su;
                         sub.format = so.optString("format", "");
+                        sub.lang = so.optString("lang", "");
                         r.subtitles.add(sub);
                     }
+                }
+            }
+            // Many Chinese Quark/Aliyun/UC CatVod spiders return single external subtitle in `"subt"`!
+            String singleSubt = root.optString("subt", "").trim();
+            if (isPlayableScheme(singleSubt)) {
+                boolean dup = false;
+                for (SubtitleItem ex : r.subtitles) {
+                    if (singleSubt.equals(ex.url)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    SubtitleItem sub = new SubtitleItem();
+                    sub.name = "外挂字幕";
+                    sub.url = singleSubt;
+                    r.subtitles.add(sub);
                 }
             }
 

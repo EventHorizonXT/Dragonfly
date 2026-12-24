@@ -358,6 +358,38 @@ pub fn player_view(store: AppStore) -> impl IntoElement {
                                 )
                                 // Native hardware video surface renders cleanly above fallback art, behind HUD
                                 .child(native_video_surface(store))
+                                // Real-time external subtitle overlay (SRT / VTT / ASS)
+                                .child(dynamic(move || {
+                                    let line = store.active_subtitle_line()?;
+                                    let bottom_pad = if store.desktop_player_hud_visible.get() {
+                                        158.0
+                                    } else {
+                                        26.0
+                                    };
+                                    Some(
+                                        view()
+                                            .test_id("desktop-subtitle-overlay")
+                                            .absolute()
+                                            .left(px(36.0))
+                                            .right(px(36.0))
+                                            .bottom(px(bottom_pad))
+                                            .items_center()
+                                            .pointer_events(PointerEvents::None)
+                                            .child(
+                                                view()
+                                                    .px(px(14.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgba(0x080b12b8))
+                                                    .child(
+                                                        text(line)
+                                                            .text_base()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xf8fafc)),
+                                                    ),
+                                            ),
+                                    )
+                                }))
                                 // Stage tap hitbox placed BEHIND HUD host so clicking HUD buttons never toggles HUD off!
                                 .child(
                                     view()
@@ -470,6 +502,201 @@ fn player_inspector(store: AppStore) -> impl IntoElement {
                             .number_of_lines(2)
                             .text_color(move || theme().muted_foreground),
                     ),
+            )
+            // Unified Player Engine & Decoder selector
+            .child(
+                view()
+                    .gap(px(6.0))
+                    .child(
+                        text("播放器内核与解码")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child({
+                                let compat = store.player_compat_remux.get();
+                                button()
+                                    .test_id("inspector-engine-native")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || {
+                                        if !compat {
+                                            theme().primary
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.set_compat_remux_mode(false))
+                                    .child(
+                                        text("原生硬解")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if !compat {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    )
+                            })
+                            .child({
+                                let compat = store.player_compat_remux.get();
+                                button()
+                                    .test_id("inspector-engine-ffmpeg")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || {
+                                        if compat {
+                                            theme().primary
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.set_compat_remux_mode(true))
+                                    .child(
+                                        text("FFmpeg兼容")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if compat {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    )
+                            })
+                            .child(
+                                button()
+                                    .test_id("inspector-engine-external")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.open_in_external_player())
+                                    .child(
+                                        text("外部播放")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().card_foreground),
+                                    ),
+                            ),
+                    ),
+            )
+            // External & Local Subtitle selector
+            .child(
+                view()
+                    .gap(px(6.0))
+                    .child(
+                        text("字幕选择（外挂 / 本地）")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child({
+                        let subs = store.player_subtitles.get();
+                        let active_sub = store.player_active_subtitle_index.get();
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                button()
+                                    .test_id("inspector-sub-off")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || {
+                                        if active_sub.is_none() {
+                                            theme().primary
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.select_subtitle_track(None))
+                                    .child(
+                                        text("关闭")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if active_sub.is_none() {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    ),
+                            )
+                            .children(subs.into_iter().enumerate().map(move |(idx, sub)| {
+                                let selected = active_sub == Some(idx);
+                                button()
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || {
+                                        if selected {
+                                            theme().primary
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.select_subtitle_track(Some(idx)))
+                                    .child(
+                                        text(sub.name)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || {
+                                                if selected {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().card_foreground
+                                                }
+                                            }),
+                                    )
+                            }))
+                            .child(
+                                button()
+                                    .test_id("inspector-sub-local")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .cursor_pointer()
+                                    .on_press(move || store.pick_local_subtitle_file())
+                                    .child(
+                                        text("+ 导入本地字幕")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().accent_foreground),
+                                    ),
+                            )
+                    }),
             )
             .child(detail.map(|det| {
                 let active_src = det

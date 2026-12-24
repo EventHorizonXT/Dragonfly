@@ -44,7 +44,9 @@ public final class Icons {
         EDIT,
         TRASH,
         WIFI,
-        LAYERS
+        LAYERS,
+        SUBTITLES,
+        SLIDERS
     }
 
     private Icons() {
@@ -297,6 +299,23 @@ public final class Icons {
                     p.reset();
                     p.moveTo(3.5f, 16.8f); p.lineTo(12f, 21.3f); p.lineTo(20.5f, 16.8f);
                     c.drawPath(p, strokePaint);
+                    break;
+
+                case SUBTITLES:
+                    c.drawRoundRect(new RectF(2.5f, 5f, 21.5f, 19f), 2.5f, 2.5f, strokePaint);
+                    c.drawLine(6f, 11.5f, 10.5f, 11.5f, strokePaint);
+                    c.drawLine(13.5f, 11.5f, 18f, 11.5f, strokePaint);
+                    c.drawLine(6f, 15f, 14f, 15f, strokePaint);
+                    c.drawLine(16.5f, 15f, 18f, 15f, strokePaint);
+                    break;
+
+                case SLIDERS:
+                    c.drawLine(4f, 7f, 20f, 7f, strokePaint);
+                    c.drawCircle(9f, 7f, 2.2f, fillPaint);
+                    c.drawLine(4f, 12f, 20f, 12f, strokePaint);
+                    c.drawCircle(15.5f, 12f, 2.2f, fillPaint);
+                    c.drawLine(4f, 17f, 20f, 17f, strokePaint);
+                    c.drawCircle(10.5f, 17f, 2.2f, fillPaint);
                     break;
             }
             c.restore();

@@ -77,6 +77,14 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private ProgressBar osdProgress;
     private TextView statusToast;
     private TextView digitHud;
+    private TextView subtitleHud;
+
+    // Centered TV D-pad Quick Menu (Subtitles + Engine/Proxy)
+    private FrameLayout menuOverlay;
+    private ListView menuListView;
+    private final List<Runnable> menuActions = new ArrayList<Runnable>();
+    private boolean forceDirectWithoutProxy = false;
+    private int selectedTimedTextTrack = -1;
 
     // Dual-column Live drawer
     private LinearLayout liveDrawer;
@@ -219,6 +227,21 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         toastLp.setMargins(0, TvTheme.dp(this, 24), 0, 0);
         root.addView(statusToast, toastLp);
 
+        // Subtitle overlay for embedded timed-text tracks
+        subtitleHud = new TextView(this);
+        subtitleHud.setTextColor(0xFFF8FAFC);
+        subtitleHud.setTextSize(22);
+        subtitleHud.setTypeface(Typeface.DEFAULT_BOLD);
+        subtitleHud.setGravity(Gravity.CENTER);
+        subtitleHud.setBackgroundColor(0xA6080B12);
+        subtitleHud.setPadding(TvTheme.dp(this, 16), TvTheme.dp(this, 6), TvTheme.dp(this, 16), TvTheme.dp(this, 6));
+        subtitleHud.setVisibility(View.GONE);
+        FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        subLp.setMargins(TvTheme.dp(this, 48), 0, TvTheme.dp(this, 48), TvTheme.dp(this, 56));
+        root.addView(subtitleHud, subLp);
+
         // Bottom flat Cinema OSD bar
         osdBar = new LinearLayout(this);
         osdBar.setOrientation(LinearLayout.VERTICAL);
@@ -271,6 +294,39 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams drLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.LEFT);
         root.addView(liveDrawer, drLp);
+
+        // Centered gray-dimmed TV Quick Menu overlay (Subtitles + Player Engine)
+        menuOverlay = new FrameLayout(this);
+        menuOverlay.setBackgroundColor(0xCC12161F);
+        menuOverlay.setVisibility(View.GONE);
+        LinearLayout menuCard = new LinearLayout(this);
+        menuCard.setOrientation(LinearLayout.VERTICAL);
+        menuCard.setBackground(TvTheme.borderedBox(this, 0xF5111622, TvTheme.ACCENT_AMBER, 12, 2));
+        menuCard.setPadding(TvTheme.dp(this, 20), TvTheme.dp(this, 16), TvTheme.dp(this, 20), TvTheme.dp(this, 16));
+        TextView menuTitle = new TextView(this);
+        menuTitle.setText("字幕与播放器设置（方向键选择 · 确认执行）");
+        menuTitle.setTextColor(TvTheme.TEXT_PRIMARY);
+        menuTitle.setTextSize(18);
+        menuTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        menuTitle.setPadding(0, 0, 0, TvTheme.dp(this, 10));
+        menuCard.addView(menuTitle);
+        menuListView = new ListView(this);
+        menuListView.setDividerHeight(TvTheme.dp(this, 4));
+        menuListView.setSelector(TvTheme.focusableBox(this, 0x00000000, TvTheme.BG_ACTIVE, 8, 2));
+        menuListView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                menuOverlay.setVisibility(View.GONE);
+                if (pos >= 0 && pos < menuActions.size()) {
+                    menuActions.get(pos).run();
+                }
+            }
+        });
+        menuCard.addView(menuListView, new LinearLayout.LayoutParams(TvTheme.dp(this, 460), TvTheme.dp(this, 320)));
+        menuOverlay.addView(menuCard, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        root.addView(menuOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         if (isLive) {
             setupLiveDrawer();
@@ -389,12 +445,13 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         final String rawUrl = currentUrl;
         final boolean liveMode = isLive;
         final String headersJson = headersToJson(currentHeaders);
-        showToast("正在通过本地 TLS 代理缓冲：" + currentTitle);
+        final boolean useDirect = forceDirectWithoutProxy;
+        showToast(useDirect ? ("正在直连缓冲：" + currentTitle) : ("正在通过本地 TLS 代理缓冲：" + currentTitle));
 
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final String proxied = CoreBridge.proxyStreamSync(rawUrl, headersJson, liveMode);
+                final String proxied = useDirect ? null : CoreBridge.proxyStreamSync(rawUrl, headersJson, liveMode);
                 final String targetUrl = (proxied != null && proxied.length() > 0) ? proxied : rawUrl;
                 ui.post(new Runnable() {
                     @Override
@@ -416,8 +473,28 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         }
         try {
             mediaPlayer = new MediaPlayer();
+            selectedTimedTextTrack = -1;
+            if (subtitleHud != null) subtitleHud.setVisibility(View.GONE);
             mediaPlayer.setDisplay(surfaceHolder);
             mediaPlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            mediaPlayer.setOnTimedTextListener(new MediaPlayer.OnTimedTextListener() {
+                @Override
+                public void onTimedText(MediaPlayer mp, final android.media.TimedText text) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (subtitleHud == null) return;
+                            String s = (text != null && text.getText() != null) ? text.getText().trim() : "";
+                            if (s.length() == 0) {
+                                subtitleHud.setVisibility(View.GONE);
+                            } else {
+                                subtitleHud.setText(s);
+                                subtitleHud.setVisibility(View.VISIBLE);
+                            }
+                        }
+                    });
+                }
+            });
             if (!viaLocalProxy && !currentHeaders.isEmpty()) {
                 mediaPlayer.setDataSource(this, Uri.parse(playUrl), currentHeaders);
             } else {
@@ -433,6 +510,16 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         mp.seekTo((int) resumeMs);
                     }
                     mp.start();
+                    try {
+                        MediaPlayer.TrackInfo[] infos = mp.getTrackInfo();
+                        for (int i = 0; i < infos.length; i++) {
+                            if (infos[i].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) {
+                                mp.selectTrack(i);
+                                selectedTimedTextTrack = i;
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
                     showToast("正在播放：" + currentTitle);
                     showOsd();
                 }
@@ -597,6 +684,13 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (menuOverlay != null && menuOverlay.getVisibility() == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
+                menuOverlay.setVisibility(View.GONE);
+                return true;
+            }
+            return super.onKeyDown(keyCode, event);
+        }
         if (isLive && liveDrawer.getVisibility() == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
                 liveDrawer.setVisibility(View.GONE);
@@ -628,11 +722,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 return true;
             case KeyEvent.KEYCODE_MENU:
-                if (isLive) {
-                    openLiveDrawer();
-                    return true;
-                }
-                openExternalPlayer();
+                openTvQuickMenu();
                 return true;
             case KeyEvent.KEYCODE_DPAD_LEFT:
                 if (isLive) {
@@ -674,6 +764,88 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             default:
                 return super.onKeyDown(keyCode, event);
         }
+    }
+
+    private void openTvQuickMenu() {
+        List<String> labels = new ArrayList<String>();
+        menuActions.clear();
+
+        // 1. Embedded subtitle tracks
+        labels.add((selectedTimedTextTrack < 0 ? "● " : "   ") + "字幕：关闭内嵌字幕");
+        menuActions.add(new Runnable() {
+            @Override
+            public void run() {
+                if (mediaPlayer != null && selectedTimedTextTrack >= 0) {
+                    try { mediaPlayer.deselectTrack(selectedTimedTextTrack); } catch (Throwable ignored) {}
+                }
+                selectedTimedTextTrack = -1;
+                if (subtitleHud != null) subtitleHud.setVisibility(View.GONE);
+                showToast("已关闭字幕");
+            }
+        });
+        if (mediaPlayer != null && hasPreparedCurrent) {
+            try {
+                MediaPlayer.TrackInfo[] infos = mediaPlayer.getTrackInfo();
+                int subIdx = 0;
+                for (int i = 0; i < infos.length; i++) {
+                    if (infos[i].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) {
+                        final int trackId = i;
+                        subIdx++;
+                        String lang = infos[i].getLanguage();
+                        final String subName = "内嵌字幕 #" + subIdx
+                                + (lang != null && lang.length() > 0 && !"und".equals(lang) ? " (" + lang + ")" : "");
+                        labels.add((selectedTimedTextTrack == trackId ? "● " : "   ") + "字幕：" + subName);
+                        menuActions.add(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    mediaPlayer.selectTrack(trackId);
+                                    selectedTimedTextTrack = trackId;
+                                    showToast("已切换：" + subName);
+                                } catch (Throwable t) {
+                                    showToast("切换字幕失败");
+                                }
+                            }
+                        });
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // 2. Player engine & proxy options
+        labels.add((!forceDirectWithoutProxy ? "● " : "   ") + "内核：系统原生 + 本地代理（推荐）");
+        menuActions.add(new Runnable() {
+            @Override
+            public void run() {
+                forceDirectWithoutProxy = false;
+                if (mediaPlayer != null && hasPreparedCurrent && !isLive) {
+                    try { resumeMs = mediaPlayer.getCurrentPosition(); } catch (Throwable ignored) {}
+                }
+                startPlayback();
+            }
+        });
+        labels.add((forceDirectWithoutProxy ? "● " : "   ") + "内核：系统原生 + 直连播放");
+        menuActions.add(new Runnable() {
+            @Override
+            public void run() {
+                forceDirectWithoutProxy = true;
+                if (mediaPlayer != null && hasPreparedCurrent && !isLive) {
+                    try { resumeMs = mediaPlayer.getCurrentPosition(); } catch (Throwable ignored) {}
+                }
+                startPlayback();
+            }
+        });
+        labels.add("   内核：调用外部播放器（MX / VLC / Kodi）");
+        menuActions.add(new Runnable() {
+            @Override
+            public void run() {
+                openExternalPlayer();
+            }
+        });
+
+        menuListView.setAdapter(makeTvListAdapter(labels));
+        menuOverlay.setVisibility(View.VISIBLE);
+        menuListView.requestFocus();
     }
 
     private void openLiveDrawer() {
@@ -740,7 +912,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             osdMeta.setText("线路 #" + (liveLineIndex + 1) + "   [↑/↓ 换台 · OK/← 频道表 · → 换线 · 0-9 数字直达]");
         } else {
             osdTitle.setText(currentTitle + (episodeName.length() > 0 ? " · " + episodeName : ""));
-            osdMeta.setText("[←/→ 快进退 15s · OK 暂停/恢复 · ↑/↓ 切换剧集 · 返回退出]");
+            osdMeta.setText("[←/→ 快进退 15s · OK 暂停/恢复 · ↑/↓ 选集 · 菜单 字幕/内核 · 返回退出]");
         }
     }
 

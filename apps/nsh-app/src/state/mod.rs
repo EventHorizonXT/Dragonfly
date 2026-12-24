@@ -500,6 +500,10 @@ pub struct AppStore {
     pub player_mini_mode: Signal<bool>,
     pub player_compat_remux: Signal<bool>,
     pub player_fallback_attempted: Signal<bool>,
+    pub player_stream_headers: Signal<HashMap<String, String>>,
+    pub player_subtitles: Signal<Vec<core_model::SubtitleTrack>>,
+    pub player_active_subtitle_index: Signal<Option<usize>>,
+    pub player_subtitle_cues: Signal<Vec<core_player::SubtitleCue>>,
     pub player_notice: Signal<String>,
 
     // Live IPTV
@@ -685,6 +689,10 @@ impl AppStore {
             player_mini_mode: signal(false),
             player_compat_remux: signal(false),
             player_fallback_attempted: signal(false),
+            player_stream_headers: signal(HashMap::new()),
+            player_subtitles: signal(Vec::new()),
+            player_active_subtitle_index: signal(None),
+            player_subtitle_cues: signal(Vec::new()),
             player_notice: signal(String::new()),
             live_sources: signal(Vec::new()),
             active_live_source_index: signal(0),
@@ -2855,6 +2863,8 @@ impl AppStore {
                     format!("{play_flag} · {}", episode.name),
                     stream.url,
                     proxied_url,
+                    stream.headers,
+                    stream.subtitles,
                     state,
                     pos,
                     dur,
@@ -2871,7 +2881,19 @@ impl AppStore {
             }
             store.loading.set(false);
             match result {
-                Ok(Ok((title, subtitle, url, proxied_url, state, pos, dur, rate, history))) => {
+                Ok(Ok((
+                    title,
+                    subtitle,
+                    url,
+                    proxied_url,
+                    headers,
+                    subtitles,
+                    state,
+                    pos,
+                    dur,
+                    rate,
+                    history,
+                ))) => {
                     store.active_episode_index.set(episode_index);
                     store.selected_play_flag.set(play_flag_store);
                     store.sync_episode_range_for_active();
@@ -2879,6 +2901,14 @@ impl AppStore {
                     store.player_subtitle.set(subtitle);
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
+                    store.player_stream_headers.set(headers);
+                    let has_subs = !subtitles.is_empty();
+                    store.player_subtitles.set(subtitles);
+                    store.player_active_subtitle_index.set(None);
+                    store.player_subtitle_cues.set(Vec::new());
+                    if has_subs {
+                        store.select_subtitle_track(Some(0));
+                    }
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_is_live.set(false);
@@ -3406,7 +3436,16 @@ impl AppStore {
 
     /// User-triggered toggle between native hardware direct stream and FFmpeg compatibility remux.
     pub fn toggle_compat_remux(&self) {
-        if self.player_compat_remux.get_untracked() {
+        self.set_compat_remux_mode(!self.player_compat_remux.get_untracked());
+    }
+
+    /// Explicitly selects either native hardware direct playback (`false`) or FFmpeg live-remux (`true`).
+    pub fn set_compat_remux_mode(&self, enable_compat: bool) {
+        if !enable_compat {
+            if !self.player_compat_remux.get_untracked() {
+                self.show_toast("当前已是原生硬解直通模式");
+                return;
+            }
             let raw = self.player_stream_url.get_untracked();
             if let Some(proxy) = core_player::LocalMediaProxy::global_if_started()
                 && !raw.trim().is_empty()
@@ -3414,7 +3453,11 @@ impl AppStore {
                 let direct = if raw.starts_with("file://") || raw.starts_with('/') {
                     raw
                 } else {
-                    proxy.register_stream(&raw, HashMap::new(), self.player_is_live.get_untracked())
+                    proxy.register_stream(
+                        &raw,
+                        self.player_stream_headers.get_untracked(),
+                        self.player_is_live.get_untracked(),
+                    )
                 };
                 self.player_compat_remux.set(false);
                 self.player_fallback_attempted.set(false);
@@ -3432,6 +3475,86 @@ impl AppStore {
         if !self.activate_ffmpeg_compat_remux(false) {
             self.show_toast("当前暂无可转封装的播放流");
         }
+    }
+
+    /// Returns the currently active external subtitle line synced to `player_position_ms`.
+    pub fn active_subtitle_line(&self) -> Option<String> {
+        let pos = self.player_position_ms.get();
+        self.player_subtitle_cues
+            .with(|cues| core_player::active_subtitle_at(cues, pos))
+    }
+
+    /// Switches or disables the active external subtitle track and parses SRT/VTT/ASS cues asynchronously.
+    pub fn select_subtitle_track(&self, index: Option<usize>) {
+        let Some(idx) = index else {
+            self.player_active_subtitle_index.set(None);
+            self.player_subtitle_cues.set(Vec::new());
+            self.player_notice.set("已关闭字幕".to_string());
+            return;
+        };
+        let track = self.player_subtitles.with(|list| list.get(idx).cloned());
+        let Some(track) = track else {
+            return;
+        };
+        self.player_active_subtitle_index.set(Some(idx));
+        let headers = self.player_stream_headers.get_untracked();
+        let store = *self;
+        self.spawn_app(async move {
+            let url = track.url.clone();
+            let name = track.name.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = core_player::fetch_subtitle_text(&url, &headers)
+                    .await
+                    .map(|raw| core_player::parse_subtitle_cues(&raw));
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(cues)) => {
+                    let count = cues.len();
+                    store.player_subtitle_cues.set(cues);
+                    store
+                        .player_notice
+                        .set(format!("已启用字幕：{name}（{count} 条）"));
+                }
+                Ok(Err(err)) => {
+                    store.player_subtitle_cues.set(Vec::new());
+                    store.show_toast(format!("字幕加载失败：{err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Opens the native file picker to import a local `.srt` / `.ass` / `.ssa` / `.vtt` subtitle file.
+    pub fn pick_local_subtitle_file(&self) {
+        let store = *self;
+        self.spawn_app(async move {
+            let picked = file_dialog()
+                .title("选择外挂字幕文件 (.srt / .ass / .vtt)")
+                .filter(FileFilter::new("字幕文件", ["srt", "ass", "ssa", "vtt"]))
+                .open_file()
+                .await;
+            let Ok(Some(path)) = picked else {
+                return;
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "本地外挂字幕".to_string());
+            let path_str = path.to_string_lossy().to_string();
+            let mut new_idx = 0usize;
+            store.player_subtitles.update(|list| {
+                list.push(core_model::SubtitleTrack {
+                    url: path_str,
+                    name,
+                    lang: None,
+                    format: None,
+                });
+                new_idx = list.len() - 1;
+            });
+            store.select_subtitle_track(Some(new_idx));
+        });
     }
 
     /// Launches the active stream URL in a platform external player:

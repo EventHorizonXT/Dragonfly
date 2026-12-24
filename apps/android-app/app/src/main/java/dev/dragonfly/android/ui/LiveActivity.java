@@ -59,11 +59,13 @@ public class LiveActivity extends AppCompatActivity {
     private LinearLayout channelListHost;
     private TextView infoBanner;
     private TextView digitOverlay;
+    private Button decoderPickBtn;
 
     private List<Models.LiveGroupItem> groups = new ArrayList<>();
     private int activeGroupIdx = 0;
     private int activeChannelIdx = 0;
     private int activeLineIdx = 0;
+    private int liveDecoderMode = ExoPlayerHolder.DECODER_AUTO;
     private String activeStreamUrl = "";
     private final StringBuilder digitBuf = new StringBuilder();
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -91,6 +93,7 @@ public class LiveActivity extends AppCompatActivity {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
         hideSystemBars();
+        liveDecoderMode = ExoPlayerHolder.loadPreferredDecoder(this);
         buildUi();
         loadLiveSources(0);
     }
@@ -194,6 +197,13 @@ public class LiveActivity extends AppCompatActivity {
         Button customBtn = Theme.makeChipButton(this, "直播源", false);
         customBtn.setOnClickListener(v -> showLiveSourceDialog());
         drawerTop.addView(customBtn);
+
+        decoderPickBtn = Theme.makeChipButton(this, ExoPlayerHolder.decoderLabel(liveDecoderMode), false);
+        decoderPickBtn.setOnClickListener(v -> showLiveEngineDecoderPicker());
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.leftMargin = Theme.dp(this, 6);
+        drawerTop.addView(decoderPickBtn, dlp);
 
         if (!BuildConfig.IS_TV) {
             ImageView rotBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "横竖屏切换");
@@ -354,7 +364,37 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void playChannel(int gIdx, int cIdx, int lineIdx) {
-        playChannelWithDecoder(gIdx, cIdx, lineIdx, ExoPlayerHolder.DECODER_AUTO, false);
+        playChannelWithDecoder(gIdx, cIdx, lineIdx, liveDecoderMode, liveDecoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER);
+    }
+
+    private void showLiveEngineDecoderPicker() {
+        String[] options = new String[]{
+                (liveDecoderMode == ExoPlayerHolder.DECODER_AUTO ? "● " : "   ") + "Media3 · 智能硬解（自动回退 FFmpeg）",
+                (liveDecoderMode == ExoPlayerHolder.DECODER_HW_ONLY ? "● " : "   ") + "Media3 · 纯硬解（MediaCodec）",
+                (liveDecoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER ? "● " : "   ") + "Media3 · 优先软解（FFmpeg）",
+                "   外部播放器打开当前频道（MX / VLC / Kodi）"
+        };
+        Theme.makeDarkAlert(this)
+                .setTitle("直播播放器与解码方式")
+                .setItems(options, (d, which) -> {
+                    if (which == 3) {
+                        Models.LiveChannelItem ch = currentChannel();
+                        ExoPlayerHolder.openExternalPlayer(this, activeStreamUrl, ch != null ? ch.name : "直播");
+                        return;
+                    }
+                    liveDecoderMode = which == 1
+                            ? ExoPlayerHolder.DECODER_HW_ONLY
+                            : (which == 2 ? ExoPlayerHolder.DECODER_FFMPEG_PREFER : ExoPlayerHolder.DECODER_AUTO);
+                    ExoPlayerHolder.savePreferredDecoder(this, liveDecoderMode);
+                    if (decoderPickBtn != null) {
+                        decoderPickBtn.setText(ExoPlayerHolder.decoderLabel(liveDecoderMode));
+                        Theme.styleChip(this, decoderPickBtn, liveDecoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER);
+                    }
+                    playChannel(activeGroupIdx, activeChannelIdx, activeLineIdx);
+                    hideSystemBars();
+                })
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
     }
 
     private void playChannelWithDecoder(int gIdx, int cIdx, int lineIdx, int decoderMode, boolean triedFfmpeg) {

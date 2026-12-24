@@ -2,20 +2,31 @@ package dev.dragonfly.android.player;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
+import android.util.TypedValue;
 import android.widget.Toast;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
+import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.ui.CaptionStyleCompat;
+import androidx.media3.ui.SubtitleView;
 
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory;
 
@@ -31,24 +42,124 @@ import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
 
 /**
- * Factory and helper for Jetpack Media3 (ExoPlayer) configured specifically for
- * Chinese TVBox VOD & IPTV Live streams:
- * - OkHttpDataSource with relaxed TLS & HTTPS->HTTP cross-protocol redirects
- * - Per-stream custom HTTP headers (User-Agent / Referer / Cookie / Origin)
- * - Software decoder fallback enabled for broad codec support (H.264 / HEVC / AC3 / AAC)
- * - Automatic HLS / DASH / SmoothStreaming / RTSP / Progressive detection
+ * Factory and helper for Dragonfly Android playback engines:
+ * - Engine selector: Media3 (ExoPlayer + NextLib FFmpeg), Android System MediaPlayer, External Player
+ * - Decoder selector: Auto (HW + FFmpeg fallback), HW-Only (MediaCodec), FFmpeg SW-Prefer
+ * - Full Embedded + External Subtitle management (SRT / ASS / SSA / WebVTT / TTML / PGS / local SAF)
+ * - DefaultDataSource wrapping OkHttpDataSource so both custom-header HTTP streams and local `content://`
+ *   / `file://` external subtitle files work seamlessly.
  */
 public final class ExoPlayerHolder {
-    /** Default: Hardware MediaCodec first + automatic FFmpeg audio/video fallback (AC3/EAC3/DTS/TrueHD/FLAC/HEVC). */
+    private static final String PREFS_NAME = "dragonfly_player_prefs";
+    private static final String KEY_ENGINE = "player_engine";
+    private static final String KEY_DECODER = "decoder_mode";
+    private static final String KEY_SUB_SIZE = "subtitle_size_preset";
+
+    /** Playback engine choices. */
+    public static final int ENGINE_EXO = 0;
+    public static final int ENGINE_SYSTEM = 1;
+    public static final int ENGINE_EXTERNAL = 2;
+
+    /** Media3 decoder choices. */
     public static final int DECODER_AUTO = 0;
-    /** Force FFmpeg software decoders first (fallback for broken hardware codecs or exotic profiles). */
-    public static final int DECODER_FFMPEG_PREFER = 1;
+    public static final int DECODER_HW_ONLY = 1;
+    public static final int DECODER_FFMPEG_PREFER = 2;
+
+    /** Subtitle size presets: 0=Small, 1=Normal, 2=Large, 3=XL. */
+    public static final int SUB_SIZE_SMALL = 0;
+    public static final int SUB_SIZE_NORMAL = 1;
+    public static final int SUB_SIZE_LARGE = 2;
+    public static final int SUB_SIZE_XL = 3;
+
+    /** Represents one selectable embedded or external subtitle track inside Media3. */
+    public static final class SubtitleTrackOption {
+        public final int groupIndex;
+        public final int trackIndex;
+        public final String label;
+        public final String detail;
+        public final boolean external;
+        public final boolean selected;
+
+        public SubtitleTrackOption(
+                int groupIndex,
+                int trackIndex,
+                String label,
+                String detail,
+                boolean external,
+                boolean selected) {
+            this.groupIndex = groupIndex;
+            this.trackIndex = trackIndex;
+            this.label = label;
+            this.detail = detail;
+            this.external = external;
+            this.selected = selected;
+        }
+    }
 
     private ExoPlayerHolder() {
     }
 
+    public static int loadPreferredEngine(Context ctx) {
+        if (ctx == null) return ENGINE_EXO;
+        int v = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_ENGINE, ENGINE_EXO);
+        return (v == ENGINE_SYSTEM) ? ENGINE_SYSTEM : ENGINE_EXO;
+    }
+
+    public static void savePreferredEngine(Context ctx, int engine) {
+        if (ctx == null || engine == ENGINE_EXTERNAL) return;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_ENGINE, engine == ENGINE_SYSTEM ? ENGINE_SYSTEM : ENGINE_EXO).apply();
+    }
+
+    public static int loadPreferredDecoder(Context ctx) {
+        if (ctx == null) return DECODER_AUTO;
+        int v = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_DECODER, DECODER_AUTO);
+        if (v == DECODER_HW_ONLY || v == DECODER_FFMPEG_PREFER) return v;
+        return DECODER_AUTO;
+    }
+
+    public static void savePreferredDecoder(Context ctx, int decoder) {
+        if (ctx == null) return;
+        int safe = (decoder == DECODER_HW_ONLY || decoder == DECODER_FFMPEG_PREFER) ? decoder : DECODER_AUTO;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_DECODER, safe).apply();
+    }
+
+    public static int loadSubtitleSizePreset(Context ctx) {
+        if (ctx == null) return SUB_SIZE_NORMAL;
+        int v = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_SUB_SIZE, SUB_SIZE_NORMAL);
+        return Math.max(SUB_SIZE_SMALL, Math.min(SUB_SIZE_XL, v));
+    }
+
+    public static void saveSubtitleSizePreset(Context ctx, int preset) {
+        if (ctx == null) return;
+        int safe = Math.max(SUB_SIZE_SMALL, Math.min(SUB_SIZE_XL, preset));
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_SUB_SIZE, safe).apply();
+    }
+
+    public static String engineLabel(int engine) {
+        if (engine == ENGINE_SYSTEM) return "系统原生";
+        if (engine == ENGINE_EXTERNAL) return "外部播放";
+        return "Media3";
+    }
+
     public static String decoderLabel(int mode) {
-        return mode == DECODER_FFMPEG_PREFER ? "FFmpeg软解" : "智能硬解";
+        if (mode == DECODER_FFMPEG_PREFER) return "FFmpeg软解";
+        if (mode == DECODER_HW_ONLY) return "纯硬解";
+        return "智能硬解";
+    }
+
+    public static String engineAndDecoderBadge(int engine, int decoderMode) {
+        if (engine == ENGINE_SYSTEM) return "系统原生";
+        return "Media3 · " + decoderLabel(decoderMode);
+    }
+
+    public static String subtitleSizeLabel(int preset) {
+        if (preset == SUB_SIZE_SMALL) return "小";
+        if (preset == SUB_SIZE_LARGE) return "大";
+        if (preset == SUB_SIZE_XL) return "超大";
+        return "标准";
     }
 
     public static boolean isDecoderError(PlaybackException error) {
@@ -85,12 +196,21 @@ public final class ExoPlayerHolder {
             effective.put("User-Agent", HttpClients.TVBOX_UA);
         }
 
-        OkHttpDataSource.Factory dsFactory = new OkHttpDataSource.Factory(HttpClients.media())
+        OkHttpDataSource.Factory okFactory = new OkHttpDataSource.Factory(HttpClients.media())
                 .setDefaultRequestProperties(effective);
+        // Wrap with DefaultDataSource.Factory so HTTP/HTTPS use OkHttp with TVBox headers
+        // while `content://` and `file://` local external subtitles also load seamlessly!
+        DefaultDataSource.Factory dsFactory = new DefaultDataSource.Factory(context, okFactory);
 
-        int extMode = decoderMode == DECODER_FFMPEG_PREFER
-                ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-                : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
+        int extMode;
+        if (decoderMode == DECODER_FFMPEG_PREFER) {
+            extMode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER;
+        } else if (decoderMode == DECODER_HW_ONLY) {
+            extMode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF;
+        } else {
+            extMode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
+        }
+
         DefaultRenderersFactory renderers;
         try {
             renderers = new NextRenderersFactory(context)
@@ -106,10 +226,18 @@ public final class ExoPlayerHolder {
                 .setBufferDurationsMs(10_000, 45_000, 1_500, 3_000)
                 .build();
 
-        return new ExoPlayer.Builder(context, renderers)
+        ExoPlayer exo = new ExoPlayer.Builder(context, renderers)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dsFactory))
                 .setLoadControl(loadControl)
                 .build();
+
+        // Prefer Chinese subtitles automatically when multiple tracks exist
+        TrackSelectionParameters tsp = exo.getTrackSelectionParameters()
+                .buildUpon()
+                .setPreferredTextLanguages("zh-Hans", "zh-CN", "zh", "chi", "zho", "zh-Hant", "zh-TW")
+                .build();
+        exo.setTrackSelectionParameters(tsp);
+        return exo;
     }
 
     public static MediaItem buildMediaItem(String rawUrl, Map<String, String> headers, boolean forceLocalProxy) {
@@ -141,11 +269,18 @@ public final class ExoPlayerHolder {
                 Models.SubtitleItem sub = subtitles.get(i);
                 if (sub == null || sub.url == null || sub.url.trim().isEmpty()) continue;
                 String subUrl = LocalProxyServer.normalizeProxyScheme(sub.url.trim());
-                String mime = detectSubtitleMime(subUrl, sub.format);
+                String mime = detectSubtitleMime(subUrl, sub.format, sub.name);
+                String label = (sub.name != null && !sub.name.trim().isEmpty())
+                        ? sub.name.trim()
+                        : ("外挂字幕 " + (i + 1));
                 MediaItem.SubtitleConfiguration.Builder sb =
                         new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
+                                .setId("ext_sub_" + i)
                                 .setMimeType(mime)
-                                .setLabel(sub.name != null && !sub.name.isEmpty() ? sub.name : ("字幕 " + (i + 1)));
+                                .setLabel(label);
+                if (sub.lang != null && !sub.lang.trim().isEmpty()) {
+                    sb.setLanguage(sub.lang.trim());
+                }
                 if (i == 0) {
                     sb.setSelectionFlags(C.SELECTION_FLAG_DEFAULT);
                 }
@@ -158,14 +293,197 @@ public final class ExoPlayerHolder {
         return mb.build();
     }
 
-    private static String detectSubtitleMime(String url, String format) {
+    public static String detectSubtitleMime(String url, String format) {
+        return detectSubtitleMime(url, format, null);
+    }
+
+    public static String detectSubtitleMime(String url, String format, String displayName) {
         String fmt = (format != null ? format : "").toLowerCase(Locale.ROOT);
-        String low = url.toLowerCase(Locale.ROOT).split("[?#]", 2)[0];
-        if (fmt.contains("vtt") || low.endsWith(".vtt")) return MimeTypes.TEXT_VTT;
-        if (fmt.contains("ass") || fmt.contains("ssa") || low.endsWith(".ass") || low.endsWith(".ssa")) {
+        String name = (displayName != null ? displayName : "").toLowerCase(Locale.ROOT);
+        String low = (url != null ? url : "").toLowerCase(Locale.ROOT).split("[?#]", 2)[0];
+        if (fmt.contains("vtt") || low.endsWith(".vtt") || name.endsWith(".vtt")) {
+            return MimeTypes.TEXT_VTT;
+        }
+        if (fmt.contains("ass") || fmt.contains("ssa")
+                || low.endsWith(".ass") || low.endsWith(".ssa")
+                || name.endsWith(".ass") || name.endsWith(".ssa")) {
             return MimeTypes.TEXT_SSA;
         }
+        if (fmt.contains("ttml") || fmt.contains("xml") || fmt.contains("dfxp")
+                || low.endsWith(".ttml") || low.endsWith(".xml") || low.endsWith(".dfxp")
+                || name.endsWith(".ttml") || name.endsWith(".xml")) {
+            return MimeTypes.APPLICATION_TTML;
+        }
         return MimeTypes.APPLICATION_SUBRIP;
+    }
+
+    /** Extracts all embedded and external Media3 text tracks for the Subtitle Picker UI. */
+    @OptIn(markerClass = UnstableApi.class)
+    public static List<SubtitleTrackOption> extractSubtitleTracks(ExoPlayer player) {
+        List<SubtitleTrackOption> out = new ArrayList<>();
+        if (player == null) return out;
+        Tracks tracks = player.getCurrentTracks();
+        if (tracks == null) return out;
+        List<Tracks.Group> groups = tracks.getGroups();
+        int embeddedNum = 0;
+        int externalNum = 0;
+        for (int gIdx = 0; gIdx < groups.size(); gIdx++) {
+            Tracks.Group group = groups.get(gIdx);
+            if (group.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int tIdx = 0; tIdx < group.length; tIdx++) {
+                if (!group.isTrackSupported(tIdx)) continue;
+                Format fmt = group.getTrackFormat(tIdx);
+                boolean isExt = fmt.id != null && fmt.id.startsWith("ext_sub_");
+                String langName = friendlyLanguage(fmt.language);
+                String codecTag = friendlySubtitleCodec(fmt.sampleMimeType);
+                String rawLabel = fmt.label != null ? fmt.label.trim() : "";
+                String title;
+                if (!rawLabel.isEmpty()) {
+                    title = rawLabel;
+                } else if (!langName.isEmpty()) {
+                    title = langName;
+                } else {
+                    title = isExt ? ("外挂字幕 #" + (++externalNum)) : ("内嵌字幕 #" + (++embeddedNum));
+                }
+                StringBuilder detail = new StringBuilder();
+                detail.append(isExt ? "外挂" : "内嵌");
+                if (!langName.isEmpty() && !title.contains(langName)) {
+                    detail.append(" · ").append(langName);
+                }
+                if (!codecTag.isEmpty()) {
+                    detail.append(" · ").append(codecTag);
+                }
+                out.add(new SubtitleTrackOption(
+                        gIdx,
+                        tIdx,
+                        title,
+                        detail.toString(),
+                        isExt,
+                        group.isTrackSelected(tIdx)));
+            }
+        }
+        return out;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static boolean areSubtitlesDisabled(ExoPlayer player) {
+        if (player == null) return false;
+        return player.getTrackSelectionParameters().disabledTrackTypes.contains(C.TRACK_TYPE_TEXT);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static void disableSubtitles(ExoPlayer player) {
+        if (player == null) return;
+        TrackSelectionParameters params = player.getTrackSelectionParameters()
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build();
+        player.setTrackSelectionParameters(params);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static boolean selectSubtitleTrack(ExoPlayer player, int groupIndex, int trackIndex) {
+        if (player == null) return false;
+        Tracks tracks = player.getCurrentTracks();
+        if (tracks == null) return false;
+        List<Tracks.Group> groups = tracks.getGroups();
+        if (groupIndex < 0 || groupIndex >= groups.size()) return false;
+        Tracks.Group group = groups.get(groupIndex);
+        if (group.getType() != C.TRACK_TYPE_TEXT || trackIndex < 0 || trackIndex >= group.length) {
+            return false;
+        }
+        TrackSelectionParameters params = player.getTrackSelectionParameters()
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .addOverride(new TrackSelectionOverride(group.getMediaTrackGroup(), trackIndex))
+                .build();
+        player.setTrackSelectionParameters(params);
+        return true;
+    }
+
+    /** Selects a newly added external subtitle by its `"ext_sub_<idx>"` track id. */
+    @OptIn(markerClass = UnstableApi.class)
+    public static boolean selectExternalSubtitleByIndex(ExoPlayer player, int externalIdx) {
+        if (player == null || externalIdx < 0) return false;
+        String targetId = "ext_sub_" + externalIdx;
+        Tracks tracks = player.getCurrentTracks();
+        if (tracks == null) return false;
+        List<Tracks.Group> groups = tracks.getGroups();
+        for (int gIdx = 0; gIdx < groups.size(); gIdx++) {
+            Tracks.Group g = groups.get(gIdx);
+            if (g.getType() != C.TRACK_TYPE_TEXT) continue;
+            for (int tIdx = 0; tIdx < g.length; tIdx++) {
+                Format f = g.getTrackFormat(tIdx);
+                if (targetId.equals(f.id)) {
+                    return selectSubtitleTrack(player, gIdx, tIdx);
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Applies clean high-contrast Cinema subtitle styling to Media3 `SubtitleView`. */
+    @OptIn(markerClass = UnstableApi.class)
+    public static void applySubtitleStyle(SubtitleView subtitleView, int sizePreset, boolean isTv) {
+        if (subtitleView == null) return;
+        subtitleView.setApplyEmbeddedStyles(false);
+        subtitleView.setApplyEmbeddedFontSizes(false);
+        CaptionStyleCompat style = new CaptionStyleCompat(
+                0xFFF8FAFC,
+                0x9A080B12,
+                Color.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                0xDD000000,
+                Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        subtitleView.setStyle(style);
+        float sp;
+        if (sizePreset == SUB_SIZE_SMALL) {
+            sp = isTv ? 20f : 14.5f;
+        } else if (sizePreset == SUB_SIZE_LARGE) {
+            sp = isTv ? 30f : 22f;
+        } else if (sizePreset == SUB_SIZE_XL) {
+            sp = isTv ? 36f : 26f;
+        } else {
+            sp = isTv ? 25f : 18f;
+        }
+        subtitleView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        subtitleView.setBottomPaddingFraction(0.08f);
+    }
+
+    public static String friendlyLanguage(String lang) {
+        if (lang == null || lang.trim().isEmpty() || "und".equalsIgnoreCase(lang.trim())) {
+            return "";
+        }
+        String l = lang.trim().toLowerCase(Locale.ROOT);
+        if (l.startsWith("zh-hant") || l.startsWith("zh-tw") || l.startsWith("zh-hk") || l.equals("cht")) {
+            return "繁体中文";
+        }
+        if (l.startsWith("zh") || l.equals("chi") || l.equals("zho") || l.equals("chs")) {
+            return "简体中文";
+        }
+        if (l.startsWith("en")) return "English";
+        if (l.startsWith("ja") || l.equals("jpn")) return "日本語";
+        if (l.startsWith("ko") || l.equals("kor")) return "한국어";
+        if (l.startsWith("fr") || l.equals("fra") || l.equals("fre")) return "Français";
+        if (l.startsWith("de") || l.equals("deu") || l.equals("ger")) return "Deutsch";
+        if (l.startsWith("es") || l.equals("spa")) return "Español";
+        return lang.trim();
+    }
+
+    public static String friendlySubtitleCodec(String mime) {
+        if (mime == null) return "";
+        String m = mime.toLowerCase(Locale.ROOT);
+        if (m.contains("ssa") || m.contains("ass")) return "ASS";
+        if (m.contains("subrip") || m.contains("srt")) return "SRT";
+        if (m.contains("vtt")) return "VTT";
+        if (m.contains("ttml")) return "TTML";
+        if (m.contains("pgs")) return "PGS";
+        if (m.contains("dvb")) return "DVB";
+        if (m.contains("tx3g")) return "TX3G";
+        if (m.contains("cea")) return "CC";
+        return "";
     }
 
     public static int videoScalingToResizeMode(int index) {

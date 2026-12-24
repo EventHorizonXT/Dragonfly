@@ -206,13 +206,46 @@ public final class Theme {
         int t = dp(ctx, extraTopDp);
         int r = dp(ctx, extraRightDp);
         int b = dp(ctx, extraBottomDp);
-        view.setPadding(l, t, r, b);
+        int initialTop = t + (dev.dragonfly.android.BuildConfig.IS_TV ? 0 : fallbackStatusBarHeightPx(ctx));
+        view.setPadding(l, initialTop, r, b);
         ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-            v.setPadding(l + sys.left, t + sys.top, r + sys.right, b + sys.bottom);
+            int topInset = sys.top;
+            if (topInset == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
+                topInset = fallbackStatusBarHeightPx(ctx);
+            }
+            v.setPadding(l + sys.left, t + topInset, r + sys.right, b + sys.bottom);
             return insets;
         });
         requestApplyInsetsWhenAttached(view);
+    }
+
+    /**
+     * Binds a pure-height status-bar + display-cutout safe spacer View above a non-fullscreen
+     * player stage so the Android status bar / punch-hole NEVER covers the top of the video frame.
+     */
+    public static void bindStatusBarSpacer(View spacer) {
+        Context ctx = spacer.getContext();
+        int fallback = dev.dragonfly.android.BuildConfig.IS_TV ? 0 : fallbackStatusBarHeightPx(ctx);
+        ViewGroup.LayoutParams initLp = spacer.getLayoutParams();
+        if (initLp != null && initLp.height != fallback) {
+            initLp.height = fallback;
+            spacer.setLayoutParams(initLp);
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(spacer, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.statusBars() | WindowInsetsCompat.Type.displayCutout());
+            int h = sys.top;
+            if (h == 0 && !dev.dragonfly.android.BuildConfig.IS_TV) {
+                h = fallbackStatusBarHeightPx(ctx);
+            }
+            ViewGroup.LayoutParams lp = v.getLayoutParams();
+            if (lp != null && lp.height != h) {
+                lp.height = h;
+                v.setLayoutParams(lp);
+            }
+            return insets;
+        });
+        requestApplyInsetsWhenAttached(spacer);
     }
 
     /** Clips any view (such as ImageView/FrameLayout) cleanly to true smooth rounded corners. */
