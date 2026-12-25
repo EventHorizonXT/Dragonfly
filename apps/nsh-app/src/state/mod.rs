@@ -41,7 +41,7 @@ use core_storage::{
 };
 use nsh_core::prelude::*;
 use tokio::runtime::Runtime;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::router::Route;
 
@@ -59,12 +59,163 @@ fn tokio_rt() -> &'static Runtime {
     })
 }
 
+enum PlaybackCommand {
+    SetPaused {
+        stream_gen: u64,
+        paused: bool,
+        op_seq: u64,
+        reply: oneshot::Sender<(u64, Vec<WatchHistory>)>,
+    },
+    Seek {
+        stream_gen: u64,
+        target_ms: u64,
+        op_seq: u64,
+        reply: oneshot::Sender<(u64, Vec<WatchHistory>)>,
+    },
+    ProgressTick {
+        stream_gen: u64,
+        pos_ms: u64,
+        dur_ms: u64,
+    },
+    PauseAndFlush {
+        expected_gen: u64,
+        is_live_leave: bool,
+        reply: oneshot::Sender<(bool, PlayerState, u64, Vec<WatchHistory>)>,
+    },
+    Barrier {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Pure seek/stream progress guard preventing 250ms in-flight `<video>` progress callbacks from
+/// snapping back the scrubber, swallowing rapid seeks, or carrying stale end-of-episode timestamps
+/// across an episode/source swap — with a bounded load timeout so same-URL or missed `on_load`
+/// streams can NEVER freeze progress permanently.
+struct NativeProgressGuard {
+    epoch: std::time::Instant,
+    awaiting_load_until_ms: std::sync::atomic::AtomicU64,
+    pending_resume_ms: std::sync::atomic::AtomicU64,
+    seek_guard_until_ms: std::sync::atomic::AtomicU64,
+    seek_guard_target_ms: std::sync::atomic::AtomicU64,
+}
+
+impl NativeProgressGuard {
+    const LOAD_TIMEOUT_MS: u64 = 4_000;
+
+    fn new() -> Self {
+        Self {
+            epoch: std::time::Instant::now(),
+            awaiting_load_until_ms: std::sync::atomic::AtomicU64::new(0),
+            pending_resume_ms: std::sync::atomic::AtomicU64::new(0),
+            seek_guard_until_ms: std::sync::atomic::AtomicU64::new(0),
+            seek_guard_target_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn begin_new_stream(&self, resume_ms: u64) {
+        self.begin_new_stream_at(self.now_ms(), resume_ms);
+    }
+
+    fn begin_new_stream_at(&self, now_ms: u64, resume_ms: u64) {
+        self.awaiting_load_until_ms.store(
+            now_ms.saturating_add(Self::LOAD_TIMEOUT_MS).max(1),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.pending_resume_ms
+            .store(resume_ms, std::sync::atomic::Ordering::Release);
+        self.seek_guard_until_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Used when reopening the exact same URL (native `<video>` will NOT re-emit `on_load`).
+    fn clear_awaiting_load(&self) {
+        self.awaiting_load_until_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.pending_resume_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn on_stream_loaded(&self) -> u64 {
+        self.awaiting_load_until_ms
+            .store(0, std::sync::atomic::Ordering::Release);
+        let resume = self
+            .pending_resume_ms
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if resume > 2_000 {
+            self.arm_seek_guard(resume, 600);
+        }
+        resume
+    }
+
+    fn arm_seek_guard(&self, target_ms: u64, window_ms: u64) {
+        self.arm_seek_guard_at(self.now_ms(), target_ms, window_ms);
+    }
+
+    fn arm_seek_guard_at(&self, now_ms: u64, target_ms: u64, window_ms: u64) {
+        self.seek_guard_target_ms
+            .store(target_ms, std::sync::atomic::Ordering::Release);
+        self.seek_guard_until_ms.store(
+            now_ms.saturating_add(window_ms).max(1),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// Returns `true` when `pos_ms` should be accepted, `false` when it is stale/in-flight and must be dropped.
+    fn should_accept_progress(&self, pos_ms: u64) -> bool {
+        self.should_accept_progress_at(self.now_ms(), pos_ms)
+    }
+
+    fn should_accept_progress_at(&self, now_ms: u64, pos_ms: u64) -> bool {
+        let await_until = self
+            .awaiting_load_until_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if await_until > 0 {
+            if now_ms < await_until {
+                return false;
+            }
+            // Safety fallback: never freeze progress permanently if a backend skips `on_load`
+            self.awaiting_load_until_ms
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.pending_resume_ms
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+        let guard_until = self
+            .seek_guard_until_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if guard_until == 0 {
+            return true;
+        }
+        if now_ms >= guard_until {
+            self.seek_guard_until_ms
+                .store(0, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        let target = self
+            .seek_guard_target_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        if pos_ms.abs_diff(target) <= 1_500 {
+            self.seek_guard_until_ms
+                .store(0, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        false
+    }
+}
+
 struct StoreRuntime {
     storage: Storage,
     logs: RollingLogStore,
     epg_cache: Arc<EpgCache>,
     epg_templates: std::sync::Mutex<Vec<String>>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
+    playback_cmd_tx: mpsc::UnboundedSender<PlaybackCommand>,
+    playback_op_seq: std::sync::atomic::AtomicU64,
+    stream_gen: Arc<std::sync::atomic::AtomicU64>,
+    progress_guard: NativeProgressGuard,
     media_proxy: Option<LocalMediaProxy>,
     backend_name: String,
     demo_url: AsyncMutex<Option<String>>,
@@ -77,9 +228,33 @@ struct StoreRuntime {
     cloud_qr_active_seq: std::sync::atomic::AtomicU64,
     cloud_qr_commit_lock: Arc<std::sync::Mutex<()>>,
     cloud_qr_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    video_host_mount_gen: std::sync::atomic::AtomicU64,
 }
 
 impl StoreRuntime {
+    fn current_stream_gen(&self) -> u64 {
+        self.stream_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_stream_gen(&self) -> u64 {
+        self.stream_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    /// Waits for all previously queued FIFO playback commands (`Seek`, `SetPaused`, `PauseAndFlush`)
+    /// to finish cleanly before any stream load or source switch acquires `self.player`.
+    async fn drain_playback_queue(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .playback_cmd_tx
+            .send(PlaybackCommand::Barrier { reply: tx })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
     fn get_or_create_spider(
         &self,
         site: SiteConfig,
@@ -300,6 +475,106 @@ impl StoreRuntime {
             backend.backend_name().to_string()
         };
         let controller = PlayerController::new(backend, Some(storage.clone()));
+        let player = Arc::new(AsyncMutex::new(controller));
+        let stream_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (playback_cmd_tx, mut playback_cmd_rx) = mpsc::unbounded_channel::<PlaybackCommand>();
+        {
+            let player_worker = Arc::clone(&player);
+            let storage_worker = storage.clone();
+            let gen_worker = Arc::clone(&stream_gen);
+            tokio_rt().spawn(async move {
+                while let Some(cmd) = playback_cmd_rx.recv().await {
+                    match cmd {
+                        PlaybackCommand::SetPaused {
+                            stream_gen: cmd_gen,
+                            paused,
+                            op_seq,
+                            reply,
+                        } => {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let mut ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            if paused {
+                                let _ = ctrl.pause().await;
+                            } else {
+                                let _ = ctrl.play();
+                            }
+                            drop(ctrl);
+                            let history =
+                                storage_worker.list_history(50, 0).await.unwrap_or_default();
+                            let _ = reply.send((op_seq, history));
+                        }
+                        PlaybackCommand::Seek {
+                            stream_gen: cmd_gen,
+                            target_ms,
+                            op_seq,
+                            reply,
+                        } => {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let mut ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let _ = ctrl.seek(target_ms).await;
+                            drop(ctrl);
+                            let history =
+                                storage_worker.list_history(50, 0).await.unwrap_or_default();
+                            let _ = reply.send((op_seq, history));
+                        }
+                        PlaybackCommand::ProgressTick {
+                            stream_gen: cmd_gen,
+                            pos_ms,
+                            dur_ms,
+                        } => {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let mut ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+                        }
+                        PlaybackCommand::PauseAndFlush {
+                            expected_gen,
+                            is_live_leave,
+                            reply,
+                        } => {
+                            let (applied, state, pos) = {
+                                let mut ctrl = player_worker.lock().await;
+                                if gen_worker.load(std::sync::atomic::Ordering::Acquire)
+                                    != expected_gen
+                                {
+                                    (false, ctrl.state(), ctrl.position_ms())
+                                } else {
+                                    if is_live_leave {
+                                        let _ = ctrl.pause().await;
+                                    } else {
+                                        let _ = ctrl.pause_and_flush().await;
+                                    }
+                                    (true, ctrl.state(), ctrl.position_ms())
+                                }
+                            };
+                            let history = if is_live_leave {
+                                Vec::new()
+                            } else {
+                                storage_worker.list_history(50, 0).await.unwrap_or_default()
+                            };
+                            let _ = reply.send((applied, state, pos, history));
+                        }
+                        PlaybackCommand::Barrier { reply } => {
+                            let _ = reply.send(());
+                        }
+                    }
+                }
+            });
+        }
         let media_proxy = if is_headless {
             None
         } else {
@@ -325,7 +600,11 @@ impl StoreRuntime {
             logs,
             epg_cache: Arc::new(EpgCache::new()),
             epg_templates: std::sync::Mutex::new(Vec::new()),
-            player: Arc::new(AsyncMutex::new(controller)),
+            player,
+            playback_cmd_tx,
+            playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+            stream_gen,
+            progress_guard: NativeProgressGuard::new(),
             media_proxy,
             backend_name,
             demo_url: AsyncMutex::new(None),
@@ -338,6 +617,7 @@ impl StoreRuntime {
             cloud_qr_active_seq: std::sync::atomic::AtomicU64::new(0),
             cloud_qr_commit_lock: Arc::new(std::sync::Mutex::new(())),
             cloud_qr_abort: std::sync::Mutex::new(None),
+            video_host_mount_gen: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -506,6 +786,7 @@ pub struct AppStore {
     pub player_proxy_url: Signal<String>,
     pub player_is_live: Signal<bool>,
     pub player_state: Signal<PlayerState>,
+    pub player_user_paused: Signal<bool>,
     pub player_position_ms: Signal<u64>,
     pub player_duration_ms: Signal<u64>,
     pub player_rate: Signal<f32>,
@@ -723,6 +1004,7 @@ impl AppStore {
             player_proxy_url: signal(String::new()),
             player_is_live: signal(false),
             player_state: signal(PlayerState::Idle),
+            player_user_paused: signal(false),
             player_position_ms: signal(0),
             player_duration_ms: signal(0),
             player_rate: signal(1.0),
@@ -1004,6 +1286,10 @@ impl AppStore {
             }
         }
         self.route_stack.set(Vec::new());
+        if !self.is_tv_active() && next == Route::Live && self.player_mini_mode.get_untracked() {
+            // Cleanly stop & flush VOD mini-player BEFORE mounting Live view so VOD never bleeds into Live!
+            self.stop_mini_player();
+        }
         self.route.set(next.clone());
         if !self.is_tv_active() && next == Route::Live {
             self.ensure_live_session_started();
@@ -2897,12 +3183,14 @@ impl AppStore {
                     outro_skip_ms: 0,
                 };
 
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
                 {
                     return;
                 }
+                rt.bump_stream_gen();
                 if let Err(e) = ctrl
                     .load_vod(session, stream.clone(), start_pos_ms, default_duration_ms)
                     .await
@@ -2960,6 +3248,13 @@ impl AppStore {
                     store.sync_episode_range_for_active();
                     store.player_title.set(title);
                     store.player_subtitle.set(subtitle);
+                    store.player_is_live.set(false);
+                    store.prepare_for_new_stream(
+                        &url,
+                        &proxied_url,
+                        pos,
+                        matches!(state, PlayerState::Paused),
+                    );
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
                     store.player_stream_headers.set(headers);
@@ -2973,7 +3268,6 @@ impl AppStore {
                     }
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
-                    store.player_is_live.set(false);
                     store.player_state.set(state);
                     store.player_position_ms.set(pos);
                     store.player_duration_ms.set(dur);
@@ -2992,7 +3286,9 @@ impl AppStore {
                     store.tv_player_osd_visible.set(false);
                     store.flash_desktop_player_hud(true);
                     store.flash_mobile_player_hud(true);
+                    // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
                     store.navigate(Route::Player);
+                    store.player_mini_mode.set(false);
                 }
                 Ok(Err(err)) => store.log_error("player", &format!("播放启动失败: {err}")),
                 Err(_) => {}
@@ -3112,12 +3408,14 @@ impl AppStore {
                 {
                     stream = parsed_stream;
                 }
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
                 {
                     return;
                 }
+                rt.bump_stream_gen();
                 let res = ctrl
                     .switch_source(
                         new_flag.clone(),
@@ -3176,6 +3474,12 @@ impl AppStore {
                         store.active_episode_index.set(idx);
                         store.sync_episode_range_for_active();
                         store.player_subtitle.set(format!("{flag} · {ep_name}"));
+                        store.prepare_for_new_stream(
+                            &url,
+                            &proxied_url,
+                            pos,
+                            matches!(confirmed_state, PlayerState::Paused),
+                        );
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(headers);
@@ -3259,12 +3563,14 @@ impl AppStore {
                 {
                     stream = parsed_stream;
                 }
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
                 {
                     return;
                 }
+                rt.bump_stream_gen();
                 let res = ctrl
                     .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
                     .await;
@@ -3300,6 +3606,12 @@ impl AppStore {
                     store.selected_play_flag.set(flag.clone());
                     store.active_episode_index.set(0);
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
+                    store.prepare_for_new_stream(
+                        &url,
+                        &proxied_url,
+                        pos,
+                        store.player_user_paused.get_untracked(),
+                    );
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(proxied_url);
                     store.player_stream_headers.set(headers);
@@ -3326,62 +3638,161 @@ impl AppStore {
         });
     }
 
+    /// Monotonically tracks native video host mounts inside this app instance without writing signals during mount.
+    pub fn next_video_host_mount_gen(&self) -> u64 {
+        self.rt()
+            .video_host_mount_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub fn current_video_host_mount_gen(&self) -> u64 {
+        self.rt()
+            .video_host_mount_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arms stream-load / resume / pause state BEFORE swapping the active `<video>` stream URL.
+    /// If the effective URL is unchanged (e.g. reopening the same local file or same direct URL),
+    /// skips `awaiting_load` (since native `<video>` will not re-emit `on_load`) and seeks in-place!
+    fn prepare_for_new_stream(
+        &self,
+        next_url: &str,
+        next_proxy_url: &str,
+        resume_ms: u64,
+        paused: bool,
+    ) {
+        let cur_proxy = self.player_proxy_url.get_untracked();
+        let cur_effective = if !cur_proxy.trim().is_empty() {
+            cur_proxy
+        } else {
+            self.player_stream_url.get_untracked()
+        };
+        let next_effective = if !next_proxy_url.trim().is_empty() {
+            next_proxy_url
+        } else {
+            next_url
+        };
+
+        let rt = self.rt();
+        self.player_user_paused.set(paused);
+        if !cur_effective.trim().is_empty() && cur_effective.trim() == next_effective.trim() {
+            rt.progress_guard.clear_awaiting_load();
+            if !self.player_is_live.get_untracked()
+                && let Some(el) = self.native_video_ref.get_untracked()
+            {
+                rt.progress_guard.arm_seek_guard(resume_ms, 600);
+                el.seek(resume_ms as f64 / 1000.0);
+            }
+        } else {
+            rt.progress_guard.begin_new_stream(resume_ms);
+        }
+    }
+
+    /// Apple HIG Direct Manipulation: immediately toggles playback state on the UI/video thread
+    /// with 0ms latency, serializing backend controller & SQLite history sync on a FIFO channel.
     pub fn toggle_play_pause(&self) {
+        let has_stream = !self.player_proxy_url.get_untracked().trim().is_empty()
+            || !self.player_stream_url.get_untracked().trim().is_empty();
+        let cur_state = self.player_state.get_untracked();
+        if !has_stream || matches!(cur_state, PlayerState::Idle | PlayerState::Error(_)) {
+            return;
+        }
+        let target_paused = !self.player_user_paused.get_untracked()
+            && matches!(cur_state, PlayerState::Playing | PlayerState::Buffering);
+        let next_state = if target_paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        };
+        let pos = self.player_position_ms.get_untracked();
+        self.player_user_paused.set(target_paused);
+        self.player_state.set(next_state.clone());
+        self.player_notice.set(match next_state {
+            PlayerState::Playing => "播放中".to_string(),
+            PlayerState::Paused => {
+                format!("已暂停 · 进度已保存 ({})", format_duration_ms(pos))
+            }
+            _ => String::new(),
+        });
+        if matches!(next_state, PlayerState::Playing) && !self.is_tv_active() {
+            self.flash_desktop_player_hud(true);
+            self.flash_mobile_player_hud(true);
+        }
+
         let store = *self;
         let rt = self.rt();
+        let stream_gen = rt.current_stream_gen();
+        let op_seq = rt
+            .playback_op_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let (tx, rx) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::SetPaused {
+            stream_gen,
+            paused: target_paused,
+            op_seq,
+            reply: tx,
+        });
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let res = ctrl.toggle_play_pause().await.map_err(|e| e.to_string());
-                let pos = ctrl.position_ms();
-                drop(ctrl);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send((res, pos, history));
-            });
-            if let Ok((Ok(state), pos, history)) = rx.await {
-                store.player_state.set(state.clone());
-                store.player_position_ms.set(pos);
+            if let Ok((done_seq, history)) = rx.await
+                && rt
+                    .playback_op_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == done_seq
+            {
                 store.history_items.set(history);
-                store.player_notice.set(match state {
-                    PlayerState::Playing => "播放中".to_string(),
-                    PlayerState::Paused => {
-                        format!("已暂停 · 进度已保存 ({})", format_duration_ms(pos))
-                    }
-                    _ => String::new(),
-                });
-                if matches!(state, PlayerState::Playing) && !store.is_tv_active() {
-                    store.flash_desktop_player_hud(true);
-                    store.flash_mobile_player_hud(true);
-                }
             }
         });
     }
 
+    /// Apple HIG Direct Manipulation: immediately seeks native `<video>` and updates scrubber state
+    /// with 0ms latency, protecting against 250ms in-flight progress snap-back and serializing
+    /// backend seek + SQLite history flush in strict FIFO order.
     pub fn seek_relative(&self, delta_ms: i64) {
-        let store = *self;
+        let cur = self.player_position_ms.get_untracked();
+        let dur = self.player_duration_ms.get_untracked();
+        let raw_target = if delta_ms < 0 {
+            cur.saturating_sub(delta_ms.unsigned_abs())
+        } else {
+            cur.saturating_add(delta_ms as u64)
+        };
+        let target = if dur > 0 {
+            raw_target.min(dur)
+        } else {
+            raw_target
+        };
+
         let rt = self.rt();
+        let stream_gen = rt.current_stream_gen();
+        rt.progress_guard.arm_seek_guard(target, 600);
+        if let Some(el) = self.native_video_ref.get_untracked() {
+            el.seek(target as f64 / 1000.0);
+        }
+        self.player_position_ms.set(target);
+        self.player_notice
+            .set(format!("已跳转并保存进度：{}", format_duration_ms(target)));
+
+        let store = *self;
+        let op_seq = rt
+            .playback_op_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let (tx, rx) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::Seek {
+            stream_gen,
+            target_ms: target,
+            op_seq,
+            reply: tx,
+        });
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let res = ctrl
-                    .seek_relative(delta_ms)
-                    .await
-                    .map_err(|e| e.to_string());
-                drop(ctrl);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send((res, history));
-            });
-            if let Ok((Ok(new_pos), history)) = rx.await {
-                if let Some(el) = store.native_video_ref.get_untracked() {
-                    el.seek(new_pos as f64 / 1000.0);
-                }
-                store.player_position_ms.set(new_pos);
+            if let Ok((done_seq, history)) = rx.await
+                && rt
+                    .playback_op_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == done_seq
+            {
                 store.history_items.set(history);
-                store
-                    .player_notice
-                    .set(format!("已跳转并保存进度：{}", format_duration_ms(new_pos)));
             }
         });
     }
@@ -3392,14 +3803,14 @@ impl AppStore {
             self.player_duration_ms
                 .set((duration_secs as f64 * 1000.0).round() as u64);
         }
-        let resume_ms = self.player_position_ms.get_untracked();
+        let resume_ms = self.rt().progress_guard.on_stream_loaded();
         if resume_ms > 2_000
             && !self.player_is_live.get_untracked()
             && let Some(el) = self.native_video_ref.get_untracked()
         {
             el.seek(resume_ms as f64 / 1000.0);
         }
-        if !matches!(self.player_state.get_untracked(), PlayerState::Paused) {
+        if !self.player_user_paused.get_untracked() {
             self.player_state.set(PlayerState::Playing);
         }
         self.live_switching_banner.set(None);
@@ -3411,6 +3822,11 @@ impl AppStore {
             return;
         }
         let pos_ms = (current_secs as f64 * 1000.0).round() as u64;
+        let rt = self.rt();
+        // Drop stale in-flight ticks from the previous episode or before a rapid seek settles
+        if !rt.progress_guard.should_accept_progress(pos_ms) {
+            return;
+        }
         let dur_ms = if duration_secs.is_finite() && duration_secs > 0.0 {
             (duration_secs as f64 * 1000.0).round() as u64
         } else {
@@ -3421,16 +3837,20 @@ impl AppStore {
             self.player_duration_ms.set(dur_ms);
         }
         if !self.player_is_live.get_untracked() {
-            let rt = self.rt();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+            let stream_gen = rt.current_stream_gen();
+            let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
+                stream_gen,
+                pos_ms,
+                dur_ms,
             });
         }
     }
 
-    /// Handles buffering state updates from the native `<video>` surface.
+    /// Handles buffering state updates from the native `<video>` surface without ever breaking Paused state.
     pub fn on_native_video_buffer(&self, buffering: bool) {
+        if self.player_user_paused.get_untracked() {
+            return;
+        }
         if buffering {
             self.player_state.set(PlayerState::Buffering);
         } else if matches!(self.player_state.get_untracked(), PlayerState::Buffering) {
@@ -3510,8 +3930,17 @@ impl AppStore {
         };
         self.player_fallback_attempted.set(true);
         self.player_compat_remux.set(true);
+        // FFmpeg remux stream already starts at `start_secs`, so do not double-seek on load
+        self.prepare_for_new_stream(
+            &raw_url,
+            &target_url,
+            0,
+            self.player_user_paused.get_untracked(),
+        );
         self.player_proxy_url.set(target_url);
-        self.player_state.set(PlayerState::Buffering);
+        if !self.player_user_paused.get_untracked() {
+            self.player_state.set(PlayerState::Buffering);
+        }
         let msg = if auto_triggered {
             "原生解码不支持该封装/音轨，已自动切换 FFmpeg 兼容转封装播放..."
         } else {
@@ -3540,7 +3969,7 @@ impl AppStore {
                 && !raw.trim().is_empty()
             {
                 let direct = if raw.starts_with("file://") || raw.starts_with('/') {
-                    raw
+                    raw.clone()
                 } else {
                     proxy.register_stream(
                         &raw,
@@ -3550,8 +3979,16 @@ impl AppStore {
                 };
                 self.player_compat_remux.set(false);
                 self.player_fallback_attempted.set(false);
+                self.prepare_for_new_stream(
+                    &raw,
+                    &direct,
+                    self.player_position_ms.get_untracked(),
+                    self.player_user_paused.get_untracked(),
+                );
                 self.player_proxy_url.set(direct);
-                self.player_state.set(PlayerState::Buffering);
+                if !self.player_user_paused.get_untracked() {
+                    self.player_state.set(PlayerState::Buffering);
+                }
                 self.player_notice.set("已切回原生硬件直通模式".to_string());
                 self.show_toast("已切回原生硬件直通模式");
             }
@@ -4303,68 +4740,111 @@ impl AppStore {
     }
 
     /// Pauses VOD playback and flushes history when exiting `Route::Player` (unless mini/PiP active).
+    /// Routed through the FIFO `playback_cmd_tx` and guarded by `stream_gen` so it NEVER races with
+    /// prior seeks or overwrites an incoming Live / VOD session!
     pub fn leave_player_view(&self) {
         if self.player_is_live.get_untracked() {
             return;
         }
         let store = *self;
         let rt = self.rt();
+        let leaving_gen = rt.current_stream_gen();
         self.play_req_seq.update(|s| *s = s.wrapping_add(1));
         rt.play_seq.store(
             self.play_req_seq.get_untracked(),
             std::sync::atomic::Ordering::Release,
         );
+        self.player_user_paused.set(true);
+        if matches!(
+            self.player_state.get_untracked(),
+            PlayerState::Playing | PlayerState::Buffering
+        ) {
+            self.player_state.set(PlayerState::Paused);
+        }
+        let (tx, rx) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
+            expected_gen: leaving_gen,
+            is_live_leave: false,
+            reply: tx,
+        });
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let _ = ctrl.pause_and_flush().await;
-                let state = ctrl.state();
-                let pos = ctrl.position_ms();
-                drop(ctrl);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send((state, pos, history));
-            });
-            if let Ok((state, pos, history)) = rx.await {
-                store.player_state.set(state);
-                store.player_position_ms.set(pos);
+            if let Ok((applied, state, pos, history)) = rx.await {
                 store.history_items.set(history);
+                if applied
+                    && rt.current_stream_gen() == leaving_gen
+                    && !store.player_is_live.get_untracked()
+                {
+                    store.player_state.set(state);
+                    store.player_position_ms.set(pos);
+                }
             }
         });
     }
 
-    /// Stops live playback cleanly when leaving `Route::Live`.
+    /// Stops live playback cleanly when leaving `Route::Live` via the serialized FIFO queue,
+    /// guarded by `stream_gen` so it NEVER clobbers a newly entered VOD or Live session.
     pub fn leave_live_view(&self) {
         if !self.player_is_live.get_untracked() {
             return;
         }
         self.live_req_seq.update(|s| *s = s.wrapping_add(1));
         let rt = self.rt();
+        let leaving_gen = rt.current_stream_gen();
         rt.live_seq.store(
             self.live_req_seq.get_untracked(),
             std::sync::atomic::Ordering::Release,
         );
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
+        self.player_user_paused.set(true);
+        if matches!(
+            self.player_state.get_untracked(),
+            PlayerState::Playing | PlayerState::Buffering
+        ) {
+            self.player_state.set(PlayerState::Paused);
+        }
         let store = *self;
+        let (tx, rx) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
+            expected_gen: leaving_gen,
+            is_live_leave: true,
+            reply: tx,
+        });
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let _ = ctrl.pause().await;
-                let state = ctrl.state();
-                let _ = tx.send(state);
-            });
-            if let Ok(state) = rx.await {
+            if let Ok((applied, state, _pos, _history)) = rx.await
+                && applied
+                && rt.current_stream_gen() == leaving_gen
+            {
                 store.player_state.set(state);
                 store.player_is_live.set(false);
             }
         });
     }
 
-    /// Closes Desktop mini-player overlay, pauses controller, and flushes VOD history.
+    /// Enters Desktop mini-PiP mode cleanly without ever landing on `Route::Live` (which conflicts with VOD PiP).
+    pub fn enter_mini_player(&self) {
+        self.player_fullscreen.set(false);
+        self.player_mini_mode.set(true);
+        self.player_notice.set("已切换小窗播放模式".to_string());
+        let prev_is_live = self
+            .route_stack
+            .with(|s| matches!(s.last(), Some(Route::Live)));
+        if prev_is_live {
+            self.route_stack.set(Vec::new());
+            self.route.set(Route::Discover);
+        } else {
+            self.go_back();
+        }
+    }
+
+    /// Closes Desktop mini-player overlay, clears active VOD URL so Live never bleeds VOD,
+    /// pauses controller, and flushes VOD history.
     pub fn stop_mini_player(&self) {
         self.player_mini_mode.set(false);
+        self.player_user_paused.set(true);
+        self.player_state.set(PlayerState::Idle);
+        self.player_stream_url.set(String::new());
+        self.player_proxy_url.set(String::new());
         self.leave_player_view();
     }
 
@@ -4437,12 +4917,14 @@ impl AppStore {
                     subtitles: Vec::new(),
                     is_live: true,
                 };
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.live_seq.load(std::sync::atomic::Ordering::Acquire) != live_seq
                 {
                     return;
                 }
+                rt.bump_stream_gen();
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
                 let state = ctrl.state();
                 drop(ctrl);
@@ -4472,6 +4954,13 @@ impl AppStore {
                         store.mobile_live_drawer_open.set(false);
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
+                        store.player_is_live.set(true);
+                        store.prepare_for_new_stream(
+                            &url,
+                            &proxied_url,
+                            0,
+                            matches!(state, PlayerState::Paused),
+                        );
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(ch.headers.clone());
@@ -4481,7 +4970,6 @@ impl AppStore {
                         store.player_subtitle_cues.set(Vec::new());
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
-                        store.player_is_live.set(true);
                         store.player_state.set(state);
                         store.player_notice.set(format!("正在直播：{}", ch.name));
                         announce_for_accessibility(format!("正在播放直播频道 {}", ch.name));
@@ -4665,7 +5153,9 @@ impl AppStore {
                     subtitles: Vec::new(),
                     is_live: false,
                 };
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
+                rt.bump_stream_gen();
                 let res = ctrl
                     .load_vod(
                         PlaybackSession {
@@ -4698,6 +5188,13 @@ impl AppStore {
                 store.player_duration_ms.set(0);
                 store.player_title.set(title);
                 store.player_subtitle.set("本地文件播放".to_string());
+                store.player_is_live.set(false);
+                store.prepare_for_new_stream(
+                    &file_url,
+                    &file_url,
+                    0,
+                    matches!(state, PlayerState::Paused),
+                );
                 store.player_stream_url.set(file_url.clone());
                 store.player_proxy_url.set(file_url);
                 store.player_stream_headers.set(HashMap::new());
@@ -4707,9 +5204,10 @@ impl AppStore {
                 store.player_subtitle_cues.set(Vec::new());
                 store.player_compat_remux.set(false);
                 store.player_fallback_attempted.set(false);
-                store.player_is_live.set(false);
                 store.player_state.set(state);
+                // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
                 store.navigate(Route::Player);
+                store.player_mini_mode.set(false);
             }
         });
     }
@@ -4980,12 +5478,14 @@ impl AppStore {
                     subtitles: Vec::new(),
                     is_live: true,
                 };
+                rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.live_seq.load(std::sync::atomic::Ordering::Acquire) != live_seq
                 {
                     return;
                 }
+                rt.bump_stream_gen();
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
                 let state = ctrl.state();
                 drop(ctrl);
@@ -5001,6 +5501,12 @@ impl AppStore {
                 match res {
                     Ok(()) => {
                         store.tv_live_line_index.set(next_idx);
+                        store.prepare_for_new_stream(
+                            &url,
+                            &proxied_url,
+                            0,
+                            matches!(state, PlayerState::Paused),
+                        );
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(live_headers);
@@ -6156,4 +6662,59 @@ fn apply_color_scheme(mode: &str) {
         _ => Appearance::Dark,
     };
     set_color_scheme(appearance);
+}
+
+#[cfg(test)]
+mod playback_continuity_tests {
+    use super::NativeProgressGuard;
+
+    #[test]
+    fn drops_stale_progress_across_episode_switch_and_consumes_resume_once() {
+        let guard = NativeProgressGuard::new();
+        guard.begin_new_stream_at(100, 120_000);
+
+        // Stale end-of-episode tick from previous episode MUST be dropped before on_load!
+        assert!(!guard.should_accept_progress_at(500, 2_690_000));
+
+        // New episode loads: consumes resume_ms once and arms seek guard
+        assert_eq!(guard.on_stream_loaded(), 120_000);
+        // Second spurious load must NOT re-seek
+        assert_eq!(guard.on_stream_loaded(), 0);
+    }
+
+    #[test]
+    fn load_guard_auto_expires_on_timeout_and_clears_for_same_url_reopen() {
+        let guard = NativeProgressGuard::new();
+        guard.begin_new_stream_at(1_000, 45_000);
+        assert!(!guard.should_accept_progress_at(4_999, 1_000));
+        // After 4_000ms timeout, progress is never permanently frozen even if `on_load` was skipped
+        assert!(guard.should_accept_progress_at(5_000, 1_250));
+
+        // Same-URL reopen clears awaiting_load immediately so progress & subtitles keep flowing
+        guard.begin_new_stream_at(6_000, 30_000);
+        guard.clear_awaiting_load();
+        assert!(guard.should_accept_progress_at(6_010, 30_000));
+    }
+
+    #[test]
+    fn seek_guard_blocks_stale_250ms_snapback_and_releases_on_convergence_or_timeout() {
+        let guard = NativeProgressGuard::new();
+        guard.arm_seek_guard_at(1_000, 60_000, 600);
+
+        // In-flight old progress (20s) arriving 250ms after seeking to 60s MUST be dropped
+        assert!(!guard.should_accept_progress_at(1_250, 20_000));
+        // Rapid second seek to 90s extends guard cleanly
+        guard.arm_seek_guard_at(1_300, 90_000, 600);
+        assert!(!guard.should_accept_progress_at(1_500, 60_000));
+
+        // Once native player converges within ±1.5s of 90s, guard releases immediately
+        assert!(guard.should_accept_progress_at(1_550, 90_400));
+        // Subsequent normal progress ticks pass through freely
+        assert!(guard.should_accept_progress_at(1_800, 90_650));
+
+        // Expired guard also releases cleanly even if player landed elsewhere
+        guard.arm_seek_guard_at(2_000, 150_000, 600);
+        assert!(!guard.should_accept_progress_at(2_400, 91_000));
+        assert!(guard.should_accept_progress_at(2_600, 91_000));
+    }
 }

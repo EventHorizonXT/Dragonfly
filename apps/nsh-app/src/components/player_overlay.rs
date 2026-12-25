@@ -57,10 +57,7 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
     let toggle_mini = move || {
         let next = !store.player_mini_mode.get_untracked();
         if next {
-            store.player_fullscreen.set(false);
-            store.player_mini_mode.set(true);
-            store.player_notice.set("已切换小窗播放模式".to_string());
-            store.go_back();
+            store.enter_mini_player();
         } else {
             store.player_mini_mode.set(false);
             store.player_notice.set("已恢复标准窗口".to_string());

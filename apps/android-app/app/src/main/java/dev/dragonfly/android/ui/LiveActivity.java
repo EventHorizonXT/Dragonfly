@@ -102,6 +102,12 @@ public class LiveActivity extends AppCompatActivity {
     private boolean isLandscape = BuildConfig.IS_TV;
     private long lastBackPressAt = 0L;
     private boolean pausedByLifecycle = false;
+    private boolean livePrepared = false;
+    private final Runnable showLiveSpinnerTask = () -> {
+        if (!isFinishing() && loadingSpinner != null) {
+            loadingSpinner.setVisibility(View.VISIBLE);
+        }
+    };
     private boolean inForeground = false;
     private View sideSheetReturnFocusView;
 
@@ -704,6 +710,8 @@ public class LiveActivity extends AppCompatActivity {
 
         String modeTag = decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER ? " · FFmpeg软解" : "";
         showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size() + modeTag);
+        livePrepared = false;
+        handler.removeCallbacks(showLiveSpinnerTask);
         loadingSpinner.setVisibility(View.VISIBLE);
 
         releasePlayer();
@@ -713,9 +721,19 @@ public class LiveActivity extends AppCompatActivity {
             @Override
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_READY) {
+                    livePrepared = true;
+                    handler.removeCallbacks(showLiveSpinnerTask);
                     loadingSpinner.setVisibility(View.GONE);
                 } else if (state == Player.STATE_BUFFERING) {
-                    loadingSpinner.setVisibility(View.VISIBLE);
+                    if (livePrepared) {
+                        handler.removeCallbacks(showLiveSpinnerTask);
+                        handler.postDelayed(showLiveSpinnerTask, 380L);
+                    } else {
+                        loadingSpinner.setVisibility(View.VISIBLE);
+                    }
+                } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                    handler.removeCallbacks(showLiveSpinnerTask);
+                    loadingSpinner.setVisibility(View.GONE);
                 }
                 syncHudPlayState();
             }
@@ -727,6 +745,7 @@ public class LiveActivity extends AppCompatActivity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                handler.removeCallbacks(showLiveSpinnerTask);
                 loadingSpinner.setVisibility(View.GONE);
                 if (decoderMode == ExoPlayerHolder.DECODER_AUTO
                         && !triedFfmpeg

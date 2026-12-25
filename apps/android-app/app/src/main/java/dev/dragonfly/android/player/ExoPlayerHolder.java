@@ -1,5 +1,6 @@
 package dev.dragonfly.android.player;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -7,6 +8,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.util.TypedValue;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.OptIn;
@@ -186,6 +188,9 @@ public final class ExoPlayerHolder {
 
     @OptIn(markerClass = UnstableApi.class)
     public static ExoPlayer create(Context context, Map<String, String> headers, int decoderMode) {
+        Context appCtx = context != null ? context.getApplicationContext() : null;
+        Context safeCtx = appCtx != null ? appCtx : context;
+
         Map<String, String> effective = new HashMap<>();
         boolean hasUa = false;
         if (headers != null) {
@@ -205,8 +210,8 @@ public final class ExoPlayerHolder {
         OkHttpDataSource.Factory okFactory = new OkHttpDataSource.Factory(HttpClients.media())
                 .setDefaultRequestProperties(effective);
         // Wrap with DefaultDataSource.Factory so HTTP/HTTPS use OkHttp with TVBox headers
-        // while `content://` and `file://` local external subtitles also load seamlessly!
-        DefaultDataSource.Factory dsFactory = new DefaultDataSource.Factory(context, okFactory);
+        // while `content://` and `file://` local media URIs also play seamlessly.
+        DefaultDataSource.Factory dsFactory = new DefaultDataSource.Factory(safeCtx, okFactory);
 
         int extMode;
         if (decoderMode == DECODER_FFMPEG_PREFER) {
@@ -219,25 +224,41 @@ public final class ExoPlayerHolder {
 
         DefaultRenderersFactory renderers;
         try {
-            renderers = new NextRenderersFactory(context)
+            renderers = new NextRenderersFactory(safeCtx)
                     .setExtensionRendererMode(extMode)
                     .setEnableDecoderFallback(true);
         } catch (Throwable ignored) {
-            renderers = new DefaultRenderersFactory(context)
+            renderers = new DefaultRenderersFactory(safeCtx)
                     .setExtensionRendererMode(extMode)
                     .setEnableDecoderFallback(true);
         }
 
+        // Apple TV / Infuse-grade buffering profile (adaptive for low-RAM TV boxes):
+        // - Fast start (800ms) & quick rebuffer recovery (1200ms)
+        // - Generous forward buffer & keyframe-aligned back buffer so embedded subtitle switches
+        //   and -10s skips hit RAM without cancelling the HTTP stream, while scaling safely on low-RAM TVs.
+        boolean lowRam = false;
+        try {
+            if (safeCtx != null) {
+                ActivityManager am = (ActivityManager) safeCtx.getSystemService(Context.ACTIVITY_SERVICE);
+                lowRam = am != null && am.isLowRamDevice();
+            }
+        } catch (Throwable ignored) {
+        }
+        int minBufMs = lowRam ? 10_000 : 15_000;
+        int maxBufMs = lowRam ? 25_000 : 60_000;
+        int backBufMs = lowRam ? 8_000 : 20_000;
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(10_000, 45_000, 1_500, 3_000)
+                .setBufferDurationsMs(minBufMs, maxBufMs, 800, 1_200)
+                .setBackBuffer(backBufMs, true)
                 .build();
 
-        ExoPlayer exo = new ExoPlayer.Builder(context, renderers)
+        ExoPlayer exo = new ExoPlayer.Builder(safeCtx, renderers)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(dsFactory))
                 .setLoadControl(loadControl)
                 .build();
 
-        // Prefer Chinese subtitles automatically when multiple tracks exist
+        // Prefer Chinese subtitles automatically when multiple embedded tracks exist
         TrackSelectionParameters tsp = exo.getTrackSelectionParameters()
                 .buildUpon()
                 .setPreferredTextLanguages("zh-Hans", "zh-CN", "zh", "chi", "zho", "zh-Hant", "zh-TW")
@@ -250,11 +271,17 @@ public final class ExoPlayerHolder {
         return buildMediaItem(rawUrl, headers, forceLocalProxy, null);
     }
 
+    /**
+     * Builds a pure video {@link MediaItem}. External subtitles are intentionally NOT merged into
+     * Media3's {@code MergingMediaSource} here — they are rendered asynchronously by
+     * {@link ExternalSubtitleEngine} so adding/switching external subtitles never interrupts or
+     * rebuffers video playback.
+     */
     public static MediaItem buildMediaItem(
             String rawUrl,
             Map<String, String> headers,
             boolean forceLocalProxy,
-            List<Models.SubtitleItem> subtitles) {
+            List<Models.SubtitleItem> ignoredExternalSubtitles) {
         String playUrl = (forceLocalProxy && !WebViewSniffer.isLocalProxyUrl(rawUrl))
                 ? LocalProxyServer.registerMedia(rawUrl, headers)
                 : rawUrl;
@@ -268,33 +295,6 @@ public final class ExoPlayerHolder {
             mb.setMimeType(MimeTypes.APPLICATION_SS);
         } else if (low.startsWith("rtsp://")) {
             mb.setMimeType(MimeTypes.APPLICATION_RTSP);
-        }
-        if (subtitles != null && !subtitles.isEmpty()) {
-            List<MediaItem.SubtitleConfiguration> configs = new ArrayList<>();
-            for (int i = 0; i < subtitles.size(); i++) {
-                Models.SubtitleItem sub = subtitles.get(i);
-                if (sub == null || sub.url == null || sub.url.trim().isEmpty()) continue;
-                String subUrl = LocalProxyServer.normalizeProxyScheme(sub.url.trim());
-                String mime = detectSubtitleMime(subUrl, sub.format, sub.name);
-                String label = (sub.name != null && !sub.name.trim().isEmpty())
-                        ? sub.name.trim()
-                        : ("外挂字幕 " + (i + 1));
-                MediaItem.SubtitleConfiguration.Builder sb =
-                        new MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
-                                .setId("ext_sub_" + i)
-                                .setMimeType(mime)
-                                .setLabel(label);
-                if (sub.lang != null && !sub.lang.trim().isEmpty()) {
-                    sb.setLanguage(sub.lang.trim());
-                }
-                if (i == 0) {
-                    sb.setSelectionFlags(C.SELECTION_FLAG_DEFAULT);
-                }
-                configs.add(sb.build());
-            }
-            if (!configs.isEmpty()) {
-                mb.setSubtitleConfigurations(configs);
-            }
         }
         return mb.build();
     }
@@ -412,6 +412,8 @@ public final class ExoPlayerHolder {
     @OptIn(markerClass = UnstableApi.class)
     public static void disableSubtitles(ExoPlayer player) {
         if (player == null) return;
+        // Idempotent guard: avoid redundant reselectTracksInternal() when text track is already disabled.
+        if (areSubtitlesDisabled(player)) return;
         TrackSelectionParameters params = player.getTrackSelectionParameters()
                 .buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -430,6 +432,10 @@ public final class ExoPlayerHolder {
         Tracks.Group group = groups.get(groupIndex);
         if (group.getType() != C.TRACK_TYPE_TEXT || trackIndex < 0 || trackIndex >= group.length) {
             return false;
+        }
+        // Idempotent guard: skip unnecessary track reselection if this track is already active.
+        if (!areSubtitlesDisabled(player) && group.isTrackSelected(trackIndex)) {
+            return true;
         }
         TrackSelectionParameters params = player.getTrackSelectionParameters()
                 .buildUpon()
@@ -488,6 +494,22 @@ public final class ExoPlayerHolder {
         }
         subtitleView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         subtitleView.setBottomPaddingFraction(0.08f);
+    }
+
+    /** Applies matching Cinema typography sizing to the decoupled external subtitle overlay. */
+    public static void applyExternalSubtitleTextSize(TextView textView, int sizePreset, boolean isTv) {
+        if (textView == null) return;
+        float sp;
+        if (sizePreset == SUB_SIZE_SMALL) {
+            sp = isTv ? 20f : 14.5f;
+        } else if (sizePreset == SUB_SIZE_LARGE) {
+            sp = isTv ? 30f : 22f;
+        } else if (sizePreset == SUB_SIZE_XL) {
+            sp = isTv ? 36f : 26f;
+        } else {
+            sp = isTv ? 25f : 18f;
+        }
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
     }
 
     public static String friendlyLanguage(String lang) {

@@ -16,7 +16,6 @@ pub mod topbar;
 
 use std::path::PathBuf;
 
-use core_player::PlayerState;
 use nsh_base::{button, theme};
 use nsh_core::LiveRegion;
 use nsh_core::keymap::{OverFocused, When};
@@ -24,11 +23,10 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::poster_context_menu_overlay;
-use crate::components::native_video_surface;
 use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal};
 use crate::design::{
-    GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer,
-    inner_radius, is_store_dark,
+    GlassConfig, GlassKind, Radius, apply_liquid_glass, cinema_backdrop_layer, inner_radius,
+    is_store_dark,
 };
 use crate::router::Route;
 use crate::state::AppStore;
@@ -36,6 +34,9 @@ use crate::state::AppStore;
 /// Renders the Atelier Liquid Glass desktop shell (macOS / Windows / Linux).
 pub fn desktop_shell(store: AppStore) -> impl IntoElement {
     bind_desktop_shortcuts(store);
+
+    let content_pane_w = signal(1060.0f32);
+    let content_pane_h = signal(820.0f32);
 
     let is_fullscreen_player = move || {
         store.player_fullscreen.get()
@@ -97,6 +98,16 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                 .relative()
                 .flex_1()
                 .min_w(px(0.0))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let w = bounds.size.width.0;
+                    let h = bounds.size.height.0;
+                    if w > 100.0 {
+                        content_pane_w.set(w);
+                    }
+                    if h > 100.0 {
+                        content_pane_h.set(h);
+                    }
+                })
                 // Full-height routed content extends BEHIND the floating Liquid Glass Command Bar
                 // (Apple HIG Materials & Layout: content scrolls smoothly under floating chrome!)
                 .child(view().flex_1().min_w(px(0.0)).child(dynamic(
@@ -104,13 +115,25 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                         Route::Discover => discover::discover_view(store).into_element(),
                         Route::Search => search::search_view(store).into_element(),
                         Route::Detail { .. } => detail::detail_view(store).into_element(),
-                        Route::Player => player::player_view(store).into_element(),
+                        // Rendered by persistent_desktop_vod_host below so `<video>` NEVER unmounts!
+                        Route::Player => view().flex_1().into_element(),
                         Route::Live => live::live_view(store).into_element(),
                         Route::History => library::history_view(store).into_element(),
                         Route::Favorites => library::favorites_view(store).into_element(),
                         Route::Settings => settings::settings_view(store).into_element(),
                     },
                 )))
+                // Single persistent VOD player + Mini PiP layer: Standard <-> Fullscreen <-> Mini <-> Inspector
+                // all reuse the exact same live `<video>` surface with 0ms reload!
+                .child(when(
+                    move || {
+                        store.route.get() == Route::Player
+                            || (store.player_mini_mode.get() && store.route.get() != Route::Live)
+                    },
+                    move || {
+                        player::persistent_desktop_vod_host(store, content_pane_w, content_pane_h)
+                    },
+                ))
                 // Subtle top scroll-edge gradient + native ScrollEdgeEffect + floating Liquid Glass Command Bar
                 .child(when(
                     move || !is_fullscreen_player(),
@@ -151,11 +174,6 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                     },
                 )),
         )
-        // Floating bottom-right mini player pill when mini mode is active outside Player route
-        .child(when(
-            move || store.player_mini_mode.get() && store.route.get() != Route::Player,
-            move || mini_player_pip(store),
-        ))
         // Floating bottom-right Liquid Glass toast (completely clear of Topbar search input!)
         .child(desktop_toast(store))
         // Narrow-viewport overlay sidebar drawer (< 760px takes 0 layout width)
@@ -383,137 +401,6 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
             };
             Some(host.bottom(px(bottom_offset)))
         }
-    })
-}
-
-/// Compact floating mini player card rendered bottom-right when mini mode is active on non-player routes.
-fn mini_player_pip(store: AppStore) -> impl IntoElement {
-    dynamic(move || {
-        let cfg = GlassConfig::from_store(store);
-        let is_dark = cfg.is_dark;
-        let card = view()
-            .test_id("desktop-mini-player")
-            .absolute()
-            .right(px(24.0))
-            .bottom(px(24.0))
-            .w(px(320.0))
-            .h(px(180.0))
-            .z_index(45)
-            .overflow_hidden()
-            .bg(rgb(0x000000))
-            .p_3()
-            .justify_between()
-            .rounded(px(Radius::CARD))
-            .child(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None)
-                    .child(native_video_surface(store)),
-            )
-            .child(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .pointer_events(PointerEvents::None)
-                    .bg(rgba(0x090b1080)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text(move || store.player_title.get())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .number_of_lines(1)
-                            .flex_1()
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        button()
-                            .accessibility_label("关闭小窗")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(Radius::BADGE))
-                            .items_center()
-                            .justify_center()
-                            .on_press(move || store.stop_mini_player())
-                            .child(app_icon(AppIcon::Close, 14.0, IconColors::muted(is_dark))),
-                    ),
-            )
-            .child(
-                text(move || store.player_subtitle.get())
-                    .text_xs()
-                    .number_of_lines(1)
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        button()
-                            .accessibility_label("播放或暂停")
-                            .h(px(32.0))
-                            .px_3()
-                            .rounded(px(Radius::CONTROL))
-                            .bg(move || theme().primary)
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .on_press(move || store.toggle_play_pause())
-                            .child(dynamic(move || {
-                                let playing =
-                                    matches!(store.player_state.get(), PlayerState::Playing);
-                                app_icon(
-                                    AppIcon::Shared(if playing {
-                                        TvIcon::Pause
-                                    } else {
-                                        TvIcon::Play
-                                    }),
-                                    14.0,
-                                    IconColors::primary_fg(is_dark),
-                                )
-                            }))
-                            .child(
-                                text(move || match store.player_state.get() {
-                                    PlayerState::Playing => "暂停",
-                                    _ => "播放",
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().primary_foreground),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .h(px(32.0))
-                            .px_3()
-                            .rounded(px(Radius::CONTROL))
-                            .bg(move || theme().secondary)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .cursor_pointer()
-                            .transition_colors()
-                            .duration(Motion::DUR_FAST)
-                            .on_press(move || {
-                                store.player_mini_mode.set(false);
-                                store.navigate(Route::Player);
-                            })
-                            .child(
-                                text("恢复窗口")
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().secondary_foreground),
-                            ),
-                    ),
-            );
-        apply_liquid_glass(card, GlassKind::Hud, cfg)
     })
 }
 

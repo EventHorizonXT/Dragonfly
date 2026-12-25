@@ -21,21 +21,69 @@ use crate::design::{
 };
 use crate::state::{AppStore, LIVE_FAVORITES_GROUP};
 
-pub fn mobile_live_view(store: AppStore) -> impl IntoElement {
-    dynamic(move || {
-        if store.mobile_landscape.get() {
-            landscape_live(store).into_element()
-        } else {
-            portrait_live(store).into_element()
-        }
-    })
+#[derive(Clone, Copy, PartialEq)]
+struct MobileLiveStageRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
 }
 
-fn portrait_live(store: AppStore) -> impl IntoElement {
+fn compute_mobile_live_stage_rect(
+    store: AppStore,
+    win_w: Signal<f32>,
+    win_h: Signal<f32>,
+) -> MobileLiveStageRect {
+    let w = win_w.get().max(280.0);
+    let h = win_h.get().max(280.0);
+    if store.mobile_landscape.get() {
+        return MobileLiveStageRect {
+            left: 0.0,
+            top: 0.0,
+            width: w,
+            height: h,
+            radius: 0.0,
+        };
+    }
+    let top_inset = safe_area().top.0;
+    let bottom_inset = safe_area().bottom.0;
+    let is_tablet = w >= 740.0 && h >= 540.0;
+    if is_tablet {
+        let rail_w = if w >= 1000.0 { 340.0 } else { 296.0 };
+        let pad = 20.0;
+        let gap = 16.0;
+        let stage_w = (w - rail_w - pad * 2.0 - gap).max(320.0);
+        let stage_h = (stage_w * 9.0 / 16.0)
+            .min((h - top_inset - bottom_inset - 96.0) * 0.68)
+            .max(220.0)
+            .round();
+        MobileLiveStageRect {
+            left: pad,
+            top: top_inset + 68.0,
+            width: stage_w,
+            height: stage_h,
+            radius: Radius::CARD,
+        }
+    } else {
+        let stage_h = (w * 9.0 / 16.0).min((h - top_inset) * 0.56).round();
+        MobileLiveStageRect {
+            left: 0.0,
+            top: top_inset,
+            width: w,
+            height: stage_h,
+            radius: 0.0,
+        }
+    }
+}
+
+pub fn mobile_live_view(store: AppStore) -> impl IntoElement {
     let win_w = signal(390.0f32);
     let win_h = signal(844.0f32);
+    let stage_rect = computed(move || compute_mobile_live_stage_rect(store, win_w, win_h));
 
     view()
+        .relative()
         .flex_1()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
@@ -47,29 +95,56 @@ fn portrait_live(store: AppStore) -> impl IntoElement {
                 win_h.set(h);
             }
         })
-        .child(dynamic(move || {
-            let w = win_w.get().max(280.0);
-            let h = win_h.get().max(280.0);
-            let is_tablet = w >= 740.0 && h >= 540.0;
-            if is_tablet {
-                tablet_split_live(store, w, h).into_element()
-            } else {
-                phone_portrait_live(store, w, h).into_element()
-            }
-        }))
+        // 1. Portrait / iPad Split surrounding content (channel list, EPG, probes)
+        .child(when(
+            move || !store.mobile_landscape.get(),
+            move || {
+                dynamic(move || {
+                    let w = win_w.get().max(280.0);
+                    let h = win_h.get().max(280.0);
+                    let is_tablet = w >= 740.0 && h >= 540.0;
+                    if is_tablet {
+                        tablet_split_live_chrome(store, w, h).into_element()
+                    } else {
+                        phone_portrait_live_chrome(store, w, h).into_element()
+                    }
+                })
+            },
+        ))
+        // 2. SINGLE PERSISTENT LIVE VIDEO STAGE — NEVER unmounted across Portrait <-> iPad Split <-> Fullscreen!
+        .child(
+            view()
+                .absolute()
+                .left(move || px(stage_rect.get().left))
+                .top(move || px(stage_rect.get().top))
+                .w(move || px(stage_rect.get().width))
+                .h(move || px(stage_rect.get().height))
+                .rounded(move || px(stage_rect.get().radius))
+                .overflow_hidden()
+                .bg(rgb(0x050507))
+                // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE
+                .child(native_video_surface(store))
+                // Portrait / iPad stage overlay
+                .child(when(
+                    move || !store.mobile_landscape.get(),
+                    move || live_stage_portrait_overlay(store),
+                ))
+                // Fullscreen landscape overlay & drawer
+                .child(when(store.mobile_landscape, move || {
+                    landscape_live_overlay(store, win_w)
+                })),
+        )
 }
 
-fn live_stage_box(store: AppStore, stage_w: f32, stage_h: f32, radius: f32) -> impl IntoElement {
+fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
     view()
-        .relative()
-        .overflow_hidden()
-        .w(px(stage_w))
-        .h(px(stage_h))
-        .rounded(px(radius))
-        .bg(rgb(0x050507))
-        .p(px(12.0))
+        .absolute()
+        .inset_0()
+        .pt(px(12.0))
+        .pb(px(12.0))
+        .pl(move || px(12.0 + safe_area().left.0))
+        .pr(move || px(12.0 + safe_area().right.0))
         .justify_between()
-        .child(native_video_surface(store))
         // Apple HIG Live Viewing Apps: instant channel-switch confirmation capsule
         .child(dynamic(move || {
             let banner = store.live_switching_banner.get()?;
@@ -239,7 +314,7 @@ fn live_stage_box(store: AppStore, stage_w: f32, stage_h: f32, radius: f32) -> i
         )
 }
 
-fn tablet_split_live(store: AppStore, w: f32, h: f32) -> impl IntoElement {
+fn tablet_split_live_chrome(store: AppStore, w: f32, h: f32) -> impl IntoElement {
     let top_inset = safe_area().top.0;
     let bottom_inset = safe_area().bottom.0;
     let is_dark = is_store_dark(store);
@@ -259,14 +334,14 @@ fn tablet_split_live(store: AppStore, w: f32, h: f32) -> impl IntoElement {
         .pb(px(bottom_inset + 20.0))
         .px(px(pad))
         .gap(px(gap))
-        // Left: 16:9 Live stage + EPG & Lines + Probe results
+        // Left: transparent spacer matching persistent video stage + EPG & Probe results below
         .child(
-            scroll().flex_1().min_w(px(0.0)).child(
-                view()
-                    .gap(px(14.0))
-                    .child(live_stage_box(store, stage_w, stage_h, Radius::CARD))
-                    .child(live_epg_and_probes(store)),
-            ),
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(14.0))
+                .child(view().h(px(stage_h)).pointer_events(PointerEvents::None))
+                .child(scroll().flex_1().child(live_epg_and_probes(store))),
         )
         // Right: Channel groups + Channel directory rail
         .child(
@@ -290,7 +365,7 @@ fn tablet_split_live(store: AppStore, w: f32, h: f32) -> impl IntoElement {
         )
 }
 
-fn phone_portrait_live(store: AppStore, w: f32, h: f32) -> impl IntoElement {
+fn phone_portrait_live_chrome(store: AppStore, w: f32, h: f32) -> impl IntoElement {
     let top_inset = safe_area().top.0;
     let bottom_inset = safe_area().bottom.0;
     let is_dark = is_store_dark(store);
@@ -300,9 +375,9 @@ fn phone_portrait_live(store: AppStore, w: f32, h: f32) -> impl IntoElement {
         .flex_1()
         .child(
             view()
-                .pt(px(top_inset))
+                .h(px(top_inset + stage_h))
                 .bg(rgb(0x000000))
-                .child(live_stage_box(store, w, stage_h, 0.0)),
+                .pointer_events(PointerEvents::None),
         )
         .child(
             scroll().flex_1().child(
@@ -775,7 +850,7 @@ fn live_channels_list(store: AppStore, is_dark: bool) -> impl IntoElement {
     })
 }
 
-fn landscape_live(store: AppStore) -> impl IntoElement {
+fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoElement {
     let drawer_tab = signal("channels");
     let hud_visible = signal(true);
     let hud_nonce = signal(0u64);
@@ -796,10 +871,8 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
 
     view()
         .test_id("mobile-live-landscape")
-        .relative()
-        .flex_1()
-        .bg(rgb(0x000000))
-        .child(native_video_surface(store))
+        .absolute()
+        .inset_0()
         // Tap stage to toggle HUD (Apple HIG Live Viewing Deference)
         .child(view().absolute().inset_0().on_press(move || {
             let next = !hud_visible.get_untracked();
@@ -971,9 +1044,10 @@ fn landscape_live(store: AppStore) -> impl IntoElement {
                         .unwrap_or_default();
                     let cur_line = store.tv_live_line_index.get();
 
+                    let drawer_w = (win_w.get().max(280.0) * 0.78).min(320.0);
                     let drawer = view()
                         .test_id("mobile-live-drawer")
-                        .w(px(320.0))
+                        .w(px(drawer_w))
                         .h_full()
                         .pt(px(insets.top.0 + 12.0))
                         .pb(px(insets.bottom.0 + 12.0))

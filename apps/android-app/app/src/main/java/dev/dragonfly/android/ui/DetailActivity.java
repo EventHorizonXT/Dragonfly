@@ -6,6 +6,8 @@ import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -43,7 +45,9 @@ import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
+import dev.dragonfly.android.player.ActivePlaybackSession;
 import dev.dragonfly.android.player.ExoPlayerHolder;
+import dev.dragonfly.android.player.ExternalSubtitleEngine;
 import dev.dragonfly.android.player.PlayerActivity;
 
 /**
@@ -64,6 +68,9 @@ public class DetailActivity extends AppCompatActivity {
     private static final String EXTRA_PLAY_FLAG = "play_flag";
     private static final String EXTRA_EPISODE_INDEX = "episode_index";
     private static final String EXTRA_RESUME_MS = "resume_ms";
+    private static final String STATE_LAUNCHED_FULLSCREEN = "state_launched_fullscreen";
+    private static final String STATE_SITE_KEY = "state_site_key";
+    private static final String STATE_VOD_ID = "state_vod_id";
 
     private String currentSiteKey = "";
     private String currentVodId = "";
@@ -73,6 +80,7 @@ public class DetailActivity extends AppCompatActivity {
     private int preferredEpIndex = -1;
     private long resumeMs = 0L;
     private boolean launchedFullscreen = false;
+    private boolean launchingFullscreenGuard = false;
     private int doubanCandidateIndex = 0;
 
     private Models.VodDetailItem detail;
@@ -85,6 +93,26 @@ public class DetailActivity extends AppCompatActivity {
     private boolean autoSwitchedFromDouban = false;
     private Button fullscreenBtnRef;
     private final List<Button> lineButtons = new ArrayList<>();
+
+    private static final long PREVIEW_REBUFFER_SPINNER_DELAY_MS = 380L;
+    private static final long PREVIEW_SUB_TICK_MS = 200L;
+
+    private final String detailOwnerToken =
+            "detail@" + System.identityHashCode(this) + ":" + System.nanoTime();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private Player.Listener previewPlayerListener;
+    private boolean previewPrepared = false;
+    private boolean previewUseProxy = false;
+    private int previewDecoderMode = ExoPlayerHolder.DECODER_AUTO;
+    private int previewActiveExtSubIdx = ActivePlaybackSession.EXT_SUB_AUTO;
+    private boolean previewUserDisabledSub = false;
+    private final ActivePlaybackSession.OwnerDetachCallback detailDetachCallback =
+            this::detachForcedFromSession;
+    private ExternalSubtitleEngine.CueTrack previewExternalSubTrack;
+    private ExternalSubtitleEngine.CancelToken previewSubCancel;
+    private long previewSubReqSeq = 0L;
+    private String lastPreviewExtSubText = "";
+    private TextView previewExternalSubtitleView;
 
     private ExoPlayer previewPlayer;
     private PlayerView previewView;
@@ -114,6 +142,21 @@ public class DetailActivity extends AppCompatActivity {
     private ArrayList<Models.SubtitleItem> previewSubtitles = new ArrayList<>();
     private TextView previewHint;
     private ProgressBar previewLoading;
+    private final Runnable showPreviewLoadingTask = () -> {
+        if (!isFinishing() && this.previewLoading != null) {
+            this.previewLoading.setVisibility(View.VISIBLE);
+        }
+    };
+    private final Runnable previewSubTickTask = new Runnable() {
+        @Override
+        public void run() {
+            if (previewPlayer != null && previewExternalSubTrack != null && !previewUserDisabledSub) {
+                long pos = Math.max(0L, previewPlayer.getCurrentPosition());
+                renderPreviewExternalSubtitleAt(pos);
+                uiHandler.postDelayed(this, PREVIEW_SUB_TICK_MS);
+            }
+        }
+    };
     private long playReqSeq = 0L;
     private WebViewSniffer.CancelHandle activePlayCancel;
 
@@ -166,6 +209,13 @@ public class DetailActivity extends AppCompatActivity {
         if (currentVodId == null) currentVodId = "";
         if (initialTitle == null) initialTitle = "影片详情";
         if (preferredPlayFlag == null) preferredPlayFlag = "";
+        if (savedInstanceState != null) {
+            launchedFullscreen = savedInstanceState.getBoolean(STATE_LAUNCHED_FULLSCREEN, false);
+            String savedSite = savedInstanceState.getString(STATE_SITE_KEY, "");
+            String savedVod = savedInstanceState.getString(STATE_VOD_ID, "");
+            if (!savedSite.isEmpty()) currentSiteKey = savedSite;
+            if (!savedVod.isEmpty()) currentVodId = savedVod;
+        }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -183,9 +233,36 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_LAUNCHED_FULLSCREEN, launchedFullscreen);
+        outState.putString(STATE_SITE_KEY, currentSiteKey);
+        outState.putString(STATE_VOD_ID, currentVodId);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         inForeground = true;
+        launchingFullscreenGuard = false;
+        String targetSite = detail != null ? detail.siteKey : currentSiteKey;
+        String targetVod = detail != null ? detail.vodId : currentVodId;
+        boolean hasPendingDetailHandoff = ActivePlaybackSession.get()
+                .peekPendingDetailHandoffMatch(targetSite, targetVod);
+
+        if (hasPendingDetailHandoff) {
+            launchedFullscreen = false;
+            pausedByLifecycle = false;
+            // 0ms zero-reload reclaim of the live ExoPlayer returning from PlayerActivity
+            // (works even if DetailActivity was recreated after low-memory background kill!).
+            ActivePlaybackSession reclaimed = ActivePlaybackSession.get().claimForDetail(
+                    detailOwnerToken, detailDetachCallback, targetSite, targetVod);
+            if (reclaimed != null && reclaimed.getPlayer() != null) {
+                reclaimPreviewFromSession(reclaimed);
+                return;
+            }
+        }
+
         if (launchedFullscreen && detail != null && !detail.playLines.isEmpty()) {
             launchedFullscreen = false;
             pausedByLifecycle = false;
@@ -195,10 +272,41 @@ public class DetailActivity extends AppCompatActivity {
             if (previewPlayer != null) {
                 previewPlayer.play();
                 syncPreviewControlIcons();
+                restartPreviewSubTickIfNeeded();
             } else if (!previewResolvedUrl.isEmpty() && !ImageHelper.looksLikeQrImageUrl(previewResolvedUrl)) {
-                startPreviewExo(previewResolvedUrl, previewHeaders, false);
+                startPreviewExo(previewResolvedUrl, previewHeaders, previewUseProxy);
             }
         }
+    }
+
+    private int computeRangeIndexForEpisode(int epIdx, int totalEpisodes) {
+        if (totalEpisodes <= 0) return 0;
+        int safeEp = Math.max(0, Math.min(epIdx, totalEpisodes - 1));
+        int displayPos = reverseEpisodes ? (totalEpisodes - 1 - safeEp) : safeEp;
+        return displayPos / 20;
+    }
+
+    private void reclaimPreviewFromSession(ActivePlaybackSession session) {
+        if (detail != null && !detail.playLines.isEmpty()) {
+            int nextLine = Math.max(0, Math.min(session.getLineIndex(), detail.playLines.size() - 1));
+            selectedLineIdx = nextLine;
+            Models.PlayLine line = detail.playLines.get(selectedLineIdx);
+            if (!line.episodes.isEmpty()) {
+                selectedEpIdx = Math.max(0, Math.min(session.getEpisodeIndex(), line.episodes.size() - 1));
+                rangeIdx = computeRangeIndexForEpisode(selectedEpIdx, line.episodes.size());
+            }
+            renderPlayLines();
+            renderEpisodes();
+        }
+        previewResolvedUrl = session.getResolvedUrl();
+        previewHeaders = session.getHeadersCopy();
+        previewVariants = session.getVariantsCopy();
+        previewSubtitles = session.getSubtitlesCopy();
+        previewActiveExtSubIdx = session.getActiveExternalSubIdx();
+        previewUserDisabledSub = session.isUserDisabledSubtitles();
+        previewUseProxy = session.isForceLocalProxy();
+        previewDecoderMode = session.getDecoderMode();
+        attachPreviewPlayer(session.getPlayer(), previewUseProxy, session.isPrepared());
     }
 
     private void syncLatestHistoryAndResumePreview() {
@@ -291,6 +399,24 @@ public class DetailActivity extends AppCompatActivity {
         previewFrame.addView(previewLoading, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
+        // Decoupled external subtitle overlay inside preview stage
+        previewExternalSubtitleView = new TextView(this);
+        previewExternalSubtitleView.setTextColor(0xFFF8FAFC);
+        previewExternalSubtitleView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
+        previewExternalSubtitleView.setGravity(Gravity.CENTER);
+        previewExternalSubtitleView.setBackground(Theme.roundedRect(0xA6080B12, 0, 0f, 6f, this));
+        previewExternalSubtitleView.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+        previewExternalSubtitleView.setShadowLayer(3f, 0f, 1.5f, 0xDD000000);
+        previewExternalSubtitleView.setTextSize(12.5f);
+        previewExternalSubtitleView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pSubLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        pSubLp.bottomMargin = Theme.dp(this, 46);
+        pSubLp.leftMargin = Theme.dp(this, 14);
+        pSubLp.rightMargin = Theme.dp(this, 14);
+        previewFrame.addView(previewExternalSubtitleView, pSubLp);
+
         // Bottom overlay bar inside preview: status hint + inline Play/Pause + Mute + Fullscreen
         LinearLayout previewBotRow = new LinearLayout(this);
         previewBotRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -309,8 +435,14 @@ public class DetailActivity extends AppCompatActivity {
             previewPlayBtn = Theme.makeIconButton(this, Icons.Name.PAUSE, Theme.TEXT_PRIMARY, 0x80090C12, "暂停或继续预览");
             previewPlayBtn.setOnClickListener(v -> {
                 if (previewPlayer != null) {
-                    if (previewPlayer.isPlaying()) previewPlayer.pause();
-                    else previewPlayer.play();
+                    if (previewPlayer.isPlaying()) {
+                        previewPlayer.pause();
+                    } else {
+                        if (previewPlayer.getPlaybackState() == Player.STATE_ENDED) {
+                            previewPlayer.seekTo(0L);
+                        }
+                        previewPlayer.play();
+                    }
                     syncPreviewControlIcons();
                 }
             });
@@ -682,6 +814,10 @@ public class DetailActivity extends AppCompatActivity {
                 } else {
                     CoreBridge.listHistory(40, 0, (hOk, hEnv, hErr) -> {
                         if (!hOk || hEnv == null || isFinishing() || detail == null) return;
+                        // Never overwrite active selection if live ExoPlayer was already reclaimed on recreate
+                        if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
+                            return;
+                        }
                         JSONArray arr = hEnv.optJSONArray("data");
                         if (arr == null) return;
                         for (int i = 0; i < arr.length(); i++) {
@@ -719,9 +855,22 @@ public class DetailActivity extends AppCompatActivity {
                 }
 
                 if (!detail.playLines.isEmpty()) {
-                    resolveAndStartPreview();
+                    if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
+                        // Already reclaimed live ExoPlayer (e.g. after low-memory recreate): sync UI without reloading!
+                        ActivePlaybackSession live = ActivePlaybackSession.get();
+                        selectedLineIdx = Math.max(0, Math.min(live.getLineIndex(), detail.playLines.size() - 1));
+                        Models.PlayLine curLine = detail.playLines.get(selectedLineIdx);
+                        if (!curLine.episodes.isEmpty()) {
+                            selectedEpIdx = Math.max(0, Math.min(live.getEpisodeIndex(), curLine.episodes.size() - 1));
+                            rangeIdx = computeRangeIndexForEpisode(selectedEpIdx, curLine.episodes.size());
+                        }
+                        renderPlayLines();
+                        renderEpisodes();
+                    } else {
+                        resolveAndStartPreview();
+                    }
                 } else {
-                    previewLoading.setVisibility(View.VISIBLE);
+                    showPreviewLoadingImmediate();
                     previewHint.setText("正在全站自动匹配可播放片源...");
                 }
             }
@@ -853,6 +1002,7 @@ public class DetailActivity extends AppCompatActivity {
                 rangeIdx = 0;
                 updatePlayLineStylesInPlace();
                 renderEpisodes();
+                releasePreviewPlayer();
                 resolveAndStartPreview();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -920,9 +1070,14 @@ public class DetailActivity extends AppCompatActivity {
             epBtn.setPadding(Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8));
             Theme.applyTabularNums(epBtn);
             epBtn.setOnClickListener(v -> {
+                boolean sameActiveEpisode = (realIdx == selectedEpIdx);
                 selectedEpIdx = realIdx;
                 renderEpisodes();
-                openFullscreenForEpisode(realIdx);
+                if (sameActiveEpisode && canHandoffPreviewToFullscreen()) {
+                    openFullscreenPlayer();
+                } else {
+                    openFullscreenForEpisode(realIdx);
+                }
             });
             LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             if (col < cols - 1) elp.rightMargin = Theme.dp(this, 8);
@@ -952,7 +1107,7 @@ public class DetailActivity extends AppCompatActivity {
 
         cancelActivePreviewResolve();
         final long mySeq = ++playReqSeq;
-        previewLoading.setVisibility(View.VISIBLE);
+        showPreviewLoadingImmediate();
         previewHint.setText("正在解析：" + line.flag + " · " + ep.name);
         previewResolvedUrl = "";
 
@@ -968,7 +1123,7 @@ public class DetailActivity extends AppCompatActivity {
                 previewVariants = data.variants != null ? new ArrayList<>(data.variants) : new ArrayList<>();
                 previewSubtitles = data.subtitles != null ? new ArrayList<>(data.subtitles) : new ArrayList<>();
                 if (ImageHelper.looksLikeQrImageUrl(previewResolvedUrl)) {
-                    previewLoading.setVisibility(View.GONE);
+                    hidePreviewLoadingNow();
                     previewHint.setText("需要网盘扫码授权 · 请扫描屏幕居中二维码");
                     showCenteredQrOverlay(previewResolvedUrl, previewHeaders, "网盘扫码授权", "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载");
                     return;
@@ -985,7 +1140,7 @@ public class DetailActivity extends AppCompatActivity {
             public void onError(String message) {
                 if (isFinishing() || mySeq != playReqSeq) return;
                 activePlayCancel = null;
-                previewLoading.setVisibility(View.GONE);
+                hidePreviewLoadingNow();
                 previewHint.setText("解析失败，可切换线路或全站换源");
             }
         });
@@ -1122,68 +1277,356 @@ public class DetailActivity extends AppCompatActivity {
         qrReturnFocusView = null;
     }
 
+    private void showPreviewLoadingImmediate() {
+        uiHandler.removeCallbacks(showPreviewLoadingTask);
+        if (previewLoading != null) {
+            previewLoading.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void schedulePreviewLoadingDebounced() {
+        if (previewLoading == null || previewLoading.getVisibility() == View.VISIBLE) return;
+        uiHandler.removeCallbacks(showPreviewLoadingTask);
+        uiHandler.postDelayed(showPreviewLoadingTask, PREVIEW_REBUFFER_SPINNER_DELAY_MS);
+    }
+
+    private void hidePreviewLoadingNow() {
+        uiHandler.removeCallbacks(showPreviewLoadingTask);
+        if (previewLoading != null) {
+            previewLoading.setVisibility(View.GONE);
+        }
+    }
+
+    private void cancelPreviewExternalSub() {
+        uiHandler.removeCallbacks(previewSubTickTask);
+        if (previewSubCancel != null) {
+            previewSubCancel.cancel();
+            previewSubCancel = null;
+        }
+        previewSubReqSeq++;
+        previewExternalSubTrack = null;
+        lastPreviewExtSubText = "";
+        if (previewExternalSubtitleView != null) {
+            previewExternalSubtitleView.setText("");
+            previewExternalSubtitleView.setVisibility(View.GONE);
+        }
+    }
+
+    private void restartPreviewSubTickIfNeeded() {
+        uiHandler.removeCallbacks(previewSubTickTask);
+        if (previewPlayer != null
+                && previewExternalSubTrack != null
+                && !previewUserDisabledSub
+                && (previewPlayer.isPlaying() || previewPlayer.getPlayWhenReady())) {
+            uiHandler.post(previewSubTickTask);
+        } else if (previewPlayer != null && previewExternalSubTrack != null && !previewUserDisabledSub) {
+            renderPreviewExternalSubtitleAt(Math.max(0L, previewPlayer.getCurrentPosition()));
+        }
+    }
+
+    private void renderPreviewExternalSubtitleAt(long posMs) {
+        if (previewExternalSubtitleView == null) return;
+        if (previewUserDisabledSub || previewExternalSubTrack == null || previewActiveExtSubIdx < 0) {
+            if (previewExternalSubtitleView.getVisibility() != View.GONE) {
+                previewExternalSubtitleView.setText("");
+                previewExternalSubtitleView.setVisibility(View.GONE);
+                lastPreviewExtSubText = "";
+            }
+            return;
+        }
+        String line = previewExternalSubTrack.activeTextAt(posMs);
+        if (line.equals(lastPreviewExtSubText)) return;
+        lastPreviewExtSubText = line;
+        if (line.isEmpty()) {
+            previewExternalSubtitleView.setVisibility(View.GONE);
+        } else {
+            previewExternalSubtitleView.setText(line);
+            previewExternalSubtitleView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void loadPreviewExternalSubtitleIfNeeded() {
+        cancelPreviewExternalSub();
+        if (previewUserDisabledSub
+                || previewSubtitles.isEmpty()
+                || previewActiveExtSubIdx == ActivePlaybackSession.EXT_SUB_EMBEDDED) {
+            return;
+        }
+        int targetIdx = (previewActiveExtSubIdx >= 0 && previewActiveExtSubIdx < previewSubtitles.size())
+                ? previewActiveExtSubIdx
+                : 0;
+        Models.SubtitleItem sub = previewSubtitles.get(targetIdx);
+        if (sub == null || sub.url == null || sub.url.trim().isEmpty()) return;
+
+        previewActiveExtSubIdx = targetIdx;
+        if (previewPlayer != null) {
+            ExoPlayerHolder.disableSubtitles(previewPlayer);
+        }
+        ActivePlaybackSession.get().syncSubtitleState(
+                detailOwnerToken, previewSubtitles, previewActiveExtSubIdx, previewUserDisabledSub);
+
+        ExternalSubtitleEngine.CueTrack cached =
+                ExternalSubtitleEngine.getCached(sub.url, previewResolvedUrl, previewHeaders);
+        if (cached != null) {
+            previewExternalSubTrack = cached;
+            restartPreviewSubTickIfNeeded();
+            return;
+        }
+        final long mySeq = ++previewSubReqSeq;
+        previewSubCancel = ExternalSubtitleEngine.loadAsync(
+                this, sub.url, previewResolvedUrl, previewHeaders,
+                new ExternalSubtitleEngine.Callback() {
+                    @Override
+                    public void onLoaded(ExternalSubtitleEngine.CueTrack track) {
+                        if (isFinishing() || mySeq != previewSubReqSeq) return;
+                        previewSubCancel = null;
+                        previewExternalSubTrack = track;
+                        restartPreviewSubTickIfNeeded();
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        if (mySeq == previewSubReqSeq) previewSubCancel = null;
+                    }
+                });
+    }
+
+    private void detachForcedFromSession() {
+        uiHandler.removeCallbacks(showPreviewLoadingTask);
+        cancelPreviewExternalSub();
+        if (previewPlayer != null) {
+            if (previewPlayerListener != null) {
+                try {
+                    previewPlayer.removeListener(previewPlayerListener);
+                } catch (Throwable ignored) {
+                }
+                previewPlayerListener = null;
+            }
+            if (previewView != null) {
+                previewView.setPlayer(null);
+            }
+            previewPlayer = null;
+        }
+        previewPrepared = false;
+    }
+
     private void startPreviewExo(String url, HashMap<String, String> headers, boolean useProxy) {
         releasePreviewPlayer();
+        previewPrepared = false;
+        previewUseProxy = useProxy;
+        previewActiveExtSubIdx = previewSubtitles.isEmpty()
+                ? ActivePlaybackSession.EXT_SUB_AUTO
+                : 0;
+        previewUserDisabledSub = false;
+
         int prefDecoder = ExoPlayerHolder.loadPreferredDecoder(this);
-        previewPlayer = ExoPlayerHolder.create(this, headers, prefDecoder);
+        previewDecoderMode = prefDecoder;
+        ExoPlayer exo = ExoPlayerHolder.create(this, headers, prefDecoder);
+        if (!previewSubtitles.isEmpty()) {
+            ExoPlayerHolder.disableSubtitles(exo);
+        }
+        String playFlag = (detail != null && selectedLineIdx >= 0 && selectedLineIdx < detail.playLines.size())
+                ? detail.playLines.get(selectedLineIdx).flag : "";
+        ActivePlaybackSession.get().register(
+                detailOwnerToken,
+                detailDetachCallback,
+                exo,
+                detail != null ? detail.siteKey : currentSiteKey,
+                detail != null ? detail.vodId : currentVodId,
+                playFlag,
+                selectedLineIdx,
+                selectedEpIdx,
+                url,
+                headers,
+                useProxy,
+                prefDecoder,
+                previewVariants,
+                previewSubtitles,
+                previewActiveExtSubIdx,
+                previewUserDisabledSub);
+
+        attachPreviewPlayer(exo, useProxy, false);
+
+        exo.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, useProxy));
+        if (resumeMs > 2000L) {
+            exo.seekTo(resumeMs);
+            resumeMs = 0L;
+        }
+        exo.prepare();
+        if (inForeground && !launchedFullscreen) {
+            exo.play();
+        } else {
+            exo.setPlayWhenReady(false);
+            if (!launchedFullscreen) pausedByLifecycle = true;
+        }
+    }
+
+    private void updatePreviewHintForState() {
+        if (previewHint == null || previewPlayer == null) return;
+        int st = previewPlayer.getPlaybackState();
+        if (st == Player.STATE_ENDED) {
+            previewHint.setText("已播完 · 点击画面重播或进入全屏");
+        } else if (previewPlayer.isPlaying() || previewPlayer.getPlayWhenReady()) {
+            previewHint.setText("播放中 · 点击画面进入全屏");
+        } else {
+            previewHint.setText("已暂停 · 点击画面进入全屏");
+        }
+    }
+
+    private void attachPreviewPlayer(ExoPlayer exo, boolean useProxy, boolean alreadyPrepared) {
+        previewPlayer = exo;
+        previewUseProxy = useProxy;
+        int initialState = exo.getPlaybackState();
+        previewPrepared = alreadyPrepared || initialState == Player.STATE_READY;
         previewPlayer.setVolume(previewMuted ? 0f : 1f);
         previewView.setPlayer(previewPlayer);
         ExoPlayerHolder.applySubtitleStyle(
                 previewView.getSubtitleView(),
                 ExoPlayerHolder.loadSubtitleSizePreset(this),
                 BuildConfig.IS_TV);
-        previewPlayer.addListener(new Player.Listener() {
+
+        if (previewPlayerListener != null) {
+            try {
+                previewPlayer.removeListener(previewPlayerListener);
+            } catch (Throwable ignored) {
+            }
+        }
+        final String boundUrl = previewResolvedUrl;
+        final HashMap<String, String> boundHeaders = new HashMap<>(previewHeaders);
+        previewPlayerListener = new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_READY) {
-                    previewLoading.setVisibility(View.GONE);
+                    previewPrepared = true;
+                    ActivePlaybackSession.get().markPrepared(detailOwnerToken, true);
+                    hidePreviewLoadingNow();
                     if (previewBackdrop != null) previewBackdrop.setVisibility(View.GONE);
-                    previewHint.setText("播放中 · 点击画面进入全屏");
+                    updatePreviewHintForState();
                     syncPreviewControlIcons();
                 } else if (state == Player.STATE_BUFFERING) {
-                    previewLoading.setVisibility(View.VISIBLE);
+                    if (previewPrepared) {
+                        schedulePreviewLoadingDebounced();
+                    } else {
+                        showPreviewLoadingImmediate();
+                    }
+                } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                    hidePreviewLoadingNow();
+                    updatePreviewHintForState();
                 }
             }
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 syncPreviewControlIcons();
+                updatePreviewHintForState();
+                if (isPlaying) {
+                    restartPreviewSubTickIfNeeded();
+                } else {
+                    uiHandler.removeCallbacks(previewSubTickTask);
+                }
             }
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                if (!useProxy && !WebViewSniffer.isLocalProxyUrl(url)) {
+                if (!useProxy && !WebViewSniffer.isLocalProxyUrl(boundUrl)) {
+                    if (previewPlayer != null) {
+                        long curPos = Math.max(0L, previewPlayer.getCurrentPosition());
+                        if (curPos > 2000L) resumeMs = curPos;
+                    }
                     previewHint.setText("直连异常，自动切换本地媒体代理重试...");
-                    startPreviewExo(url, headers, true);
+                    startPreviewExo(boundUrl, boundHeaders, true);
                     return;
                 }
-                previewLoading.setVisibility(View.GONE);
+                hidePreviewLoadingNow();
                 previewHint.setText("小窗加载失败，点击全屏可用外部播放或换源");
             }
-        });
-        previewPlayer.setMediaItem(ExoPlayerHolder.buildMediaItem(url, headers, useProxy, previewSubtitles));
-        if (resumeMs > 2000L) {
-            previewPlayer.seekTo(resumeMs);
-            resumeMs = 0L;
-        }
-        previewPlayer.prepare();
-        if (inForeground && !launchedFullscreen) {
-            previewPlayer.play();
+        };
+        previewPlayer.addListener(previewPlayerListener);
+
+        // Reflect exact current playback state cleanly (even if alreadyReady && currently rebuffering!)
+        if (initialState == Player.STATE_BUFFERING) {
+            if (previewPrepared) {
+                schedulePreviewLoadingDebounced();
+            } else {
+                showPreviewLoadingImmediate();
+            }
         } else {
-            previewPlayer.setPlayWhenReady(false);
-            if (!launchedFullscreen) pausedByLifecycle = true;
+            hidePreviewLoadingNow();
         }
+        if (previewPrepared) {
+            if (previewBackdrop != null) previewBackdrop.setVisibility(View.GONE);
+            updatePreviewHintForState();
+        }
+        syncPreviewControlIcons();
+        loadPreviewExternalSubtitleIfNeeded();
+    }
+
+    private boolean canHandoffPreviewToFullscreen() {
+        return ExoPlayerHolder.loadPreferredEngine(this) == ExoPlayerHolder.ENGINE_EXO
+                && previewPlayer != null
+                && previewPlayer.getPlayerError() == null
+                && previewPlayer.getPlaybackState() != Player.STATE_IDLE
+                && !previewResolvedUrl.isEmpty()
+                && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken);
     }
 
     private void openFullscreenPlayer() {
+        if (launchingFullscreenGuard) return;
         if (detail == null || detail.playLines.isEmpty()) {
             Toast.makeText(this, "当前暂无可播线路，请稍候或选择匹配片源", Toast.LENGTH_SHORT).show();
             return;
         }
+        launchingFullscreenGuard = true;
         long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
         launchedFullscreen = true;
         playReqSeq++;
         cancelActivePreviewResolve();
+
+        // 0ms seamless handoff to PlayerActivity: keep ExoPlayer alive and streaming!
+        if (canHandoffPreviewToFullscreen()) {
+            String playFlag = detail.playLines.get(selectedLineIdx).flag;
+            ActivePlaybackSession.get().syncMetadata(
+                    detailOwnerToken,
+                    playFlag,
+                    selectedLineIdx,
+                    selectedEpIdx,
+                    previewResolvedUrl,
+                    previewHeaders,
+                    previewUseProxy,
+                    previewDecoderMode,
+                    previewVariants,
+                    previewSubtitles,
+                    previewActiveExtSubIdx,
+                    previewUserDisabledSub,
+                    previewPrepared);
+            uiHandler.removeCallbacks(showPreviewLoadingTask);
+            cancelPreviewExternalSub();
+            if (previewPlayerListener != null) {
+                try {
+                    previewPlayer.removeListener(previewPlayerListener);
+                } catch (Throwable ignored) {
+                }
+                previewPlayerListener = null;
+            }
+            previewPlayer.setVolume(1f);
+            previewView.setPlayer(null);
+            if (ActivePlaybackSession.get().beginHandoff(detailOwnerToken, ActivePlaybackSession.HANDOFF_TO_PLAYER)) {
+                previewPlayer = null;
+                PlayerActivity.launch(
+                        this,
+                        detail,
+                        selectedLineIdx,
+                        selectedEpIdx,
+                        pos,
+                        previewResolvedUrl,
+                        previewHeaders,
+                        previewVariants,
+                        previewSubtitles,
+                        true);
+                return;
+            }
+        }
+
         releasePreviewPlayer();
         PlayerActivity.launch(
                 this,
@@ -1194,16 +1637,19 @@ public class DetailActivity extends AppCompatActivity {
                 previewResolvedUrl,
                 previewHeaders,
                 previewVariants,
-                previewSubtitles);
+                previewSubtitles,
+                true);
     }
 
     private void openFullscreenForEpisode(int epIdx) {
+        if (launchingFullscreenGuard) return;
         if (detail == null || detail.playLines.isEmpty()) return;
+        launchingFullscreenGuard = true;
         launchedFullscreen = true;
         playReqSeq++;
         cancelActivePreviewResolve();
         releasePreviewPlayer();
-        PlayerActivity.launch(this, detail, selectedLineIdx, epIdx, 0L, null, null, null, null);
+        PlayerActivity.launch(this, detail, selectedLineIdx, epIdx, 0L, null, null, null, null, true);
     }
 
     private void refreshFavoriteState(String siteKey, String vodId) {
@@ -1264,19 +1710,42 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void releasePreviewPlayer() {
+        uiHandler.removeCallbacks(showPreviewLoadingTask);
+        cancelPreviewExternalSub();
         if (previewPlayer != null) {
             try {
-                previewPlayer.release();
+                if (previewPlayerListener != null) {
+                    previewPlayer.removeListener(previewPlayerListener);
+                    previewPlayerListener = null;
+                }
+                if (previewView != null) {
+                    previewView.setPlayer(null);
+                }
             } catch (Throwable ignored) {
             }
+            if (ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
+                ActivePlaybackSession.get().forceReleaseIfOwned(detailOwnerToken);
+            } else if (!ActivePlaybackSession.get().isCurrentPlayer(previewPlayer)) {
+                try {
+                    previewPlayer.release();
+                } catch (Throwable ignored) {
+                }
+            }
             previewPlayer = null;
+        } else {
+            ActivePlaybackSession.get().releaseIfOwned(detailOwnerToken);
         }
+        previewPrepared = false;
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         inForeground = false;
+        uiHandler.removeCallbacks(previewSubTickTask);
+        if (ActivePlaybackSession.get().isHandingOffFrom(detailOwnerToken)) {
+            return;
+        }
         if (previewPlayer != null && (previewPlayer.isPlaying() || previewPlayer.getPlayWhenReady())) {
             pausedByLifecycle = true;
             previewPlayer.pause();
@@ -1285,8 +1754,16 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        ActivePlaybackSession.get().pauseIfStillOwnedOnStop(detailOwnerToken);
+    }
+
+    @Override
     protected void onDestroy() {
         cancelActivePreviewResolve();
+        cancelPreviewExternalSub();
+        uiHandler.removeCallbacksAndMessages(null);
         releasePreviewPlayer();
         super.onDestroy();
     }

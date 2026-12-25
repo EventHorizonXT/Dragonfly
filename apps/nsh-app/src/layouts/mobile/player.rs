@@ -77,13 +77,239 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
         }
     });
 
-    dynamic(move || {
-        if store.mobile_landscape.get() {
-            landscape_player(store).into_element()
-        } else {
-            portrait_player(store).into_element()
-        }
-    })
+    let win_w = signal(390.0f32);
+    let win_h = signal(844.0f32);
+    let scrub_preview_ms = signal(None::<u64>);
+    let gesture_hint = signal(None::<String>);
+    let portrait_sub_picker_open = signal(false);
+    let drawer_tab = signal("episodes");
+
+    let stage_gesture_layer = attach_stage_gestures(
+        view()
+            .test_id("mobile-player-stage-hit")
+            .absolute()
+            .inset_0(),
+        store,
+        win_w,
+        scrub_preview_ms,
+        gesture_hint,
+    );
+
+    view()
+        .relative()
+        .flex_1()
+        .bg(move || {
+            if store.mobile_landscape.get() {
+                AdaptiveColor::new(rgb(0x000000), rgb(0x000000))
+            } else {
+                theme().background
+            }
+        })
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            let h = bounds.size.height.0;
+            if w > 120.0 {
+                win_w.set(w);
+            }
+            if h > 120.0 {
+                win_h.set(h);
+            }
+        })
+        // Mode marker nodes preserving exact portrait/landscape test_ids without unmounting `<video>`!
+        .child(when(
+            move || !store.mobile_landscape.get(),
+            || {
+                view()
+                    .test_id("mobile-player-portrait")
+                    .absolute()
+                    .inset_0()
+                    .pointer_events(PointerEvents::None)
+            },
+        ))
+        .child(when(store.mobile_landscape, || {
+            view()
+                .test_id("mobile-player-landscape")
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+        }))
+        // Portrait top safe-area bar (collapses smoothly to 0px in fullscreen landscape)
+        .child(
+            view()
+                .w_full()
+                .h(move || {
+                    if store.mobile_landscape.get() {
+                        px(0.0)
+                    } else {
+                        px(safe_area().top.0)
+                    }
+                })
+                .bg(rgb(0x000000)),
+        )
+        // SINGLE PERSISTENT VIDEO STAGE — NEVER destroyed across Portrait <-> Fullscreen Landscape / Resize / Subtitles!
+        .child(
+            view()
+                .relative()
+                .w_full()
+                .h(move || px(mobile_stage_height(store, win_w, win_h)))
+                .bg(rgb(0x000000))
+                .overflow_hidden()
+                // Subtle portrait fallback art (isolated inside its own dynamic before video)
+                .child(dynamic(move || {
+                    if store.mobile_landscape.get() {
+                        return None;
+                    }
+                    let w = win_w.get().max(280.0);
+                    let sh = mobile_stage_height(store, win_w, win_h);
+                    Some(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.35)
+                            .pointer_events(PointerEvents::None)
+                            .child(media_art_frame(
+                                &store.player_title.get(),
+                                None,
+                                w,
+                                sh,
+                                0.0,
+                                false,
+                            )),
+                    )
+                }))
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None)
+                        .bg_linear_to_b()
+                        .gradient_from(rgba(0x00000055))
+                        .gradient_to(rgba(0x00000088)),
+                )
+                // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE (AVPlayer survives portrait <-> landscape!)
+                .child(native_video_surface(store))
+                // Shared touch-gesture responder layer BEHIND HUD buttons
+                .child(stage_gesture_layer)
+                // Brightness dimming overlay
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .pointer_events(PointerEvents::None)
+                        .bg(move || {
+                            let dim = (1.0 - store.mobile_brightness.get() as f32 / 100.0)
+                                .clamp(0.0, 0.72);
+                            rgba(0x000000ff).to_hsla().alpha(dim)
+                        }),
+                )
+                // Real-time external subtitle overlay (adapts cleanly to portrait & landscape HUD + safe area)
+                .child(dynamic(move || {
+                    let line = store.active_subtitle_line()?;
+                    let landscape = store.mobile_landscape.get();
+                    let hud_on = store.mobile_player_hud_visible.get();
+                    let insets = safe_area();
+                    let (side_pad, bottom_off, px_pad, py_pad, rad) = if landscape {
+                        let narrow = win_w.get() < 600.0;
+                        let bo = insets.bottom.0
+                            + if hud_on {
+                                if narrow { 168.0 } else { 118.0 }
+                            } else {
+                                28.0
+                            };
+                        (28.0 + insets.left.0.max(insets.right.0), bo, 12.0, 5.0, 8.0)
+                    } else {
+                        let bo = if hud_on { 60.0 } else { 14.0 };
+                        (14.0, bo, 10.0, 4.0, 6.0)
+                    };
+                    Some(
+                        view()
+                            .test_id("mobile-subtitle-overlay")
+                            .absolute()
+                            .left(px(side_pad))
+                            .right(px(side_pad))
+                            .bottom(px(bottom_off))
+                            .items_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                view()
+                                    .px(px(px_pad))
+                                    .py(px(py_pad))
+                                    .rounded(px(rad))
+                                    .bg(rgba(0x080b12c4))
+                                    .child(if landscape {
+                                        text(line)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(white())
+                                            .into_element()
+                                    } else {
+                                        text(line)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf8fafc))
+                                            .into_element()
+                                    }),
+                            ),
+                    )
+                }))
+                // Live gesture feedback pill (seek / brightness / volume / 2x)
+                .child(when(
+                    move || gesture_hint.with(Option::is_some),
+                    move || {
+                        let solid = store.reduce_transparency.get();
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .items_center()
+                            .justify_center()
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                view()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(Radius::PILL))
+                                    .bg(if solid {
+                                        rgb(0x16171d)
+                                    } else {
+                                        rgba(0x09090bd0)
+                                    })
+                                    .child(
+                                        text(move || gesture_hint.get().unwrap_or_default())
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(white()),
+                                    ),
+                            )
+                    },
+                ))
+                // Portrait stage HUD overlay
+                .child(when(
+                    move || !store.mobile_landscape.get() && store.mobile_player_hud_visible.get(),
+                    move || portrait_stage_hud(store, scrub_preview_ms),
+                ))
+                // Landscape fullscreen HUD, tune popover & right episode/subtitle drawer
+                .child(when(store.mobile_landscape, move || {
+                    landscape_overlays(store, win_w, scrub_preview_ms, drawer_tab)
+                })),
+        )
+        // Below-stage scrollable portrait controls, subtitle picker, sources & 20-ep grid
+        .child(when(
+            move || !store.mobile_landscape.get(),
+            move || {
+                portrait_below_stage_body(store, win_w, scrub_preview_ms, portrait_sub_picker_open)
+            },
+        ))
+}
+
+fn mobile_stage_height(store: AppStore, win_w: Signal<f32>, win_h: Signal<f32>) -> f32 {
+    let h = win_h.get().max(280.0);
+    if store.mobile_landscape.get() {
+        return h;
+    }
+    let w = win_w.get().max(280.0);
+    let top_inset = safe_area().top.0;
+    (w * 9.0 / 16.0).min((h - top_inset) * 0.56).round()
 }
 
 /// Attaches horizontal-seek / left-brightness / right-volume / 450ms hold-2x touch responder
@@ -303,558 +529,410 @@ fn scrub_bar(
         )
 }
 
-fn portrait_player(store: AppStore) -> impl IntoElement {
-    let win_w = signal(390.0f32);
-    let win_h = signal(844.0f32);
-    let scrub_preview_ms = signal(None::<u64>);
-    let gesture_hint = signal(None::<String>);
-    let portrait_sub_picker_open = signal(false);
-
-    view()
-        .test_id("mobile-player-portrait")
-        .flex_1()
-        .bg(move || theme().background)
-        .on_layout(move |bounds: &Bounds<Points>| {
-            let w = bounds.size.width.0;
-            let h = bounds.size.height.0;
-            if w > 120.0 {
-                win_w.set(w);
-            }
-            if h > 120.0 {
-                win_h.set(h);
-            }
-        })
-        .child(dynamic(move || {
-            let top_inset = safe_area().top.0;
-            let w = win_w.get().max(280.0);
-            let h = win_h.get().max(280.0);
-            let solid = store.reduce_transparency.get();
-            let stage_h = (w * 9.0 / 16.0).min((h - top_inset) * 0.56).round();
-
-            let stage_gesture_layer = attach_stage_gestures(
+fn portrait_stage_hud(store: AppStore, scrub_preview_ms: Signal<Option<u64>>) -> impl IntoElement {
+    dynamic(move || {
+        let solid = store.reduce_transparency.get();
+        view()
+            .test_id("mobile-player-hud")
+            .absolute()
+            .inset_0()
+            .p(px(10.0))
+            .justify_between()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
                 view()
-                    .test_id("mobile-player-stage-hit")
-                    .absolute()
-                    .inset_0(),
-                store,
-                win_w,
-                scrub_preview_ms,
-                gesture_hint,
-            );
-
-            let stage_base = view()
-                .relative()
-                .w(px(w))
-                .h(px(stage_h))
-                .bg(rgb(0x000000))
-                .overflow_hidden()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .opacity(0.35)
-                        .pointer_events(PointerEvents::None)
-                        .child(media_art_frame(
-                            &store.player_title.get(),
-                            None,
-                            w,
-                            stage_h,
-                            0.0,
-                            false,
-                        )),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .pointer_events(PointerEvents::None)
-                        .bg_linear_to_b()
-                        .gradient_from(rgba(0x00000077))
-                        .gradient_to(rgba(0x000000aa)),
-                )
-                // Native hardware video surface renders cleanly above fallback art, behind gestures & HUD
-                .child(native_video_surface(store))
-                // Background gesture responder layer BEHIND the HUD buttons so tapping HUD
-                // controls NEVER triggers the stage tap-to-hide handler!
-                .child(stage_gesture_layer)
-                // Brightness dimming overlay matching landscape_player so vertical swipe feedback is real
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .pointer_events(PointerEvents::None)
-                        .bg(move || {
-                            let dim = (1.0 - store.mobile_brightness.get() as f32 / 100.0)
-                                .clamp(0.0, 0.72);
-                            rgba(0x000000ff).to_hsla().alpha(dim)
-                        }),
-                )
-                // Real-time external subtitle overlay in portrait mode (lifts above HUD when visible)
-                .child(dynamic(move || {
-                    let line = store.active_subtitle_line()?;
-                    let bottom_off = if store.mobile_player_hud_visible.get() {
-                        42.0
-                    } else {
-                        10.0
-                    };
-                    Some(
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(stage_icon_btn(
+                        "mobile-player-back",
+                        "返回",
+                        AppIcon::Shared(TvIcon::Back),
+                        solid,
+                        move || store.go_back(),
+                    ))
+                    .child(
                         view()
-                            .test_id("mobile-subtitle-overlay")
-                            .absolute()
-                            .left(px(14.0))
-                            .right(px(14.0))
-                            .bottom(px(bottom_off))
-                            .items_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                view()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0x080b12c4))
-                                    .child(
-                                        text(line)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf8fafc)),
-                                    ),
-                            ),
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(stage_icon_btn(
+                                "mobile-btn-pip",
+                                "画中画",
+                                AppIcon::PictureInPicture,
+                                solid,
+                                move || {
+                                    store.toggle_pip();
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            ))
+                            .child(stage_icon_btn(
+                                "mobile-btn-cast",
+                                "投屏",
+                                AppIcon::Cast,
+                                solid,
+                                move || {
+                                    store.trigger_cast();
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(
+                        text(move || {
+                            let cur = scrub_preview_ms
+                                .get()
+                                .unwrap_or_else(|| store.player_position_ms.get());
+                            format!(
+                                "{} / {}",
+                                format_duration_ms(cur),
+                                format_duration_ms(store.player_duration_ms.get()),
+                            )
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(rgb(0x7cc0ff)),
                     )
-                }))
-                // Live gesture feedback pill (seek / brightness / volume / 2x)
-                .child(when(
-                    move || gesture_hint.with(Option::is_some),
-                    move || {
+                    .child(stage_icon_btn(
+                        "mobile-btn-landscape",
+                        "全屏横屏",
+                        AppIcon::Shared(TvIcon::Maximize),
+                        solid,
+                        move || {
+                            store.mobile_player_hud_visible.set(true);
+                            store.mobile_landscape.set(true);
+                            store.flash_mobile_player_hud(true);
+                        },
+                    )),
+            )
+    })
+}
+
+fn portrait_below_stage_body(
+    store: AppStore,
+    win_w: Signal<f32>,
+    scrub_preview_ms: Signal<Option<u64>>,
+    portrait_sub_picker_open: Signal<bool>,
+) -> impl IntoElement {
+    scroll().flex_1().child(dynamic(move || {
+        let bottom_inset = safe_area().bottom.0;
+        let w = win_w.get().max(280.0);
+        let u = (w - 32.0).max(240.0);
+        let is_dark = is_store_dark(store);
+
+        let (has_prev, has_next) = {
+            let active_flag = store.selected_play_flag.get();
+            let cur_idx = store.active_episode_index.get();
+            store.current_detail.with(|d| {
+                let len = d
+                    .as_ref()
+                    .and_then(|det| {
+                        det.play_sources
+                            .iter()
+                            .find(|s| s.flag == active_flag)
+                            .or_else(|| det.play_sources.first())
+                    })
+                    .map(|s| s.episodes.len())
+                    .unwrap_or(0);
+                (cur_idx > 0 && len > 1, len > 1 && cur_idx + 1 < len)
+            })
+        };
+
+        view()
+            .px(px(16.0))
+            .pt(px(14.0))
+            .pb(px(bottom_inset + 24.0))
+            .gap(px(16.0))
+            // Title & subtitle
+            .child(
+                view()
+                    .gap(px(4.0))
+                    .child(
+                        text(move || store.player_title.get())
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .number_of_lines(1)
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(move || store.player_subtitle.get())
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        text(move || store.player_notice.get())
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(move || theme().accent_foreground),
+                    ),
+            )
+            // Scrubbable progress bar + times
+            .child(
+                view()
+                    .gap(px(4.0))
+                    .child(scrub_bar(
+                        "mobile-portrait-scrub",
+                        store,
+                        scrub_preview_ms,
+                        if is_dark {
+                            rgba(0xffffff2e)
+                        } else {
+                            rgba(0x1819202e)
+                        },
+                    ))
+                    .child(
                         view()
-                            .absolute()
-                            .inset_0()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                text(move || {
+                                    let cur = scrub_preview_ms
+                                        .get()
+                                        .unwrap_or_else(|| store.player_position_ms.get());
+                                    format_duration_ms(cur)
+                                })
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                text(move || format_duration_ms(store.player_duration_ms.get()))
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    ),
+            )
+            // Centered 5-button transport row
+            .child(
+                view()
+                    .flex_row()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(portrait_icon_btn(
+                        "mobile-player-prev",
+                        "上一集",
+                        AppIcon::Shared(TvIcon::SkipPrev),
+                        is_dark,
+                        !has_prev,
+                        move || store.step_vod_episode(-1),
+                    ))
+                    .child(portrait_icon_btn(
+                        "mobile-portrait-back10",
+                        "快退 10 秒",
+                        AppIcon::Shared(TvIcon::Rewind),
+                        is_dark,
+                        false,
+                        move || store.seek_relative(-10_000),
+                    ))
+                    .child(
+                        button()
+                            .test_id("mobile-portrait-toggle")
+                            .accessibility_label(match store.player_state.get() {
+                                PlayerState::Playing => "暂停",
+                                _ => "播放",
+                            })
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(move || {
+                                if is_dark {
+                                    theme().primary
+                                } else {
+                                    theme().accent_foreground
+                                }
+                            })
                             .items_center()
                             .justify_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                view()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(Radius::PILL))
-                                    .bg(if solid {
-                                        rgb(0x16171d)
+                            .on_press(move || store.toggle_play_pause())
+                            .child(dynamic(move || {
+                                let playing =
+                                    matches!(store.player_state.get(), PlayerState::Playing);
+                                app_icon(
+                                    AppIcon::Shared(if playing {
+                                        TvIcon::Pause
                                     } else {
-                                        rgba(0x09090bd0)
-                                    })
-                                    .child(
-                                        text(move || gesture_hint.get().unwrap_or_default())
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .tabular_nums()
-                                            .text_color(white()),
-                                    ),
-                            )
-                    },
-                ))
-                // Overlaid stage HUD controls (auto-hide after 4s while playing)
-                .child(when(store.mobile_player_hud_visible, move || {
-                    view()
-                        .test_id("mobile-player-hud")
-                        .absolute()
-                        .inset_0()
-                        .p(px(10.0))
-                        .justify_between()
-                        .pointer_events(PointerEvents::BoxNone)
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
-                                .pointer_events(PointerEvents::BoxNone)
-                                .child(stage_icon_btn(
-                                    "mobile-player-back",
-                                    "返回",
-                                    AppIcon::Shared(TvIcon::Back),
-                                    solid,
-                                    move || store.go_back(),
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(stage_icon_btn(
-                                            "mobile-btn-pip",
-                                            "画中画",
-                                            AppIcon::PictureInPicture,
-                                            solid,
-                                            move || {
-                                                store.toggle_pip();
-                                                store.flash_mobile_player_hud(true);
-                                            },
-                                        ))
-                                        .child(stage_icon_btn(
-                                            "mobile-btn-cast",
-                                            "投屏",
-                                            AppIcon::Cast,
-                                            solid,
-                                            move || {
-                                                store.trigger_cast();
-                                                store.flash_mobile_player_hud(true);
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
-                                .pointer_events(PointerEvents::BoxNone)
-                                .child(
-                                    text(move || {
-                                        let cur = scrub_preview_ms
-                                            .get()
-                                            .unwrap_or_else(|| store.player_position_ms.get());
-                                        format!(
-                                            "{} / {}",
-                                            format_duration_ms(cur),
-                                            format_duration_ms(store.player_duration_ms.get()),
-                                        )
-                                    })
-                                    .text_xs()
-                                    .tabular_nums()
-                                    .text_color(rgb(0x7cc0ff)),
-                                )
-                                .child(stage_icon_btn(
-                                    "mobile-btn-landscape",
-                                    "全屏横屏",
-                                    AppIcon::Shared(TvIcon::Maximize),
-                                    solid,
-                                    move || {
-                                        store.mobile_player_hud_visible.set(true);
-                                        store.mobile_landscape.set(true);
-                                        store.flash_mobile_player_hud(true);
-                                    },
-                                )),
-                        )
-                }));
-
-            view().pt(px(top_inset)).bg(rgb(0x000000)).child(stage_base)
-        }))
-        // 2. Scrollable portrait transport controls, source switcher, 20-ep ranges & episodes
-        .child(scroll().flex_1().child(dynamic(move || {
-            let bottom_inset = safe_area().bottom.0;
-            let w = win_w.get().max(280.0);
-            let u = (w - 32.0).max(240.0);
-            let is_dark = is_store_dark(store);
-
-            let (has_prev, has_next) = {
-                let active_flag = store.selected_play_flag.get();
-                let cur_idx = store.active_episode_index.get();
-                store.current_detail.with(|d| {
-                    let len = d
-                        .as_ref()
-                        .and_then(|det| {
-                            det.play_sources
-                                .iter()
-                                .find(|s| s.flag == active_flag)
-                                .or_else(|| det.play_sources.first())
-                        })
-                        .map(|s| s.episodes.len())
-                        .unwrap_or(0);
-                    (cur_idx > 0 && len > 1, len > 1 && cur_idx + 1 < len)
-                })
-            };
-
-            view()
-                .px(px(16.0))
-                .pt(px(14.0))
-                .pb(px(bottom_inset + 24.0))
-                .gap(px(16.0))
-                // Title & subtitle
-                .child(
-                    view()
-                        .gap(px(4.0))
-                        .child(
-                            text(move || store.player_title.get())
-                                .text_lg()
-                                .font_weight(FontWeight::BOLD)
-                                .number_of_lines(1)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text(move || store.player_subtitle.get())
-                                .text_xs()
-                                .number_of_lines(1)
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || store.player_notice.get())
-                                .text_xs()
-                                .number_of_lines(1)
-                                .text_color(move || theme().accent_foreground),
-                        ),
-                )
-                // Scrubbable progress bar + times
-                .child(
-                    view()
-                        .gap(px(4.0))
-                        .child(scrub_bar(
-                            "mobile-portrait-scrub",
-                            store,
-                            scrub_preview_ms,
-                            if is_dark {
-                                rgba(0xffffff2e)
-                            } else {
-                                rgba(0x1819202e)
-                            },
-                        ))
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_between()
-                                .child(
-                                    text(move || {
-                                        let cur = scrub_preview_ms
-                                            .get()
-                                            .unwrap_or_else(|| store.player_position_ms.get());
-                                        format_duration_ms(cur)
-                                    })
-                                    .text_xs()
-                                    .tabular_nums()
-                                    .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    text(move || {
-                                        format_duration_ms(store.player_duration_ms.get())
-                                    })
-                                    .text_xs()
-                                    .tabular_nums()
-                                    .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                )
-                // Centered 5-button transport row
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_center()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(portrait_icon_btn(
-                            "mobile-player-prev",
-                            "上一集",
-                            AppIcon::Shared(TvIcon::SkipPrev),
-                            is_dark,
-                            !has_prev,
-                            move || store.step_vod_episode(-1),
-                        ))
-                        .child(portrait_icon_btn(
-                            "mobile-portrait-back10",
-                            "快退 10 秒",
-                            AppIcon::Shared(TvIcon::Rewind),
-                            is_dark,
-                            false,
-                            move || store.seek_relative(-10_000),
-                        ))
-                        .child(
-                            button()
-                                .test_id("mobile-portrait-toggle")
-                                .accessibility_label(match store.player_state.get() {
-                                    PlayerState::Playing => "暂停",
-                                    _ => "播放",
-                                })
-                                .w(px(56.0))
-                                .h(px(56.0))
-                                .rounded(px(Radius::PILL))
-                                .bg(move || {
-                                    if is_dark {
-                                        theme().primary
-                                    } else {
-                                        theme().accent_foreground
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .on_press(move || store.toggle_play_pause())
-                                .child(dynamic(move || {
-                                    let playing =
-                                        matches!(store.player_state.get(), PlayerState::Playing);
-                                    app_icon(
-                                        AppIcon::Shared(if playing {
-                                            TvIcon::Pause
-                                        } else {
-                                            TvIcon::Play
-                                        }),
-                                        24.0,
-                                        if is_dark {
-                                            IconColors::primary_fg(true)
-                                        } else {
-                                            IconColors::white()
-                                        },
-                                    )
-                                })),
-                        )
-                        .child(portrait_icon_btn(
-                            "mobile-portrait-fwd30",
-                            "快进 30 秒",
-                            AppIcon::Shared(TvIcon::FastForward),
-                            is_dark,
-                            false,
-                            move || store.seek_relative(30_000),
-                        ))
-                        .child(portrait_icon_btn(
-                            "mobile-player-next",
-                            "下一集",
-                            AppIcon::Shared(TvIcon::SkipNext),
-                            is_dark,
-                            !has_next,
-                            move || store.step_vod_episode(1),
-                        )),
-                )
-                // Rate & volume quick row
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            view().flex_row().gap(px(6.0)).children(
-                                [(1.0f32, "1.0×"), (1.5, "1.5×"), (2.0, "2.0×")]
-                                    .into_iter()
-                                    .map(move |(r, lbl)| {
-                                        let active = (store.player_rate.get() - r).abs() < 0.05;
-                                        let tid = if (r - 2.0).abs() < 0.05 {
-                                            "mobile-portrait-2x".to_string()
-                                        } else {
-                                            format!("mobile-portrait-rate-{r:.1}")
-                                        };
-                                        button()
-                                            .test_id(&tid)
-                                            .h(px(36.0))
-                                            .px_3()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(Radius::PILL))
-                                            .bg(
-                                                move || {
-                                                    if active {
-                                                        theme().accent
-                                                    } else {
-                                                        theme().card
-                                                    }
-                                                },
-                                            )
-                                            .border_1()
-                                            .border_color(move || {
-                                                if active {
-                                                    theme().primary
-                                                } else {
-                                                    theme().border
-                                                }
-                                            })
-                                            .on_press(move || {
-                                                if (r - 2.0).abs() < 0.05 {
-                                                    let next =
-                                                        !store.mobile_long_press_2x.get_untracked();
-                                                    store.set_mobile_2x(next);
-                                                } else {
-                                                    store.mobile_long_press_2x.set(false);
-                                                    store.set_playback_rate(r);
-                                                }
-                                            })
-                                            .child(
-                                                text(lbl)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .tabular_nums()
-                                                    .text_color(move || {
-                                                        if active {
-                                                            theme().accent_foreground
-                                                        } else {
-                                                            theme().foreground
-                                                        }
-                                                    }),
-                                            )
+                                        TvIcon::Play
                                     }),
-                            ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(app_icon(
-                                    AppIcon::Shared(TvIcon::Volume),
-                                    16.0,
-                                    IconColors::muted(is_dark),
-                                ))
-                                .child(
-                                    text(move || format!("{}%", store.player_volume.get()))
-                                        .text_xs()
-                                        .tabular_nums()
-                                        .text_color(move || theme().muted_foreground),
-                                ),
-                        ),
-                )
-                // Portrait subtitle track selector (inline track list, no blind cycling!) + local import
-                .child(
-                    view()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
+                                    24.0,
+                                    if is_dark {
+                                        IconColors::primary_fg(true)
+                                    } else {
+                                        IconColors::white()
+                                    },
+                                )
+                            })),
+                    )
+                    .child(portrait_icon_btn(
+                        "mobile-portrait-fwd30",
+                        "快进 30 秒",
+                        AppIcon::Shared(TvIcon::FastForward),
+                        is_dark,
+                        false,
+                        move || store.seek_relative(30_000),
+                    ))
+                    .child(portrait_icon_btn(
+                        "mobile-player-next",
+                        "下一集",
+                        AppIcon::Shared(TvIcon::SkipNext),
+                        is_dark,
+                        !has_next,
+                        move || store.step_vod_episode(1),
+                    )),
+            )
+            // Rate & volume quick row
+            .child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        view().flex_row().gap(px(6.0)).children(
+                            [(1.0f32, "1.0×"), (1.5, "1.5×"), (2.0, "2.0×")]
+                                .into_iter()
+                                .map(move |(r, lbl)| {
+                                    let active = (store.player_rate.get() - r).abs() < 0.05;
+                                    let tid = if (r - 2.0).abs() < 0.05 {
+                                        "mobile-portrait-2x".to_string()
+                                    } else {
+                                        format!("mobile-portrait-rate-{r:.1}")
+                                    };
                                     button()
-                                        .test_id("mobile-portrait-subtitle")
-                                        .hit_slop(hit_slop_touch())
+                                        .test_id(&tid)
                                         .h(px(36.0))
                                         .px_3()
-                                        .flex_row()
                                         .items_center()
                                         .justify_center()
                                         .rounded(px(Radius::PILL))
-                                        .bg(move || {
-                                            if store.player_active_subtitle_index.get().is_some()
-                                                || portrait_sub_picker_open.get()
-                                            {
-                                                theme().accent
-                                            } else {
-                                                theme().card
-                                            }
-                                        })
+                                        .bg(
+                                            move || {
+                                                if active { theme().accent } else { theme().card }
+                                            },
+                                        )
                                         .border_1()
                                         .border_color(move || {
-                                            if store.player_active_subtitle_index.get().is_some()
-                                                || portrait_sub_picker_open.get()
-                                            {
+                                            if active {
                                                 theme().primary
                                             } else {
                                                 theme().border
                                             }
                                         })
                                         .on_press(move || {
-                                            let total = store.player_subtitles.with(|v| v.len());
-                                            if total == 0 {
-                                                store.pick_local_subtitle_file();
+                                            if (r - 2.0).abs() < 0.05 {
+                                                let next =
+                                                    !store.mobile_long_press_2x.get_untracked();
+                                                store.set_mobile_2x(next);
                                             } else {
-                                                portrait_sub_picker_open.update(|v| *v = !*v);
+                                                store.mobile_long_press_2x.set(false);
+                                                store.set_playback_rate(r);
                                             }
                                         })
                                         .child(
-                                            text(move || {
-                                                let cur = store.player_active_subtitle_index.get();
-                                                let subs = store.player_subtitles.get();
-                                                match cur.and_then(|i| subs.get(i)) {
-                                                    Some(s) => format!("字幕：{}", s.name),
-                                                    None if !subs.is_empty() => {
-                                                        format!("字幕 · 关（{}轨）", subs.len())
+                                            text(lbl)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .tabular_nums()
+                                                .text_color(move || {
+                                                    if active {
+                                                        theme().accent_foreground
+                                                    } else {
+                                                        theme().foreground
                                                     }
-                                                    None => "暂无字幕".to_string(),
+                                                }),
+                                        )
+                                }),
+                        ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(app_icon(
+                                AppIcon::Shared(TvIcon::Volume),
+                                16.0,
+                                IconColors::muted(is_dark),
+                            ))
+                            .child(
+                                text(move || format!("{}%", store.player_volume.get()))
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    ),
+            )
+            // Portrait subtitle track selector (inline track list, no blind cycling!) + local import
+            .child(
+                view()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                button()
+                                    .test_id("mobile-portrait-subtitle")
+                                    .hit_slop(hit_slop_touch())
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || {
+                                        if store.player_active_subtitle_index.get().is_some()
+                                            || portrait_sub_picker_open.get()
+                                        {
+                                            theme().accent
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || {
+                                        if store.player_active_subtitle_index.get().is_some()
+                                            || portrait_sub_picker_open.get()
+                                        {
+                                            theme().primary
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        let total = store.player_subtitles.with(|v| v.len());
+                                        if total == 0 {
+                                            store.pick_local_subtitle_file();
+                                        } else {
+                                            portrait_sub_picker_open.update(|v| *v = !*v);
+                                        }
+                                    })
+                                    .child(
+                                        text(move || {
+                                            let cur = store.player_active_subtitle_index.get();
+                                            let subs = store.player_subtitles.get();
+                                            match cur.and_then(|i| subs.get(i)) {
+                                                Some(s) => format!("字幕：{}", s.name),
+                                                None if !subs.is_empty() => {
+                                                    format!("字幕 · 关（{}轨）", subs.len())
                                                 }
-                                            })
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .number_of_lines(1)
-                                            .text_color(move || {
+                                                None => "暂无字幕".to_string(),
+                                            }
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(
+                                            move || {
                                                 if store
                                                     .player_active_subtitle_index
                                                     .get()
@@ -864,403 +942,307 @@ fn portrait_player(store: AppStore) -> impl IntoElement {
                                                 } else {
                                                     theme().foreground
                                                 }
-                                            }),
+                                            },
                                         ),
-                                )
-                                .child(
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .test_id("mobile-portrait-subtitle-import")
+                                    .hit_slop(hit_slop_touch())
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || theme().card)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .on_press(move || store.pick_local_subtitle_file())
+                                    .child(
+                                        text("+ 导入本地字幕")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            ),
+                    )
+                    .child(when(portrait_sub_picker_open, move || {
+                        let subs = store.player_subtitles.get();
+                        let active_sub = store.player_active_subtitle_index.get();
+                        view()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().card)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .overflow_hidden()
+                            .child(
+                                button()
+                                    .h(px(42.0))
+                                    .px_3()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(move || {
+                                        if active_sub.is_none() {
+                                            theme().accent
+                                        } else {
+                                            AdaptiveColor::TRANSPARENT
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        store.select_subtitle_track(None);
+                                        portrait_sub_picker_open.set(false);
+                                    })
+                                    .child(
+                                        text("关闭字幕")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if active_sub.is_none() {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                    )
+                                    .child(active_sub.is_none().then(|| {
+                                        app_icon(
+                                            AppIcon::Shared(TvIcon::Check),
+                                            14.0,
+                                            IconColors::primary(is_dark),
+                                        )
+                                    })),
+                            )
+                            .children(subs.into_iter().enumerate().map(move |(idx, sub)| {
+                                let selected = active_sub == Some(idx);
+                                button()
+                                    .h(px(42.0))
+                                    .px_3()
+                                    .border_t_1()
+                                    .border_color(move || theme().border)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(move || {
+                                        if selected {
+                                            theme().accent
+                                        } else {
+                                            AdaptiveColor::TRANSPARENT
+                                        }
+                                    })
+                                    .on_press(move || {
+                                        store.select_subtitle_track(Some(idx));
+                                        portrait_sub_picker_open.set(false);
+                                    })
+                                    .child(
+                                        text(sub.name)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(move || {
+                                                if selected {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                    )
+                                    .child(selected.then(|| {
+                                        app_icon(
+                                            AppIcon::Shared(TvIcon::Check),
+                                            14.0,
+                                            IconColors::primary(is_dark),
+                                        )
+                                    }))
+                            }))
+                    })),
+            )
+            // Quick source switcher + 20-ep range tabs + episode grid
+            .child(dynamic(move || {
+                let detail = store.current_detail.get()?;
+                let active_flag = store.selected_play_flag.get();
+                let active_src = detail
+                    .play_sources
+                    .iter()
+                    .find(|s| s.flag == active_flag)
+                    .or_else(|| detail.play_sources.first())
+                    .cloned();
+                let total_eps = active_src.as_ref().map(|s| s.episodes.len()).unwrap_or(0);
+                let range_count = episode_range_count(total_eps);
+                let range_idx = store.tv_episode_range_idx.get();
+                let reverse = store.tv_episode_reverse.get();
+                let visible_eps = visible_detail_episodes(store);
+                let ep_gap = 8.0;
+                let ep_cols = if u < 400.0 { 3 } else { 4 };
+                let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
+
+                Some(
+                    view()
+                        .gap(px(12.0))
+                        .child(
+                            text("切换线路（自动续播）")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(scroll().horizontal().child(
+                            view().flex_row().gap(px(8.0)).children(
+                                detail.play_sources.iter().enumerate().map(move |(i, s)| {
+                                    let flag = s.flag.clone();
+                                    let label = friendly_line_name(&flag, i);
+                                    let selected = flag == active_flag;
+                                    let click_f = flag.clone();
                                     button()
-                                        .test_id("mobile-portrait-subtitle-import")
-                                        .hit_slop(hit_slop_touch())
+                                        .test_id(&format!("mobile-player-src-{flag}"))
                                         .h(px(36.0))
                                         .px_3()
-                                        .flex_row()
                                         .items_center()
                                         .justify_center()
                                         .rounded(px(Radius::PILL))
-                                        .bg(move || theme().card)
                                         .border_1()
-                                        .border_color(move || theme().border)
-                                        .on_press(move || store.pick_local_subtitle_file())
-                                        .child(
-                                            text("+ 导入本地字幕")
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().foreground),
-                                        ),
-                                ),
-                        )
-                        .child(when(portrait_sub_picker_open, move || {
-                            let subs = store.player_subtitles.get();
-                            let active_sub = store.player_active_subtitle_index.get();
-                            view()
-                                .rounded(px(Radius::CONTROL))
-                                .bg(move || theme().card)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .overflow_hidden()
-                                .child(
-                                    button()
-                                        .h(px(42.0))
-                                        .px_3()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .bg(move || {
-                                            if active_sub.is_none() {
-                                                theme().accent
+                                        .border_color(move || {
+                                            if selected {
+                                                theme().primary
                                             } else {
-                                                AdaptiveColor::TRANSPARENT
+                                                theme().border
                                             }
                                         })
-                                        .on_press(move || {
-                                            store.select_subtitle_track(None);
-                                            portrait_sub_picker_open.set(false);
-                                        })
-                                        .child(
-                                            text("关闭字幕")
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || {
-                                                    if active_sub.is_none() {
-                                                        theme().accent_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
-                                        )
-                                        .child(active_sub.is_none().then(|| {
-                                            app_icon(
-                                                AppIcon::Shared(TvIcon::Check),
-                                                14.0,
-                                                IconColors::primary(is_dark),
-                                            )
-                                        })),
-                                )
-                                .children(subs.into_iter().enumerate().map(move |(idx, sub)| {
-                                    let selected = active_sub == Some(idx);
-                                    button()
-                                        .h(px(42.0))
-                                        .px_3()
-                                        .border_t_1()
-                                        .border_color(move || theme().border)
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
                                         .bg(move || {
                                             if selected {
                                                 theme().accent
                                             } else {
-                                                AdaptiveColor::TRANSPARENT
+                                                theme().card
                                             }
                                         })
                                         .on_press(move || {
-                                            store.select_subtitle_track(Some(idx));
-                                            portrait_sub_picker_open.set(false);
+                                            store.switch_player_source_preserve_episode(
+                                                click_f.clone(),
+                                            );
                                         })
                                         .child(
-                                            text(sub.name)
-                                                .flex_1()
-                                                .min_w(px(0.0))
+                                            text(label)
                                                 .text_xs()
-                                                .number_of_lines(1)
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || {
                                                     if selected {
                                                         theme().accent_foreground
                                                     } else {
-                                                        theme().foreground
+                                                        theme().card_foreground
                                                     }
                                                 }),
                                         )
-                                        .child(selected.then(|| {
-                                            app_icon(
-                                                AppIcon::Shared(TvIcon::Check),
-                                                14.0,
-                                                IconColors::primary(is_dark),
-                                            )
-                                        }))
-                                }))
-                        })),
-                )
-                // Quick source switcher + 20-ep range tabs + episode grid
-                .child(dynamic(move || {
-                    let detail = store.current_detail.get()?;
-                    let active_flag = store.selected_play_flag.get();
-                    let active_src = detail
-                        .play_sources
-                        .iter()
-                        .find(|s| s.flag == active_flag)
-                        .or_else(|| detail.play_sources.first())
-                        .cloned();
-                    let total_eps = active_src.as_ref().map(|s| s.episodes.len()).unwrap_or(0);
-                    let range_count = episode_range_count(total_eps);
-                    let range_idx = store.tv_episode_range_idx.get();
-                    let reverse = store.tv_episode_reverse.get();
-                    let visible_eps = visible_detail_episodes(store);
-                    let ep_gap = 8.0;
-                    let ep_cols = if u < 400.0 { 3 } else { 4 };
-                    let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
-
-                    Some(
-                        view()
-                            .gap(px(12.0))
-                            .child(
-                                text("切换线路（自动续播）")
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(scroll().horizontal().child(
-                                view().flex_row().gap(px(8.0)).children(
-                                    detail.play_sources.iter().enumerate().map(move |(i, s)| {
-                                        let flag = s.flag.clone();
-                                        let label = friendly_line_name(&flag, i);
-                                        let selected = flag == active_flag;
-                                        let click_f = flag.clone();
+                                }),
+                            ),
+                        ))
+                        .child(
+                            text("选集")
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child((range_count > 1).then(|| {
+                            scroll()
+                                .horizontal()
+                                .child(view().flex_row().gap(px(8.0)).children(
+                                    (0..range_count).map(move |r| {
+                                        let lbl = episode_range_label(total_eps, r, reverse);
+                                        let active_r = r == range_idx;
                                         button()
-                                            .test_id(&format!("mobile-player-src-{flag}"))
+                                            .hit_slop(hit_slop_touch())
                                             .h(px(36.0))
                                             .px_3()
-                                            .items_center()
-                                            .justify_center()
+                                            .flex_shrink_0()
                                             .rounded(px(Radius::PILL))
-                                            .border_1()
-                                            .border_color(move || {
-                                                if selected {
-                                                    theme().primary
-                                                } else {
-                                                    theme().border
-                                                }
-                                            })
                                             .bg(move || {
-                                                if selected {
+                                                if active_r {
                                                     theme().accent
                                                 } else {
                                                     theme().card
                                                 }
                                             })
+                                            .border_1()
+                                            .border_color(move || {
+                                                if active_r {
+                                                    theme().primary
+                                                } else {
+                                                    theme().border
+                                                }
+                                            })
+                                            .items_center()
+                                            .justify_center()
                                             .on_press(move || {
-                                                store.switch_player_source_preserve_episode(
-                                                    click_f.clone(),
-                                                );
+                                                store.tv_episode_range_idx.set(r);
                                             })
                                             .child(
-                                                text(label)
+                                                text(lbl)
                                                     .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_weight(if active_r {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .tabular_nums()
                                                     .text_color(move || {
-                                                        if selected {
+                                                        if active_r {
                                                             theme().accent_foreground
                                                         } else {
-                                                            theme().card_foreground
+                                                            theme().muted_foreground
                                                         }
                                                     }),
                                             )
                                     }),
-                                ),
-                            ))
-                            .child(
-                                text("选集")
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
+                                ))
+                        }))
+                        .child(if let Some(src) = active_src {
+                            let f = src.flag;
+                            view().flex_row().flex_wrap().gap(px(ep_gap)).children(
+                                visible_eps.into_iter().map(move |(real_idx, ep)| {
+                                    let flag_ep = f.clone();
+                                    let is_active = store.active_episode_index.get() == real_idx;
+                                    episode_pill_sized(
+                                        ep,
+                                        real_idx,
+                                        format!("mobile-player-ep-{real_idx}"),
+                                        is_active,
+                                        Some(ep_w),
+                                        is_dark,
+                                        move |idx, obj| {
+                                            store.play_episode(flag_ep.clone(), idx, obj)
+                                        },
+                                    )
+                                }),
                             )
-                            .child((range_count > 1).then(|| {
-                                scroll().horizontal().child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .children((0..range_count).map(move |r| {
-                                            let lbl = episode_range_label(total_eps, r, reverse);
-                                            let active_r = r == range_idx;
-                                            button()
-                                                .hit_slop(hit_slop_touch())
-                                                .h(px(36.0))
-                                                .px_3()
-                                                .flex_shrink_0()
-                                                .rounded(px(Radius::PILL))
-                                                .bg(move || {
-                                                    if active_r {
-                                                        theme().accent
-                                                    } else {
-                                                        theme().card
-                                                    }
-                                                })
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if active_r {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().border
-                                                    }
-                                                })
-                                                .items_center()
-                                                .justify_center()
-                                                .on_press(move || {
-                                                    store.tv_episode_range_idx.set(r);
-                                                })
-                                                .child(
-                                                    text(lbl)
-                                                        .text_xs()
-                                                        .font_weight(if active_r {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .tabular_nums()
-                                                        .text_color(move || {
-                                                            if active_r {
-                                                                theme().accent_foreground
-                                                            } else {
-                                                                theme().muted_foreground
-                                                            }
-                                                        }),
-                                                )
-                                        })),
-                                )
-                            }))
-                            .child(if let Some(src) = active_src {
-                                let f = src.flag;
-                                view().flex_row().flex_wrap().gap(px(ep_gap)).children(
-                                    visible_eps.into_iter().map(move |(real_idx, ep)| {
-                                        let flag_ep = f.clone();
-                                        let is_active =
-                                            store.active_episode_index.get() == real_idx;
-                                        episode_pill_sized(
-                                            ep,
-                                            real_idx,
-                                            format!("mobile-player-ep-{real_idx}"),
-                                            is_active,
-                                            Some(ep_w),
-                                            is_dark,
-                                            move |idx, obj| {
-                                                store.play_episode(flag_ep.clone(), idx, obj)
-                                            },
-                                        )
-                                    }),
-                                )
-                            } else {
-                                view()
-                            }),
-                    )
-                }))
-        })))
+                        } else {
+                            view()
+                        }),
+                )
+            }))
+    }))
 }
 
-/// Adaptive fullscreen landscape player with Apple TV-inspired Clear Liquid Glass floating HUD:
-/// - Edge-floating translucent top pills (no full-width top slab)
-/// - Completely unobstructed center video viewport (>72% open even while HUD is visible!)
-/// - Compact centered bottom Liquid Glass transport dock + on-demand Brightness/Volume popover
-fn landscape_player(store: AppStore) -> impl IntoElement {
-    let win_w = signal(844.0f32);
-    let scrub_preview_ms = signal(None::<u64>);
-    let gesture_hint = signal(None::<String>);
+/// Adaptive fullscreen landscape overlays (HUD, tune popover & right drawer) rendered cleanly
+/// ABOVE the persistent video stage without unmounting `native_video_surface`!
+fn landscape_overlays(
+    store: AppStore,
+    win_w: Signal<f32>,
+    scrub_preview_ms: Signal<Option<u64>>,
+    drawer_tab: Signal<&'static str>,
+) -> impl IntoElement {
     let ep_drawer_open = store.mobile_player_drawer_open;
     let tune_panel_open = store.mobile_player_tune_open;
-    let drawer_tab = signal("episodes");
-
-    let stage_bg = attach_stage_gestures(
-        view().absolute().inset_0(),
-        store,
-        win_w,
-        scrub_preview_ms,
-        gesture_hint,
-    );
 
     view()
-        .test_id("mobile-player-landscape")
-        .relative()
-        .flex_1()
-        .bg(rgb(0x000000))
-        .on_layout(move |bounds: &Bounds<Points>| {
-            let w = bounds.size.width.0;
-            if w > 120.0 {
-                win_w.set(w);
-            }
-        })
-        // Native hardware video surface behind transparent touch-gesture layer & HUD
-        .child(native_video_surface(store))
-        // Touch-gesture stage layer (tap toggles HUD, drag seeks/bright/vol, hold=2x)
-        .child(stage_bg)
-        // Dimming layer reflecting simulated brightness (`0..=100`)
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .pointer_events(PointerEvents::None)
-                .bg(move || {
-                    let dim = (1.0 - store.mobile_brightness.get() as f32 / 100.0).clamp(0.0, 0.72);
-                    rgba(0x000000ff).to_hsla().alpha(dim)
-                }),
-        )
-        // Live gesture feedback pill
-        .child(when(
-            move || gesture_hint.with(Option::is_some),
-            move || {
-                let solid = store.reduce_transparency.get();
-                view()
-                    .absolute()
-                    .inset_0()
-                    .items_center()
-                    .justify_center()
-                    .pointer_events(PointerEvents::None)
-                    .child(
-                        view()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(Radius::PILL))
-                            .bg(if solid {
-                                rgb(0x16171d)
-                            } else {
-                                rgba(0x09090bd0)
-                            })
-                            .child(
-                                text(move || gesture_hint.get().unwrap_or_default())
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .tabular_nums()
-                                    .text_color(white()),
-                            ),
-                    )
-            },
-        ))
-        // Real-time external subtitle overlay in landscape (clears narrow wrapped HUD cleanly)
-        .child(dynamic(move || {
-            let line = store.active_subtitle_line()?;
-            let narrow = win_w.get() < 600.0;
-            let bottom_off = if store.mobile_player_hud_visible.get() {
-                if narrow { 142.0 } else { 104.0 }
-            } else {
-                22.0
-            };
-            Some(
-                view()
-                    .test_id("mobile-subtitle-overlay")
-                    .absolute()
-                    .left(px(28.0))
-                    .right(px(28.0))
-                    .bottom(px(bottom_off))
-                    .items_center()
-                    .pointer_events(PointerEvents::None)
-                    .child(
-                        view()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(rgba(0x080b12b8))
-                            .child(
-                                text(line)
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(white()),
-                            ),
-                    ),
-            )
-        }))
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
         // HUD Overlay (auto-hides after 4s while playing!)
         .child(when(store.mobile_player_hud_visible, move || {
             dynamic(move || {

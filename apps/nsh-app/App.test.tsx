@@ -793,3 +793,155 @@ test("Apple HIG honors upgrades: System appearance, Cmd+, / Cmd+1..5 / M / [/], 
   await app.keyboard.press("m");
   await app.waitFor("已静音");
 });
+
+test("Apple TV continuity: native video host NEVER remounts across Fullscreen, Mini PiP, Inspector/Subtitles, and Mobile Portrait/Landscape", async () => {
+  // 1. Desktop macOS: Standard -> Fullscreen -> Inspector/Subtitles -> Exit Fullscreen -> Mini PiP -> Restore Window
+  const desktop = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+  await desktop.press("id:btn-empty-load-demo");
+  await desktop.waitFor("流浪地球2");
+  await desktop.press("id:vod-card-1002");
+  await desktop.waitFor("id:episode-btn-0");
+  await desktop.press("id:episode-btn-0");
+  await desktop.waitFor("id:player-video-stage");
+  await desktop.waitFor("id:native-video-host-gen-1");
+
+  // Toggle Fullscreen on -> SAME video host gen-1 (ZERO AVPlayer teardown!)
+  await desktop.press("id:btn-player-fullscreen");
+  await desktop.waitFor("退出全屏");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Open Inspector & switch to Subtitles tab while fullscreen -> STILL gen-1!
+  await desktop.press("id:btn-player-inspector");
+  await desktop.waitFor("id:desktop-player-inspector");
+  await desktop.press("id:inspector-tab-subtitles");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Exit Fullscreen -> STILL gen-1!
+  await desktop.press("id:btn-player-back");
+  await desktop.waitFor("返回详情");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Close Inspector -> STILL gen-1!
+  await desktop.press("id:btn-player-inspector");
+  await desktop.waitUntil(() => !desktop.shows("id:desktop-player-inspector"));
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+
+  // Enter Mini PiP -> STILL gen-1!
+  await desktop.press("id:btn-player-mini");
+  await desktop.waitFor("id:desktop-mini-player");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Restore Window from Mini PiP -> STILL gen-1!
+  await desktop.press("id:btn-mini-restore");
+  await desktop.waitFor("id:desktop-player-hud-host");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Rapid consecutive 0ms seeks + pause accumulate cleanly without swallowing or remounting
+  await desktop.press("id:btn-player-seek-forward");
+  await desktop.press("id:btn-player-seek-forward");
+  await desktop.waitFor("进度 01:00 / 45:00 · 状态 播放中");
+  await desktop.press("id:btn-player-toggle");
+  await desktop.waitFor("进度 01:00 / 45:00 · 状态 已暂停");
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+
+  // Mini PiP -> start another episode directly from Detail -> clears mini mode & fullscreen hides sidebar cleanly!
+  await desktop.press("id:btn-player-mini");
+  await desktop.waitFor("id:desktop-mini-player");
+  await desktop.waitFor("id:episode-btn-1");
+  await desktop.press("id:episode-btn-1");
+  await desktop.waitFor("标准窗口");
+  expect(desktop.shows("id:desktop-mini-player")).toBe(false);
+  expect(desktop.shows("id:native-video-host-gen-1")).toBe(true);
+  await desktop.press("id:btn-player-fullscreen");
+  await desktop.waitFor("退出全屏");
+  expect(desktop.shows("id:nav-live")).toBe(false); // sidebar hidden in fullscreen!
+  await desktop.press("id:btn-player-back");
+  await desktop.waitFor("返回详情");
+
+  // Mini PiP -> navigate directly to Live -> cleanly stops VOD mini player without bleeding into Live!
+  await desktop.press("id:btn-player-mini");
+  await desktop.waitFor("id:desktop-mini-player");
+  await desktop.keyboard.press("Meta+3");
+  await desktop.waitFor("id:live-active-channel");
+  expect(desktop.shows("id:desktop-mini-player")).toBe(false);
+  await desktop.waitFor("id:native-video-host-gen-2");
+  await desktop.press("id:btn-toggle-live-sidebar");
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-3")).toBe(false);
+  await desktop.keyboard.press("f");
+  await desktop.waitFor("退出全屏");
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-3")).toBe(false);
+  await desktop.press("id:btn-toggle-live-sidebar");
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(true);
+  await desktop.keyboard.press("f");
+  expect(desktop.shows("id:native-video-host-gen-2")).toBe(true);
+  expect(desktop.shows("id:native-video-host-gen-3")).toBe(false);
+
+  // 2. Mobile iOS: Portrait -> Fullscreen Landscape -> Subtitle Drawer -> Exit Landscape -> SAME gen-1!
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+  });
+  await mobile.press("id:mobile-btn-load-demo");
+  await mobile.waitFor("三体");
+  await mobile.press("id:mobile-tab-search");
+  await mobile.type("id:mobile-input-search", "三体");
+  await mobile.press("id:mobile-btn-search");
+  await mobile.waitFor("id:mobile-search-card-cms_json_hd-1002");
+  await mobile.press("id:mobile-search-card-cms_json_hd-1002");
+  await mobile.waitFor("id:mobile-detail-title");
+  await mobile.press("id:mobile-episode-0");
+  await mobile.waitFor("id:mobile-player-portrait");
+  await mobile.waitFor("id:native-video-host-gen-1");
+
+  // Portrait -> Landscape Fullscreen -> STILL gen-1!
+  await mobile.press("id:mobile-btn-landscape");
+  await mobile.waitFor("id:mobile-player-landscape");
+  expect(mobile.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Open Landscape Subtitle Drawer -> STILL gen-1!
+  await mobile.press("id:mobile-ls-subtitle");
+  await mobile.waitFor("id:mobile-ls-ep-drawer");
+  expect(mobile.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Close drawer & return to Portrait -> STILL gen-1!
+  await mobile.keyboard.press("Escape");
+  await mobile.waitUntil(() => !mobile.shows("id:mobile-ls-ep-drawer"));
+  await mobile.press("id:mobile-btn-exit-landscape");
+  await mobile.waitFor("id:mobile-player-portrait");
+  expect(mobile.shows("id:native-video-host-gen-1")).toBe(true);
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(false);
+
+  // Mobile Live: Portrait -> Landscape -> Drawer -> Exit Landscape -> single live host (gen-2)
+  await mobile.press("id:mobile-player-back");
+  await mobile.waitFor("id:mobile-detail-title");
+  await mobile.press("id:mobile-detail-back");
+  await mobile.press("id:mobile-tab-live");
+  await mobile.waitFor("id:mobile-live-channel-name");
+  await mobile.waitFor("id:native-video-host-gen-2");
+  await mobile.press("id:mobile-live-landscape");
+  await mobile.waitFor("id:mobile-live-exit-ls");
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(true);
+  expect(mobile.shows("id:native-video-host-gen-3")).toBe(false);
+  await mobile.press("id:mobile-btn-live-drawer");
+  await mobile.waitFor("id:mobile-live-drawer");
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(true);
+  await mobile.press("id:mobile-close-live-drawer");
+  await mobile.press("id:mobile-live-exit-ls");
+  await mobile.waitFor("id:mobile-live-channel-name");
+  expect(mobile.shows("id:native-video-host-gen-2")).toBe(true);
+  expect(mobile.shows("id:native-video-host-gen-3")).toBe(false);
+});
