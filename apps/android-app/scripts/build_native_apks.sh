@@ -13,9 +13,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$APP_ROOT/../.." && pwd)"
-VER="${1:-v26.12.24}"
+VER="${1:-v26.12.25}"
 VER_NAME="${VER#v}"
-VER_CODE="${2:-2612241}"
+VER_CODE="${2:-2612251}"
 
 SDK="${ANDROID_HOME:-/Volumes/HarmonySSD/DevWorkspace/Toolchains/android-sdk}"
 NDK27="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"

@@ -77,22 +77,28 @@ public final class ExoPlayerHolder {
         public final int trackIndex;
         public final String label;
         public final String detail;
+        public final String codecTag;
         public final boolean external;
         public final boolean selected;
+        public final boolean chinesePreferred;
 
         public SubtitleTrackOption(
                 int groupIndex,
                 int trackIndex,
                 String label,
                 String detail,
+                String codecTag,
                 boolean external,
-                boolean selected) {
+                boolean selected,
+                boolean chinesePreferred) {
             this.groupIndex = groupIndex;
             this.trackIndex = trackIndex;
             this.label = label;
             this.detail = detail;
+            this.codecTag = codecTag;
             this.external = external;
             this.selected = selected;
+            this.chinesePreferred = chinesePreferred;
         }
     }
 
@@ -317,13 +323,28 @@ public final class ExoPlayerHolder {
         return MimeTypes.APPLICATION_SUBRIP;
     }
 
-    /** Extracts all embedded and external Media3 text tracks for the Subtitle Picker UI. */
+    /** Checks if a subtitle track represents Chinese (Simplified/Traditional/Bilingual) for top ordering. */
+    public static boolean isChineseSubtitle(String rawLang, String label) {
+        String l = rawLang != null ? rawLang.trim().toLowerCase(Locale.ROOT) : "";
+        if (l.startsWith("zh") || l.equals("chi") || l.equals("zho") || l.equals("chs") || l.equals("cht")) {
+            return true;
+        }
+        String t = label != null ? label.toLowerCase(Locale.ROOT) : "";
+        return t.contains("中文") || t.contains("简体") || t.contains("繁体") || t.contains("繁體")
+                || t.contains("国语") || t.contains("國語") || t.contains("双语") || t.contains("雙語")
+                || t.contains("中英") || t.contains("中字") || t.contains("chinese")
+                || t.contains("chs") || t.contains("cht") || t.contains("sc") && t.contains("tc");
+    }
+
+    /** Extracts all embedded and external Media3 text tracks for the Subtitle Picker UI (Chinese prioritized). */
     @OptIn(markerClass = UnstableApi.class)
     public static List<SubtitleTrackOption> extractSubtitleTracks(ExoPlayer player) {
-        List<SubtitleTrackOption> out = new ArrayList<>();
-        if (player == null) return out;
+        List<SubtitleTrackOption> extOut = new ArrayList<>();
+        List<SubtitleTrackOption> zhEmbedded = new ArrayList<>();
+        List<SubtitleTrackOption> otherEmbedded = new ArrayList<>();
+        if (player == null) return extOut;
         Tracks tracks = player.getCurrentTracks();
-        if (tracks == null) return out;
+        if (tracks == null) return extOut;
         List<Tracks.Group> groups = tracks.getGroups();
         int embeddedNum = 0;
         int externalNum = 0;
@@ -349,22 +370,36 @@ public final class ExoPlayerHolder {
                     title = isExt ? ("外挂字幕 #" + (++externalNum)) : ("内嵌字幕 #" + (++embeddedNum));
                 }
                 StringBuilder detail = new StringBuilder();
-                detail.append(isExt ? "外挂" : "内嵌");
                 if (!langName.isEmpty() && !title.contains(langName)) {
-                    detail.append(" · ").append(langName);
+                    detail.append(langName);
                 }
                 if (!codecTag.isEmpty()) {
-                    detail.append(" · ").append(codecTag);
+                    if (detail.length() > 0) detail.append(" · ");
+                    detail.append(codecTag);
                 }
-                out.add(new SubtitleTrackOption(
+                boolean zh = isChineseSubtitle(fmt.language, title);
+                SubtitleTrackOption opt = new SubtitleTrackOption(
                         gIdx,
                         tIdx,
                         title,
                         detail.toString(),
+                        codecTag,
                         isExt,
-                        group.isTrackSelected(tIdx)));
+                        group.isTrackSelected(tIdx),
+                        zh);
+                if (isExt) {
+                    extOut.add(opt);
+                } else if (zh) {
+                    zhEmbedded.add(opt);
+                } else {
+                    otherEmbedded.add(opt);
+                }
             }
         }
+        List<SubtitleTrackOption> out = new ArrayList<>(extOut.size() + zhEmbedded.size() + otherEmbedded.size());
+        out.addAll(extOut);
+        out.addAll(zhEmbedded);
+        out.addAll(otherEmbedded);
         return out;
     }
 

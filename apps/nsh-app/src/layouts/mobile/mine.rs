@@ -5,15 +5,17 @@
 //!   glass intensity, and `reduce_transparency` toggle.
 //! - LAN QR push trigger (`mobile-push-open`), encrypted WebDAV sync, and Rolling Logs.
 
+use core_spider::CloudQrProvider;
 use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{friendly_site, media_art_frame};
 use crate::design::{
-    ButtonVariant, GlassConfig, Radius, app_button, is_store_dark, segmented_control_full_width,
-    toggle_switch,
+    ButtonVariant, GlassConfig, Radius, app_button, hit_slop_touch, is_store_dark,
+    segmented_control_full_width, toggle_switch,
 };
+use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
@@ -35,37 +37,56 @@ pub fn mobile_mine_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_tablet = w >= 740.0;
-            let content_w = if is_tablet { w.min(1080.0) } else { w };
-            let side_pad = if is_tablet {
+            let h = store.window_height.get().max(280.0);
+            let is_ipad_tabs = is_ipad_top_tabs_layout(w, h);
+            let is_wide = w >= 740.0;
+            let content_w = if is_wide { w.min(1080.0) } else { w };
+            let side_pad = if is_wide {
                 ((w - content_w) * 0.5).max(24.0).floor()
             } else {
                 16.0
             };
+            let top_pad = top_inset
+                + if is_ipad_tabs && w < 960.0 {
+                    62.0
+                } else if is_ipad_tabs {
+                    7.0
+                } else {
+                    6.0
+                };
+            let bottom_pad = bottom_inset + if is_ipad_tabs { 28.0 } else { 112.0 };
+            let usable_w = (w - side_pad * 2.0).max(240.0);
             let route = store.route.get();
             let is_dark = is_store_dark(store);
 
             match route {
                 Route::History => {
-                    full_history_subview(store, top_inset, bottom_inset, side_pad, is_dark)
+                    full_history_subview(store, top_pad, bottom_pad, side_pad, is_dark)
                         .into_element()
                 }
-                Route::Favorites => {
-                    full_favorites_subview(store, top_inset, bottom_inset, side_pad, is_dark)
-                        .into_element()
+                Route::Favorites => full_favorites_subview(
+                    store,
+                    top_pad,
+                    bottom_pad,
+                    side_pad,
+                    usable_w,
+                    is_ipad_tabs,
+                    is_dark,
+                )
+                .into_element(),
+                _ => {
+                    mine_home(store, top_pad, bottom_pad, side_pad, is_wide, is_dark).into_element()
                 }
-                _ => mine_home(store, top_inset, bottom_inset, side_pad, is_tablet, is_dark)
-                    .into_element(),
             }
         }))
 }
 
 fn mine_home(
     store: AppStore,
-    top_inset: f32,
-    bottom_inset: f32,
+    top_pad: f32,
+    bottom_pad: f32,
     side_pad: f32,
-    is_tablet: bool,
+    is_wide: bool,
     is_dark: bool,
 ) -> impl IntoElement {
     let cfg = GlassConfig::from_store(store);
@@ -96,6 +117,7 @@ fn mine_home(
                         )
                         .child((!items.is_empty()).then(|| {
                             button()
+                                .hit_slop(hit_slop_touch())
                                 .on_press(move || {
                                     store.refresh_library();
                                     store.navigate_root(Route::History);
@@ -216,6 +238,7 @@ fn mine_home(
                         )
                         .child((!items.is_empty()).then(|| {
                             button()
+                                .hit_slop(hit_slop_touch())
                                 .on_press(move || {
                                     store.refresh_library();
                                     store.navigate_root(Route::Favorites);
@@ -571,7 +594,7 @@ fn mine_home(
                                     .min_w(px(0.0))
                                     .gap(px(2.0))
                                     .child(
-                                        text("网盘账号预配置")
+                                        text("网盘账号（扫码 / Cookie）")
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .number_of_lines(1)
@@ -616,9 +639,107 @@ fn mine_home(
                             ),
                     )
                     .child(open.then(|| {
+                        let qr_providers = [
+                            (
+                                CloudQrProvider::Quark,
+                                !store.cloud_quark_cookie.get().trim().is_empty(),
+                            ),
+                            (
+                                CloudQrProvider::Uc,
+                                !store.cloud_uc_cookie.get().trim().is_empty(),
+                            ),
+                            (
+                                CloudQrProvider::Ali,
+                                !store.cloud_ali_token.get().trim().is_empty(),
+                            ),
+                            (
+                                CloudQrProvider::Pan115,
+                                !store.cloud_115_cookie.get().trim().is_empty(),
+                            ),
+                            (
+                                CloudQrProvider::Bili,
+                                !store.cloud_bili_cookie.get().trim().is_empty(),
+                            ),
+                        ];
                         view()
                             .pt_1()
                             .gap(px(8.0))
+                            .child(
+                                view()
+                                    .p(px(10.0))
+                                    .gap(px(8.0))
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || theme().muted.opacity(0.7))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        text("一键扫码登录（自动获取并加密保存）")
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(view().flex_row().flex_wrap().gap(px(8.0)).children(
+                                        qr_providers.into_iter().map(
+                                            move |(provider, configured)| {
+                                                let tid = format!("btn-qr-cloud-{}", provider.id());
+                                                button()
+                                                    .test_id(&tid)
+                                                    .hit_slop(hit_slop_touch())
+                                                    .h(px(36.0))
+                                                    .px_3()
+                                                    .flex_shrink_0()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .rounded(px(Radius::PILL))
+                                                    .bg(move || {
+                                                        if configured {
+                                                            theme().accent
+                                                        } else {
+                                                            theme().card
+                                                        }
+                                                    })
+                                                    .border_1()
+                                                    .border_color(move || {
+                                                        if configured {
+                                                            theme().primary.opacity(0.55)
+                                                        } else {
+                                                            theme().border
+                                                        }
+                                                    })
+                                                    .on_press(move || {
+                                                        store.start_cloud_qr_login(provider)
+                                                    })
+                                                    .child(app_icon(
+                                                        AppIcon::Shared(TvIcon::PushQr),
+                                                        13.0,
+                                                        if configured {
+                                                            IconColors::primary(is_dark)
+                                                        } else {
+                                                            IconColors::fg(is_dark)
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        text(format!(
+                                                            "{}扫码{}",
+                                                            provider.short_label(),
+                                                            if configured { " ✓" } else { "" }
+                                                        ))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
+                                                        .text_color(move || {
+                                                            if configured {
+                                                                theme().accent_foreground
+                                                            } else {
+                                                                theme().foreground
+                                                            }
+                                                        }),
+                                                    )
+                                            },
+                                        ),
+                                    )),
+                            )
                             .child(
                                 input()
                                     .test_id("input-cloud-quark")
@@ -720,97 +841,151 @@ fn mine_home(
                     }))
             })
         })
-        // WebDAV sync
-        .child(
-            view()
-                .p(px(14.0))
-                .gap(px(8.0))
-                .rounded(px(Radius::CARD))
-                .bg(move || theme().card)
-                .border_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text("WebDAV 跨端同步")
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .number_of_lines(1)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(app_button(
-                            "btn-webdav-sync",
-                            ButtonVariant::Secondary,
-                            "立即同步",
-                            move || store.sync_webdav_now(),
-                        )),
-                )
-                .child(
-                    input()
-                        .test_id("input-webdav-endpoint")
-                        .value(store.webdav_endpoint)
-                        .on_change(move |v: &str| store.webdav_endpoint.set(v.to_string()))
-                        .placeholder("https://dav.example.com/dav")
-                        .px_3()
-                        .py_2()
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().muted)
-                        .text_sm()
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    input()
-                        .test_id("input-webdav-path")
-                        .value(store.webdav_remote_path)
-                        .on_change(move |v: &str| store.webdav_remote_path.set(v.to_string()))
-                        .placeholder("omnibox/sync_snapshot.json")
-                        .px_3()
-                        .py_2()
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().muted)
-                        .text_sm()
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    input()
-                        .test_id("input-webdav-username")
-                        .value(store.webdav_username)
-                        .on_change(move |v: &str| store.webdav_username.set(v.to_string()))
-                        .placeholder("用户名")
-                        .px_3()
-                        .py_2()
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().muted)
-                        .text_sm()
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    input()
-                        .test_id("input-webdav-password")
-                        .masked(true)
-                        .value(store.webdav_password)
-                        .on_change(move |v: &str| store.webdav_password.set(v.to_string()))
-                        .placeholder("密码 / 令牌")
-                        .px_3()
-                        .py_2()
-                        .rounded(px(Radius::BADGE))
-                        .bg(move || theme().muted)
-                        .text_sm()
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || store.webdav_sync_status.get())
-                        .test_id("webdav-sync-status")
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
+        // WebDAV sync (Progressive Disclosure on Mobile to eliminate empty-form scroll wall)
+        .child({
+            let webdav_open = signal(false);
+            dynamic(move || {
+                let open = webdav_open.get();
+                let configured = !store.webdav_endpoint.get().trim().is_empty();
+                view()
+                    .p(px(14.0))
+                    .gap(px(8.0))
+                    .rounded(px(Radius::CARD))
+                    .bg(move || theme().card)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        button()
+                            .test_id("btn-toggle-webdav-card")
+                            .w_full()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .on_press(move || webdav_open.update(|v| *v = !*v))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text("WebDAV 跨端同步")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(move || store.webdav_sync_status.get())
+                                            .test_id("webdav-sync-status")
+                                            .text_xs()
+                                            .number_of_lines(2)
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        text(if open {
+                                            "收起"
+                                        } else if configured {
+                                            "已配置"
+                                        } else {
+                                            "展开"
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().accent_foreground),
+                                    )
+                                    .child(app_icon(
+                                        if open {
+                                            AppIcon::ChevronDown
+                                        } else {
+                                            AppIcon::Shared(TvIcon::ChevronRight)
+                                        },
+                                        14.0,
+                                        IconColors::muted(is_dark),
+                                    )),
+                            ),
+                    )
+                    .child(open.then(|| {
+                        view()
+                            .pt_1()
+                            .gap(px(8.0))
+                            .child(
+                                input()
+                                    .test_id("input-webdav-endpoint")
+                                    .value(store.webdav_endpoint)
+                                    .on_change(move |v: &str| {
+                                        store.webdav_endpoint.set(v.to_string())
+                                    })
+                                    .placeholder("https://dav.example.com/dav")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-webdav-path")
+                                    .value(store.webdav_remote_path)
+                                    .on_change(move |v: &str| {
+                                        store.webdav_remote_path.set(v.to_string())
+                                    })
+                                    .placeholder("omnibox/sync_snapshot.json")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-webdav-username")
+                                    .value(store.webdav_username)
+                                    .on_change(move |v: &str| {
+                                        store.webdav_username.set(v.to_string())
+                                    })
+                                    .placeholder("用户名")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                input()
+                                    .test_id("input-webdav-password")
+                                    .masked(true)
+                                    .value(store.webdav_password)
+                                    .on_change(move |v: &str| {
+                                        store.webdav_password.set(v.to_string())
+                                    })
+                                    .placeholder("密码 / 令牌")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(Radius::BADGE))
+                                    .bg(move || theme().muted)
+                                    .text_sm()
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(view().flex_row().justify_end().child(app_button(
+                                "btn-webdav-sync",
+                                ButtonVariant::Primary,
+                                "立即同步",
+                                move || store.sync_webdav_now(),
+                            )))
+                    }))
+            })
+        })
         // Rolling Logs
         .child(
             view()
@@ -928,7 +1103,7 @@ fn mine_home(
             })
         });
 
-    let body = if is_tablet {
+    let body = if is_wide {
         view()
             .flex_row()
             .items_start()
@@ -946,8 +1121,8 @@ fn mine_home(
 
     view()
         .px(px(side_pad))
-        .pt(px(top_inset + if is_tablet { 7.0 } else { 6.0 }))
-        .pb(px(bottom_inset + if is_tablet { 28.0 } else { 112.0 }))
+        .pt(px(top_pad))
+        .pb(px(bottom_pad))
         .gap(px(14.0))
         // Header
         .child(
@@ -973,6 +1148,7 @@ fn mine_home(
                     button()
                         .test_id("mobile-mine-open-repo")
                         .accessibility_label("仓库配置")
+                        .hit_slop(hit_slop_touch())
                         .h(px(36.0))
                         .px_3()
                         .flex_shrink_0()
@@ -1008,8 +1184,8 @@ fn mine_home(
 
 fn full_history_subview(
     store: AppStore,
-    top_inset: f32,
-    bottom_inset: f32,
+    top_pad: f32,
+    bottom_pad: f32,
     side_pad: f32,
     is_dark: bool,
 ) -> impl IntoElement {
@@ -1018,8 +1194,8 @@ fn full_history_subview(
     let mut seen_ids = std::collections::HashSet::new();
     view()
         .px(px(side_pad))
-        .pt(px(top_inset + 6.0))
-        .pb(px(bottom_inset + 12.0 + 64.0 + 24.0))
+        .pt(px(top_pad))
+        .pb(px(bottom_pad))
         .gap(px(14.0))
         .child(
             view()
@@ -1179,17 +1355,29 @@ fn full_history_subview(
 
 fn full_favorites_subview(
     store: AppStore,
-    top_inset: f32,
-    bottom_inset: f32,
+    top_pad: f32,
+    bottom_pad: f32,
     side_pad: f32,
+    usable_w: f32,
+    is_ipad_tabs: bool,
     is_dark: bool,
 ) -> impl IntoElement {
     let items = store.favorite_items.get();
     let mut seen_ids = std::collections::HashSet::new();
+    let gap_x = 12.0;
+    let cols = if is_ipad_tabs {
+        ((usable_w + gap_x) / 140.0).floor().clamp(4.0, 7.0) as usize
+    } else if usable_w >= 520.0 {
+        ((usable_w + gap_x) / 128.0).floor().clamp(4.0, 6.0) as usize
+    } else {
+        3
+    };
+    let card_w = ((usable_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
+    let card_h = (card_w * 1.5).round();
     view()
         .px(px(side_pad))
-        .pt(px(top_inset + 6.0))
-        .pb(px(bottom_inset + 12.0 + 64.0 + 24.0))
+        .pt(px(top_pad))
+        .pb(px(bottom_pad))
         .gap(px(14.0))
         .child(
             view()
@@ -1223,7 +1411,7 @@ fn full_favorites_subview(
             view()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.0))
+                .gap(px(gap_x))
                 .children(items.into_iter().map(move |item| {
                     let sk = item.site_key.clone();
                     let vid = item.vod_id.clone();
@@ -1237,21 +1425,21 @@ fn full_favorites_subview(
                     };
                     view()
                         .test_id(&tid)
-                        .w(px(108.0))
+                        .w(px(card_w))
                         .gap(px(6.0))
                         .child(
                             view()
                                 .relative()
-                                .w(px(108.0))
-                                .h(px(162.0))
+                                .w(px(card_w))
+                                .h(px(card_h))
                                 .rounded(px(Radius::CONTROL))
                                 .overflow_hidden()
                                 .on_press(move || store.open_detail(sk.clone(), vid.clone()))
                                 .child(media_art_frame(
                                     &item.title,
                                     item.poster.as_deref(),
-                                    108.0,
-                                    162.0,
+                                    card_w,
+                                    card_h,
                                     Radius::CONTROL,
                                     true,
                                 ))

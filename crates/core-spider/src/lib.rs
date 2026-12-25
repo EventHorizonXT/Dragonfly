@@ -7,6 +7,7 @@
 //! - Cloud drive / NetDisk providers (`NetDiskSpider`: Quark / Aliyun Drive)
 //! - Concurrent streaming aggregate search (`AggregateSearcher`)
 
+pub mod cloud_qr;
 pub mod cms;
 #[cfg(target_os = "ios")]
 pub mod ios_jvm;
@@ -25,6 +26,9 @@ use async_trait::async_trait;
 use core_model::{AppError, Category, PlayableStream, SiteConfig, SiteType, VodDetail, VodSummary};
 use core_storage::Storage;
 
+pub use cloud_qr::{
+    poll_cloud_qr_login, start_cloud_qr_login, CloudQrPollResult, CloudQrProvider, CloudQrSession,
+};
 pub use cms::{
     parse_cms_json_detail, parse_cms_json_list, parse_cms_xml_detail, parse_cms_xml_list,
     parse_play_sources, CmsFormat, CmsSpider,

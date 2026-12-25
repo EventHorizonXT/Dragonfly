@@ -1,6 +1,7 @@
 package dev.dragonfly.android.core;
 
 import android.content.Context;
+import android.os.Build;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -10,6 +11,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
@@ -61,14 +63,28 @@ public final class CloudDriveStore {
         }
     }
 
+    @FunctionalInterface
+    public interface KvBatchWriter {
+        boolean writeBatch(Map<String, String> entries);
+    }
+
     private volatile Config cached = new Config();
     private volatile Context appContext;
+    private volatile KvBatchWriter kvBatchWriter = CoreBridge::setKvBatchSync;
 
     private CloudDriveStore() {
     }
 
     public static CloudDriveStore get() {
         return INSTANCE;
+    }
+
+    /** Test seam for unit-testing atomic multi-key SQLite batch writes without loading JNI native libs. */
+    public synchronized void setKvBatchWriterForTesting(KvBatchWriter writer, Config initialCache) {
+        this.kvBatchWriter = writer != null ? writer : CoreBridge::setKvBatchSync;
+        if (initialCache != null) {
+            this.cached = initialCache;
+        }
     }
 
     public Config getCached() {
@@ -94,7 +110,28 @@ public final class CloudDriveStore {
         return c;
     }
 
-    public synchronized void save(Context ctx, Config c) {
+    public synchronized boolean mergeAndSave(Context ctx, Config incoming, boolean replaceAll) {
+        if (ctx != null) appContext = ctx.getApplicationContext();
+        Config cur = cached != null ? cached : new Config();
+        Config next = new Config();
+        next.quarkCookie = replaceAll ? trimOrEmpty(incoming.quarkCookie) : pickOrKeep(incoming.quarkCookie, cur.quarkCookie);
+        next.ucCookie = replaceAll ? trimOrEmpty(incoming.ucCookie) : pickOrKeep(incoming.ucCookie, cur.ucCookie);
+        next.aliToken = replaceAll ? trimOrEmpty(incoming.aliToken) : pickOrKeep(incoming.aliToken, cur.aliToken);
+        next.aliOpenToken = replaceAll ? trimOrEmpty(incoming.aliOpenToken) : pickOrKeep(incoming.aliOpenToken, cur.aliOpenToken);
+        next.cookie115 = replaceAll ? trimOrEmpty(incoming.cookie115) : pickOrKeep(incoming.cookie115, cur.cookie115);
+        next.baiduCookie = replaceAll ? trimOrEmpty(incoming.baiduCookie) : pickOrKeep(incoming.baiduCookie, cur.baiduCookie);
+        next.tianyiCookie = replaceAll ? trimOrEmpty(incoming.tianyiCookie) : pickOrKeep(incoming.tianyiCookie, cur.tianyiCookie);
+        next.cookie123 = replaceAll ? trimOrEmpty(incoming.cookie123) : pickOrKeep(incoming.cookie123, cur.cookie123);
+        next.biliCookie = replaceAll ? trimOrEmpty(incoming.biliCookie) : pickOrKeep(incoming.biliCookie, cur.biliCookie);
+        return save(ctx, next);
+    }
+
+    private static String pickOrKeep(String incoming, String existing) {
+        String t = trimOrEmpty(incoming);
+        return t.isEmpty() ? trimOrEmpty(existing) : t;
+    }
+
+    public synchronized boolean save(Context ctx, Config c) {
         if (ctx != null) appContext = ctx.getApplicationContext();
         Config clean = new Config();
         clean.quarkCookie = trimOrEmpty(c.quarkCookie);
@@ -107,20 +144,83 @@ public final class CloudDriveStore {
         clean.cookie123 = trimOrEmpty(c.cookie123);
         clean.biliCookie = trimOrEmpty(c.biliCookie);
 
-        CoreBridge.setKvSync(KV_QUARK, clean.quarkCookie);
-        CoreBridge.setKvSync(KV_UC, clean.ucCookie);
-        CoreBridge.setKvSync(KV_ALI_TOKEN, clean.aliToken);
-        CoreBridge.setKvSync(KV_ALI_OPEN, clean.aliOpenToken);
-        CoreBridge.setKvSync(KV_115, clean.cookie115);
-        CoreBridge.setKvSync(KV_BAIDU, clean.baiduCookie);
-        CoreBridge.setKvSync(KV_TIANYI, clean.tianyiCookie);
-        CoreBridge.setKvSync(KV_123, clean.cookie123);
-        CoreBridge.setKvSync(KV_BILI, clean.biliCookie);
+        Map<String, String> batch = new LinkedHashMap<>();
+        batch.put(KV_QUARK, clean.quarkCookie);
+        batch.put(KV_UC, clean.ucCookie);
+        batch.put(KV_ALI_TOKEN, clean.aliToken);
+        batch.put(KV_ALI_OPEN, clean.aliOpenToken);
+        batch.put(KV_115, clean.cookie115);
+        batch.put(KV_BAIDU, clean.baiduCookie);
+        batch.put(KV_TIANYI, clean.tianyiCookie);
+        batch.put(KV_123, clean.cookie123);
+        batch.put(KV_BILI, clean.biliCookie);
+        if (!kvBatchWriter.writeBatch(batch)) {
+            return false;
+        }
 
         cached = clean;
         if (appContext != null) {
             syncFilesToDisk(appContext, clean);
         }
+        return true;
+    }
+
+    /**
+     * Atomically persists a single QR-logged-in provider credential on top of the committed store
+     * state in a single SQLite transaction under the store lock. For Aliyun Drive, commits the
+     * new Refresh Token and clears any stale Open Token inside the exact same transaction.
+     */
+    public synchronized boolean updateProviderCredential(
+            Context ctx, CloudQrLogin.Provider provider, String rawCredential) {
+        if (ctx != null) appContext = ctx.getApplicationContext();
+        String val = trimOrEmpty(rawCredential);
+        Config cur = cached != null ? cached : new Config();
+        Config next = new Config();
+        next.quarkCookie = cur.quarkCookie;
+        next.ucCookie = cur.ucCookie;
+        next.aliToken = cur.aliToken;
+        next.aliOpenToken = cur.aliOpenToken;
+        next.cookie115 = cur.cookie115;
+        next.baiduCookie = cur.baiduCookie;
+        next.tianyiCookie = cur.tianyiCookie;
+        next.cookie123 = cur.cookie123;
+        next.biliCookie = cur.biliCookie;
+
+        Map<String, String> batch = new LinkedHashMap<>();
+        switch (provider) {
+            case QUARK:
+                next.quarkCookie = val;
+                batch.put(KV_QUARK, val);
+                break;
+            case UC:
+                next.ucCookie = val;
+                batch.put(KV_UC, val);
+                break;
+            case ALI:
+                next.aliToken = val;
+                next.aliOpenToken = "";
+                batch.put(KV_ALI_TOKEN, val);
+                batch.put(KV_ALI_OPEN, "");
+                break;
+            case PAN115:
+                next.cookie115 = val;
+                batch.put(KV_115, val);
+                break;
+            case BILI:
+                next.biliCookie = val;
+                batch.put(KV_BILI, val);
+                break;
+            default:
+                return false;
+        }
+        if (!kvBatchWriter.writeBatch(batch)) {
+            return false;
+        }
+        cached = next;
+        if (appContext != null) {
+            syncFilesToDisk(appContext, next);
+        }
+        return true;
     }
 
     /**
@@ -183,11 +283,16 @@ public final class CloudDriveStore {
         while (norm.startsWith("/")) norm = norm.substring(1);
         if (norm.isEmpty() || norm.contains("..")) return null;
 
+        File privateBase = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && ctx.getNoBackupFilesDir() != null)
+                ? ctx.getNoBackupFilesDir()
+                : ctx.getFilesDir();
         File[] roots = new File[]{
+                privateBase,
+                new File(privateBase, "TV"),
+                new File(privateBase, "TVBox"),
                 ctx.getFilesDir(),
                 new File(ctx.getFilesDir(), "TV"),
-                new File(ctx.getFilesDir(), "TVBox"),
-                ctx.getExternalFilesDir(null)
+                new File(ctx.getFilesDir(), "TVBox")
         };
         for (File root : roots) {
             if (root == null) continue;
@@ -336,14 +441,18 @@ public final class CloudDriveStore {
             files.put("tokenm.json", tokenm);
             files.put("tokentm.json", tokenm);
 
+            // Restrict compatibility files strictly to private no-backup storage; never write
+            // plaintext credentials to shared external storage and purge any legacy external copies.
+            File privateBase = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                    && ctx.getNoBackupFilesDir() != null)
+                    ? ctx.getNoBackupFilesDir()
+                    : ctx.getFilesDir();
             File[] dirs = new File[]{
-                    ctx.getFilesDir(),
-                    new File(ctx.getFilesDir(), "TV"),
-                    new File(ctx.getFilesDir(), "TVBox"),
-                    new File(ctx.getFilesDir(), "tvbox"),
-                    new File(ctx.getFilesDir(), "tvbox/lib"),
-                    ctx.getExternalFilesDir("TV"),
-                    ctx.getExternalFilesDir("TVBox")
+                    privateBase,
+                    new File(privateBase, "TV"),
+                    new File(privateBase, "TVBox"),
+                    new File(privateBase, "tvbox"),
+                    new File(privateBase, "tvbox/lib")
             };
             for (File dir : dirs) {
                 if (dir == null) continue;
@@ -360,6 +469,27 @@ public final class CloudDriveStore {
                     try (FileOutputStream fos = new FileOutputStream(f)) {
                         fos.write(e.getValue().getBytes(StandardCharsets.UTF_8));
                     } catch (Throwable ignored) {
+                    }
+                }
+            }
+            // Actively purge legacy external & backup-eligible plaintext copies from older builds.
+            File[] legacyDirs = new File[]{
+                    ctx.getExternalFilesDir("TV"),
+                    ctx.getExternalFilesDir("TVBox"),
+                    ctx.getFilesDir(),
+                    new File(ctx.getFilesDir(), "TV"),
+                    new File(ctx.getFilesDir(), "TVBox"),
+                    new File(ctx.getFilesDir(), "tvbox"),
+                    new File(ctx.getFilesDir(), "tvbox/lib")
+            };
+            for (File ldir : legacyDirs) {
+                if (ldir == null || ldir.equals(privateBase)) continue;
+                if (ldir.getAbsolutePath().startsWith(privateBase.getAbsolutePath())) continue;
+                for (String name : files.keySet()) {
+                    File stale = new File(ldir, name);
+                    if (stale.isFile()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        stale.delete();
                     }
                 }
             }

@@ -12,6 +12,7 @@ use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_c
 use crate::design::{
     GlassConfig, GlassKind, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
 };
+use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
 use crate::state::AppStore;
 
@@ -35,7 +36,9 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_tablet = w >= 700.0;
+            let h = store.window_height.get().max(280.0);
+            let is_ipad_tabs = is_ipad_top_tabs_layout(w, h);
+            let is_tablet = is_ipad_tabs;
             let content_w = if is_tablet { w.min(1180.0) } else { w };
             let side_pad = if is_tablet {
                 ((w - content_w) * 0.5).max(24.0).floor()
@@ -124,9 +127,16 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
 
             view()
                 .px(px(side_pad))
-                .pt(px(top_inset + if is_tablet { 12.0 } else { 8.0 }))
+                .pt(px(top_inset
+                    + if is_ipad_tabs && w < 960.0 {
+                        62.0
+                    } else if is_ipad_tabs {
+                        12.0
+                    } else {
+                        8.0
+                    }))
                 .pb(px(bottom_inset
-                    + if is_tablet {
+                    + if is_ipad_tabs {
                         28.0
                     } else {
                         12.0 + 64.0 + 20.0

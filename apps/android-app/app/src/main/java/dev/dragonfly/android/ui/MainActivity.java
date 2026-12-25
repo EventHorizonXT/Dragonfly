@@ -1,13 +1,23 @@
 package dev.dragonfly.android.ui;
 
+import android.Manifest;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -32,7 +42,11 @@ import androidx.appcompat.app.AlertDialog;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
@@ -41,15 +55,27 @@ import com.google.android.material.bottomsheet.BottomSheetDialog;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import okhttp3.Call;
 
 import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CloudDriveStore;
+import dev.dragonfly.android.core.CloudQrLogin;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.JarLoader;
@@ -97,6 +123,17 @@ public class MainActivity extends AppCompatActivity {
     private ImageView topQuickActionBtn;
     private FrameLayout contentHost;
     private View cachedHomeView;
+    private View cachedSearchView;
+    private LinearLayout searchRecentRowRef;
+    private HorizontalScrollView searchRecentScrollRef;
+    private ProgressBar searchProgress;
+    private FrameLayout bottomHostRef;
+    private View bottomHairlineRef;
+    private LinearLayout bottomBarRef;
+    private int librarySegment = 0; // 0 = 观看历史, 1 = 我的收藏
+    private LinearLayout libraryHistListRef;
+    private LinearLayout libraryFavListRef;
+    private Button libraryClearHistBtnRef;
     private final List<Button> tvNavButtons = new ArrayList<>();
     private final List<MobileNavSlot> mobileNavSlots = new ArrayList<>();
     private final List<Button> categoryButtons = new ArrayList<>();
@@ -105,6 +142,14 @@ public class MainActivity extends AppCompatActivity {
     private PosterAdapter searchAdapter;
     private GridLayoutManager homeLayoutManager;
     private GridLayoutManager searchLayoutManager;
+    private final ExecutorService qrExecutor = Executors.newCachedThreadPool();
+    private final AtomicReference<Future<?>> activeQrFuture = new AtomicReference<>(null);
+    private final AtomicReference<Call> activeQrCall = new AtomicReference<>(null);
+    private final AtomicInteger qrSessionGen = new AtomicInteger(0);
+    private final AtomicBoolean activityDestroyed = new AtomicBoolean(false);
+    private final Object qrCommitLock = new Object();
+    private AlertDialog activeQrDialog;
+    private Runnable activeQrLayoutUpdater;
     private SwipeRefreshLayout homeSwipeRefresh;
     private LinearLayout categoryRow;
     private LinearLayout homeContinueSection;
@@ -160,7 +205,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         if (activeTab == TAB_LIBRARY) {
-            renderActiveTab();
+            refreshLibraryListsInPlace();
         } else if (activeTab == TAB_HOME) {
             refreshHomeContinueWatching();
         }
@@ -172,6 +217,30 @@ public class MainActivity extends AppCompatActivity {
         int span = Theme.responsivePosterSpan(this);
         if (homeLayoutManager != null) homeLayoutManager.setSpanCount(span);
         if (searchLayoutManager != null) searchLayoutManager.setSpanCount(span);
+        updateResponsiveChromeMetrics();
+        if (activeQrLayoutUpdater != null) {
+            activeQrLayoutUpdater.run();
+        }
+    }
+
+    private void updateResponsiveChromeMetrics() {
+        if (BuildConfig.IS_TV) return;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        boolean wide = Theme.isTablet(this) || Theme.screenWidthDp(this) >= 600;
+        if (homeSitePill != null) {
+            ViewGroup.LayoutParams lp = homeSitePill.getLayoutParams();
+            if (lp != null) {
+                lp.width = wide ? Math.min(Theme.dp(this, 300), Math.round(screenW * 0.45f)) : ViewGroup.LayoutParams.MATCH_PARENT;
+                homeSitePill.setLayoutParams(lp);
+            }
+        }
+        if (bottomBarRef != null) {
+            ViewGroup.LayoutParams lp = bottomBarRef.getLayoutParams();
+            if (lp != null) {
+                lp.width = wide ? Math.min(screenW, Theme.dp(this, 520)) : ViewGroup.LayoutParams.MATCH_PARENT;
+                bottomBarRef.setLayoutParams(lp);
+            }
+        }
     }
 
     private void setupBackNavigation() {
@@ -220,9 +289,17 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public void onPushCloudDrive(CloudDriveStore.Config config) {
+            public void onPushCloudDrive(CloudDriveStore.Config config, boolean replaceAll) {
                 new Thread(() -> {
-                    CloudDriveStore.get().save(getApplicationContext(), config);
+                    boolean saved = CloudDriveStore.get().mergeAndSave(getApplicationContext(), config, replaceAll);
+                    if (!saved) {
+                        handler.post(() -> {
+                            if (!activityDestroyed.get()) {
+                                Toast.makeText(MainActivity.this, "保存推送网盘凭据失败，请重试", Toast.LENGTH_LONG).show();
+                            }
+                        });
+                        return;
+                    }
                     JarLoader.get().clear();
                     Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
                     if (repo != null && !repo.spiderJar.isEmpty()) {
@@ -291,10 +368,14 @@ public class MainActivity extends AppCompatActivity {
             topBar.addView(clockView, clp);
             handler.post(clockTick);
         } else {
-            // Mobile Top App Bar: Flex-bounded Home Site Pill (never clips chevron at 360dp!) + Subtle Status + Search Shortcut
+            // Mobile Top App Bar: Bounded Home Site Pill (capped on tablets, never clips chevron at 360dp!)
             FrameLayout pillHolder = new FrameLayout(this);
+            boolean wideInit = Theme.isTablet(this) || Theme.screenWidthDp(this) >= 600;
+            int pillW = wideInit
+                    ? Math.min(Theme.dp(this, 300), Math.round(getResources().getDisplayMetrics().widthPixels * 0.45f))
+                    : ViewGroup.LayoutParams.MATCH_PARENT;
             pillHolder.addView(homeSitePill, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
+                    pillW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL));
             LinearLayout.LayoutParams hpLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             hpLp.rightMargin = Theme.dp(this, 8);
             topBar.addView(pillHolder, hpLp);
@@ -311,7 +392,7 @@ public class MainActivity extends AppCompatActivity {
 
             topQuickActionBtn = Theme.makeIconButton(this, Icons.Name.SEARCH, Theme.TEXT_PRIMARY, Theme.BG_PILL_SUBTLE, "全站搜索");
             topQuickActionBtn.setOnClickListener(v -> switchTab(TAB_SEARCH));
-            topBar.addView(topQuickActionBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
+            topBar.addView(topQuickActionBtn, new LinearLayout.LayoutParams(Theme.dp(this, 42), Theme.dp(this, 42)));
         }
 
         root.addView(topBar, new LinearLayout.LayoutParams(
@@ -328,15 +409,18 @@ public class MainActivity extends AppCompatActivity {
 
         if (!BuildConfig.IS_TV) {
             View bottomHairline = new View(this);
+            bottomHairlineRef = bottomHairline;
             bottomHairline.setBackgroundColor(Theme.BORDER_HAIRLINE);
             root.addView(bottomHairline, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
-            // Sleek Vector-Icon Mobile Bottom Tab Bar (centered max-520dp bar on Android Tablets!)
+            // Sleek Vector-Icon Mobile Bottom Tab Bar (centered max-520dp bar on Tablets, auto-hides when IME is open!)
             FrameLayout bottomHost = new FrameLayout(this);
+            bottomHostRef = bottomHost;
             bottomHost.setBackgroundColor(Theme.BG_SURFACE);
             Theme.applyBottomInsetPadding(bottomHost, 6, 6, 6, 6, false);
 
             LinearLayout bottomBar = new LinearLayout(this);
+            bottomBarRef = bottomBar;
             bottomBar.setOrientation(LinearLayout.HORIZONTAL);
 
             String[] labels = new String[]{"首页", "直播", "搜索", "历史", "配置"};
@@ -366,7 +450,7 @@ public class MainActivity extends AppCompatActivity {
 
                 TextView lbl = new TextView(this);
                 lbl.setText(labels[i]);
-                lbl.setTextSize(10.5f);
+                lbl.setTextSize(11f);
                 lbl.setSingleLine(true);
                 lbl.setIncludeFontPadding(false);
                 LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
@@ -378,7 +462,8 @@ public class MainActivity extends AppCompatActivity {
                 bottomBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 mobileNavSlots.add(new MobileNavSlot(tabTargets[i], icons[i], iconPill, iv, lbl));
             }
-            int barW = Theme.isTablet(this)
+            boolean wideBar = Theme.isTablet(this) || Theme.screenWidthDp(this) >= 600;
+            int barW = wideBar
                     ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 520))
                     : ViewGroup.LayoutParams.MATCH_PARENT;
             bottomHost.addView(bottomBar, new FrameLayout.LayoutParams(
@@ -386,6 +471,19 @@ public class MainActivity extends AppCompatActivity {
             root.addView(bottomHost, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             updateNavHighlight();
+
+            // Apple HIG Keyboard Avoidance: hide bottom tab bar whenever the soft keyboard is visible!
+            ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+                boolean imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime());
+                int vis = imeVisible ? View.GONE : View.VISIBLE;
+                if (bottomHostRef != null && bottomHostRef.getVisibility() != vis) {
+                    bottomHostRef.setVisibility(vis);
+                }
+                if (bottomHairlineRef != null && bottomHairlineRef.getVisibility() != vis) {
+                    bottomHairlineRef.setVisibility(vis);
+                }
+                return insets;
+            });
         }
 
         setContentView(root);
@@ -590,7 +688,7 @@ public class MainActivity extends AppCompatActivity {
 
         ImageView refreshBtn = Theme.makeIconButton(this, Icons.Name.REFRESH, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "刷新");
         refreshBtn.setOnClickListener(v -> loadCurrentSiteHome());
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(Theme.dp(this, 36), Theme.dp(this, 36));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
         rlp.leftMargin = Theme.dp(this, 6);
         catBar.addView(refreshBtn, rlp);
 
@@ -598,20 +696,23 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         renderCategoryChips();
 
-        // Infuse-style Mobile Continue Watching strip (auto-hidden when empty or inside a category)
+        // Infuse-style Mobile Continue Watching strip rendered INSIDE the RecyclerView as a full-span
+        // scrolling header so it NEVER crushes the poster wall to 0dp on landscape phones!
         if (!BuildConfig.IS_TV) {
             homeContinueSection = new LinearLayout(this);
             homeContinueSection.setOrientation(LinearLayout.VERTICAL);
-            homeContinueSection.setVisibility(View.GONE);
-            homeContinueSection.setPadding(hPad, Theme.dp(this, 2), hPad, Theme.dp(this, 8));
+            homeContinueSection.setLayoutParams(new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            homeContinueSection.setPadding(Theme.dp(this, 5), Theme.dp(this, 2), Theme.dp(this, 5), Theme.dp(this, 10));
 
             LinearLayout cwHeader = new LinearLayout(this);
             cwHeader.setOrientation(LinearLayout.HORIZONTAL);
             cwHeader.setGravity(Gravity.CENTER_VERTICAL);
             cwHeader.addView(Theme.makeTitle(this, "继续观看", 14.5f),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView allBtn = Theme.makeMuted(this, "全部 ›", 12f);
+            TextView allBtn = Theme.makeMuted(this, "全部 ›", 12.5f);
             allBtn.setTextColor(Theme.ACCENT_AMBER_SOFT);
+            allBtn.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10));
             allBtn.setOnClickListener(v -> switchTab(TAB_LIBRARY));
             cwHeader.addView(allBtn);
             homeContinueSection.addView(cwHeader);
@@ -623,12 +724,8 @@ public class MainActivity extends AppCompatActivity {
             cwScroll.addView(homeContinueRow);
             LinearLayout.LayoutParams cwsLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            cwsLp.topMargin = Theme.dp(this, 6);
+            cwsLp.topMargin = Theme.dp(this, 4);
             homeContinueSection.addView(cwScroll, cwsLp);
-
-            box.addView(homeContinueSection, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            refreshHomeContinueWatching();
         } else {
             homeContinueSection = null;
             homeContinueRow = null;
@@ -645,15 +742,24 @@ public class MainActivity extends AppCompatActivity {
         int span = Theme.responsivePosterSpan(this);
         GridLayoutManager glm = new GridLayoutManager(this, span);
         homeLayoutManager = glm;
-        rv.setLayoutManager(glm);
         homeAdapter = new PosterAdapter(homeItems, false);
+        glm.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
+            @Override
+            public int getSpanSize(int position) {
+                return homeAdapter.isHeaderPosition(position) ? glm.getSpanCount() : 1;
+            }
+        });
+        rv.setLayoutManager(glm);
         rv.setAdapter(homeAdapter);
+        if (!BuildConfig.IS_TV) {
+            refreshHomeContinueWatching();
+        }
         rv.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
             public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
                 if (dy > 0 && !loadingMore && hasMorePages && !activeCategoryId.isEmpty()) {
                     int lastVisible = glm.findLastVisibleItemPosition();
-                    if (lastVisible >= homeItems.size() - glm.getSpanCount() * 2) {
+                    if (lastVisible >= homeAdapter.getItemCount() - glm.getSpanCount() * 2) {
                         loadMoreCategoryPage();
                     }
                 }
@@ -840,23 +946,23 @@ public class MainActivity extends AppCompatActivity {
             box.addView(hsv, hlp);
         }
         sv.addView(box);
-        wrapper.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 300)));
 
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.topMargin = Theme.dp(this, 10);
-
         Button resetBtn = Theme.makeChipButton(this, "重置", false);
         Button applyBtn = Theme.makePrimaryButton(this, "应用筛选");
         footer.addView(resetBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f);
         alp.leftMargin = Theme.dp(this, 10);
         footer.addView(applyBtn, alp);
-        wrapper.addView(footer, flp);
 
         if (BuildConfig.IS_TV) {
+            int tvMaxH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.50f);
+            wrapper.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tvMaxH));
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = Theme.dp(this, 10);
+            wrapper.addView(footer, flp);
             AlertDialog dlg = Theme.makeDarkAlert(this)
                     .setTitle("分类多维筛选")
                     .setView(wrapper)
@@ -878,7 +984,7 @@ public class MainActivity extends AppCompatActivity {
             });
             dlg.show();
         } else {
-            BottomSheetDialog sheet = Theme.makeDarkSheet(this, "分类多维筛选", wrapper);
+            BottomSheetDialog sheet = Theme.makeDarkSheet(this, "分类多维筛选", null, sv, footer);
             resetBtn.setOnClickListener(v -> {
                 sheet.dismiss();
                 activeFilters.clear();
@@ -899,16 +1005,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void refreshHomeContinueWatching() {
-        if (BuildConfig.IS_TV || homeContinueSection == null || homeContinueRow == null) return;
+        if (BuildConfig.IS_TV || homeContinueSection == null || homeContinueRow == null || homeAdapter == null) return;
         if (!activeCategoryId.isEmpty()) {
-            homeContinueSection.setVisibility(View.GONE);
+            homeAdapter.setHeaderView(null);
             return;
         }
         CoreBridge.listHistory(8, 0, (ok, env, err) -> {
-            if (isFinishing() || homeContinueSection == null || homeContinueRow == null) return;
+            if (isFinishing() || homeContinueSection == null || homeContinueRow == null || homeAdapter == null) return;
             JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
             if (arr == null || arr.length() == 0 || !activeCategoryId.isEmpty()) {
-                homeContinueSection.setVisibility(View.GONE);
+                homeAdapter.setHeaderView(null);
                 return;
             }
             homeContinueRow.removeAllViews();
@@ -946,7 +1052,6 @@ public class MainActivity extends AppCompatActivity {
                 thumbWrap.addView(scrim, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 36), Gravity.BOTTOM));
 
-                // Progress bar at bottom of landscape resume card
                 if (dur > 0) {
                     float ratio = Math.max(0.04f, Math.min(1f, (float) pos / (float) dur));
                     FrameLayout track = new FrameLayout(this);
@@ -974,7 +1079,7 @@ public class MainActivity extends AppCompatActivity {
                 card.addView(tTv, tLp);
 
                 TextView subTv = Theme.makeMuted(this,
-                        (epName.isEmpty() ? "继续" : epName) + " · " + Models.formatDuration(pos), 10.5f);
+                        (epName.isEmpty() ? "继续" : epName) + " · " + Models.formatDuration(pos), 11f);
                 subTv.setSingleLine(true);
                 subTv.setEllipsize(TextUtils.TruncateAt.END);
                 Theme.applyTabularNums(subTv);
@@ -986,7 +1091,7 @@ public class MainActivity extends AppCompatActivity {
                 cLp.rightMargin = Theme.dp(this, 10);
                 homeContinueRow.addView(card, cLp);
             }
-            homeContinueSection.setVisibility(View.VISIBLE);
+            homeAdapter.setHeaderView(homeContinueSection);
         });
     }
 
@@ -1079,7 +1184,8 @@ public class MainActivity extends AppCompatActivity {
                         statusPill.setText("P" + page + " · " + homeItems.size() + "部");
                         if (homeAdapter != null) {
                             if (append && added > 0) {
-                                homeAdapter.notifyItemRangeInserted(before, added);
+                                int offset = homeAdapter.hasHeader() ? 1 : 0;
+                                homeAdapter.notifyItemRangeInserted(before + offset, added);
                             } else {
                                 homeAdapter.notifyDataSetChanged();
                             }
@@ -1103,7 +1209,7 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * FongMi Home Site Switcher:
-     * Mobile -> sleek drag-to-dismiss Dark BottomSheetDialog
+     * Mobile -> IME-safe BottomSheet with pinned Search bar + recycled RecyclerView (zero keystroke jank!)
      * TV -> Dark OLED AlertDialog with full D-Pad focus
      */
     private void showHomeSitePicker() {
@@ -1113,104 +1219,129 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-
         EditText filterEt = Theme.makeInput(this, "搜索站点名称（共 " + repo.sites.size() + " 个站）");
-        container.addView(filterEt);
+        List<Models.SiteItem> filtered = new ArrayList<>(repo.sites);
 
-        ScrollView sv = new ScrollView(this);
-        LinearLayout listHost = new LinearLayout(this);
-        listHost.setOrientation(LinearLayout.VERTICAL);
-        sv.addView(listHost);
-        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, BuildConfig.IS_TV ? 360 : 380));
-        svLp.topMargin = Theme.dp(this, 10);
-        container.addView(sv, svLp);
+        RecyclerView rv = new RecyclerView(this);
+        rv.setLayoutManager(new LinearLayoutManager(this));
+        rv.setClipToPadding(false);
 
-        final android.app.Dialog dialog;
+        final android.app.Dialog[] dialogRef = new android.app.Dialog[1];
+        RecyclerView.Adapter<RecyclerView.ViewHolder> siteAdapter = new RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+            @NonNull
+            @Override
+            public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+                LinearLayout row = new LinearLayout(parent.getContext());
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setFocusable(true);
+                row.setClickable(true);
+                row.setMinimumHeight(Theme.dp(parent.getContext(), 44));
+                row.setPadding(Theme.dp(parent.getContext(), 13), Theme.dp(parent.getContext(), 9),
+                        Theme.dp(parent.getContext(), 12), Theme.dp(parent.getContext(), 9));
+                RecyclerView.LayoutParams rLp = new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.bottomMargin = Theme.dp(parent.getContext(), 6);
+                row.setLayoutParams(rLp);
+                Theme.attachPressFeedback(row, 0.985f);
+
+                TextView nameTv = new TextView(parent.getContext());
+                nameTv.setTag("name");
+                nameTv.setTextSize(14f);
+                nameTv.setSingleLine(true);
+                nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView protoTv = new TextView(parent.getContext());
+                protoTv.setTag("proto");
+                protoTv.setTextColor(Theme.TEXT_MUTED);
+                protoTv.setTextSize(11f);
+                protoTv.setBackground(Theme.roundedRect(Theme.BG_PILL_SUBTLE, 0, 0f, 6f, parent.getContext()));
+                protoTv.setPadding(Theme.dp(parent.getContext(), 7), Theme.dp(parent.getContext(), 2),
+                        Theme.dp(parent.getContext(), 7), Theme.dp(parent.getContext(), 2));
+                LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pLp.leftMargin = Theme.dp(parent.getContext(), 8);
+                row.addView(protoTv, pLp);
+
+                ImageView check = new ImageView(parent.getContext());
+                check.setTag("check");
+                check.setImageDrawable(Icons.of(parent.getContext(), Icons.Name.CHECK, 16f, Theme.ACCENT_AMBER));
+                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                        Theme.dp(parent.getContext(), 16), Theme.dp(parent.getContext(), 16));
+                cLp.leftMargin = Theme.dp(parent.getContext(), 8);
+                row.addView(check, cLp);
+
+                return new RecyclerView.ViewHolder(row) {};
+            }
+
+            @Override
+            public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
+                Models.SiteItem s = filtered.get(position);
+                boolean isCurrent = currentSite != null && currentSite.key.equals(s.key);
+                LinearLayout row = (LinearLayout) holder.itemView;
+                row.setBackground(Theme.focusableCardBg(MainActivity.this, Theme.BG_ELEVATED, isCurrent, 12f));
+                TextView nameTv = row.findViewWithTag("name");
+                TextView protoTv = row.findViewWithTag("proto");
+                ImageView check = row.findViewWithTag("check");
+                nameTv.setText(s.name);
+                nameTv.setTextColor(isCurrent ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY);
+                nameTv.setTypeface(isCurrent ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+                protoTv.setText(s.protocolBadge());
+                check.setVisibility(isCurrent ? View.VISIBLE : View.GONE);
+                row.setOnClickListener(v -> {
+                    if (dialogRef[0] != null) dialogRef[0].dismiss();
+                    currentSite = s;
+                    HybridSpiderService.get().setHomeSite(s);
+                    homeSiteLabel.setText(s.name);
+                    Toast.makeText(MainActivity.this, "已设为首页源：" + s.name, Toast.LENGTH_SHORT).show();
+                    if (activeTab != TAB_HOME) switchTab(TAB_HOME);
+                    loadCurrentSiteHome();
+                });
+            }
+
+            @Override
+            public int getItemCount() {
+                return filtered.size();
+            }
+        };
+        rv.setAdapter(siteAdapter);
+
         if (BuildConfig.IS_TV) {
+            LinearLayout container = new LinearLayout(this);
+            container.setOrientation(LinearLayout.VERTICAL);
             container.setPadding(Theme.dp(this, 16), Theme.dp(this, 10), Theme.dp(this, 16), Theme.dp(this, 10));
-            dialog = Theme.makeDarkAlert(this)
+            container.addView(filterEt);
+            int tvListH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.50f);
+            LinearLayout.LayoutParams rvLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tvListH);
+            rvLp.topMargin = Theme.dp(this, 10);
+            container.addView(rv, rvLp);
+            dialogRef[0] = Theme.makeDarkAlert(this)
                     .setTitle("切换首页数据源（自动记住）")
                     .setView(container)
                     .setNegativeButton("取消", null)
                     .create();
         } else {
-            dialog = Theme.makeDarkSheet(this, "切换首页数据源", container);
+            dialogRef[0] = Theme.makeDarkSheet(this, "切换首页数据源", filterEt, rv, null);
         }
-
-        Runnable populate = () -> {
-            listHost.removeAllViews();
-            String q = filterEt.getText().toString().trim().toLowerCase(Locale.ROOT);
-            for (Models.SiteItem s : repo.sites) {
-                if (!q.isEmpty() && !s.name.toLowerCase(Locale.ROOT).contains(q)
-                        && !s.key.toLowerCase(Locale.ROOT).contains(q)) {
-                    continue;
-                }
-                boolean isCurrent = currentSite != null && currentSite.key.equals(s.key);
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setFocusable(true);
-                row.setClickable(true);
-                row.setBackground(Theme.focusableCardBg(this, Theme.BG_ELEVATED, isCurrent, 12f));
-                row.setPadding(Theme.dp(this, 14), Theme.dp(this, 11), Theme.dp(this, 12), Theme.dp(this, 11));
-                Theme.attachPressFeedback(row, 0.98f);
-
-                TextView nameTv = new TextView(this);
-                nameTv.setText(s.name);
-                nameTv.setTextColor(isCurrent ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY);
-                nameTv.setTextSize(14f);
-                nameTv.setTypeface(isCurrent ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-                nameTv.setSingleLine(true);
-                nameTv.setEllipsize(TextUtils.TruncateAt.END);
-                row.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-                TextView protoTv = new TextView(this);
-                protoTv.setText(s.protocolBadge());
-                protoTv.setTextColor(Theme.TEXT_MUTED);
-                protoTv.setTextSize(10.5f);
-                protoTv.setBackground(Theme.roundedRect(Theme.BG_PILL_SUBTLE, 0, 0f, 6f, this));
-                protoTv.setPadding(Theme.dp(this, 7), Theme.dp(this, 2), Theme.dp(this, 7), Theme.dp(this, 2));
-                LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                pLp.leftMargin = Theme.dp(this, 8);
-                row.addView(protoTv, pLp);
-
-                if (isCurrent) {
-                    ImageView check = new ImageView(this);
-                    check.setImageDrawable(Icons.of(this, Icons.Name.CHECK, 16f, Theme.ACCENT_AMBER));
-                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(Theme.dp(this, 16), Theme.dp(this, 16));
-                    cLp.leftMargin = Theme.dp(this, 8);
-                    row.addView(check, cLp);
-                }
-
-                row.setOnClickListener(v -> {
-                    dialog.dismiss();
-                    currentSite = s;
-                    HybridSpiderService.get().setHomeSite(s);
-                    homeSiteLabel.setText(s.name);
-                    Toast.makeText(this, "已设为首页源：" + s.name, Toast.LENGTH_SHORT).show();
-                    if (activeTab != TAB_HOME) switchTab(TAB_HOME);
-                    loadCurrentSiteHome();
-                });
-
-                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rLp.bottomMargin = Theme.dp(this, 6);
-                listHost.addView(row, rLp);
-            }
-        };
-        populate.run();
 
         filterEt.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { populate.run(); }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                String q = s.toString().trim().toLowerCase(Locale.ROOT);
+                filtered.clear();
+                for (Models.SiteItem item : repo.sites) {
+                    if (q.isEmpty() || item.name.toLowerCase(Locale.ROOT).contains(q)
+                            || item.key.toLowerCase(Locale.ROOT).contains(q)) {
+                        filtered.add(item);
+                    }
+                }
+                siteAdapter.notifyDataSetChanged();
+            }
             @Override public void afterTextChanged(Editable s) {}
         });
 
-        dialog.show();
+        dialogRef[0].show();
     }
 
     // -------------------------------------------------------------------------
@@ -1218,6 +1349,14 @@ public class MainActivity extends AppCompatActivity {
     // -------------------------------------------------------------------------
 
     private void renderSearchTab() {
+        if (cachedSearchView != null) {
+            ViewGroup parent = (ViewGroup) cachedSearchView.getParent();
+            if (parent != null) parent.removeView(cachedSearchView);
+            contentHost.addView(cachedSearchView);
+            refreshRecentSearchChipsInPlace();
+            return;
+        }
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setClipChildren(false);
@@ -1261,14 +1400,14 @@ public class MainActivity extends AppCompatActivity {
             lastSearchQuery = "";
             clearBtn.setVisibility(View.GONE);
         });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 32), Theme.dp(this, 32));
-        clp.rightMargin = Theme.dp(this, 4);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        clp.rightMargin = Theme.dp(this, 2);
         searchWrap.addView(clearBtn, clp);
 
         Button goBtn = Theme.makePrimaryButton(this, "搜索");
         goBtn.setTextSize(13.5f);
-        goBtn.setMinHeight(Theme.dp(this, 36));
-        goBtn.setMinimumHeight(Theme.dp(this, 36));
+        goBtn.setMinHeight(Theme.dp(this, 38));
+        goBtn.setMinimumHeight(Theme.dp(this, 38));
         goBtn.setPadding(Theme.dp(this, 16), Theme.dp(this, 6), Theme.dp(this, 16), Theme.dp(this, 6));
         goBtn.setOnClickListener(v -> {
             hideKeyboard(kwEt);
@@ -1297,53 +1436,36 @@ public class MainActivity extends AppCompatActivity {
         swLp.setMargins(hPad, Theme.dp(this, 12), hPad, Theme.dp(this, 6));
         box.addView(searchWrap, swLp);
 
-        // Recent Search Chips (cached off main thread + Clear history button)
-        if (!cachedRecentSearches.isEmpty()) {
-            HorizontalScrollView recScroll = new HorizontalScrollView(this);
-            recScroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout recRow = new LinearLayout(this);
-            recRow.setOrientation(LinearLayout.HORIZONTAL);
-            recRow.setPadding(hPad, Theme.dp(this, 2), hPad, Theme.dp(this, 4));
-            for (String kw : cachedRecentSearches) {
-                Button rb = Theme.makeChipButton(this, kw, false);
-                rb.setTextSize(12f);
-                rb.setMinHeight(Theme.dp(this, 30));
-                rb.setPadding(Theme.dp(this, 11), Theme.dp(this, 4), Theme.dp(this, 11), Theme.dp(this, 4));
-                rb.setOnClickListener(v -> {
-                    kwEt.setText(kw);
-                    kwEt.setSelection(kw.length());
-                    hideKeyboard(kwEt);
-                    runSearch(kw);
-                });
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.rightMargin = Theme.dp(this, 6);
-                recRow.addView(rb, lp);
-            }
-            Button clearRecBtn = Theme.makeChipButton(this, "清空", false);
-            clearRecBtn.setTextSize(11.5f);
-            clearRecBtn.setTextColor(Theme.ACCENT_RED);
-            clearRecBtn.setMinHeight(Theme.dp(this, 30));
-            clearRecBtn.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
-            clearRecBtn.setOnClickListener(v -> {
-                cachedRecentSearches.clear();
-                new Thread(() -> CoreBridge.setKvSync("android_recent_searches", "")).start();
-                renderActiveTab();
-            });
-            recRow.addView(clearRecBtn);
-            recScroll.addView(recRow);
-            box.addView(recScroll);
-        }
+        // Recent Search Chips (updated in-place without rebuilding search tab!)
+        searchRecentScrollRef = new HorizontalScrollView(this);
+        searchRecentScrollRef.setHorizontalScrollBarEnabled(false);
+        searchRecentRowRef = new LinearLayout(this);
+        searchRecentRowRef.setOrientation(LinearLayout.HORIZONTAL);
+        searchRecentRowRef.setPadding(hPad, Theme.dp(this, 2), hPad, Theme.dp(this, 4));
+        searchRecentScrollRef.addView(searchRecentRowRef);
+        box.addView(searchRecentScrollRef);
+        refreshRecentSearchChipsInPlace();
 
-        // Compact Status Line (tabular numerals)
+        // Compact Status Row (inline spinner + tabular status count)
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        searchProgress.setVisibility(View.GONE);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(Theme.dp(this, 16), Theme.dp(this, 16));
+        spLp.rightMargin = Theme.dp(this, 6);
+        statusRow.addView(searchProgress, spLp);
+
         searchStatusText = Theme.makeMuted(this,
                 searchItems.isEmpty() ? "全站并发检索当前仓库所有可用站点" : ("共找到 " + searchItems.size() + " 条结果"),
                 12f);
         Theme.applyTabularNums(searchStatusText);
+        statusRow.addView(searchStatusText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         stLp.setMargins(hPad + Theme.dp(this, 2), Theme.dp(this, 4), hPad, Theme.dp(this, 6));
-        box.addView(searchStatusText, stLp);
+        box.addView(statusRow, stLp);
 
         RecyclerView rv = new RecyclerView(this);
         rv.setClipToPadding(false);
@@ -1354,7 +1476,49 @@ public class MainActivity extends AppCompatActivity {
         searchAdapter = new PosterAdapter(searchItems, true);
         rv.setAdapter(searchAdapter);
         box.addView(rv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        cachedSearchView = box;
         contentHost.addView(box);
+    }
+
+    private void refreshRecentSearchChipsInPlace() {
+        if (searchRecentScrollRef == null || searchRecentRowRef == null) return;
+        searchRecentRowRef.removeAllViews();
+        if (cachedRecentSearches.isEmpty()) {
+            searchRecentScrollRef.setVisibility(View.GONE);
+            return;
+        }
+        searchRecentScrollRef.setVisibility(View.VISIBLE);
+        for (String kw : cachedRecentSearches) {
+            Button rb = Theme.makeChipButton(this, kw, false);
+            rb.setTextSize(12.5f);
+            rb.setMinHeight(Theme.dp(this, 38));
+            rb.setMinimumHeight(Theme.dp(this, 38));
+            rb.setPadding(Theme.dp(this, 12), Theme.dp(this, 6), Theme.dp(this, 12), Theme.dp(this, 6));
+            rb.setOnClickListener(v -> {
+                if (activeSearchInput != null) {
+                    activeSearchInput.setText(kw);
+                    activeSearchInput.setSelection(kw.length());
+                    hideKeyboard(activeSearchInput);
+                }
+                runSearch(kw);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = Theme.dp(this, 6);
+            searchRecentRowRef.addView(rb, lp);
+        }
+        Button clearRecBtn = Theme.makeChipButton(this, "清空", false);
+        clearRecBtn.setTextSize(12f);
+        clearRecBtn.setTextColor(Theme.ACCENT_RED);
+        clearRecBtn.setMinHeight(Theme.dp(this, 38));
+        clearRecBtn.setMinimumHeight(Theme.dp(this, 38));
+        clearRecBtn.setPadding(Theme.dp(this, 12), Theme.dp(this, 6), Theme.dp(this, 12), Theme.dp(this, 6));
+        clearRecBtn.setOnClickListener(v -> {
+            cachedRecentSearches.clear();
+            new Thread(() -> CoreBridge.setKvSync("android_recent_searches", "")).start();
+            refreshRecentSearchChipsInPlace();
+        });
+        searchRecentRowRef.addView(clearRecBtn);
     }
 
     private void hideKeyboard(View v) {
@@ -1410,11 +1574,13 @@ public class MainActivity extends AppCompatActivity {
         final long seq = ++searchReqSeq;
         lastSearchQuery = keyword.trim();
         saveRecentSearch(lastSearchQuery);
+        refreshRecentSearchChipsInPlace();
         if (activeSearchInput != null && !lastSearchQuery.equals(activeSearchInput.getText().toString())) {
             activeSearchInput.setText(lastSearchQuery);
         }
         searchItems.clear();
         if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
+        if (searchProgress != null) searchProgress.setVisibility(View.VISIBLE);
         if (searchStatusText != null) searchStatusText.setText("正在全站搜索「" + lastSearchQuery + "」...");
 
         HybridSpiderService.get().searchAllSites(this, lastSearchQuery, null, false, new HybridSpiderService.SearchStreamCallback() {
@@ -1432,6 +1598,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onComplete(int totalItems, int doneSites, int totalSites) {
                 if (isFinishing() || seq != searchReqSeq) return;
+                if (searchProgress != null) searchProgress.setVisibility(View.GONE);
                 if (searchStatusText != null) {
                     if (searchItems.isEmpty()) {
                         searchStatusText.setText("未找到「" + lastSearchQuery + "」相关结果，可尝试简化片名或更换订阅仓");
@@ -1444,65 +1611,125 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 3: Watch History & Favorites (Structured Poster Rows)
+    // Tab 3: Watch History & Favorites (Apple HIG Segmented Control + Safe Delete)
     // -------------------------------------------------------------------------
 
     private void renderLibraryTab() {
+        FrameLayout centerWrap = new FrameLayout(this);
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setClipChildren(false);
         box.setClipToPadding(false);
         int pad = Theme.dp(this, BuildConfig.IS_TV ? 24 : 14);
-        box.setPadding(pad, Theme.dp(this, 14), pad, Theme.dp(this, 28));
+        box.setPadding(pad, Theme.dp(this, 12), pad, Theme.dp(this, 28));
 
-        LinearLayout histHeader = new LinearLayout(this);
-        histHeader.setOrientation(LinearLayout.HORIZONTAL);
-        histHeader.setGravity(Gravity.CENTER_VERTICAL);
-        histHeader.addView(Theme.makeTitle(this, "观看历史", 17f),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button clearHistBtn = Theme.makeChipButton(this, "清空历史", false);
-        clearHistBtn.setTextSize(11.5f);
+        // Top Segmented Control (观看历史 | 我的收藏) + contextual Clear History button
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout segTrack = new LinearLayout(this);
+        segTrack.setOrientation(LinearLayout.HORIZONTAL);
+        segTrack.setBackground(Theme.roundedRect(0x14FFFFFF, 0x1AFFFFFF, 0.6f, 11f, this));
+        int sp = Theme.dp(this, 3);
+        segTrack.setPadding(sp, sp, sp, sp);
+
+        TextView histSeg = new TextView(this);
+        histSeg.setText("观看历史");
+        histSeg.setTextSize(13f);
+        histSeg.setGravity(Gravity.CENTER);
+        histSeg.setFocusable(true);
+        histSeg.setClickable(true);
+        TextView favSeg = new TextView(this);
+        favSeg.setText("我的收藏");
+        favSeg.setTextSize(13f);
+        favSeg.setGravity(Gravity.CENTER);
+        favSeg.setFocusable(true);
+        favSeg.setClickable(true);
+
+        segTrack.addView(histSeg, new LinearLayout.LayoutParams(0, Theme.dp(this, 34), 1f));
+        segTrack.addView(favSeg, new LinearLayout.LayoutParams(0, Theme.dp(this, 34), 1f));
+        topBar.addView(segTrack, new LinearLayout.LayoutParams(0, Theme.dp(this, 40), 1f));
+
+        Button clearHistBtn = Theme.makeChipButton(this, "清空", false);
+        libraryClearHistBtnRef = clearHistBtn;
+        clearHistBtn.setTextSize(12f);
         clearHistBtn.setTextColor(Theme.ACCENT_RED);
-        clearHistBtn.setMinHeight(Theme.dp(this, 30));
-        clearHistBtn.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
         clearHistBtn.setOnClickListener(v -> Theme.makeDarkAlert(this)
                 .setTitle("清空观看历史")
                 .setMessage("确定清空全部观看记录吗？")
                 .setPositiveButton("清空", (d, w) -> CoreBridge.clearHistory((ok, env, err) -> {
                     Toast.makeText(this, ok ? "已清空观看历史" : ("清空失败: " + err), Toast.LENGTH_SHORT).show();
-                    if (activeTab == TAB_LIBRARY) renderActiveTab();
+                    refreshLibraryListsInPlace();
                 }))
                 .setNegativeButton("取消", null)
                 .show());
-        histHeader.addView(clearHistBtn);
-        box.addView(histHeader);
+        LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chLp.leftMargin = Theme.dp(this, 8);
+        topBar.addView(clearHistBtn, chLp);
+        box.addView(topBar);
 
         LinearLayout histList = new LinearLayout(this);
         histList.setOrientation(LinearLayout.VERTICAL);
+        libraryHistListRef = histList;
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = Theme.dp(this, 10);
-        hlp.bottomMargin = Theme.dp(this, 22);
+        hlp.topMargin = Theme.dp(this, 12);
         box.addView(histList, hlp);
 
-        box.addView(Theme.makeTitle(this, "我的收藏", 17f));
         LinearLayout favList = new LinearLayout(this);
         favList.setOrientation(LinearLayout.VERTICAL);
+        libraryFavListRef = favList;
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.topMargin = Theme.dp(this, 10);
+        flp.topMargin = Theme.dp(this, 12);
         box.addView(favList, flp);
 
+        Runnable applySeg = () -> {
+            boolean isHist = (librarySegment == 0);
+            histSeg.setBackground(Theme.focusableCardBg(this, Color.TRANSPARENT, isHist, 8f));
+            histSeg.setTextColor(isHist ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_SECONDARY);
+            histSeg.setTypeface(isHist ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            favSeg.setBackground(Theme.focusableCardBg(this, Color.TRANSPARENT, !isHist, 8f));
+            favSeg.setTextColor(!isHist ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_SECONDARY);
+            favSeg.setTypeface(!isHist ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            histList.setVisibility(isHist ? View.VISIBLE : View.GONE);
+            favList.setVisibility(!isHist ? View.VISIBLE : View.GONE);
+            clearHistBtn.setVisibility(isHist && histList.getChildCount() > 0 && histList.getTag() != null ? View.VISIBLE : View.GONE);
+        };
+        histSeg.setOnClickListener(v -> { librarySegment = 0; applySeg.run(); });
+        favSeg.setOnClickListener(v -> { librarySegment = 1; applySeg.run(); });
+        applySeg.run();
+
+        refreshLibraryListsInPlace();
+
+        int colW = Theme.screenWidthDp(this) >= 720
+                ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 680))
+                : ViewGroup.LayoutParams.MATCH_PARENT;
+        sv.addView(box, new FrameLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        centerWrap.addView(sv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        contentHost.addView(centerWrap);
+    }
+
+    private void refreshLibraryListsInPlace() {
+        if (libraryHistListRef == null || libraryFavListRef == null) return;
         CoreBridge.listHistory(30, 0, (ok, env, err) -> {
-            histList.removeAllViews();
+            if (isFinishing() || libraryHistListRef == null) return;
+            libraryHistListRef.removeAllViews();
             JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
             if (arr == null || arr.length() == 0) {
-                clearHistBtn.setVisibility(View.GONE);
-                histList.addView(Theme.makeMuted(this, "暂无观看记录，播放影片后自动同步续播进度。", 13f));
+                libraryHistListRef.setTag(null);
+                if (libraryClearHistBtnRef != null) libraryClearHistBtnRef.setVisibility(View.GONE);
+                libraryHistListRef.addView(Theme.makeMuted(this, "暂无观看记录，播放影片后自动同步续播进度。", 13f));
                 return;
             }
-            clearHistBtn.setVisibility(View.VISIBLE);
+            libraryHistListRef.setTag(Boolean.TRUE);
+            if (libraryClearHistBtnRef != null) {
+                libraryClearHistBtnRef.setVisibility(librarySegment == 0 ? View.VISIBLE : View.GONE);
+            }
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject h = arr.optJSONObject(i);
                 if (h == null) continue;
@@ -1515,20 +1742,26 @@ public class MainActivity extends AppCompatActivity {
                 long pos = h.optLong("position_ms", 0L);
                 String poster = h.isNull("poster") ? "" : h.optString("poster", "");
                 String sub = (epName.isEmpty() ? "继续观看" : epName) + "  ·  " + Models.formatDuration(pos);
-                histList.addView(makeMediaRow(title, sub, poster,
+                libraryHistListRef.addView(makeMediaRow(title, sub, poster,
                         () -> DetailActivity.launch(this, sk, vid, title, poster, playFlag, epIdx, pos),
-                        () -> CoreBridge.deleteHistory(sk, vid, (dok, denv, derr) -> {
-                            Toast.makeText(this, dok ? "已删除记录" : ("删除失败: " + derr), Toast.LENGTH_SHORT).show();
-                            if (activeTab == TAB_LIBRARY) renderActiveTab();
-                        })));
+                        () -> Theme.makeDarkAlert(this)
+                                .setTitle("删除观看记录")
+                                .setMessage("确定删除「" + title + "」的观看记录吗？")
+                                .setPositiveButton("删除", (d, w) -> CoreBridge.deleteHistory(sk, vid, (dok, denv, derr) -> {
+                                    Toast.makeText(this, dok ? "已删除记录" : ("删除失败: " + derr), Toast.LENGTH_SHORT).show();
+                                    refreshLibraryListsInPlace();
+                                }))
+                                .setNegativeButton("取消", null)
+                                .show()));
             }
         });
 
         CoreBridge.listFavorites(30, 0, (ok, env, err) -> {
-            favList.removeAllViews();
+            if (isFinishing() || libraryFavListRef == null) return;
+            libraryFavListRef.removeAllViews();
             JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
             if (arr == null || arr.length() == 0) {
-                favList.addView(Theme.makeMuted(this, "暂无收藏影片，可在详情页点击收藏按钮添加。", 13f));
+                libraryFavListRef.addView(Theme.makeMuted(this, "暂无收藏影片，可在详情页点击收藏按钮添加。", 13f));
                 return;
             }
             for (int i = 0; i < arr.length(); i++) {
@@ -1539,28 +1772,30 @@ public class MainActivity extends AppCompatActivity {
                 String title = f.optString("title", "收藏");
                 String poster = f.isNull("poster") ? "" : f.optString("poster", "");
                 String remarks = f.optString("remarks", "已收藏");
-                favList.addView(makeMediaRow(title, remarks.isEmpty() ? "已收藏" : remarks, poster,
+                libraryFavListRef.addView(makeMediaRow(title, remarks.isEmpty() ? "已收藏" : remarks, poster,
                         () -> DetailActivity.launch(this, sk, vid, title, poster, 0L),
-                        () -> {
-                            try {
-                                JSONObject payload = new JSONObject();
-                                payload.put("id", sk + "::" + vid);
-                                payload.put("site_key", sk);
-                                payload.put("vod_id", vid);
-                                payload.put("title", title);
-                                payload.put("created_at", System.currentTimeMillis() / 1000L);
-                                CoreBridge.toggleFavorite(payload.toString(), (tok, tenv, terr) -> {
-                                    Toast.makeText(this, tok ? "已移除收藏" : ("操作失败: " + terr), Toast.LENGTH_SHORT).show();
-                                    if (activeTab == TAB_LIBRARY) renderActiveTab();
-                                });
-                            } catch (Throwable ignored) {
-                            }
-                        }));
+                        () -> Theme.makeDarkAlert(this)
+                                .setTitle("移除收藏")
+                                .setMessage("确定取消收藏「" + title + "」吗？")
+                                .setPositiveButton("移除", (d, w) -> {
+                                    try {
+                                        JSONObject payload = new JSONObject();
+                                        payload.put("id", sk + "::" + vid);
+                                        payload.put("site_key", sk);
+                                        payload.put("vod_id", vid);
+                                        payload.put("title", title);
+                                        payload.put("created_at", System.currentTimeMillis() / 1000L);
+                                        CoreBridge.toggleFavorite(payload.toString(), (tok, tenv, terr) -> {
+                                            Toast.makeText(this, tok ? "已移除收藏" : ("操作失败: " + terr), Toast.LENGTH_SHORT).show();
+                                            refreshLibraryListsInPlace();
+                                        });
+                                    } catch (Throwable ignored) {
+                                    }
+                                })
+                                .setNegativeButton("取消", null)
+                                .show()));
             }
         });
-
-        sv.addView(box);
-        contentHost.addView(sv);
     }
 
     private View makeMediaRow(String title, String subtitle, String poster, Runnable onClick, Runnable onDelete) {
@@ -1607,7 +1842,7 @@ public class MainActivity extends AppCompatActivity {
         if (onDelete != null) {
             ImageView delIv = Theme.makeIconButton(this, Icons.Name.TRASH, Theme.TEXT_MUTED, Theme.BG_PILL_SUBTLE, "删除");
             delIv.setOnClickListener(v -> onDelete.run());
-            row.addView(delIv, new LinearLayout.LayoutParams(Theme.dp(this, 32), Theme.dp(this, 32)));
+            row.addView(delIv, new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40)));
         }
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -1661,14 +1896,14 @@ public class MainActivity extends AppCompatActivity {
         importCard.addView(importBtn, ibLp);
         box.addView(importCard);
 
-        // Section 1.5: Cloud-Drive Pre-Configuration (Quark / UC / Ali / 115 / Baidu / TianYi / 123 / Bili)
+        // Section 1.5: Cloud-Drive Pre-Configuration (One-tap QR Login + Manual Cookie/Token)
         CloudDriveStore.Config cloudCfg = CloudDriveStore.get().getCached();
         int cloudCount = cloudCfg.configuredCount();
         LinearLayout cloudCard = makeSectionCard(
-                "网盘账号预配置（夸克 / UC / 阿里 / 115 等）",
+                "网盘账号配置（支持扫码登录）",
                 cloudCount > 0
-                        ? ("已提前配置 " + cloudCount + " 项凭据，自动同步给玩偶/聚剧等网盘爬虫与 /file/tokenm.json")
-                        : "提前填入夸克、UC、阿里云盘、115 等 Cookie/Token，看 4K 网盘源免反复扫码");
+                        ? ("已配置 " + cloudCount + " 项网盘凭据 · 点击下方按钮一键扫码登录或更新，自动同步至爬虫")
+                        : "支持夸克 / UC / 阿里云盘 / 115 / B站一键扫码登录，免手动复制 Cookie");
 
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
@@ -1688,7 +1923,13 @@ public class MainActivity extends AppCompatActivity {
         srLp.topMargin = Theme.dp(this, 10);
         cloudCard.addView(chipScroll, srLp);
 
-        Button editCloudBtn = Theme.makeChipButton(this, cloudCount > 0 ? "管理 / 修改网盘 Cookie" : "立即配置夸克 / UC 等网盘", true);
+        View qrQuickBar = buildCloudQrQuickStrip(cloudCfg, provider -> showCloudQrLoginDialog(provider, null));
+        LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qrLp.topMargin = Theme.dp(this, 10);
+        cloudCard.addView(qrQuickBar, qrLp);
+
+        Button editCloudBtn = Theme.makeChipButton(this, cloudCount > 0 ? "手动管理 / 编辑全部网盘 Cookie" : "手动填写更多网盘（百度 / 天翼 / 123）", false);
         editCloudBtn.setOnClickListener(v -> showCloudDriveEditor());
         LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1816,52 +2057,62 @@ public class MainActivity extends AppCompatActivity {
         lcLp.topMargin = Theme.dp(this, 14);
         box.addView(liveCard, lcLp);
 
-        // Section 4: Android LAN T4 Spider Bridge (for Mac / Windows / iOS Dragonfly clients)
+        // Section 4: Unified LAN Push & Android Spider Bridge (single address + Save PIN + Bridge toggle!)
         boolean bridgeOn = LocalProxyServer.isLanBridgeEnabled();
-        String bridgeUrl = LocalProxyServer.getLanBaseUrl(this);
-        LinearLayout bridgeCard = makeSectionCard(
-                "局域网安卓爬虫桥（供 Mac / Win / iOS 调用）",
+        String lanUrl = LocalProxyServer.getLanBaseUrl(this);
+        LinearLayout lanCard = makeSectionCard(
+                "局域网互联（推送与爬虫桥）",
                 bridgeOn
-                        ? ("运行中 · 同局域网桌面/iOS 端填入下方地址即可运行本机全部 JAR 爬虫")
-                        : "开启后，同一 Wi-Fi 下的 Mac / Windows / iOS 版 Dragonfly 可直接调用本机 TVBox JAR 源");
+                        ? "推送与爬虫桥运行中 · 浏览器访问可推送配置/网盘 Cookie"
+                        : "浏览器访问可推送配置/搜片词/网盘 Cookie，也可按需开启局域网爬虫桥");
 
-        LinearLayout bAddrRow = new LinearLayout(this);
-        bAddrRow.setOrientation(LinearLayout.HORIZONTAL);
-        bAddrRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView bUrlTv = new TextView(this);
-        bUrlTv.setText(bridgeUrl);
-        bUrlTv.setTextColor(bridgeOn ? Theme.ACCENT_GREEN : Theme.TEXT_MUTED);
-        bUrlTv.setTextSize(13f);
-        bUrlTv.setTypeface(Typeface.MONOSPACE);
-        bUrlTv.setSingleLine(true);
-        bUrlTv.setEllipsize(TextUtils.TruncateAt.END);
-        bAddrRow.addView(bUrlTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout lanRow = new LinearLayout(this);
+        lanRow.setOrientation(LinearLayout.HORIZONTAL);
+        lanRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lanTv = new TextView(this);
+        lanTv.setText(lanUrl);
+        lanTv.setTextColor(bridgeOn ? Theme.ACCENT_GREEN : Theme.ACCENT_CYAN);
+        lanTv.setTextSize(13f);
+        lanTv.setTypeface(Typeface.MONOSPACE);
+        lanTv.setSingleLine(true);
+        lanTv.setEllipsize(TextUtils.TruncateAt.END);
+        lanRow.addView(lanTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button copyBridgeBtn = Theme.makeChipButton(this, "复制地址", false);
-        copyBridgeBtn.setOnClickListener(v -> {
+        Button copyLanBtn = Theme.makeChipButton(this, "复制地址", false);
+        copyLanBtn.setOnClickListener(v -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Dragonfly LAN Bridge", bridgeUrl));
-                    Toast.makeText(this, "已复制爬虫桥地址：" + bridgeUrl, Toast.LENGTH_SHORT).show();
+                    cm.setPrimaryClip(ClipData.newPlainText("Dragonfly LAN", lanUrl));
+                    Toast.makeText(this, "已复制局域网地址：" + lanUrl, Toast.LENGTH_SHORT).show();
                 }
             } catch (Throwable ignored) {
             }
         });
-        LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams cpyLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cbLp.leftMargin = Theme.dp(this, 8);
-        bAddrRow.addView(copyBridgeBtn, cbLp);
-        LinearLayout.LayoutParams baLp = new LinearLayout.LayoutParams(
+        cpyLp.leftMargin = Theme.dp(this, 8);
+        lanRow.addView(copyLanBtn, cpyLp);
+        LinearLayout.LayoutParams lanLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        baLp.topMargin = Theme.dp(this, 8);
-        bridgeCard.addView(bAddrRow, baLp);
+        lanLp.topMargin = Theme.dp(this, 8);
+        lanCard.addView(lanRow, lanLp);
 
         LinearLayout bCtrlRow = new LinearLayout(this);
         bCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
         bCtrlRow.setGravity(Gravity.CENTER_VERTICAL);
-        EditText pinEt = Theme.makeInput(this, "安全 PIN 码（可选，推荐 4–6 位）");
+        EditText pinEt = Theme.makeInput(this, "桥接 PIN 码（选填）");
         pinEt.setText(LocalProxyServer.getLanBridgePin());
+
+        Button savePinBtn = Theme.makeChipButton(this, "保存 PIN", false);
+        savePinBtn.setOnClickListener(v -> {
+            String pin = pinEt.getText().toString().trim();
+            LocalProxyServer.setLanBridgeConfig(LocalProxyServer.isLanBridgeEnabled(), pin);
+            hideKeyboard(pinEt);
+            new Thread(() -> CoreBridge.setKvSync("lan_bridge_pin", pin)).start();
+            Toast.makeText(this, pin.isEmpty() ? "已清除桥接 PIN 码" : "已保存桥接 PIN 码", Toast.LENGTH_SHORT).show();
+        });
+
         Button toggleBridgeBtn = Theme.makeChipButton(this, bridgeOn ? "关闭桥接" : "开启桥接", !bridgeOn);
         if (bridgeOn) toggleBridgeBtn.setTextColor(Theme.ACCENT_RED);
         toggleBridgeBtn.setOnClickListener(v -> {
@@ -1873,73 +2124,40 @@ public class MainActivity extends AppCompatActivity {
                 CoreBridge.setKvSync("lan_bridge_enabled", nextEnabled ? "1" : "0");
                 CoreBridge.setKvSync("lan_bridge_pin", pin);
             }).start();
-            Toast.makeText(this, nextEnabled ? "已开启局域网安卓爬虫桥" : "已关闭局域网安卓爬虫桥", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, nextEnabled ? "已开启局域网爬虫桥" : "已关闭局域网爬虫桥", Toast.LENGTH_SHORT).show();
             renderActiveTab();
         });
+
         LinearLayout.LayoutParams pEtLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pEtLp.rightMargin = Theme.dp(this, 8);
+        pEtLp.rightMargin = Theme.dp(this, 6);
         bCtrlRow.addView(pinEt, pEtLp);
+        LinearLayout.LayoutParams spBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spBtnLp.rightMargin = Theme.dp(this, 6);
+        bCtrlRow.addView(savePinBtn, spBtnLp);
         bCtrlRow.addView(toggleBridgeBtn);
         LinearLayout.LayoutParams bcrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bcrLp.topMargin = Theme.dp(this, 8);
-        bridgeCard.addView(bCtrlRow, bcrLp);
-
-        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brLp.topMargin = Theme.dp(this, 14);
-        box.addView(bridgeCard, brLp);
-
-        // Section 5: LAN Push & Engine Info
-        LinearLayout infoCard = makeSectionCard("局域网推送与内核", "手机或电脑浏览器访问下方地址，可直接推送配置、搜片词及夸克/UC 网盘 Cookie");
-        String lanUrl = LocalProxyServer.getLanBaseUrl(this);
-        LinearLayout lanRow = new LinearLayout(this);
-        lanRow.setOrientation(LinearLayout.HORIZONTAL);
-        lanRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView lanTv = new TextView(this);
-        lanTv.setText(lanUrl);
-        lanTv.setTextColor(Theme.ACCENT_CYAN);
-        lanTv.setTextSize(13.5f);
-        lanTv.setTypeface(Typeface.MONOSPACE);
-        lanTv.setSingleLine(true);
-        lanTv.setEllipsize(TextUtils.TruncateAt.END);
-        lanRow.addView(lanTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button copyLanBtn = Theme.makeChipButton(this, "复制地址", false);
-        copyLanBtn.setOnClickListener(v -> {
-            try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Dragonfly LAN Push", lanUrl));
-                    Toast.makeText(this, "已复制推送地址：" + lanUrl, Toast.LENGTH_SHORT).show();
-                }
-            } catch (Throwable ignored) {
-            }
-        });
-        LinearLayout.LayoutParams cpyLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cpyLp.leftMargin = Theme.dp(this, 8);
-        lanRow.addView(copyLanBtn, cpyLp);
-
-        LinearLayout.LayoutParams lanLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lanLp.topMargin = Theme.dp(this, 8);
-        infoCard.addView(lanRow, lanLp);
+        lanCard.addView(bCtrlRow, bcrLp);
 
         TextView verTv = Theme.makeMuted(this,
-                "Dragonfly " + BuildConfig.VERSION_NAME + " · Media3 ExoPlayer 1.5.1 · TVBox JAR · Rust Core",
+                "Dragonfly " + BuildConfig.VERSION_NAME + " · Media3 ExoPlayer · TVBox JAR · Rust Core",
                 11.5f);
         LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vLp.topMargin = Theme.dp(this, 6);
-        infoCard.addView(verTv, vLp);
+        vLp.topMargin = Theme.dp(this, 10);
+        lanCard.addView(verTv, vLp);
 
         LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         icLp.topMargin = Theme.dp(this, 14);
-        box.addView(infoCard, icLp);
+        box.addView(lanCard, icLp);
 
-        sv.addView(box);
+        int colW = Theme.screenWidthDp(this) >= 720
+                ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 680))
+                : ViewGroup.LayoutParams.MATCH_PARENT;
+        sv.addView(box, new FrameLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
         contentHost.addView(sv);
     }
 
@@ -1962,28 +2180,527 @@ public class MainActivity extends AppCompatActivity {
         row.addView(tv, lp);
     }
 
+    private interface QrProviderClick {
+        void onClick(CloudQrLogin.Provider provider);
+    }
+
+    private interface QrSuccessCallback {
+        void onSuccess(String credential);
+    }
+
+    private View buildCloudQrQuickStrip(CloudDriveStore.Config cfg, QrProviderClick onClick) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        TextView lbl = Theme.makeMuted(this, "一键扫码登录（自动获取并保存，免手动抓包）", 12f);
+        lbl.setTextColor(Theme.ACCENT_AMBER);
+        wrap.addView(lbl);
+
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        CloudQrLogin.Provider[] providers = CloudQrLogin.Provider.values();
+        for (CloudQrLogin.Provider p : providers) {
+            boolean done = isCloudProviderConfigured(cfg, p);
+            String label = p.shortLabel + "扫码" + (done ? " ✓" : "");
+            Button btn = Theme.makeChipButton(this, label, done);
+            btn.setOnClickListener(v -> onClick.onClick(p));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 40));
+            lp.rightMargin = Theme.dp(this, 8);
+            row.addView(btn, lp);
+        }
+        hsv.addView(row);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.topMargin = Theme.dp(this, 6);
+        wrap.addView(hsv, hLp);
+        return wrap;
+    }
+
+    private static boolean isCloudProviderConfigured(CloudDriveStore.Config cfg, CloudQrLogin.Provider p) {
+        if (cfg == null) return false;
+        switch (p) {
+            case QUARK: return !cfg.quarkCookie.isEmpty();
+            case UC: return !cfg.ucCookie.isEmpty();
+            case ALI: return !cfg.aliToken.isEmpty() || !cfg.aliOpenToken.isEmpty();
+            case PAN115: return !cfg.cookie115.isEmpty();
+            case BILI: return !cfg.biliCookie.isEmpty();
+            default: return false;
+        }
+    }
+
+    private int cancelActiveQrTask() {
+        final int nextGen;
+        synchronized (qrCommitLock) {
+            nextGen = qrSessionGen.incrementAndGet();
+        }
+        Call call = activeQrCall.getAndSet(null);
+        if (call != null) {
+            try {
+                call.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+        Future<?> fut = activeQrFuture.getAndSet(null);
+        if (fut != null) {
+            fut.cancel(true);
+        }
+        return nextGen;
+    }
+
+    private static String sanitizeQrUiError(Throwable err) {
+        if (err == null) return "网络连接异常，请稍后重试";
+        String msg = err.getMessage();
+        if (msg == null) return "网络连接异常，请稍后重试";
+        msg = msg.trim();
+        if (msg.isEmpty() || msg.length() > 96
+                || msg.contains("http://") || msg.contains("https://")
+                || msg.contains("{") || msg.contains("}") || msg.contains("token=")) {
+            return "网络或服务异常，请刷新二维码重试";
+        }
+        return msg;
+    }
+
+    private boolean applyAndPersistCloudQrCredential(
+            CloudQrLogin.Provider provider, String credential, int expectedGen, AtomicBoolean cancelled) {
+        boolean saved;
+        synchronized (qrCommitLock) {
+            if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != expectedGen) {
+                return false;
+            }
+            saved = CloudDriveStore.get().updateProviderCredential(
+                    getApplicationContext(), provider, credential);
+            if (!saved) {
+                return false;
+            }
+        }
+        JarLoader.get().clear();
+        Models.ActiveRepo active = HybridSpiderService.get().getActiveRepo();
+        if (active != null && !active.spiderJar.isEmpty()) {
+            JarLoader.get().preload(getApplicationContext(), active.spiderJar);
+        }
+        return true;
+    }
+
+    private void showCloudQrLoginDialog(CloudQrLogin.Provider provider, QrSuccessCallback onSuccess) {
+        if (activityDestroyed.get() || isFinishing()) return;
+        if (activeQrDialog != null && activeQrDialog.isShowing()) {
+            try {
+                activeQrDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        cancelActiveQrTask();
+
+        ScrollView outerScroll = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setGravity(Gravity.CENTER_VERTICAL);
+        root.setPadding(Theme.dp(this, 18), Theme.dp(this, 14), Theme.dp(this, 18), Theme.dp(this, 14));
+        outerScroll.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Left / Top: Pure-white quiet-zone QR box
+        FrameLayout qrFrame = new FrameLayout(this);
+        qrFrame.setBackground(Theme.roundedRect(Color.WHITE, Theme.BORDER_HAIRLINE, 0.75f, 14f, this));
+        qrFrame.setPadding(Theme.dp(this, 10), Theme.dp(this, 10), Theme.dp(this, 10), Theme.dp(this, 10));
+
+        ImageView qrImage = new ImageView(this);
+        qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrFrame.addView(qrImage, new FrameLayout.LayoutParams(Theme.dp(this, 200), Theme.dp(this, 200), Gravity.CENTER));
+
+        ProgressBar qrLoading = new ProgressBar(this);
+        qrFrame.addView(qrLoading, new FrameLayout.LayoutParams(
+                Theme.dp(this, 36), Theme.dp(this, 36), Gravity.CENTER));
+        root.addView(qrFrame);
+
+        // Right / Bottom: Info, status pill, and actions
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        TextView statusBadge = new TextView(this);
+        statusBadge.setText("正在获取二维码...");
+        statusBadge.setTextSize(12f);
+        statusBadge.setTypeface(null, Typeface.BOLD);
+        statusBadge.setTextColor(Theme.ACCENT_AMBER);
+        statusBadge.setBackground(Theme.roundedRect(Theme.BG_PILL_ACTIVE, Theme.BORDER_ACTIVE, 0.75f, 99f, this));
+        statusBadge.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.bottomMargin = Theme.dp(this, 8);
+        info.addView(statusBadge, sbLp);
+
+        TextView msgTv = Theme.makeMuted(this, "请使用 " + provider.appHint + " 扫描二维码", 13.5f);
+        msgTv.setTextColor(Theme.TEXT_PRIMARY);
+        info.addView(msgTv);
+
+        String singleDeviceTip = BuildConfig.IS_TV
+                ? ("扫码确认后自动保存 " + provider.credentialLabel + " 并热同步至爬虫，无需遥控器输入。")
+                : ("扫码确认后自动保存 " + provider.credentialLabel + "；单台手机可点「保存二维码」后在 " + provider.appHint + " 相册扫一扫。");
+        TextView tipTv = Theme.makeMuted(this, singleDeviceTip, 12f);
+        LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tipLp.topMargin = Theme.dp(this, 6);
+        tipLp.bottomMargin = Theme.dp(this, 14);
+        info.addView(tipTv, tipLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button refreshBtn = Theme.makeChipButton(this, "刷新二维码", true);
+        Button saveQrBtn = BuildConfig.IS_TV ? null : Theme.makeChipButton(this, "保存二维码", false);
+        Button copyBtn = Theme.makeChipButton(this, "复制链接", false);
+        Button closeBtn = Theme.makeChipButton(this, "关闭", false);
+
+        addSmallMargin(btnRow, refreshBtn);
+        if (saveQrBtn != null) addSmallMargin(btnRow, saveQrBtn);
+        addSmallMargin(btnRow, copyBtn);
+        btnRow.addView(closeBtn);
+
+        HorizontalScrollView btnScroll = new HorizontalScrollView(this);
+        btnScroll.setHorizontalScrollBarEnabled(false);
+        btnScroll.addView(btnRow);
+        info.addView(btnScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(info);
+
+        AlertDialog dialog = Theme.makeDarkAlert(this)
+                .setTitle(provider.displayName + " · 扫码登录")
+                .setView(outerScroll)
+                .create();
+        activeQrDialog = dialog;
+
+        Runnable applyResponsiveQrLayout = () -> {
+            if (activityDestroyed.get()) return;
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            boolean wide = BuildConfig.IS_TV || screenW > screenH;
+            int qrPx = Theme.dp(this, wide ? 184 : 216);
+
+            root.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+            ViewGroup.LayoutParams imgLp = qrImage.getLayoutParams();
+            if (imgLp != null) {
+                imgLp.width = qrPx;
+                imgLp.height = qrPx;
+                qrImage.setLayoutParams(imgLp);
+            }
+            LinearLayout.LayoutParams qfLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qfLp.gravity = Gravity.CENTER_HORIZONTAL;
+            if (wide) {
+                qfLp.rightMargin = Theme.dp(this, 18);
+                qfLp.bottomMargin = 0;
+            } else {
+                qfLp.rightMargin = 0;
+                qfLp.bottomMargin = Theme.dp(this, 14);
+            }
+            qrFrame.setLayoutParams(qfLp);
+
+            info.setGravity(wide ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+            msgTv.setGravity(wide ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+            tipTv.setGravity(wide ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+            btnRow.setGravity(wide ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+            info.setLayoutParams(wide
+                    ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            if (dialog.isShowing() && dialog.getWindow() != null) {
+                int maxW = wide
+                        ? Math.min(Theme.dp(this, 580), screenW - Theme.dp(this, 32))
+                        : Math.min(Theme.dp(this, 420), screenW - Theme.dp(this, 32));
+                dialog.getWindow().setLayout(Math.max(Theme.dp(this, 280), maxW), ViewGroup.LayoutParams.WRAP_CONTENT);
+            }
+        };
+        activeQrLayoutUpdater = applyResponsiveQrLayout;
+        applyResponsiveQrLayout.run();
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicReference<Bitmap> currentBmp = new AtomicReference<>(null);
+        AtomicReference<String> currentQrUrl = new AtomicReference<>("");
+
+        dialog.setOnDismissListener(d -> {
+            cancelled.set(true);
+            cancelActiveQrTask();
+            if (activeQrDialog == dialog) activeQrDialog = null;
+            if (activeQrLayoutUpdater == applyResponsiveQrLayout) activeQrLayoutUpdater = null;
+        });
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+
+        copyBtn.setOnClickListener(v -> {
+            String url = currentQrUrl.get();
+            if (url == null || url.isEmpty()) {
+                Toast.makeText(this, "二维码尚未就绪", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(provider.displayName + "扫码链接", url));
+                Toast.makeText(this, "已复制扫码登录链接", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        if (saveQrBtn != null) {
+            saveQrBtn.setOnClickListener(v -> {
+                Bitmap bmp = currentBmp.get();
+                if (bmp == null) {
+                    Toast.makeText(this, "二维码尚未就绪", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                qrExecutor.submit(() -> {
+                    boolean ok = saveQrBitmapToGallery(provider, bmp);
+                    handler.post(() -> {
+                        if (activityDestroyed.get()) return;
+                        Toast.makeText(
+                                this,
+                                ok ? ("已保存二维码至相册，可打开 " + provider.appHint + " 扫一扫 -> 相册识别")
+                                        : "保存二维码失败，请改用另一台设备扫码或复制链接",
+                                Toast.LENGTH_LONG).show();
+                    });
+                });
+            });
+        }
+
+        Runnable startFlow = () -> {
+            if (activityDestroyed.get() || cancelled.get()) return;
+            final int myGen = cancelActiveQrTask();
+            currentBmp.set(null);
+            currentQrUrl.set("");
+            qrImage.setImageBitmap(null);
+            qrLoading.setVisibility(View.VISIBLE);
+            statusBadge.setText("正在获取二维码...");
+            statusBadge.setTextColor(Theme.ACCENT_AMBER);
+            msgTv.setText("正在向 " + provider.displayName + " 申请登录二维码...");
+
+            Future<?> future = qrExecutor.submit(() -> {
+                try {
+                    CloudQrLogin.Session session = CloudQrLogin.startSession(provider, activeQrCall);
+                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                    Bitmap bmp = QrBitmap.generate(session.qrContent, 512);
+                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+
+                    currentBmp.set(bmp);
+                    currentQrUrl.set(session.qrContent);
+                    handler.post(() -> {
+                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                        qrLoading.setVisibility(View.GONE);
+                        qrImage.setImageBitmap(bmp);
+                        statusBadge.setText("等待扫码");
+                        statusBadge.setTextColor(Theme.ACCENT_AMBER);
+                        msgTv.setText("请使用 " + provider.appHint + " 扫描二维码");
+                    });
+
+                    long pollSleepMs = provider == CloudQrLogin.Provider.PAN115 ? 800L : 2000L;
+                    int transientErrs = 0;
+                    for (int i = 0; i < 90; i++) {
+                        try {
+                            Thread.sleep(pollSleepMs);
+                        } catch (InterruptedException ignored) {
+                            return;
+                        }
+                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                        if (session.isExpiredByClock()) {
+                            handler.post(() -> {
+                                if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                statusBadge.setText("已过期");
+                                statusBadge.setTextColor(Theme.ACCENT_RED);
+                                msgTv.setText("二维码已过期，请点击「刷新二维码」重新生成");
+                            });
+                            return;
+                        }
+
+                        try {
+                            CloudQrLogin.PollResult res = CloudQrLogin.pollOnce(session, activeQrCall);
+                            if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                            transientErrs = 0;
+                            if (res.status == CloudQrLogin.PollStatus.WAITING) {
+                                continue;
+                            }
+                            if (res.status == CloudQrLogin.PollStatus.SCANNED) {
+                                handler.post(() -> {
+                                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                    statusBadge.setText("已扫码 · 请在手机端确认");
+                                    statusBadge.setTextColor(0xFFFBBF24);
+                                    msgTv.setText("已扫描二维码，请在 " + provider.appHint + " 点击「确认登录」");
+                                });
+                                continue;
+                            }
+                            if (res.status == CloudQrLogin.PollStatus.EXPIRED
+                                    || res.status == CloudQrLogin.PollStatus.CANCELLED) {
+                                String expiredMsg = res.status == CloudQrLogin.PollStatus.CANCELLED
+                                        ? "已在手机端取消授权，请点击「刷新二维码」重试"
+                                        : "二维码已过期，请点击「刷新二维码」重新生成";
+                                handler.post(() -> {
+                                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                    statusBadge.setText(res.status == CloudQrLogin.PollStatus.CANCELLED ? "已取消" : "已过期");
+                                    statusBadge.setTextColor(Theme.ACCENT_RED);
+                                    msgTv.setText(expiredMsg);
+                                });
+                                return;
+                            }
+                            if (res.status == CloudQrLogin.PollStatus.CONFIRMED) {
+                                boolean saved = applyAndPersistCloudQrCredential(
+                                        provider, res.credential, myGen, cancelled);
+                                if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                if (!saved) {
+                                    handler.post(() -> {
+                                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                        statusBadge.setText("保存失败");
+                                        statusBadge.setTextColor(Theme.ACCENT_RED);
+                                        msgTv.setText("扫码已确认，但本地写入失败，请点击「刷新二维码」重试");
+                                    });
+                                    return;
+                                }
+                                String hint = !res.accountHint.isEmpty() ? ("（" + res.accountHint + "）") : "";
+                                String okMsg = provider.displayName + "扫码登录成功" + hint + "，已自动保存并同步到爬虫";
+                                handler.post(() -> {
+                                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                    statusBadge.setText("登录成功 · 已自动保存");
+                                    statusBadge.setTextColor(Theme.ACCENT_GREEN);
+                                    msgTv.setText(okMsg);
+                                    if (onSuccess != null) {
+                                        onSuccess.onSuccess(res.credential);
+                                    }
+                                    if (activeTab == TAB_CONFIG) {
+                                        renderActiveTab();
+                                    }
+                                    Toast.makeText(this, okMsg, Toast.LENGTH_LONG).show();
+                                    handler.postDelayed(() -> {
+                                        if (!activityDestroyed.get() && !cancelled.get()
+                                                && qrSessionGen.get() == myGen && dialog.isShowing()) {
+                                            dialog.dismiss();
+                                        }
+                                    }, 900);
+                                });
+                                return;
+                            }
+                        } catch (Exception pollErr) {
+                            if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                            transientErrs++;
+                            if (transientErrs >= 4) {
+                                String errMsg = sanitizeQrUiError(pollErr);
+                                handler.post(() -> {
+                                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                    statusBadge.setText("轮询失败");
+                                    statusBadge.setTextColor(Theme.ACCENT_RED);
+                                    msgTv.setText("状态轮询中断：" + errMsg);
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    handler.post(() -> {
+                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                        statusBadge.setText("已超时");
+                        statusBadge.setTextColor(Theme.ACCENT_RED);
+                        msgTv.setText("扫码等待超时，请点击「刷新二维码」重新生成");
+                    });
+                } catch (Exception e) {
+                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                    String errMsg = sanitizeQrUiError(e);
+                    handler.post(() -> {
+                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                        qrLoading.setVisibility(View.GONE);
+                        statusBadge.setText("获取失败");
+                        statusBadge.setTextColor(Theme.ACCENT_RED);
+                        msgTv.setText("二维码申请失败：" + errMsg);
+                    });
+                }
+            });
+            activeQrFuture.set(future);
+        };
+
+        refreshBtn.setOnClickListener(v -> startFlow.run());
+        dialog.show();
+        applyResponsiveQrLayout.run();
+        if (BuildConfig.IS_TV) {
+            refreshBtn.requestFocus();
+        }
+        startFlow.run();
+    }
+
+    private boolean saveQrBitmapToGallery(CloudQrLogin.Provider provider, Bitmap bmp) {
+        String filename = "Dragonfly_" + provider.id + "_qr_" + System.currentTimeMillis() + ".png";
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Dragonfly");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return false;
+                boolean published = false;
+                try {
+                    boolean written = false;
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        if (os != null) {
+                            written = bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
+                        }
+                    }
+                    if (!written) {
+                        return false;
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                    int updated = getContentResolver().update(uri, done, null, null);
+                    published = (updated > 0);
+                    return published;
+                } finally {
+                    if (!published) {
+                        try {
+                            getContentResolver().delete(uri, null, null);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } else {
+                File dir = null;
+                boolean canWritePublic = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                        || ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        == PackageManager.PERMISSION_GRANTED;
+                if (canWritePublic) {
+                    File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+                    if (pub != null) {
+                        File sub = new File(pub, "Dragonfly");
+                        if (sub.exists() || sub.mkdirs()) {
+                            dir = sub;
+                        }
+                    }
+                }
+                if (dir == null) {
+                    dir = getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+                }
+                if (dir == null) dir = getFilesDir();
+                if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                File outFile = new File(dir, filename);
+                boolean ok;
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                }
+                if (ok) {
+                    MediaScannerConnection.scanFile(
+                            getApplicationContext(),
+                            new String[]{outFile.getAbsolutePath()},
+                            new String[]{"image/png"},
+                            null);
+                } else if (outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                }
+                return ok;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void showCloudDriveEditor() {
         CloudDriveStore.Config cur = CloudDriveStore.get().getCached();
         LinearLayout wrapper = new LinearLayout(this);
         wrapper.setOrientation(LinearLayout.VERTICAL);
-
-        if (BuildConfig.IS_TV) {
-            LinearLayout tvTip = new LinearLayout(this);
-            tvTip.setOrientation(LinearLayout.VERTICAL);
-            tvTip.setBackground(Theme.roundedRect(Theme.BG_PILL_ACTIVE, Theme.BORDER_ACTIVE, 0.8f, 12f, this));
-            tvTip.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
-            TextView tipTitle = Theme.makeTitle(this, "电视端推荐用手机推送网盘 Cookie（免遥控器输入）", 13.5f);
-            tipTitle.setTextColor(Theme.ACCENT_AMBER);
-            tvTip.addView(tipTitle);
-            String lanUrl = LocalProxyServer.getLanBaseUrl(this);
-            TextView tipSub = Theme.makeMuted(this, "同一 Wi-Fi 下手机浏览器访问：" + lanUrl + " 即可粘贴并一键同步夸克 / UC / 阿里凭据", 12f);
-            tipSub.setTextColor(Theme.TEXT_PRIMARY);
-            tvTip.addView(tipSub);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tlp.bottomMargin = Theme.dp(this, 10);
-            wrapper.addView(tvTip, tlp);
-        }
 
         ScrollView sv = new ScrollView(this);
         LinearLayout form = new LinearLayout(this);
@@ -2000,15 +2717,43 @@ public class MainActivity extends AppCompatActivity {
         EditText biliEt = addCloudField(form, "哔哩哔哩 Cookie（解锁高画质）", cur.biliCookie);
 
         sv.addView(form);
-        wrapper.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, BuildConfig.IS_TV ? 280 : 340)));
+
+        View pinnedQrStrip = buildCloudQrQuickStrip(cur, provider -> showCloudQrLoginDialog(provider, cred -> {
+            switch (provider) {
+                case QUARK: quarkEt.setText(cred); break;
+                case UC: ucEt.setText(cred); break;
+                case ALI:
+                    aliEt.setText(cred);
+                    aliOpenEt.setText("");
+                    break;
+                case PAN115: c115Et.setText(cred); break;
+                case BILI: biliEt.setText(cred); break;
+            }
+        }));
+
+        if (BuildConfig.IS_TV) {
+            LinearLayout tvTop = new LinearLayout(this);
+            tvTop.setOrientation(LinearLayout.VERTICAL);
+            tvTop.addView(pinnedQrStrip);
+
+            LinearLayout tvTip = new LinearLayout(this);
+            tvTip.setOrientation(LinearLayout.VERTICAL);
+            tvTip.setBackground(Theme.roundedRect(Theme.BG_PILL_ACTIVE, Theme.BORDER_ACTIVE, 0.8f, 12f, this));
+            tvTip.setPadding(Theme.dp(this, 12), Theme.dp(this, 8), Theme.dp(this, 12), Theme.dp(this, 8));
+            String lanUrl = LocalProxyServer.getLanBaseUrl(this);
+            TextView tipSub = Theme.makeMuted(this, "其他网盘（百度/天翼/123）可用手机访问 " + lanUrl + " 局域网粘贴推送", 11.5f);
+            tipSub.setTextColor(Theme.TEXT_PRIMARY);
+            tvTip.addView(tipSub);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.topMargin = Theme.dp(this, 8);
+            tlp.bottomMargin = Theme.dp(this, 8);
+            tvTop.addView(tvTip, tlp);
+            wrapper.addView(tvTop);
+        }
 
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.topMargin = Theme.dp(this, 10);
-
         Button clearBtn = Theme.makeChipButton(this, "清空全部", false);
         clearBtn.setTextColor(Theme.ACCENT_RED);
         Button saveBtn = Theme.makePrimaryButton(this, "保存并同步到爬虫");
@@ -2016,17 +2761,22 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f);
         slp.leftMargin = Theme.dp(this, 10);
         footer.addView(saveBtn, slp);
-        wrapper.addView(footer, flp);
 
         final android.app.Dialog dialog;
         if (BuildConfig.IS_TV) {
+            int tvFormH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.36f);
+            wrapper.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, tvFormH));
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = Theme.dp(this, 10);
+            wrapper.addView(footer, flp);
             wrapper.setPadding(Theme.dp(this, 16), Theme.dp(this, 10), Theme.dp(this, 16), Theme.dp(this, 10));
             dialog = Theme.makeDarkAlert(this)
-                    .setTitle("网盘账号预配置")
+                    .setTitle("网盘账号预配置（支持扫码登录）")
                     .setView(wrapper)
                     .create();
         } else {
-            dialog = Theme.makeDarkSheet(this, "网盘账号预配置", wrapper);
+            dialog = Theme.makeDarkSheet(this, "网盘账号预配置", pinnedQrStrip, sv, footer);
         }
 
         clearBtn.setOnClickListener(v -> {
@@ -2054,13 +2804,22 @@ public class MainActivity extends AppCompatActivity {
             next.biliCookie = biliEt.getText().toString().trim();
             dialog.dismiss();
             new Thread(() -> {
-                CloudDriveStore.get().save(getApplicationContext(), next);
+                boolean saved = CloudDriveStore.get().save(getApplicationContext(), next);
+                if (!saved) {
+                    handler.post(() -> {
+                        if (!activityDestroyed.get()) {
+                            Toast.makeText(this, "保存网盘凭据失败，请重试", Toast.LENGTH_LONG).show();
+                        }
+                    });
+                    return;
+                }
                 JarLoader.get().clear();
                 Models.ActiveRepo active = HybridSpiderService.get().getActiveRepo();
                 if (active != null && !active.spiderJar.isEmpty()) {
                     JarLoader.get().preload(getApplicationContext(), active.spiderJar);
                 }
                 handler.post(() -> {
+                    if (activityDestroyed.get()) return;
                     Toast.makeText(this, "已保存 " + next.configuredCount() + " 项网盘凭据并热同步到爬虫", Toast.LENGTH_SHORT).show();
                     if (activeTab == TAB_CONFIG) renderActiveTab();
                 });
@@ -2298,6 +3057,29 @@ public class MainActivity extends AppCompatActivity {
             this.showSiteBadge = showSiteBadge;
         }
 
+        private static final int TYPE_HEADER = 0;
+        private static final int TYPE_ITEM = 1;
+        private View headerView;
+
+        void setHeaderView(View header) {
+            if (this.headerView == header) return;
+            this.headerView = header;
+            notifyDataSetChanged();
+        }
+
+        boolean hasHeader() {
+            return headerView != null;
+        }
+
+        boolean isHeaderPosition(int pos) {
+            return headerView != null && pos == 0;
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            return isHeaderPosition(position) ? TYPE_HEADER : TYPE_ITEM;
+        }
+
         final class VH extends RecyclerView.ViewHolder {
             final ImageView cover;
             final TextView badgeTop;
@@ -2305,7 +3087,7 @@ public class MainActivity extends AppCompatActivity {
             final TextView badgeBottom;
             final TextView title;
 
-            VH(LinearLayout itemRoot, ImageView cover, TextView badgeTop, View bottomScrim, TextView badgeBottom, TextView title) {
+            VH(View itemRoot, ImageView cover, TextView badgeTop, View bottomScrim, TextView badgeBottom, TextView title) {
                 super(itemRoot);
                 this.cover = cover;
                 this.badgeTop = badgeTop;
@@ -2318,6 +3100,12 @@ public class MainActivity extends AppCompatActivity {
         @NonNull
         @Override
         public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            if (viewType == TYPE_HEADER) {
+                FrameLayout holder = new FrameLayout(parent.getContext());
+                holder.setLayoutParams(new RecyclerView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                return new VH(holder, null, null, null, null, null);
+            }
             Context ctx = parent.getContext();
             LinearLayout card = new LinearLayout(ctx);
             card.setOrientation(LinearLayout.VERTICAL);
@@ -2350,9 +3138,9 @@ public class MainActivity extends AppCompatActivity {
             imgFrame.addView(bottomScrim, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(ctx, 44), Gravity.BOTTOM));
 
-            // Compact single-line dark frosted site badge (never wraps into 2 lines over faces!)
+            // Compact single-line dark frosted site badge (>=11sp Apple HIG legibility floor!)
             TextView badgeTop = new TextView(ctx);
-            badgeTop.setTextSize(9.5f);
+            badgeTop.setTextSize(11f);
             badgeTop.setTextColor(Theme.TEXT_PRIMARY);
             badgeTop.setTypeface(Typeface.DEFAULT_BOLD);
             badgeTop.setSingleLine(true);
@@ -2366,9 +3154,9 @@ public class MainActivity extends AppCompatActivity {
             btLp.setMargins(bm, bm, bm, 0);
             imgFrame.addView(badgeTop, btLp);
 
-            // Crisp single-line remark / rating over eased scrim
+            // Crisp single-line remark / rating over eased scrim (>=11sp!)
             TextView badgeBottom = new TextView(ctx);
-            badgeBottom.setTextSize(10f);
+            badgeBottom.setTextSize(11f);
             badgeBottom.setTextColor(Theme.TEXT_PRIMARY);
             badgeBottom.setTypeface(Typeface.DEFAULT_BOLD);
             badgeBottom.setSingleLine(true);
@@ -2408,7 +3196,19 @@ public class MainActivity extends AppCompatActivity {
 
         @Override
         public void onBindViewHolder(@NonNull VH holder, int position) {
-            Models.VodItem item = data.get(position);
+            if (isHeaderPosition(position)) {
+                FrameLayout host = (FrameLayout) holder.itemView;
+                host.removeAllViews();
+                if (headerView != null) {
+                    ViewGroup oldParent = (ViewGroup) headerView.getParent();
+                    if (oldParent != null) oldParent.removeView(headerView);
+                    host.addView(headerView, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+                return;
+            }
+            int dataIdx = position - (headerView != null ? 1 : 0);
+            Models.VodItem item = data.get(dataIdx);
             holder.title.setText(item.title);
             ImageHelper.loadPoster(holder.cover, item.poster, item.title);
             if (showSiteBadge && !item.siteName.isEmpty()) {
@@ -2433,12 +3233,23 @@ public class MainActivity extends AppCompatActivity {
 
         @Override
         public int getItemCount() {
-            return data.size();
+            return data.size() + (headerView != null ? 1 : 0);
         }
     }
 
     @Override
     protected void onDestroy() {
+        activityDestroyed.set(true);
+        cancelActiveQrTask();
+        if (activeQrDialog != null && activeQrDialog.isShowing()) {
+            try {
+                activeQrDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        activeQrDialog = null;
+        activeQrLayoutUpdater = null;
+        qrExecutor.shutdownNow();
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

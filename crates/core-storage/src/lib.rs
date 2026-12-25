@@ -786,6 +786,113 @@ impl Storage {
         self.set_kv(key, encrypted).await
     }
 
+    /// Atomically encrypts and persists multiple secret KV pairs inside a single SQLite
+    /// transaction so multi-key credential updates either all commit or all roll back.
+    pub async fn set_secret_kv_batch(&self, entries: &[(&str, &str)]) -> Result<(), AppError> {
+        self.set_secret_kv_batch_guarded(entries, || true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Atomically encrypts and persists multiple secret KV pairs inside a single SQLite
+    /// transaction only if `should_commit()` returns `true` while holding `commit_lock`.
+    /// Because `commit_lock` stays held across `should_commit()` and `tx.commit()`, concurrent
+    /// cancellation on the same lock cannot interleave between the check and SQLite commit.
+    pub async fn set_secret_kv_batch_locked<F>(
+        &self,
+        entries: &[(&str, &str)],
+        commit_lock: Arc<std::sync::Mutex<()>>,
+        should_commit: F,
+    ) -> Result<bool, AppError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        if entries.is_empty() {
+            let _guard = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(should_commit());
+        }
+        let mut encrypted_pairs = Vec::with_capacity(entries.len());
+        for (k, plaintext) in entries {
+            let encrypted = format!("{SECRET_PREFIX}{}", self.cipher.encrypt(plaintext)?);
+            encrypted_pairs.push(((*k).to_string(), encrypted));
+        }
+        self.run_blocking(move |conn| {
+            let _guard = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !should_commit() {
+                return Ok(false);
+            }
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO kv_settings (key, value)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    )
+                    .map_err(map_sql_err)?;
+                for (k, v) in &encrypted_pairs {
+                    stmt.execute(params![k, v]).map_err(map_sql_err)?;
+                }
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Atomically encrypts and persists multiple secret KV pairs inside a single SQLite
+    /// transaction only if `should_commit()` returns `true` inside the blocking SQLite section.
+    /// Returns `Ok(true)` if committed, `Ok(false)` if aborted by the guard before writing.
+    pub async fn set_secret_kv_batch_guarded<F>(
+        &self,
+        entries: &[(&str, &str)],
+        should_commit: F,
+    ) -> Result<bool, AppError>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        self.set_secret_kv_batch_locked(entries, Arc::new(std::sync::Mutex::new(())), should_commit)
+            .await
+    }
+
+    /// Atomically persists a mixed batch of KV settings in a single SQLite transaction,
+    /// encrypting every key matching `cloud_*` at rest and storing other keys plainly.
+    pub async fn set_kv_batch_auto_secret(
+        &self,
+        entries: &[(String, String)],
+    ) -> Result<(), AppError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let stored = if k.starts_with("cloud_") {
+                format!("{SECRET_PREFIX}{}", self.cipher.encrypt(v)?)
+            } else {
+                v.clone()
+            };
+            prepared.push((k.clone(), stored));
+        }
+        self.run_blocking(move |conn| {
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO kv_settings (key, value)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    )
+                    .map_err(map_sql_err)?;
+                for (k, v) in &prepared {
+                    stmt.execute(params![k, v]).map_err(map_sql_err)?;
+                }
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Reads and decrypts a secret previously stored with [`Self::set_secret_kv`].
     /// Transparently supports legacy records encrypted with the pre-v2 fallback key.
     pub async fn get_secret_kv(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -2008,5 +2115,49 @@ mod tests {
         assert!(!dev_b.is_favorite("cms", "42").await.unwrap());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn set_secret_kv_batch_commits_atomically() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .set_secret_kv_batch(&[
+                ("cloud_ali_token", "rt_new_123"),
+                ("cloud_ali_open_token", ""),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_secret_kv("cloud_ali_token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt_new_123")
+        );
+        assert_eq!(
+            storage
+                .get_secret_kv("cloud_ali_open_token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+
+        // Guard returning false must leave SQLite untouched
+        let lock = Arc::new(std::sync::Mutex::new(()));
+        let committed = storage
+            .set_secret_kv_batch_locked(&[("cloud_ali_token", "stale_overwrite")], lock, || false)
+            .await
+            .unwrap();
+        assert!(!committed);
+        assert_eq!(
+            storage
+                .get_secret_kv("cloud_ali_token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rt_new_123")
+        );
     }
 }

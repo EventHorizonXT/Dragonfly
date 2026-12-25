@@ -20,9 +20,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.ViewCompat;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
@@ -90,6 +92,19 @@ public class DetailActivity extends AppCompatActivity {
     private FrameLayout activityRoot;
     private ViewGroup mainContentContainer;
     private FrameLayout previewFrameRef;
+    private LinearLayout heroRowRef;
+    private LinearLayout infoColRef;
+    private LinearLayout topSafeOverlayRef;
+    private LinearLayout wideNavRowRef;
+    private View statusBarSpacerRef;
+    private LinearLayout outerLayoutRef;
+    private LinearLayout bodyLayoutRef;
+    private ImageView previewMuteBtn;
+    private ImageView previewPlayBtn;
+    private TextView synopsisToggleView;
+    private boolean previewMuted = false;
+    private boolean pausedByLifecycle = false;
+    private boolean inForeground = false;
     private boolean isWideHeroLayout = false;
     private FrameLayout qrOverlayScrim;
     private View qrReturnFocusView;
@@ -152,6 +167,17 @@ public class DetailActivity extends AppCompatActivity {
         if (initialTitle == null) initialTitle = "影片详情";
         if (preferredPlayFlag == null) preferredPlayFlag = "";
 
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (qrOverlayScrim != null) {
+                    dismissCenteredQrOverlay();
+                    return;
+                }
+                finish();
+            }
+        });
+
         buildUi();
         loadDetailFor(currentSiteKey, currentVodId);
     }
@@ -159,9 +185,19 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        inForeground = true;
         if (launchedFullscreen && detail != null && !detail.playLines.isEmpty()) {
             launchedFullscreen = false;
+            pausedByLifecycle = false;
             syncLatestHistoryAndResumePreview();
+        } else if (pausedByLifecycle) {
+            pausedByLifecycle = false;
+            if (previewPlayer != null) {
+                previewPlayer.play();
+                syncPreviewControlIcons();
+            } else if (!previewResolvedUrl.isEmpty() && !ImageHelper.looksLikeQrImageUrl(previewResolvedUrl)) {
+                startPreviewExo(previewResolvedUrl, previewHeaders, false);
+            }
         }
     }
 
@@ -255,7 +291,7 @@ public class DetailActivity extends AppCompatActivity {
         previewFrame.addView(previewLoading, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-        // Bottom overlay bar inside preview: status hint + fullscreen expand icon
+        // Bottom overlay bar inside preview: status hint + inline Play/Pause + Mute + Fullscreen
         LinearLayout previewBotRow = new LinearLayout(this);
         previewBotRow.setOrientation(LinearLayout.HORIZONTAL);
         previewBotRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -269,77 +305,82 @@ public class DetailActivity extends AppCompatActivity {
         previewHint.setEllipsize(TextUtils.TruncateAt.END);
         previewBotRow.addView(previewHint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        if (!BuildConfig.IS_TV) {
+            previewPlayBtn = Theme.makeIconButton(this, Icons.Name.PAUSE, Theme.TEXT_PRIMARY, 0x80090C12, "暂停或继续预览");
+            previewPlayBtn.setOnClickListener(v -> {
+                if (previewPlayer != null) {
+                    if (previewPlayer.isPlaying()) previewPlayer.pause();
+                    else previewPlayer.play();
+                    syncPreviewControlIcons();
+                }
+            });
+            LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+            ppLp.leftMargin = Theme.dp(this, 6);
+            previewBotRow.addView(previewPlayBtn, ppLp);
+
+            previewMuteBtn = Theme.makeIconButton(this, Icons.Name.VOLUME_ON, Theme.TEXT_PRIMARY, 0x80090C12, "静音或取消静音");
+            previewMuteBtn.setOnClickListener(v -> {
+                previewMuted = !previewMuted;
+                if (previewPlayer != null) {
+                    previewPlayer.setVolume(previewMuted ? 0f : 1f);
+                }
+                syncPreviewControlIcons();
+            });
+            LinearLayout.LayoutParams pmLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+            pmLp.leftMargin = Theme.dp(this, 6);
+            previewBotRow.addView(previewMuteBtn, pmLp);
+        }
+
         ImageView expandBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_PRIMARY, 0x80090C12, "全屏播放");
         if (BuildConfig.IS_TV) expandBtn.setFocusable(false);
         expandBtn.setOnClickListener(v -> openFullscreenPlayer());
-        previewBotRow.addView(expandBtn, new LinearLayout.LayoutParams(Theme.dp(this, 34), Theme.dp(this, 34)));
+        LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        exLp.leftMargin = Theme.dp(this, 6);
+        previewBotRow.addView(expandBtn, exLp);
 
         previewFrame.addView(previewBotRow, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
+        // Top overlay back button inside preview (shown only in stacked mobile portrait mode)
+        topSafeOverlayRef = new LinearLayout(this);
+        topSafeOverlayRef.setOrientation(LinearLayout.HORIZONTAL);
+        topSafeOverlayRef.setGravity(Gravity.CENTER_VERTICAL);
+        topSafeOverlayRef.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 8));
+        ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x99090C12, "返回");
+        backBtn.setOnClickListener(v -> finish());
+        topSafeOverlayRef.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40)));
+        previewFrame.addView(topSafeOverlayRef, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        // Wide TV/Tablet/Landscape nav row (toggled dynamically on rotation!)
+        wideNavRowRef = new LinearLayout(this);
+        wideNavRowRef.setOrientation(LinearLayout.HORIZONTAL);
+        wideNavRowRef.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout backPill = Theme.makeIconPill(this, Icons.Name.CHEVRON_LEFT, "返回", null, false);
+        backPill.setOnClickListener(v -> finish());
+        wideNavRowRef.addView(backPill);
+        TextView pageHdr = Theme.makeMuted(this,
+                BuildConfig.IS_TV ? "影片详情 · 确认键全屏播放" : "影片详情 · 点击画面全屏播放", 13f);
+        LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        phLp.leftMargin = Theme.dp(this, 14);
+        wideNavRowRef.addView(pageHdr, phLp);
+
+        outerLayoutRef = outer;
+        outer.addView(wideNavRowRef);
+
+        // Adaptive Hero Container (seamlessly flips HORIZONTAL <-> VERTICAL on rotation without recreating player!)
+        heroRowRef = new LinearLayout(this);
+        heroRowRef.addView(previewFrame);
+        infoColRef = buildEditorialInfoColumn();
+        heroRowRef.addView(infoColRef);
+        outer.addView(heroRowRef, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         // Body Content Container
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-
-        boolean useWideHero = BuildConfig.IS_TV || Theme.screenWidthDp(this) >= 700;
-        isWideHeroLayout = useWideHero;
-        if (useWideHero) {
-            Theme.applyAllInsetsPadding(outer, BuildConfig.IS_TV ? 26 : 22, 14, BuildConfig.IS_TV ? 26 : 22, 28);
-
-            // TV / Tablet top nav row
-            LinearLayout navRow = new LinearLayout(this);
-            navRow.setOrientation(LinearLayout.HORIZONTAL);
-            navRow.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout backPill = Theme.makeIconPill(this, Icons.Name.CHEVRON_LEFT, "返回", null, false);
-            backPill.setOnClickListener(v -> finish());
-            navRow.addView(backPill);
-            TextView pageHdr = Theme.makeMuted(this,
-                    BuildConfig.IS_TV ? "影片详情 · 确认键全屏播放" : "影片详情 · 点击画面全屏播放", 13f);
-            LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            phLp.leftMargin = Theme.dp(this, 14);
-            navRow.addView(pageHdr, phLp);
-            outer.addView(navRow);
-
-            // Side-by-side cinema hero for TV and Android Tablets
-            LinearLayout hero = new LinearLayout(this);
-            hero.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.topMargin = Theme.dp(this, 16);
-
-            Theme.clipRounded(previewFrame, 14f);
-            int stageW = BuildConfig.IS_TV
-                    ? Theme.dp(this, 430)
-                    : Math.min(Theme.dp(this, 460), Math.round(getResources().getDisplayMetrics().widthPixels * 0.44f));
-            int stageH = Math.round(stageW * 9f / 16f);
-            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(stageW, stageH);
-            pfLp.rightMargin = Theme.dp(this, 22);
-            hero.addView(previewFrame, pfLp);
-
-            LinearLayout infoCol = buildEditorialInfoColumn();
-            hero.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            outer.addView(hero, hlp);
-            outer.addView(body);
-        } else {
-            LinearLayout topSafeOverlay = new LinearLayout(this);
-            topSafeOverlay.setOrientation(LinearLayout.HORIZONTAL);
-            topSafeOverlay.setGravity(Gravity.CENTER_VERTICAL);
-            topSafeOverlay.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 8));
-
-            ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x99090C12, "返回");
-            backBtn.setOnClickListener(v -> finish());
-            topSafeOverlay.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 36), Theme.dp(this, 36)));
-            previewFrame.addView(topSafeOverlay, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
-
-            int stageH = computeMobilePreviewHeightPx();
-            outer.addView(previewFrame, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, stageH));
-
-            Theme.applyBottomInsetPadding(body, 14, 16, 14, 28, false);
-            body.addView(buildEditorialInfoColumn());
-            outer.addView(body);
-        }
+        bodyLayoutRef = body;
+        outer.addView(body);
 
         // Cross-Site Source Switcher ("全站换源")
         altSourcesStatus = Theme.makeTitle(this, "全站换源", 14.5f);
@@ -395,33 +436,105 @@ public class DetailActivity extends AppCompatActivity {
         body.addView(episodesGrid, egLp);
 
         scroll.addView(outer);
-        if (useWideHero) {
-            mainContentContainer = scroll;
-            activityRoot.addView(scroll, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        } else {
-            // Pin the status-bar + display-cutout safe spacer ABOVE the ScrollView so scrolling
-            // NEVER lets video or detail content slide behind Android's status bar / punch-hole!
-            LinearLayout pinnedCol = new LinearLayout(this);
-            pinnedCol.setOrientation(LinearLayout.VERTICAL);
-            pinnedCol.setBackgroundColor(Theme.BG_CANVAS);
+        LinearLayout pinnedCol = new LinearLayout(this);
+        pinnedCol.setOrientation(LinearLayout.VERTICAL);
+        pinnedCol.setBackgroundColor(Theme.BG_CANVAS);
 
-            View statusBarSpacer = new View(this);
-            statusBarSpacer.setBackgroundColor(0xFF000000);
-            pinnedCol.addView(statusBarSpacer, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0));
-            Theme.bindStatusBarSpacer(statusBarSpacer);
+        statusBarSpacerRef = new View(this);
+        statusBarSpacerRef.setBackgroundColor(0xFF000000);
+        pinnedCol.addView(statusBarSpacerRef, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0));
+        Theme.bindStatusBarSpacer(statusBarSpacerRef);
 
-            pinnedCol.addView(scroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        pinnedCol.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-            mainContentContainer = pinnedCol;
-            activityRoot.addView(pinnedCol, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
+        mainContentContainer = pinnedCol;
+        activityRoot.addView(pinnedCol, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        applyResponsiveHeroLayout();
         setContentView(activityRoot);
         if (BuildConfig.IS_TV && fullscreenBtnRef != null) {
             fullscreenBtnRef.requestFocus();
+        }
+    }
+
+    private void syncPreviewControlIcons() {
+        if (previewPlayBtn != null && previewPlayer != null) {
+            boolean playing = previewPlayer.isPlaying();
+            previewPlayBtn.setImageDrawable(Icons.of(this, playing ? Icons.Name.PAUSE : Icons.Name.PLAY, 18f, Theme.TEXT_PRIMARY));
+        }
+        if (previewMuteBtn != null) {
+            previewMuteBtn.setImageDrawable(Icons.of(this, previewMuted ? Icons.Name.VOLUME_OFF : Icons.Name.VOLUME_ON, 18f,
+                    previewMuted ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY));
+        }
+    }
+
+    private void applyResponsiveHeroLayout() {
+        if (heroRowRef == null || previewFrameRef == null || infoColRef == null) return;
+        int wDp = Theme.screenWidthDp(this);
+        int hDp = Theme.screenHeightDp(this);
+        boolean wide = BuildConfig.IS_TV || wDp >= 600;
+        isWideHeroLayout = wide;
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+
+        if (wide) {
+            if (statusBarSpacerRef != null) statusBarSpacerRef.setVisibility(View.GONE);
+            if (wideNavRowRef != null) wideNavRowRef.setVisibility(View.VISIBLE);
+            if (topSafeOverlayRef != null) topSafeOverlayRef.setVisibility(View.GONE);
+            ViewCompat.setOnApplyWindowInsetsListener(bodyLayoutRef, null);
+            bodyLayoutRef.setPadding(0, 0, 0, 0);
+            Theme.applyAllInsetsPadding(outerLayoutRef, BuildConfig.IS_TV ? 26 : 18, 12, BuildConfig.IS_TV ? 26 : 18, 24);
+            ViewCompat.requestApplyInsets(outerLayoutRef);
+
+            heroRowRef.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams hlp = (LinearLayout.LayoutParams) heroRowRef.getLayoutParams();
+            if (hlp != null) {
+                hlp.topMargin = Theme.dp(this, hDp < 460 ? 10 : 14);
+                heroRowRef.setLayoutParams(hlp);
+            }
+
+            Theme.clipRounded(previewFrameRef, 14f);
+            int stageW = BuildConfig.IS_TV
+                    ? Theme.dp(this, 430)
+                    : Math.max(Theme.dp(this, 240), Math.min(Theme.dp(this, 460), Math.round(screenW * 0.42f)));
+            int stageH = Math.min(Math.round(stageW * 9f / 16f), Math.round(screenH * 0.62f));
+            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(stageW, stageH);
+            pfLp.rightMargin = Theme.dp(this, 18);
+            previewFrameRef.setLayoutParams(pfLp);
+
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            icLp.topMargin = 0;
+            infoColRef.setPadding(0, 0, 0, 0);
+            infoColRef.setLayoutParams(icLp);
+        } else {
+            if (statusBarSpacerRef != null) statusBarSpacerRef.setVisibility(View.VISIBLE);
+            if (wideNavRowRef != null) wideNavRowRef.setVisibility(View.GONE);
+            if (topSafeOverlayRef != null) topSafeOverlayRef.setVisibility(View.VISIBLE);
+            ViewCompat.setOnApplyWindowInsetsListener(outerLayoutRef, null);
+            outerLayoutRef.setPadding(0, 0, 0, 0);
+            Theme.applyBottomInsetPadding(bodyLayoutRef, 14, 0, 14, 28, false);
+            ViewCompat.requestApplyInsets(bodyLayoutRef);
+
+            heroRowRef.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams hlp = (LinearLayout.LayoutParams) heroRowRef.getLayoutParams();
+            if (hlp != null) {
+                hlp.topMargin = 0;
+                heroRowRef.setLayoutParams(hlp);
+            }
+
+            previewFrameRef.setClipToOutline(false);
+            int stageH = computeMobilePreviewHeightPx();
+            LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, stageH);
+            previewFrameRef.setLayoutParams(pfLp);
+
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            infoColRef.setPadding(Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14), 0);
+            infoColRef.setLayoutParams(icLp);
         }
     }
 
@@ -436,12 +549,9 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (previewFrameRef != null && !isWideHeroLayout) {
-            ViewGroup.LayoutParams lp = previewFrameRef.getLayoutParams();
-            if (lp != null) {
-                lp.height = computeMobilePreviewHeightPx();
-                previewFrameRef.setLayoutParams(lp);
-            }
+        applyResponsiveHeroLayout();
+        if (detail != null) {
+            renderEpisodes();
         }
     }
 
@@ -466,21 +576,32 @@ public class DetailActivity extends AppCompatActivity {
         synopsisView.setLineSpacing(Theme.dp(this, 3), 1f);
         synopsisView.setFocusable(BuildConfig.IS_TV);
         synopsisView.setClickable(true);
-        synopsisView.setOnClickListener(v -> {
-            synopsisExpanded = !synopsisExpanded;
-            synopsisView.setMaxLines(synopsisExpanded ? 24 : 3);
-        });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.topMargin = Theme.dp(this, 8);
         infoCol.addView(synopsisView, slp);
 
+        synopsisToggleView = Theme.makeMuted(this, "展开简介 ▾", 12f);
+        synopsisToggleView.setTextColor(Theme.ACCENT_AMBER_SOFT);
+        synopsisToggleView.setPadding(0, Theme.dp(this, 4), Theme.dp(this, 12), Theme.dp(this, 4));
+        Runnable toggleSyn = () -> {
+            synopsisExpanded = !synopsisExpanded;
+            synopsisView.setMaxLines(synopsisExpanded ? 24 : 3);
+            synopsisToggleView.setText(synopsisExpanded ? "收起简介 ▴" : "展开简介 ▾");
+        };
+        synopsisView.setOnClickListener(v -> toggleSyn.run());
+        synopsisToggleView.setOnClickListener(v -> toggleSyn.run());
+        infoCol.addView(synopsisToggleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
+        actionScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = Theme.dp(this, 14);
+        alp.topMargin = Theme.dp(this, 12);
 
         Button fullscreenBtn = Theme.makePrimaryButton(this, "全屏播放");
         fullscreenBtnRef = fullscreenBtn;
@@ -511,7 +632,8 @@ public class DetailActivity extends AppCompatActivity {
         rlp.leftMargin = Theme.dp(this, 10);
         actionRow.addView(reversePill, rlp);
 
-        infoCol.addView(actionRow, alp);
+        actionScroll.addView(actionRow);
+        infoCol.addView(actionScroll, alp);
         return infoCol;
     }
 
@@ -691,6 +813,7 @@ public class DetailActivity extends AppCompatActivity {
         String siteShort = Theme.cleanCompactSiteLabel(item.siteName);
         String label = siteShort + (item.remarks.isEmpty() ? "" : " · " + item.remarks);
         Button btn = Theme.makeChipButton(this, label, isCurrent);
+        btn.setMaxWidth(Theme.dp(this, 220));
         btn.setTag(item.siteKey + "::" + item.vodId);
         btn.setOnClickListener(v -> {
             releasePreviewPlayer();
@@ -851,6 +974,10 @@ public class DetailActivity extends AppCompatActivity {
                     return;
                 }
                 dismissCenteredQrOverlay();
+                if (!inForeground || launchedFullscreen) {
+                    pausedByLifecycle = !launchedFullscreen;
+                    return;
+                }
                 startPreviewExo(previewResolvedUrl, previewHeaders, false);
             }
 
@@ -884,41 +1011,42 @@ public class DetailActivity extends AppCompatActivity {
         scrim.setFocusable(false);
         scrim.setOnClickListener(v -> dismissCenteredQrOverlay());
 
+        boolean compactLandscape = !BuildConfig.IS_TV && Theme.screenHeightDp(this) < 480;
         LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setOrientation(compactLandscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER);
         card.setBackground(Theme.roundedRect(0xF5121723, 0x38FFFFFF, 1f, 20f, this));
-        card.setPadding(Theme.dp(this, 22), Theme.dp(this, 20), Theme.dp(this, 22), Theme.dp(this, 18));
+        card.setPadding(Theme.dp(this, compactLandscape ? 18 : 22), Theme.dp(this, compactLandscape ? 16 : 20),
+                Theme.dp(this, compactLandscape ? 18 : 22), Theme.dp(this, compactLandscape ? 16 : 18));
         card.setClickable(true);
-
-        TextView titleTv = Theme.makeTitle(this, title, 17f);
-        card.addView(titleTv);
-
-        TextView hintTv = Theme.makeMuted(this, hint, 12.5f);
-        hintTv.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = Theme.dp(this, 6);
-        hlp.bottomMargin = Theme.dp(this, 14);
-        card.addView(hintTv, hlp);
 
         FrameLayout qrFrame = new FrameLayout(this);
         qrFrame.setBackground(Theme.roundedRect(0xFFFFFFFF, 0, 0f, 14f, this));
-        qrFrame.setPadding(Theme.dp(this, 12), Theme.dp(this, 12), Theme.dp(this, 12), Theme.dp(this, 12));
+        qrFrame.setPadding(Theme.dp(this, 10), Theme.dp(this, 10), Theme.dp(this, 10), Theme.dp(this, 10));
         ImageView qrImg = new ImageView(this);
         qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
         ImageHelper.loadQrImage(qrImg, imageUrl, headers);
-        int qrPx = Theme.dp(this, BuildConfig.IS_TV ? 240 : 216);
+        int qrPx = Theme.dp(this, BuildConfig.IS_TV ? 228 : (compactLandscape ? 168 : 204));
         qrFrame.addView(qrImg, new FrameLayout.LayoutParams(qrPx, qrPx, Gravity.CENTER));
-        card.addView(qrFrame, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout infoCol = new LinearLayout(this);
+        infoCol.setOrientation(LinearLayout.VERTICAL);
+        infoCol.setGravity(compactLandscape ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+
+        TextView titleTv = Theme.makeTitle(this, title, 16.5f);
+        infoCol.addView(titleTv);
+
+        TextView hintTv = Theme.makeMuted(this, hint, 12.5f);
+        hintTv.setGravity(compactLandscape ? Gravity.START : Gravity.CENTER);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = Theme.dp(this, 6);
+        hlp.bottomMargin = Theme.dp(this, compactLandscape ? 14 : 12);
+        infoCol.addView(hintTv, hlp);
 
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brLp.topMargin = Theme.dp(this, 16);
+        btnRow.setGravity(compactLandscape ? Gravity.START : Gravity.CENTER);
 
         Button retryBtn = Theme.makePrimaryButton(this, "已扫码 · 重新加载");
         retryBtn.setId(View.generateViewId());
@@ -946,10 +1074,32 @@ public class DetailActivity extends AppCompatActivity {
         closeBtn.setNextFocusUpId(closeBtn.getId());
         closeBtn.setNextFocusDownId(closeBtn.getId());
 
-        card.addView(btnRow, brLp);
+        if (compactLandscape) {
+            LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qrLp.rightMargin = Theme.dp(this, 18);
+            card.addView(qrFrame, qrLp);
+            infoCol.addView(btnRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            card.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        } else {
+            card.addView(infoCol, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            card.addView(qrFrame, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brLp.topMargin = Theme.dp(this, 14);
+            card.addView(btnRow, brLp);
+        }
 
-        int cardW = Math.min(Theme.dp(this, 360), Math.round(getResources().getDisplayMetrics().widthPixels * 0.88f));
-        scrim.addView(card, new FrameLayout.LayoutParams(
+        int cardW = compactLandscape
+                ? Math.min(Theme.dp(this, 540), Math.round(getResources().getDisplayMetrics().widthPixels * 0.84f))
+                : Math.min(Theme.dp(this, 360), Math.round(getResources().getDisplayMetrics().widthPixels * 0.88f));
+        ScrollView qrScroll = new ScrollView(this);
+        qrScroll.setFillViewport(false);
+        qrScroll.addView(card, new FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT));
+        scrim.addView(qrScroll, new FrameLayout.LayoutParams(
                 cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         qrOverlayScrim = scrim;
@@ -972,19 +1122,11 @@ public class DetailActivity extends AppCompatActivity {
         qrReturnFocusView = null;
     }
 
-    @Override
-    public void onBackPressed() {
-        if (qrOverlayScrim != null) {
-            dismissCenteredQrOverlay();
-            return;
-        }
-        super.onBackPressed();
-    }
-
     private void startPreviewExo(String url, HashMap<String, String> headers, boolean useProxy) {
         releasePreviewPlayer();
         int prefDecoder = ExoPlayerHolder.loadPreferredDecoder(this);
         previewPlayer = ExoPlayerHolder.create(this, headers, prefDecoder);
+        previewPlayer.setVolume(previewMuted ? 0f : 1f);
         previewView.setPlayer(previewPlayer);
         ExoPlayerHolder.applySubtitleStyle(
                 previewView.getSubtitleView(),
@@ -997,9 +1139,15 @@ public class DetailActivity extends AppCompatActivity {
                     previewLoading.setVisibility(View.GONE);
                     if (previewBackdrop != null) previewBackdrop.setVisibility(View.GONE);
                     previewHint.setText("播放中 · 点击画面进入全屏");
+                    syncPreviewControlIcons();
                 } else if (state == Player.STATE_BUFFERING) {
                     previewLoading.setVisibility(View.VISIBLE);
                 }
+            }
+
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                syncPreviewControlIcons();
             }
 
             @Override
@@ -1019,7 +1167,12 @@ public class DetailActivity extends AppCompatActivity {
             resumeMs = 0L;
         }
         previewPlayer.prepare();
-        previewPlayer.play();
+        if (inForeground && !launchedFullscreen) {
+            previewPlayer.play();
+        } else {
+            previewPlayer.setPlayWhenReady(false);
+            if (!launchedFullscreen) pausedByLifecycle = true;
+        }
     }
 
     private void openFullscreenPlayer() {
@@ -1029,6 +1182,8 @@ public class DetailActivity extends AppCompatActivity {
         }
         long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
         launchedFullscreen = true;
+        playReqSeq++;
+        cancelActivePreviewResolve();
         releasePreviewPlayer();
         PlayerActivity.launch(
                 this,
@@ -1045,6 +1200,8 @@ public class DetailActivity extends AppCompatActivity {
     private void openFullscreenForEpisode(int epIdx) {
         if (detail == null || detail.playLines.isEmpty()) return;
         launchedFullscreen = true;
+        playReqSeq++;
+        cancelActivePreviewResolve();
         releasePreviewPlayer();
         PlayerActivity.launch(this, detail, selectedLineIdx, epIdx, 0L, null, null, null, null);
     }
@@ -1119,8 +1276,11 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (previewPlayer != null && previewPlayer.isPlaying()) {
+        inForeground = false;
+        if (previewPlayer != null && (previewPlayer.isPlaying() || previewPlayer.getPlayWhenReady())) {
+            pausedByLifecycle = true;
             previewPlayer.pause();
+            syncPreviewControlIcons();
         }
     }
 

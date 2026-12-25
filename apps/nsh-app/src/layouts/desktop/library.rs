@@ -162,11 +162,11 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                             .flex_shrink_0()
                                             .child(media_art_frame(
                                                 &item.title,
-                                                None,
+                                                item.poster.as_deref(),
                                                 144.0,
                                                 81.0,
                                                 Radius::CONTROL,
-                                                false,
+                                                true,
                                             ))
                                             .child((dur_ms > 0).then(|| {
                                                 view()
@@ -458,6 +458,7 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
         if let Some((sk, vid, title)) = store.confirm_delete_history.get() {
             let card = view()
                 .w(px(400.0))
+                .max_w(relative(0.92))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
@@ -510,6 +511,7 @@ pub fn confirm_delete_item_dialog(store: AppStore) -> impl IntoElement {
         if let Some((sk, vid, title)) = store.confirm_remove_favorite.get() {
             let card = view()
                 .w(px(400.0))
+                .max_w(relative(0.92))
                 .p(px(20.0))
                 .gap(px(14.0))
                 .rounded(px(Radius::MODAL))
@@ -569,6 +571,7 @@ pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
         let cfg = GlassConfig::from_store(store);
         let card = view()
             .w(px(400.0))
+            .max_w(relative(0.92))
             .p(px(20.0))
             .gap(px(14.0))
             .rounded(px(Radius::MODAL))

@@ -137,15 +137,15 @@ pub fn search_view(store: AppStore) -> impl IntoElement {
                         let items = store.search_results.get();
                         if items.is_empty() {
                             if store.searching.get() {
+                                let reduced = reduce_motion();
                                 return view()
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(px(gap_x))
-                                    .children((0..cols.max(5)).map(|_| {
-                                        view()
+                                    .children((0..cols.max(5)).map(move |_| {
+                                        let skel = view()
                                             .w(px(card_w))
                                             .gap(px(8.0))
-                                            .animate_pulse()
                                             .child(
                                                 view()
                                                     .w(px(card_w))
@@ -159,7 +159,8 @@ pub fn search_view(store: AppStore) -> impl IntoElement {
                                                     .w(px(card_w * 0.7))
                                                     .rounded(px(4.0))
                                                     .bg(move || theme().muted),
-                                            )
+                                            );
+                                        if reduced { skel } else { skel.animate_pulse() }
                                     }))
                                     .into_element();
                             }

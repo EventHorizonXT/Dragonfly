@@ -25,6 +25,7 @@ extern char *omnibox_delete_repo(const char *repo_id);
 extern char *omnibox_set_home_site(const char *repo_id, const char *site_key);
 extern char *omnibox_get_kv(const char *key);
 extern char *omnibox_set_kv(const char *key, const char *value);
+extern char *omnibox_set_kv_batch(const char *entries_json);
 extern char *omnibox_proxy_stream(const char *url, const char *headers_json, bool is_live);
 extern char *omnibox_proxy_image(const char *url);
 extern char *omnibox_get_home(const char *site_key);
@@ -232,6 +233,15 @@ Java_dev_dragonfly_android_core_CoreBridge_nativeSetKv(JNIEnv *env, jclass cls, 
     char *res = omnibox_set_kv(k, v);
     free(k);
     free(v);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeSetKvBatch(JNIEnv *env, jclass cls, jstring entriesJson) {
+    (void)cls;
+    char *j = jstring_to_utf8(env, entriesJson);
+    char *res = omnibox_set_kv_batch(j);
+    free(j);
     return take_rust_json(env, res);
 }
 

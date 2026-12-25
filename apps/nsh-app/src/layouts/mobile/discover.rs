@@ -16,6 +16,7 @@ use crate::components::media_art::{
 use crate::design::{
     GlassConfig, GlassKind, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
 };
+use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
 use crate::state::{AppStore, format_duration_ms};
 
@@ -37,7 +38,9 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
             let top_inset = safe_area().top.0;
             let bottom_inset = safe_area().bottom.0;
             let w = win_w.get().max(280.0);
-            let is_tablet = w >= 700.0;
+            let h = store.window_height.get().max(280.0);
+            let is_ipad_tabs = is_ipad_top_tabs_layout(w, h);
+            let is_tablet = is_ipad_tabs;
             let content_w = if is_tablet { w.min(1180.0) } else { w };
             let side_pad = if is_tablet {
                 ((w - content_w) * 0.5).max(24.0).floor()
@@ -45,12 +48,24 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                 16.0
             };
             let is_dark = is_store_dark(store);
+            // Reserve top clearance on portrait iPad (<960pt) so centered floating top tabs NEVER overlap header pills!
+            let top_pad = top_inset
+                + if is_ipad_tabs && w < 960.0 {
+                    62.0
+                } else if is_ipad_tabs {
+                    7.0
+                } else {
+                    4.0
+                };
 
             view()
-                .pt(px(top_inset + if is_tablet { 7.0 } else { 4.0 }))
-                .pb(px(
-                    bottom_inset + if is_tablet { 28.0 } else { 12.0 + 64.0 + 20.0 }
-                ))
+                .pt(px(top_pad))
+                .pb(px(bottom_inset
+                    + if is_ipad_tabs {
+                        28.0
+                    } else {
+                        12.0 + 64.0 + 20.0
+                    }))
                 .gap(px(16.0))
                 // 1. Header bar (h=52)
                 .child(
@@ -745,15 +760,18 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
             let sites = store.sites.get();
             let active_key = store.active_site_key.get();
             let bottom_inset = safe_area().bottom.0;
+            let win_h = store.window_height.get().max(280.0);
+            let sheet_max_h = (win_h - 40.0).clamp(240.0, 460.0);
+            let list_max_h = (sheet_max_h - 104.0).max(140.0);
 
             let sheet = view()
                 .w_full()
                 .max_w(px(560.0))
-                .max_h(px(460.0))
+                .max_h(px(sheet_max_h))
                 .px(px(16.0))
-                .pt(px(16.0))
-                .pb(px(bottom_inset + 20.0))
-                .gap(px(12.0))
+                .pt(px(14.0))
+                .pb(px(bottom_inset + 16.0))
+                .gap(px(10.0))
                 .rounded_t(px(Radius::MODAL))
                 .on_press(|| {})
                 .child(
@@ -780,80 +798,84 @@ pub fn mobile_site_picker_sheet(store: AppStore) -> impl IntoElement {
                                 .child(app_icon(AppIcon::Close, 16.0, IconColors::fg(is_dark))),
                         ),
                 )
-                .child(scroll().max_h(px(320.0)).child(view().gap_2().children(
-                    sites.clone().into_iter().map(move |site| {
-                        let key = site.key.clone();
-                        let display = friendly_site(&sites, &key);
-                        let proto = site_protocol_label(&site);
-                        let supported = is_site_playable(&site);
-                        let selected = active_key.as_deref() == Some(key.as_str());
-                        button()
-                            .test_id(&format!("mobile-site-{key}"))
-                            .disabled(!supported)
-                            .h(px(52.0))
-                            .px_4()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(Radius::CONTROL))
-                            .bg(move || {
-                                if selected {
-                                    theme().accent
-                                } else {
-                                    theme().card
-                                }
-                            })
-                            .border_1()
-                            .border_color(move || {
-                                if selected {
-                                    theme().primary.opacity(0.5)
-                                } else {
-                                    theme().border
-                                }
-                            })
-                            .opacity(if supported { 1.0 } else { 0.45 })
-                            .on_press(move || {
-                                store.mobile_site_picker_open.set(false);
-                                store.set_home_site(key.clone());
-                            })
-                            .child(
-                                view()
-                                    .gap(px(2.0))
+                .child(
+                    scroll()
+                        .max_h(px(list_max_h))
+                        .child(view().gap_2().children(sites.clone().into_iter().map(
+                            move |site| {
+                                let key = site.key.clone();
+                                let display = friendly_site(&sites, &key);
+                                let proto = site_protocol_label(&site);
+                                let supported = is_site_playable(&site);
+                                let selected = active_key.as_deref() == Some(key.as_str());
+                                button()
+                                    .test_id(&format!("mobile-site-{key}"))
+                                    .disabled(!supported)
+                                    .h(px(52.0))
+                                    .px_4()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || {
+                                        if selected {
+                                            theme().accent
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || {
+                                        if selected {
+                                            theme().primary.opacity(0.5)
+                                        } else {
+                                            theme().border
+                                        }
+                                    })
+                                    .opacity(if supported { 1.0 } else { 0.45 })
+                                    .on_press(move || {
+                                        store.mobile_site_picker_open.set(false);
+                                        store.set_home_site(key.clone());
+                                    })
                                     .child(
-                                        text(display)
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(move || {
-                                                if selected {
-                                                    theme().accent_foreground
-                                                } else {
-                                                    theme().card_foreground
-                                                }
-                                            }),
+                                        view()
+                                            .gap(px(2.0))
+                                            .child(
+                                                text(display)
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || {
+                                                        if selected {
+                                                            theme().accent_foreground
+                                                        } else {
+                                                            theme().card_foreground
+                                                        }
+                                                    }),
+                                            )
+                                            .child(
+                                                text(proto)
+                                                    .text_xs()
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
                                     )
-                                    .child(
-                                        text(proto)
+                                    .child(if selected {
+                                        app_icon(
+                                            AppIcon::Shared(TvIcon::Check),
+                                            16.0,
+                                            IconColors::primary(is_dark),
+                                        )
+                                        .into_element()
+                                    } else if !supported {
+                                        text("需连安卓局域网桥")
                                             .text_xs()
-                                            .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                            .child(if selected {
-                                app_icon(
-                                    AppIcon::Shared(TvIcon::Check),
-                                    16.0,
-                                    IconColors::primary(is_dark),
-                                )
-                                .into_element()
-                            } else if !supported {
-                                text("需连安卓局域网桥")
-                                    .text_xs()
-                                    .text_color(move || theme().muted_foreground)
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            })
-                    }),
-                )));
+                                            .text_color(move || theme().muted_foreground)
+                                            .into_element()
+                                    } else {
+                                        view().into_element()
+                                    })
+                            },
+                        ))),
+                );
 
             apply_liquid_glass(sheet, GlassKind::Modal, cfg)
         }))

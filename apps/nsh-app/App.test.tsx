@@ -725,7 +725,7 @@ test("iPad 1024x768 responsive layout: top floating tab bar, multi-col Discover,
   expect(chRowBox).not.toBeNull();
   expect(chRowBox!.x).toBeGreaterThan(chNameBox!.x + 200);
 
-  // Open Mine on iPad and verify clean Settings without exposed UI-type switcher + Progressive Disclosure
+  // Open Mine on iPad and verify clean Settings without exposed UI-type switcher + Progressive Disclosure + QR Login
   await ipad.press("id:mobile-tab-mine");
   await ipad.waitFor("外观与显示");
   await ipad.waitFor("id:btn-appearance-system");
@@ -733,6 +733,19 @@ test("iPad 1024x768 responsive layout: top floating tab bar, multi-col Discover,
   expect(ipad.shows("id:input-cloud-quark")).toBe(false);
   await ipad.press("id:btn-toggle-cloud-drive-card");
   await ipad.waitFor("id:input-cloud-quark");
+  await ipad.waitFor("id:btn-qr-cloud-quark");
+  await ipad.press("id:btn-qr-cloud-quark");
+  await ipad.waitFor("id:cloud-qr-modal-card");
+  await ipad.waitFor("夸克网盘 · 扫码登录");
+  // Verify real async Loading -> Waiting reactive transition updates status & renders copy button
+  await ipad.waitFor("等待扫码");
+  await ipad.waitFor("id:btn-cloud-qr-copy");
+  await ipad.press("id:btn-cloud-qr-refresh");
+  await ipad.waitFor("等待扫码");
+  await ipad.waitFor("id:cloud-qr-code-box");
+  await ipad.waitFor("id:btn-cloud-qr-copy");
+  await ipad.keyboard.press("Escape");
+  await ipad.waitUntil(() => !ipad.shows("id:cloud-qr-modal-card"));
 });
 
 test("Apple HIG honors upgrades: System appearance, Cmd+, / Cmd+1..5 / M / [/], inline search clear, and Live ★ Favorites group", async () => {

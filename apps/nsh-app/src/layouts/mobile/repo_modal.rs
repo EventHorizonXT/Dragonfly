@@ -16,15 +16,26 @@ use crate::state::AppStore;
 
 pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
     when(store.repo_modal_open, move || {
+        // Scoped inside `when` so closing via X, scrim, Esc, or Android Back always disarms delete.
+        let armed_delete_id = signal(None::<String>);
         let cfg = GlassConfig::from_store(store);
         let is_dark = cfg.is_dark;
         let modal_r = Radius::MODAL;
         let pad = 16.0;
         let inner_r = inner_radius(modal_r, 12.0);
-        let kb_h = keyboard_height().0;
-        let max_modal_h = (600.0 - kb_h * 0.45).max(320.0);
+        let calc_modal_w = move || {
+            let win_w = store.desktop_window_width.get().max(300.0);
+            px((win_w - 32.0).clamp(320.0, 520.0))
+        };
+        let calc_max_modal_h = move || {
+            let insets = safe_area();
+            let kb_h = keyboard_height().0;
+            let win_h = store.window_height.get().max(300.0);
+            (win_h - kb_h - insets.top.0 - insets.bottom.0 - 24.0).clamp(220.0, 600.0)
+        };
 
         let close_modal = move || {
+            armed_delete_id.set(None);
             store.app_push_modal_open.set(false);
             store.app_push_consent_given.set(false);
             store.app_push_error.set(None);
@@ -62,9 +73,9 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
         let card = view()
             .test_id("mobile-repo-modal-card")
             .p(px(pad))
-            .w(px(352.0))
+            .w(calc_modal_w)
             .max_w(relative(0.93))
-            .max_h(px(max_modal_h))
+            .max_h(move || px(calc_max_modal_h()))
             .rounded(px(modal_r))
             .gap(px(12.0))
             .on_press(|| {})
@@ -115,6 +126,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                     store.app_push_consent_given.set(false);
                                     store.app_push_error.set(None);
                                 } else {
+                                    armed_delete_id.set(None);
                                     store.repo_modal_error.set(None);
                                     store.editing_repo_id.set(None);
                                     store.repo_modal_open.set(false);
@@ -125,14 +137,17 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
             )
             .child(dynamic(move || {
                 if store.app_push_modal_open.get() {
-                    return mobile_lan_push_body(store, inner_r).into_element();
+                    return scroll()
+                        .max_h(move || px((calc_max_modal_h() - 82.0).max(150.0)))
+                        .child(mobile_lan_push_body(store, inner_r))
+                        .into_element();
                 }
 
                 let is_loading = store.loading.get();
                 let is_editing = store.editing_repo_id.with(Option::is_some);
 
                 scroll()
-                    .max_h(px((max_modal_h - 82.0).max(200.0)))
+                    .max_h(move || px((calc_max_modal_h() - 82.0).max(150.0)))
                     .child(
                         view()
                             .gap(px(10.0))
@@ -439,7 +454,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                     view()
                                                         .flex_row()
                                                         .items_center()
-                                                        .gap(px(4.0))
+                                                        .gap(px(8.0))
                                                         .flex_shrink_0()
                                                         .child(
                                                             button()
@@ -447,21 +462,23 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     "repo-edit-{repo_id}"
                                                                 ))
                                                                 .accessibility_label("编辑")
-                                                                .w(px(30.0))
-                                                                .h(px(30.0))
+                                                                .hit_slop(hit_slop_touch())
+                                                                .w(px(36.0))
+                                                                .h(px(36.0))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || theme().secondary)
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .on_press(move || {
+                                                                    armed_delete_id.set(None);
                                                                     store.start_edit_repo(
                                                                         repo_for_edit.clone(),
                                                                     )
                                                                 })
                                                                 .child(app_icon(
                                                                     AppIcon::Shared(TvIcon::Edit),
-                                                                    13.0,
+                                                                    14.0,
                                                                     IconColors::fg(is_dark),
                                                                 )),
                                                         )
@@ -471,14 +488,16 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     "repo-refresh-{repo_id}"
                                                                 ))
                                                                 .accessibility_label("刷新")
-                                                                .w(px(30.0))
-                                                                .h(px(30.0))
+                                                                .hit_slop(hit_slop_touch())
+                                                                .w(px(36.0))
+                                                                .h(px(36.0))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || theme().secondary)
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .on_press(move || {
+                                                                    armed_delete_id.set(None);
                                                                     store.refresh_saved_repo(
                                                                         id_refresh.clone(),
                                                                     )
@@ -487,38 +506,63 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     AppIcon::Shared(
                                                                         TvIcon::Refresh,
                                                                     ),
-                                                                    13.0,
+                                                                    14.0,
                                                                     IconColors::fg(is_dark),
                                                                 )),
                                                         )
-                                                        .child(
+                                                        .child({
+                                                            let armed = armed_delete_id.get().as_deref() == Some(repo_id.as_str());
+                                                            let id_arm = id_delete.clone();
                                                             button()
                                                                 .test_id(&format!(
                                                                     "repo-delete-{repo_id}"
                                                                 ))
-                                                                .accessibility_label("删除")
-                                                                .w(px(30.0))
-                                                                .h(px(30.0))
+                                                                .accessibility_label(if armed {
+                                                                    "再次点击确认删除"
+                                                                } else {
+                                                                    "删除"
+                                                                })
+                                                                .hit_slop(hit_slop_touch())
+                                                                .min_w(px(36.0))
+                                                                .h(px(36.0))
+                                                                .px(px(if armed { 8.0 } else { 0.0 }))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || {
-                                                                    theme()
-                                                                        .destructive
-                                                                        .opacity(0.14)
+                                                                    if armed {
+                                                                        theme().destructive
+                                                                    } else {
+                                                                        theme()
+                                                                            .destructive
+                                                                            .opacity(0.14)
+                                                                    }
                                                                 })
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .on_press(move || {
-                                                                    store.delete_saved_repo(
-                                                                        id_delete.clone(),
-                                                                    )
+                                                                    if armed_delete_id.get_untracked().as_deref() == Some(id_arm.as_str()) {
+                                                                        armed_delete_id.set(None);
+                                                                        store.delete_saved_repo(id_delete.clone());
+                                                                    } else {
+                                                                        armed_delete_id.set(Some(id_arm.clone()));
+                                                                        store.show_toast("再次点击「确认删」以删除该订阅");
+                                                                    }
                                                                 })
-                                                                .child(app_icon(
-                                                                    AppIcon::Shared(TvIcon::Trash),
-                                                                    13.0,
-                                                                    IconColors::danger(is_dark),
-                                                                )),
-                                                        ),
+                                                                .child(if armed {
+                                                                    text("确认删")
+                                                                        .text_xs()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(white())
+                                                                        .into_element()
+                                                                } else {
+                                                                    app_icon(
+                                                                        AppIcon::Shared(TvIcon::Trash),
+                                                                        14.0,
+                                                                        IconColors::danger(is_dark),
+                                                                    )
+                                                                    .into_element()
+                                                                })
+                                                        }),
                                                 )
                                         })),
                                 )
@@ -532,6 +576,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
             .absolute()
             .inset_0()
             .z_index(72)
+            .pb(move || px(keyboard_height().0))
             .bg(rgba(0x05070bcc))
             .items_center()
             .justify_center()

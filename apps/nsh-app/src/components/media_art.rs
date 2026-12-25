@@ -855,15 +855,18 @@ pub fn media_poster_card_with_menu(
             let win_w = store
                 .desktop_window_width
                 .get_untracked()
-                .clamp(320.0, 1280.0);
+                .clamp(280.0, 1440.0);
+            let win_h = store.window_height.get_untracked().clamp(280.0, 1200.0);
+            let menu_w = 220.0;
+            let menu_h = 204.0;
             store.poster_context_menu.set(Some(PosterContextMenu {
                 site_key: lp_sk.clone(),
                 vod_id: lp_vid.clone(),
                 title: lp_title.clone(),
                 poster: lp_poster.clone(),
                 remarks: lp_remarks.clone(),
-                page_x: (win_w * 0.5 - 104.0).max(16.0),
-                page_y: 220.0,
+                page_x: ((win_w - menu_w) * 0.5).max(12.0),
+                page_y: ((win_h - menu_h) * 0.5).clamp(16.0, (win_h - menu_h - 16.0).max(16.0)),
             }));
         })
         .child(media_poster_card(
@@ -889,10 +892,12 @@ pub fn poster_context_menu_overlay(store: AppStore) -> impl IntoElement {
             list.iter()
                 .any(|f| f.site_key == menu.site_key && f.vod_id == menu.vod_id)
         });
-        let win_w = store.desktop_window_width.get().max(320.0);
-        let menu_w = 208.0;
+        let win_w = store.desktop_window_width.get().max(280.0);
+        let win_h = store.window_height.get().max(280.0);
+        let menu_w = 220.0;
+        let menu_h = 208.0;
         let left = menu.page_x.clamp(12.0, (win_w - menu_w - 12.0).max(12.0));
-        let top = menu.page_y.clamp(16.0, 480.0);
+        let top = menu.page_y.clamp(16.0, (win_h - menu_h - 16.0).max(16.0));
 
         let sk_play = menu.site_key.clone();
         let vid_play = menu.vod_id.clone();

@@ -16,8 +16,8 @@ pub use c_abi::{
     omnibox_list_favorites, omnibox_list_history, omnibox_list_site_rules, omnibox_load_live,
     omnibox_probe_live_urls, omnibox_proxy_image, omnibox_proxy_stream, omnibox_rename_repo,
     omnibox_resolve_play, omnibox_save_history, omnibox_search_json, omnibox_search_stream,
-    omnibox_set_home_site, omnibox_set_kv, omnibox_set_remote_jar_bridge, omnibox_sync_repo,
-    omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
+    omnibox_set_home_site, omnibox_set_kv, omnibox_set_kv_batch, omnibox_set_remote_jar_bridge,
+    omnibox_sync_repo, omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
     omnibox_upsert_site_rule, SearchEventCallback,
 };
 pub use service::{

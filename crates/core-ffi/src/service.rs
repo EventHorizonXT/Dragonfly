@@ -703,6 +703,21 @@ impl OmniBoxCore {
         self.storage.set_kv(key, value).await
     }
 
+    /// Atomically persists multiple KV settings in a single SQLite transaction (encrypting
+    /// `cloud_*` secrets at rest) and hot-syncs cloud credentials + spider pool once upon commit.
+    pub async fn set_kv_batch(&self, entries: &[(String, String)]) -> Result<(), AppError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let touches_cloud = entries.iter().any(|(k, _)| k.starts_with("cloud_"));
+        self.storage.set_kv_batch_auto_secret(entries).await?;
+        if touches_cloud {
+            self.sync_cloud_credentials_from_storage().await;
+            self.spiders.write().await.clear();
+        }
+        Ok(())
+    }
+
     /// Deletes a single watch history record for `(site_key, vod_id)`.
     pub async fn delete_history(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
         self.storage.delete_history(site_key, vod_id).await

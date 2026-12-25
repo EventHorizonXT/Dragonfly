@@ -26,6 +26,8 @@ pub fn live_view(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let fullscreen = store.player_fullscreen.get();
         let solid = store.reduce_transparency.get();
+        let win_w = store.desktop_window_width.get();
+        let overlay_sidebar = fullscreen || win_w < 960.0;
         let root_pad_x = if fullscreen { 0.0 } else { 24.0 };
         let root_pad_t = if fullscreen { 0.0 } else { 78.0 };
         let root_pad_b = if fullscreen { 0.0 } else { 20.0 };
@@ -41,35 +43,49 @@ pub fn live_view(store: AppStore) -> impl IntoElement {
             .child(
                 // Main live player column
                 if fullscreen {
-                    live_main_column(store, true, solid).into_element()
+                    live_main_column(store, true, solid, overlay_sidebar).into_element()
                 } else {
                     scroll()
                         .flex_1()
-                        .child(live_main_column(store, false, solid))
+                        .child(live_main_column(store, false, solid, overlay_sidebar))
                         .into_element()
                 },
             )
-            // Docked right sidebar when not fullscreen; overlay slide-over drawer when fullscreen
+            // Docked right sidebar on wide windowed screens; overlay slide-over drawer in fullscreen or <960px
             .child(when(
-                move || store.live_sidebar_open.get() && !fullscreen,
+                move || store.live_sidebar_open.get() && !overlay_sidebar,
                 move || live_sidebar_panel(store, false),
             ))
             .child(when(
-                move || store.live_sidebar_open.get() && fullscreen,
+                move || store.live_sidebar_open.get() && overlay_sidebar,
                 move || {
+                    let top_pad = if fullscreen { 16.0 } else { 78.0 };
                     view()
                         .absolute()
-                        .top(px(16.0))
-                        .right(px(16.0))
-                        .bottom(px(16.0))
+                        .inset_0()
                         .z_index(40)
-                        .child(live_sidebar_panel(store, true))
+                        .bg(rgba(0x00000055))
+                        .on_press(move || store.live_sidebar_open.set(false))
+                        .child(
+                            view()
+                                .absolute()
+                                .top(px(top_pad))
+                                .right(px(16.0))
+                                .bottom(px(16.0))
+                                .on_press(|| {})
+                                .child(live_sidebar_panel(store, true)),
+                        )
                 },
             ))
     })
 }
 
-fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl IntoElement {
+fn live_main_column(
+    store: AppStore,
+    fullscreen: bool,
+    solid: bool,
+    overlay_sidebar: bool,
+) -> impl IntoElement {
     view()
         .flex_1()
         .gap(px(if fullscreen { 0.0 } else { 12.0 }))
@@ -86,6 +102,8 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                     .gap(px(12.0))
                     .child(
                         view()
+                            .flex_1()
+                            .min_w(px(180.0))
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
@@ -98,6 +116,9 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                                         .unwrap_or_else(|| "电视直播".to_string())
                                 })
                                 .test_id("live-active-channel")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
                                 .text_size(px(20.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(move || theme().foreground),
@@ -209,16 +230,20 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
         .child(
             {
                 let content_w = desktop_content_width(store);
-                let live_stage_w = if store.live_sidebar_open.get() && !fullscreen {
+                let live_stage_w = if store.live_sidebar_open.get() && !overlay_sidebar {
                     (content_w - 320.0).max(480.0)
                 } else {
                     content_w
                 };
-                let stage_h = (live_stage_w * 9.0 / 16.0).clamp(360.0, 460.0).round();
-                let stage = view()
-                    .min_h(px(if fullscreen { 420.0 } else { stage_h }))
-                    .h(px(if fullscreen { 720.0 } else { stage_h }));
-                if fullscreen { stage.flex_1() } else { stage }
+                let max_stage_h = (store.window_height.get() - 250.0).clamp(300.0, 520.0);
+                let stage_h = (live_stage_w * 9.0 / 16.0)
+                    .clamp(300.0, max_stage_h)
+                    .round();
+                if fullscreen {
+                    view().flex_1().min_h(px(0.0))
+                } else {
+                    view().min_h(px(stage_h)).h(px(stage_h))
+                }
             }
             .relative()
             .overflow_hidden()
@@ -495,8 +520,12 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                             )),
                     )
                     .child((ch_urls.len() > 1).then(|| {
-                        view().flex_row().items_center().gap(px(6.0)).children(
-                            (0..ch_urls.len()).map(move |i| {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children((0..ch_urls.len()).map(move |i| {
                                 let active = i == cur_line;
                                 let tid = format!("desktop-live-line-{i}");
                                 button()
@@ -530,8 +559,7 @@ fn live_main_column(store: AppStore, fullscreen: bool, solid: bool) -> impl Into
                                                 }
                                             }),
                                     )
-                            }),
-                        )
+                            }))
                     }))
             })
         }))
@@ -625,6 +653,7 @@ fn live_sidebar_panel(store: AppStore, _overlay: bool) -> impl IntoElement {
 
         let side = view()
             .w(px(304.0))
+            .h_full()
             .flex_shrink_0()
             .p(px(16.0))
             .gap(px(12.0))

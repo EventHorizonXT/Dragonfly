@@ -490,7 +490,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         } else if !alts.is_empty() {
                                             "自动匹配到以下可播放片源（点击一键换源）"
                                         } else {
-                                            "当前站点无直接播放线路，且未在开放协议站点搜到同名片源（若需运行饭太硬/王二小 JAR 源请安装 Android 版）"
+                                            "当前站点无直接播放线路，且未在开放协议站点搜到同名片源（可在「设置 → 局域网安卓爬虫桥」接入安卓 JAR 站点，或点击上方换源搜片）"
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
@@ -629,54 +629,57 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                             .text_color(move || theme().foreground),
                                     )
                                     .child((range_count > 1).then(|| {
-                                        view().flex_row().items_center().gap(px(8.0)).children(
-                                            (0..range_count).map(move |r| {
-                                                let lbl =
-                                                    episode_range_label(total_eps, r, reverse);
-                                                let active_r = r == range_idx;
-                                                let tid = format!("desktop-detail-range-{r}");
-                                                button()
-                                                    .test_id(&tid)
-                                                    .h(px(36.0))
-                                                    .px_3()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .cursor_pointer()
-                                                    .on_press(move || {
-                                                        store.tv_episode_range_idx.set(r);
-                                                    })
-                                                    .child(view().h(px(2.0)))
-                                                    .child(
-                                                        text(lbl)
-                                                            .text_sm()
-                                                            .font_weight(if active_r {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .tabular_nums()
-                                                            .text_color(move || {
-                                                                if active_r {
-                                                                    theme().foreground
+                                        scroll().horizontal().child(
+                                            view().flex_row().items_center().gap(px(8.0)).children(
+                                                (0..range_count).map(move |r| {
+                                                    let lbl =
+                                                        episode_range_label(total_eps, r, reverse);
+                                                    let active_r = r == range_idx;
+                                                    let tid = format!("desktop-detail-range-{r}");
+                                                    button()
+                                                        .test_id(&tid)
+                                                        .h(px(36.0))
+                                                        .px_3()
+                                                        .flex_shrink_0()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_press(move || {
+                                                            store.tv_episode_range_idx.set(r);
+                                                        })
+                                                        .child(view().h(px(2.0)))
+                                                        .child(
+                                                            text(lbl)
+                                                                .text_sm()
+                                                                .font_weight(if active_r {
+                                                                    FontWeight::SEMIBOLD
                                                                 } else {
-                                                                    theme().muted_foreground
-                                                                }
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        view()
-                                                            .w_full()
-                                                            .h(px(2.0))
-                                                            .rounded(px(Radius::PILL))
-                                                            .bg(move || {
-                                                                if active_r {
-                                                                    theme().primary
-                                                                } else {
-                                                                    AdaptiveColor::TRANSPARENT
-                                                                }
-                                                            }),
-                                                    )
-                                            }),
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .tabular_nums()
+                                                                .text_color(move || {
+                                                                    if active_r {
+                                                                        theme().foreground
+                                                                    } else {
+                                                                        theme().muted_foreground
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .w_full()
+                                                                .h(px(2.0))
+                                                                .rounded(px(Radius::PILL))
+                                                                .bg(move || {
+                                                                    if active_r {
+                                                                        theme().primary
+                                                                    } else {
+                                                                        AdaptiveColor::TRANSPARENT
+                                                                    }
+                                                                }),
+                                                        )
+                                                }),
+                                            ),
                                         )
                                     })),
                             )

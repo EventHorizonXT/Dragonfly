@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "26.12.24"
+version = "26.12.25"
 edition = "2021"
 license = "MIT"
 authors = ["Dragonfly Contributors"]

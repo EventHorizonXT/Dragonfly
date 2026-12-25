@@ -20,8 +20,11 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
     when(store.repo_modal_open, move || {
         let cfg = GlassConfig::from_store(store);
         let is_dark = cfg.is_dark;
-        let win_w = store.desktop_window_width.get();
-        let modal_w = (win_w - 48.0).clamp(320.0, 580.0);
+        let calc_modal_w =
+            move || px((store.desktop_window_width.get() - 48.0).clamp(320.0, 580.0));
+        let calc_max_modal_h =
+            move || (store.window_height.get().max(400.0) - 48.0).clamp(320.0, 640.0);
+        let calc_max_scroll_h = move || px((calc_max_modal_h() - 92.0).clamp(200.0, 520.0));
         let modal_r = Radius::MODAL; // 24
         let pad = 20.0;
         let inner_r = inner_radius(modal_r, 12.0); // 12
@@ -64,8 +67,8 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
         let card = view()
             .test_id("desktop-repo-modal-card")
             .p(px(pad))
-            .w(px(modal_w))
-            .max_h(px(640.0))
+            .w(calc_modal_w)
+            .max_h(move || px(calc_max_modal_h()))
             .rounded(px(modal_r))
             .gap(px(14.0))
             .on_press(|| {})
@@ -127,14 +130,17 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
             )
             .child(dynamic(move || {
                 if store.app_push_modal_open.get() {
-                    return lan_push_body(store, inner_r, is_dark).into_element();
+                    return scroll()
+                        .max_h(calc_max_scroll_h)
+                        .child(lan_push_body(store, inner_r, is_dark))
+                        .into_element();
                 }
 
                 let is_loading = store.loading.get();
                 let is_editing = store.editing_repo_id.with(Option::is_some);
 
                 scroll()
-                    .max_h(px(520.0))
+                    .max_h(calc_max_scroll_h)
                     .child(
                         view()
                             .gap(px(12.0))

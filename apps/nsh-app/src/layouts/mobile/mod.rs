@@ -18,14 +18,20 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
-use crate::components::jar_qr_auth_modal;
 use crate::components::media_art::poster_context_menu_overlay;
+use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal};
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
     cinema_backdrop_layer, hit_slop_touch, inner_radius,
 };
 use crate::router::Route;
 use crate::state::AppStore;
+
+/// Canonical iPad top-tabs layout predicate shared by dock, toast, and every mobile view
+/// so landscape iPhones (`844×390`) NEVER lose bottom dock padding and iPad portrait NEVER collides.
+pub fn is_ipad_top_tabs_layout(w: f32, h: f32) -> bool {
+    w >= 740.0 && h >= 540.0
+}
 
 /// Renders the complete Mobile & iPad shell (iOS / iPadOS / Android / manual `"mobile"` override).
 pub fn mobile_shell(store: AppStore) -> impl IntoElement {
@@ -88,33 +94,54 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
             }
         });
     }
-    on_key_with("escape", kb_opts, move |_| {
-        if store.pending_jar_qr.with(Option::is_some) {
-            store.dismiss_jar_qr();
-            return;
-        }
-        if store.poster_context_menu.with(Option::is_some) {
-            store.poster_context_menu.set(None);
-        } else if store.confirm_clear_history_open.get_untracked() {
-            store.confirm_clear_history_open.set(false);
-        } else if store.confirm_delete_history.with(Option::is_some)
-            || store.confirm_remove_favorite.with(Option::is_some)
-        {
-            store.confirm_delete_history.set(None);
-            store.confirm_remove_favorite.set(None);
-        } else if store.repo_modal_open.get_untracked() {
-            store.app_push_modal_open.set(false);
-            store.repo_modal_open.set(false);
-        } else if store.mobile_site_picker_open.get_untracked() {
-            store.mobile_site_picker_open.set(false);
-        } else if store.mobile_live_drawer_open.get_untracked() {
-            store.mobile_live_drawer_open.set(false);
-        } else if matches!(store.route.get_untracked(), Route::Detail { .. }) {
-            store.go_back();
-        }
-    });
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..kb_opts
+        },
+        move |_| {
+            if store.cloud_qr_modal.with(Option::is_some) {
+                store.close_cloud_qr_login();
+                return;
+            }
+            if store.pending_jar_qr.with(Option::is_some) {
+                store.dismiss_jar_qr();
+                return;
+            }
+            if store.poster_context_menu.with(Option::is_some) {
+                store.poster_context_menu.set(None);
+            } else if store.confirm_clear_history_open.get_untracked() {
+                store.confirm_clear_history_open.set(false);
+            } else if store.confirm_delete_history.with(Option::is_some)
+                || store.confirm_remove_favorite.with(Option::is_some)
+            {
+                store.confirm_delete_history.set(None);
+                store.confirm_remove_favorite.set(None);
+            } else if store.repo_modal_open.get_untracked() {
+                store.app_push_modal_open.set(false);
+                store.repo_modal_open.set(false);
+            } else if store.mobile_site_picker_open.get_untracked() {
+                store.mobile_site_picker_open.set(false);
+            } else if store.mobile_live_drawer_open.get_untracked() {
+                store.mobile_live_drawer_open.set(false);
+            } else if store.mobile_player_drawer_open.get_untracked() {
+                store.mobile_player_drawer_open.set(false);
+            } else if store.mobile_player_hud_visible.get_untracked()
+                && store.mobile_player_tune_open.get_untracked()
+            {
+                store.mobile_player_tune_open.set(false);
+            } else if matches!(store.route.get_untracked(), Route::Detail { .. }) {
+                store.go_back();
+            }
+        },
+    );
 
     on_back_press(move || {
+        if store.cloud_qr_modal.with(Option::is_some) {
+            store.close_cloud_qr_login();
+            return true;
+        }
         if store.pending_jar_qr.with(Option::is_some) {
             store.dismiss_jar_qr();
             return true;
@@ -153,6 +180,16 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
             store.mobile_live_drawer_open.set(false);
             return true;
         }
+        if store.mobile_player_drawer_open.get_untracked() {
+            store.mobile_player_drawer_open.set(false);
+            return true;
+        }
+        if store.mobile_player_hud_visible.get_untracked()
+            && store.mobile_player_tune_open.get_untracked()
+        {
+            store.mobile_player_tune_open.set(false);
+            return true;
+        }
         if store.mobile_landscape.get_untracked() {
             store.mobile_landscape.set(false);
             return true;
@@ -180,7 +217,9 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
             let w = bounds.size.width.0;
             let h = bounds.size.height.0;
             if w > 120.0 && h > 120.0 {
-                is_ipad_top_tabs.set(w >= 700.0 && h >= 540.0);
+                store.desktop_window_width.set(w);
+                store.window_height.set(h);
+                is_ipad_top_tabs.set(is_ipad_top_tabs_layout(w, h));
             }
         })
         .child(when(
@@ -211,6 +250,7 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
         }))
         .child(poster_context_menu_overlay(store))
         .child(repo_modal::mobile_repo_modal(store))
+        .child(cloud_qr_login_modal(store))
         .child(jar_qr_auth_modal(store))
         .child(mobile_confirm_clear_dialog(store))
         .child(mobile_confirm_delete_item_dialog(store))

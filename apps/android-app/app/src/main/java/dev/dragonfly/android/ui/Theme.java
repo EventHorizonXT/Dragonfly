@@ -94,8 +94,23 @@ public final class Theme {
         return ctx.getResources().getConfiguration().screenWidthDp;
     }
 
+    public static int screenHeightDp(Context ctx) {
+        return ctx.getResources().getConfiguration().screenHeightDp;
+    }
+
     public static boolean isTablet(Context ctx) {
         return ctx.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
+    /** Modern API 21-35 immersive fullscreen bars with transient swipe reveal. */
+    public static void hideImmersiveBars(Activity activity) {
+        if (activity == null || activity.getWindow() == null) return;
+        WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(
+                activity.getWindow(), activity.getWindow().getDecorView());
+        if (ctrl != null) {
+            ctrl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            ctrl.hide(WindowInsetsCompat.Type.systemBars());
+        }
     }
 
     /** Responsive poster wall columns: TV=5, Android Tablet=4..6, Phone=3. */
@@ -263,8 +278,11 @@ public final class Theme {
                 v.animate().scaleX(1f).scaleY(1f)
                         .setDuration(160).setInterpolator(easeOut()).start();
                 if (action == MotionEvent.ACTION_UP) {
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP,
-                            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                    float x = ev.getX();
+                    float y = ev.getY();
+                    if (x >= 0f && x <= v.getWidth() && y >= 0f && y <= v.getHeight()) {
+                        v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    }
                 }
             }
             return false;
@@ -288,6 +306,23 @@ public final class Theme {
         gd.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
         gd.setStroke(Math.max(1, dp(ctx, 0.5f)), BORDER_HAIRLINE);
         return gd;
+    }
+
+    /** Right-edge Side Inspector Sheet surface (Apple HIG landscape compact-height pattern). */
+    public static GradientDrawable leftRoundedDrawerBg(Context ctx, int fill, int stroke, float radiusDp) {
+        float r = dp(ctx, radiusDp);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fill);
+        gd.setCornerRadii(new float[]{r, r, 0, 0, 0, 0, r, r});
+        if (stroke != 0) {
+            gd.setStroke(Math.max(1, dp(ctx, 0.6f)), stroke);
+        }
+        return gd;
+    }
+
+    /** Apple HIG Inset Grouped List surface (calm hairline border, zero stacked card noise). */
+    public static GradientDrawable insetGroupedBg(Context ctx) {
+        return roundedRect(0xFF151C2A, 0x1AFFFFFF, 0.6f, 12f, ctx);
     }
 
     /** Multi-stop eased bottom scrim (avoids harsh rectangular edge on posters & player HUD). */
@@ -360,9 +395,10 @@ public final class Theme {
         b.setIncludeFontPadding(false);
         b.setStateListAnimator(null);
         int ph = dp(ctx, 13);
-        int pv = dp(ctx, 7);
+        int pv = dp(ctx, 8);
         b.setPadding(ph, pv, ph, pv);
-        b.setMinHeight(dp(ctx, 36));
+        b.setMinHeight(dp(ctx, 40));
+        b.setMinimumHeight(dp(ctx, 40));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         styleChip(ctx, b, active);
@@ -425,8 +461,8 @@ public final class Theme {
         pill.setFocusable(true);
         pill.setClickable(true);
         pill.setBackground(focusableCardBg(ctx, BG_PILL_SUBTLE, active, 20f));
-        pill.setPadding(dp(ctx, 12), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8));
-        pill.setMinimumHeight(dp(ctx, 38));
+        pill.setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 10), dp(ctx, 9));
+        pill.setMinimumHeight(dp(ctx, 40));
 
         int fg = active ? ACCENT_AMBER : TEXT_PRIMARY;
         if (leftIcon != null) {
@@ -514,49 +550,124 @@ public final class Theme {
         });
     }
 
+    /** LinearLayout that caps its height dynamically so BottomSheets never overflow landscape or IME. */
+    private static final class MaxHeightLinearLayout extends LinearLayout {
+        private int maxHeightPx;
+
+        MaxHeightLinearLayout(Context ctx, int initialMaxHeightPx) {
+            super(ctx);
+            this.maxHeightPx = initialMaxHeightPx;
+        }
+
+        void setMaxHeightPx(int px) {
+            if (px > 0 && px != maxHeightPx) {
+                maxHeightPx = px;
+                requestLayout();
+            }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int spec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST);
+            super.onMeasure(widthMeasureSpec, spec);
+        }
+    }
+
     /**
-     * Builds a sleek dark OLED Mobile BottomSheetDialog with drag handle & safe bottom padding.
+     * Builds a sleek dark OLED Mobile BottomSheetDialog with drag handle, 40dp close target,
+     * dynamic viewport + IME max-height clamping, and landscape/tablet width bounds.
      */
     public static BottomSheetDialog makeDarkSheet(Context ctx, String title, View content) {
+        return makeDarkSheet(ctx, title, null, content, null);
+    }
+
+    /**
+     * Structured Apple HIG Sheet: pinned top (e.g. search bar) + flexible scrollable middle +
+     * pinned footer (e.g. Reset/Apply or Save) that NEVER get clipped on landscape phones or with IME open.
+     */
+    public static BottomSheetDialog makeDarkSheet(
+            Context ctx,
+            String title,
+            View pinnedTop,
+            View flexScrollBody,
+            View pinnedFooter) {
         BottomSheetDialog dialog = new BottomSheetDialog(ctx, dev.dragonfly.android.R.style.Theme_Dragonfly_BottomSheet);
         if (dialog.getWindow() != null) {
-            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         }
-        LinearLayout sheet = new LinearLayout(ctx);
+        boolean wide = isTablet(ctx) || screenWidthDp(ctx) >= 540;
+        int screenH = ctx.getResources().getDisplayMetrics().heightPixels;
+        MaxHeightLinearLayout sheet = new MaxHeightLinearLayout(ctx, Math.round(screenH * 0.86f));
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(topRoundedSheetBg(ctx, BG_SURFACE, 22f));
-        applyBottomInsetPadding(sheet, 18, 10, 18, 20, true);
+        sheet.setBackground(topRoundedSheetBg(ctx, BG_SURFACE, 20f));
+
+        int padL = dp(ctx, 16);
+        int padT = dp(ctx, wide ? 8 : 10);
+        int padR = dp(ctx, 16);
+        int padB = dp(ctx, wide ? 12 : 16);
+        sheet.setPadding(padL, padT, padR, padB);
+        ViewCompat.setOnApplyWindowInsetsListener(sheet, (v, insets) -> {
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+            int bottomInset = Math.max(sys.bottom, ime.bottom);
+            v.setPadding(padL + sys.left, padT, padR + sys.right, padB + bottomInset);
+            int curScreenH = ctx.getResources().getDisplayMetrics().heightPixels;
+            int avail = Math.max(dp(ctx, 220), Math.round((curScreenH - sys.top) * 0.90f));
+            sheet.setMaxHeightPx(avail);
+            return insets;
+        });
+        requestApplyInsetsWhenAttached(sheet);
 
         // Drag handle pill
         View handle = new View(ctx);
         handle.setBackground(roundedRect(0x38FFFFFF, 0, 0f, 3f, ctx));
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(ctx, 38), dp(ctx, 4));
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 4));
         hlp.gravity = Gravity.CENTER_HORIZONTAL;
-        hlp.bottomMargin = dp(ctx, 14);
+        hlp.bottomMargin = dp(ctx, wide ? 6 : 10);
         sheet.addView(handle, hlp);
 
-        // Title + Close row
+        // Title + 40dp Close target row
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView tv = makeTitle(ctx, title, 17f);
+        TextView tv = makeTitle(ctx, title, wide ? 15.5f : 16.5f);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         ImageView closeBtn = makeIconButton(ctx, Icons.Name.CLOSE, TEXT_MUTED, BG_PILL_SUBTLE, "关闭");
         closeBtn.setOnClickListener(v -> dialog.dismiss());
-        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(ctx, 34), dp(ctx, 34)));
+        int closePx = dp(ctx, 40);
+        header.addView(closeBtn, new LinearLayout.LayoutParams(closePx, closePx));
         LinearLayout.LayoutParams hdrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hdrLp.bottomMargin = dp(ctx, 12);
+        hdrLp.bottomMargin = dp(ctx, wide ? 6 : 8);
         sheet.addView(header, hdrLp);
 
-        sheet.addView(content, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (pinnedTop != null) {
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.bottomMargin = dp(ctx, 8);
+            sheet.addView(pinnedTop, tlp);
+        }
+
+        if (flexScrollBody != null) {
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            sheet.addView(flexScrollBody, blp);
+        }
+
+        if (pinnedFooter != null) {
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = dp(ctx, 10);
+            sheet.addView(pinnedFooter, flp);
+        }
 
         dialog.setContentView(sheet);
         dialog.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
         dialog.getBehavior().setSkipCollapsed(true);
-        if (isTablet(ctx)) {
-            dialog.getBehavior().setMaxWidth(dp(ctx, 560));
+        if (wide) {
+            dialog.getBehavior().setMaxWidth(dp(ctx, isTablet(ctx) ? 540 : 480));
         }
         return dialog;
     }

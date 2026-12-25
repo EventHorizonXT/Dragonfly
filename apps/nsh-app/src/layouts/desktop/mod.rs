@@ -23,9 +23,9 @@ use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
-use crate::components::jar_qr_auth_modal;
 use crate::components::media_art::poster_context_menu_overlay;
 use crate::components::native_video_surface;
+use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal};
 use crate::design::{
     GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, cinema_backdrop_layer,
     inner_radius, is_store_dark,
@@ -53,8 +53,12 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         .overflow_hidden()
         .on_layout(move |bounds: &Bounds<Points>| {
             let w = bounds.size.width.0;
+            let h = bounds.size.height.0;
             if w > 100.0 {
                 store.desktop_window_width.set(w);
+            }
+            if h > 100.0 {
+                store.window_height.set(h);
             }
         })
         .on_file_drag_enter(move |_: &FileDragEvent| {
@@ -238,6 +242,7 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
                 )
         }))
         .child(repo_modal::repo_config_modal(store))
+        .child(cloud_qr_login_modal(store))
         .child(jar_qr_auth_modal(store))
         .child(library::confirm_clear_history_dialog(store))
         .child(library::confirm_delete_item_dialog(store))
@@ -288,7 +293,7 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
         let right_offset = if route == Route::Live
             && store.live_sidebar_open.get()
             && !store.player_fullscreen.get()
-            && store.desktop_window_width.get() >= 912.0
+            && store.desktop_window_width.get() >= 960.0
         {
             336.0
         } else if route == Route::Player && store.desktop_player_inspector_open.get() {
@@ -299,13 +304,14 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
             24.0
         };
 
+        let toast_max_w =
+            (store.desktop_window_width.get() - right_offset - 24.0).clamp(200.0, 400.0);
+
         let toast_el = view()
             .test_id("status-banner")
             .accessibility_live_region(move || LiveRegion::Polite)
             .min_h(px(48.0))
-            .max_w(px(
-                (store.desktop_window_width.get() - 32.0).clamp(220.0, 400.0)
-            ))
+            .max_w(px(toast_max_w))
             .px_3()
             .py_2()
             .gap_3()
@@ -701,36 +707,51 @@ fn bind_desktop_shortcuts(store: AppStore) {
         });
     }
 
-    // Escape: close top-most QR modal/context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
-    on_key_with("escape", not_editing, move |_| {
-        if store.pending_jar_qr.with(Option::is_some) {
-            store.dismiss_jar_qr();
-        } else if store.poster_context_menu.with(Option::is_some) {
-            store.poster_context_menu.set(None);
-        } else if store.confirm_clear_history_open.get_untracked() {
-            store.confirm_clear_history_open.set(false);
-        } else if store.confirm_delete_history.with(Option::is_some)
-            || store.confirm_remove_favorite.with(Option::is_some)
-        {
-            store.confirm_delete_history.set(None);
-            store.confirm_remove_favorite.set(None);
-        } else if store.repo_modal_open.get_untracked() {
-            store.app_push_modal_open.set(false);
-            store.repo_modal_open.set(false);
-        } else if store.desktop_sidebar_drawer_open.get_untracked() {
-            store.desktop_sidebar_drawer_open.set(false);
-        } else if store.desktop_site_picker_open.get_untracked() {
-            store.desktop_site_picker_open.set(false);
-        } else if store.desktop_player_inspector_open.get_untracked()
-            && store.route.get_untracked() == Route::Player
-        {
-            store.desktop_player_inspector_open.set(false);
-        } else if store.player_fullscreen.get_untracked() {
-            store.player_fullscreen.set(false);
-        } else if store.player_mini_mode.get_untracked() {
-            store.stop_mini_player();
-        } else {
-            store.go_back();
-        }
-    });
+    // Escape (When::Always so Esc works even while focused inside modal/filter inputs):
+    // close top-most QR modal/context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..not_editing
+        },
+        move |_| {
+            if store.cloud_qr_modal.with(Option::is_some) {
+                store.close_cloud_qr_login();
+            } else if store.pending_jar_qr.with(Option::is_some) {
+                store.dismiss_jar_qr();
+            } else if store.poster_context_menu.with(Option::is_some) {
+                store.poster_context_menu.set(None);
+            } else if store.confirm_clear_history_open.get_untracked() {
+                store.confirm_clear_history_open.set(false);
+            } else if store.confirm_delete_history.with(Option::is_some)
+                || store.confirm_remove_favorite.with(Option::is_some)
+            {
+                store.confirm_delete_history.set(None);
+                store.confirm_remove_favorite.set(None);
+            } else if store.repo_modal_open.get_untracked() {
+                store.app_push_modal_open.set(false);
+                store.app_push_consent_given.set(false);
+                store.app_push_error.set(None);
+                store.repo_modal_error.set(None);
+                store.editing_repo_id.set(None);
+                store.repo_modal_open.set(false);
+            } else if store.desktop_sidebar_drawer_open.get_untracked() {
+                store.desktop_sidebar_drawer_open.set(false);
+            } else if store.desktop_site_picker_open.get_untracked() {
+                store.site_picker_filter.set(String::new());
+                store.desktop_site_picker_open.set(false);
+            } else if store.desktop_player_inspector_open.get_untracked()
+                && store.route.get_untracked() == Route::Player
+            {
+                store.desktop_player_inspector_open.set(false);
+            } else if store.player_fullscreen.get_untracked() {
+                store.player_fullscreen.set(false);
+            } else if store.player_mini_mode.get_untracked() {
+                store.stop_mini_player();
+            } else {
+                store.go_back();
+            }
+        },
+    );
 }

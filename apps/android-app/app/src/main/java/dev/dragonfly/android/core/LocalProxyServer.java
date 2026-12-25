@@ -61,7 +61,7 @@ public final class LocalProxyServer extends NanoHTTPD {
     public interface PushListener {
         void onPushConfig(String name, String url);
         void onPushSearch(String keyword);
-        default void onPushCloudDrive(CloudDriveStore.Config config) {}
+        default void onPushCloudDrive(CloudDriveStore.Config config, boolean replaceAll) {}
     }
 
     private static final class MediaEntry {
@@ -516,18 +516,17 @@ public final class LocalProxyServer extends NanoHTTPD {
         } else if ("cloud".equalsIgnoreCase(doAction)) {
             boolean replaceAll = "1".equals(params.get("replace"));
             CloudDriveStore.Config cfg = new CloudDriveStore.Config();
-            CloudDriveStore.Config cur = CloudDriveStore.get().getCached();
-            cfg.quarkCookie = replaceAll ? trimOrEmpty(params.get("quark_cookie")) : pickOrKeep(params.get("quark_cookie"), cur.quarkCookie);
-            cfg.ucCookie = replaceAll ? trimOrEmpty(params.get("uc_cookie")) : pickOrKeep(params.get("uc_cookie"), cur.ucCookie);
-            cfg.aliToken = replaceAll ? trimOrEmpty(params.get("ali_token")) : pickOrKeep(params.get("ali_token"), cur.aliToken);
-            cfg.aliOpenToken = replaceAll ? trimOrEmpty(params.get("ali_open_token")) : pickOrKeep(params.get("ali_open_token"), cur.aliOpenToken);
-            cfg.cookie115 = replaceAll ? trimOrEmpty(params.get("cookie_115")) : pickOrKeep(params.get("cookie_115"), cur.cookie115);
-            cfg.baiduCookie = replaceAll ? trimOrEmpty(params.get("baidu_cookie")) : pickOrKeep(params.get("baidu_cookie"), cur.baiduCookie);
-            cfg.tianyiCookie = replaceAll ? trimOrEmpty(params.get("tianyi_cookie")) : pickOrKeep(params.get("tianyi_cookie"), cur.tianyiCookie);
-            cfg.cookie123 = replaceAll ? trimOrEmpty(params.get("cookie_123")) : pickOrKeep(params.get("cookie_123"), cur.cookie123);
-            cfg.biliCookie = replaceAll ? trimOrEmpty(params.get("bili_cookie")) : pickOrKeep(params.get("bili_cookie"), cur.biliCookie);
+            cfg.quarkCookie = trimOrEmpty(params.get("quark_cookie"));
+            cfg.ucCookie = trimOrEmpty(params.get("uc_cookie"));
+            cfg.aliToken = trimOrEmpty(params.get("ali_token"));
+            cfg.aliOpenToken = trimOrEmpty(params.get("ali_open_token"));
+            cfg.cookie115 = trimOrEmpty(params.get("cookie_115"));
+            cfg.baiduCookie = trimOrEmpty(params.get("baidu_cookie"));
+            cfg.tianyiCookie = trimOrEmpty(params.get("tianyi_cookie"));
+            cfg.cookie123 = trimOrEmpty(params.get("cookie_123"));
+            cfg.biliCookie = trimOrEmpty(params.get("bili_cookie"));
             if (listener != null) {
-                listener.onPushCloudDrive(cfg);
+                listener.onPushCloudDrive(cfg, replaceAll);
                 return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8",
                         "<html><body style='background:#080a0f;color:#38d9c0;font-family:sans-serif;padding:24px'><h3>已推送并同步网盘凭据</h3><a href='/' style='color:#4a9eff'>返回推送中心</a></body></html>");
             }

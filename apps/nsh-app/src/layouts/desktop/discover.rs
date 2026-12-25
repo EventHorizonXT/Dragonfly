@@ -699,16 +699,16 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
 
         if items.is_empty() {
             if store.loading.get() {
+                let reduced = reduce_motion();
                 return Some(
                     view()
                         .flex_row()
                         .flex_wrap()
                         .gap(px(gap_x))
-                        .children((0..cols.max(5)).map(|_| {
-                            view()
+                        .children((0..cols.max(5)).map(move |_| {
+                            let skel = view()
                                 .w(px(card_w))
                                 .gap(px(8.0))
-                                .animate_pulse()
                                 .child(
                                     view()
                                         .w(px(card_w))
@@ -722,7 +722,8 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                                         .w(px(card_w * 0.72))
                                         .rounded(px(4.0))
                                         .bg(move || theme().muted),
-                                )
+                                );
+                            if reduced { skel } else { skel.animate_pulse() }
                         }))
                         .into_element(),
                 );

@@ -6,7 +6,7 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
-use crate::design::{GlassConfig, Motion, Radius, apply_native_sidebar_backdrop};
+use crate::design::{GlassConfig, Motion, Radius, apply_native_sidebar_backdrop, ui_tooltip};
 use crate::layouts::desktop::is_sidebar_collapsed;
 use crate::router::Route;
 use crate::state::AppStore;
@@ -167,7 +167,7 @@ fn nav_item(
     let click_target = target.clone();
     let is_active = move || store.route.with(|r| r.nav_key() == nav_key);
 
-    button()
+    let btn = button()
         .test_id(tid)
         .accessibility_label(label)
         .h(px(44.0))
@@ -245,5 +245,11 @@ fn nav_item(
                         theme().sidebar_foreground
                     }
                 })
-        }))
+        }));
+
+    if collapsed {
+        btn.tooltip(ui_tooltip(label)).into_element()
+    } else {
+        btn.into_element()
+    }
 }

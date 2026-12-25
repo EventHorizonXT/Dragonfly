@@ -28,6 +28,7 @@ public final class Icons {
         SETTINGS,
         CHEVRON_DOWN,
         CHEVRON_LEFT,
+        CHEVRON_RIGHT,
         FILTER,
         REFRESH,
         PLAY,
@@ -46,7 +47,12 @@ public final class Icons {
         WIFI,
         LAYERS,
         SUBTITLES,
-        SLIDERS
+        SLIDERS,
+        LOCK,
+        UNLOCK,
+        PIP,
+        VOLUME_ON,
+        VOLUME_OFF
     }
 
     private Icons() {
@@ -168,6 +174,13 @@ public final class Icons {
                     p.moveTo(15f, 6f);
                     p.lineTo(9f, 12f);
                     p.lineTo(15f, 18f);
+                    c.drawPath(p, strokePaint);
+                    break;
+
+                case CHEVRON_RIGHT:
+                    p.moveTo(9f, 6f);
+                    p.lineTo(15f, 12f);
+                    p.lineTo(9f, 18f);
                     c.drawPath(p, strokePaint);
                     break;
 
@@ -316,6 +329,42 @@ public final class Icons {
                     c.drawCircle(15.5f, 12f, 2.2f, fillPaint);
                     c.drawLine(4f, 17f, 20f, 17f, strokePaint);
                     c.drawCircle(10.5f, 17f, 2.2f, fillPaint);
+                    break;
+
+                case LOCK:
+                    c.drawRoundRect(new RectF(5f, 11f, 19f, 20.5f), 2.2f, 2.2f, strokePaint);
+                    c.drawArc(new RectF(8f, 4.5f, 16f, 13.5f), 180f, 180f, false, strokePaint);
+                    c.drawLine(8f, 9f, 8f, 11f, strokePaint);
+                    c.drawLine(16f, 9f, 16f, 11f, strokePaint);
+                    c.drawCircle(12f, 15.8f, 1.3f, fillPaint);
+                    break;
+
+                case UNLOCK:
+                    c.drawRoundRect(new RectF(5f, 11f, 19f, 20.5f), 2.2f, 2.2f, strokePaint);
+                    c.drawArc(new RectF(8f, 4.5f, 16f, 13.5f), 180f, 150f, false, strokePaint);
+                    c.drawLine(8f, 9f, 8f, 11f, strokePaint);
+                    c.drawCircle(12f, 15.8f, 1.3f, fillPaint);
+                    break;
+
+                case PIP:
+                    c.drawRoundRect(new RectF(3f, 5f, 21f, 19f), 2.2f, 2.2f, strokePaint);
+                    c.drawRoundRect(new RectF(11.5f, 11f, 18.5f, 16.5f), 1.4f, 1.4f, fillPaint);
+                    break;
+
+                case VOLUME_ON:
+                    p.moveTo(4f, 9.5f); p.lineTo(8.5f, 9.5f); p.lineTo(13.5f, 5.5f);
+                    p.lineTo(13.5f, 18.5f); p.lineTo(8.5f, 14.5f); p.lineTo(4f, 14.5f); p.close();
+                    c.drawPath(p, strokePaint);
+                    c.drawArc(new RectF(14.5f, 8.5f, 18.5f, 15.5f), -45f, 90f, false, strokePaint);
+                    c.drawArc(new RectF(15.5f, 6f, 21.5f, 18f), -45f, 90f, false, strokePaint);
+                    break;
+
+                case VOLUME_OFF:
+                    p.moveTo(4f, 9.5f); p.lineTo(8.5f, 9.5f); p.lineTo(13.5f, 5.5f);
+                    p.lineTo(13.5f, 18.5f); p.lineTo(8.5f, 14.5f); p.lineTo(4f, 14.5f); p.close();
+                    c.drawPath(p, strokePaint);
+                    c.drawLine(16.5f, 9.5f, 21f, 14.5f, strokePaint);
+                    c.drawLine(21f, 9.5f, 16.5f, 14.5f, strokePaint);
                     break;
             }
             c.restore();

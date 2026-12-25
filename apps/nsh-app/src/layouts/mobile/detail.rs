@@ -13,7 +13,8 @@ use crate::components::media_art::{
     content_badge, episode_range_label, format_vod_meta, friendly_line_name, friendly_site,
     media_art_frame, plain_synopsis,
 };
-use crate::design::{Radius, is_store_dark, skeleton_rows};
+use crate::design::{Radius, hit_slop_touch, is_store_dark, skeleton_rows};
+use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::AppStore;
 
@@ -126,25 +127,34 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
             let range_count = episode_range_count(total_eps);
             let visible_eps = visible_detail_episodes(store);
 
-            let is_tablet = w >= 720.0;
+            let h = store.window_height.get().max(280.0);
+            let is_tablet = is_ipad_top_tabs_layout(w, h);
+            let compact_landscape = h < 500.0 && w >= 480.0;
             let content_w = if is_tablet { w.min(1120.0) } else { w };
             let side_pad = if is_tablet {
                 ((w - content_w) * 0.5).max(28.0).floor()
             } else {
                 16.0
             };
-            let backdrop_h = if is_tablet {
+            let backdrop_h = if compact_landscape {
+                top_inset + 178.0
+            } else if is_tablet {
                 top_inset + (w * 0.34).clamp(240.0, 340.0).round()
             } else {
-                top_inset + (w * 9.0 / 16.0).round()
+                top_inset + (w * 9.0 / 16.0).max(206.0).round()
             };
-            let poster_w = if is_tablet { 124.0 } else { 88.0 };
-            let poster_h = if is_tablet { 186.0 } else { 132.0 };
+            let (poster_w, poster_h) = if compact_landscape {
+                (72.0, 108.0)
+            } else if is_tablet {
+                (124.0, 186.0)
+            } else {
+                (88.0, 132.0)
+            };
             let u = (w - side_pad * 2.0).max(240.0);
             let ep_gap = if is_tablet { 10.0 } else { 8.0 };
             let ep_cols = if w >= 1000.0 {
                 8
-            } else if is_tablet {
+            } else if is_tablet || compact_landscape {
                 6
             } else if u < 400.0 {
                 3
@@ -459,6 +469,8 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                 .child((synopsis.chars().count() > 54).then(|| {
                                     button()
                                         .self_start()
+                                        .hit_slop(hit_slop_touch())
+                                        .py(px(4.0))
                                         .on_press(move || {
                                             synopsis_expanded.update(|v| *v = !*v);
                                         })
@@ -499,7 +511,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                             } else if !alts.is_empty() {
                                                 "全站一键换源（自动匹配同名片源）"
                                             } else {
-                                                "当前站点无直播线路；可在「我的 → 局域网安卓爬虫桥」接入安卓 JAR 站点，或点击上方换源搜片。"
+                                                "当前站点无播放线路；可在「我的 → 局域网爬虫桥」接入安卓 JAR 站点，或点击上方换源搜片。"
                                             })
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)

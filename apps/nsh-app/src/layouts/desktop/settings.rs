@@ -2,6 +2,7 @@
 //! - Left column: Morphology/Appearance/Liquid Glass + Player/Subscription/LAN Push
 //! - Right column: Encrypted WebDAV sync + Rolling Logs viewer/exporter
 
+use core_spider::CloudQrProvider;
 use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
@@ -440,7 +441,7 @@ fn cloud_drive_card(store: AppStore) -> impl IntoElement {
                             .min_w(px(0.0))
                             .gap(px(3.0))
                             .child(
-                                text("网盘账号预配置")
+                                text("网盘账号预配置（支持扫码登录）")
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .number_of_lines(1)
@@ -485,9 +486,104 @@ fn cloud_drive_card(store: AppStore) -> impl IntoElement {
                     ),
             )
             .child(is_open.then(|| {
+                let qr_providers = [
+                    (
+                        CloudQrProvider::Quark,
+                        !store.cloud_quark_cookie.get().trim().is_empty(),
+                    ),
+                    (
+                        CloudQrProvider::Uc,
+                        !store.cloud_uc_cookie.get().trim().is_empty(),
+                    ),
+                    (
+                        CloudQrProvider::Ali,
+                        !store.cloud_ali_token.get().trim().is_empty(),
+                    ),
+                    (
+                        CloudQrProvider::Pan115,
+                        !store.cloud_115_cookie.get().trim().is_empty(),
+                    ),
+                    (
+                        CloudQrProvider::Bili,
+                        !store.cloud_bili_cookie.get().trim().is_empty(),
+                    ),
+                ];
                 view()
                     .pt_1()
                     .gap(px(10.0))
+                    .child(
+                        view()
+                            .p_3()
+                            .gap(px(8.0))
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().muted.opacity(0.7))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                text("一键扫码登录（免手动复制 Cookie / Token）")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(view().flex_row().flex_wrap().gap(px(8.0)).children(
+                                qr_providers.into_iter().map(move |(provider, configured)| {
+                                    let tid = format!("btn-qr-cloud-{}", provider.id());
+                                    button()
+                                        .test_id(&tid)
+                                        .h(px(34.0))
+                                        .px_3()
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(move || {
+                                            if configured {
+                                                theme().accent
+                                            } else {
+                                                theme().card
+                                            }
+                                        })
+                                        .border_1()
+                                        .border_color(move || {
+                                            if configured {
+                                                theme().primary.opacity(0.55)
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .on_press(move || store.start_cloud_qr_login(provider))
+                                        .child(app_icon(
+                                            AppIcon::Shared(TvIcon::PushQr),
+                                            13.0,
+                                            if configured {
+                                                IconColors::primary(is_dark)
+                                            } else {
+                                                IconColors::fg(is_dark)
+                                            },
+                                        ))
+                                        .child(
+                                            text(format!(
+                                                "{}扫码{}",
+                                                provider.short_label(),
+                                                if configured { " · 已配" } else { "" }
+                                            ))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || {
+                                                if configured {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                        )
+                                }),
+                            )),
+                    )
                     .child(form_field(
                         "夸克网盘 Cookie",
                         input()

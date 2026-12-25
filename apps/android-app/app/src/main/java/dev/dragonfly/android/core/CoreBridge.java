@@ -5,6 +5,7 @@ import android.os.Looper;
 
 import org.json.JSONObject;
 
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -48,6 +49,7 @@ public final class CoreBridge {
     private static native String nativeSetHomeSite(String repoId, String siteKey);
     private static native String nativeGetKv(String key);
     private static native String nativeSetKv(String key, String value);
+    private static native String nativeSetKvBatch(String entriesJson);
     private static native String nativeProxyStream(String url, String headersJson, boolean isLive);
     private static native String nativeGetHome(String siteKey);
     private static native String nativeGetCategory(String siteKey, String tid, int page);
@@ -116,10 +118,30 @@ public final class CoreBridge {
         return null;
     }
 
-    public static void setKvSync(String key, String value) {
+    public static boolean setKvSync(String key, String value) {
         try {
-            callSync(() -> nativeSetKv(key, value));
+            JSONObject env = callSync(() -> nativeSetKv(key, value));
+            return env.optBoolean("ok", false);
         } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Atomically commits multiple KV settings in a single Rust SQLite transaction. */
+    public static boolean setKvBatchSync(Map<String, String> entries) {
+        if (entries == null || entries.isEmpty()) return true;
+        try {
+            JSONObject payload = new JSONObject();
+            for (Map.Entry<String, String> e : entries.entrySet()) {
+                if (e.getKey() != null) {
+                    payload.put(e.getKey(), e.getValue() != null ? e.getValue() : "");
+                }
+            }
+            String json = payload.toString();
+            JSONObject env = callSync(() -> nativeSetKvBatch(json));
+            return env.optBoolean("ok", false);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

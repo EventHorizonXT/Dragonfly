@@ -1,5 +1,6 @@
 //! Reusable cross-layout native components shared across desktop, TV, and mobile views.
 
+pub mod cloud_qr_modal;
 pub mod episode_pill;
 pub mod icons;
 pub mod jar_qr_modal;
@@ -8,6 +9,7 @@ pub mod player_overlay;
 pub mod poster_card;
 pub mod video_surface;
 
+pub use cloud_qr_modal::cloud_qr_login_modal;
 pub use episode_pill::episode_pill;
 pub use icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo, qr_code_view, tv_icon};
 pub use jar_qr_modal::jar_qr_auth_modal;

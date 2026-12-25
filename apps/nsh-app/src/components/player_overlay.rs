@@ -238,6 +238,8 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                             )
                         })
                         .test_id("player-progress-label")
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .tabular_nums()
@@ -246,6 +248,8 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                     .child(
                         text(move || store.player_notice.get())
                             .test_id("player-notice-label")
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_xs()
                             .number_of_lines(1)
                             .text_color(move || theme().accent_foreground),
@@ -446,56 +450,12 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                             ))
                             .child(
                                 button()
-                                    .test_id("btn-player-compat-remux")
-                                    .accessibility_label("切换兼容转封装解码")
-                                    .h(px(32.0))
-                                    .px(px(10.0))
-                                    .rounded(px(inner_r))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(move || {
-                                        if store.player_compat_remux.get() {
-                                            theme().primary
-                                        } else {
-                                            theme().secondary
-                                        }
-                                    })
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.toggle_compat_remux();
-                                    })
-                                    .child(
-                                        text(move || {
-                                            if store.player_compat_remux.get() {
-                                                "FFmpeg兼容"
-                                            } else {
-                                                "原生硬解"
-                                            }
-                                        })
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .number_of_lines(1)
-                                        .text_color(
-                                            move || {
-                                                if store.player_compat_remux.get() {
-                                                    theme().primary_foreground
-                                                } else {
-                                                    theme().secondary_foreground
-                                                }
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                button()
                                     .test_id("btn-player-subtitles")
                                     .accessibility_label("字幕选择")
+                                    .tooltip(ui_tooltip("字幕选择"))
                                     .h(px(32.0))
                                     .px(px(10.0))
+                                    .flex_shrink_0()
                                     .rounded(px(inner_r))
                                     .border_curve(BorderCurve::Continuous)
                                     .bg(move || {
@@ -511,7 +471,16 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_press(move || {
-                                        store.desktop_player_inspector_open.set(true);
+                                        let open =
+                                            store.desktop_player_inspector_open.get_untracked();
+                                        let on_sub_tab =
+                                            store.desktop_inspector_tab.get_untracked() == 1;
+                                        if open && on_sub_tab {
+                                            store.desktop_player_inspector_open.set(false);
+                                        } else {
+                                            store.desktop_inspector_tab.set(1);
+                                            store.desktop_player_inspector_open.set(true);
+                                        }
                                         store.flash_desktop_player_hud(true);
                                     })
                                     .child(
@@ -540,40 +509,16 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                         ),
                                     ),
                             )
-                            .child(
-                                button()
-                                    .test_id("btn-player-external")
-                                    .accessibility_label("外部播放器打开")
-                                    .h(px(32.0))
-                                    .px(px(10.0))
-                                    .rounded(px(inner_r))
-                                    .border_curve(BorderCurve::Continuous)
-                                    .bg(move || theme().secondary)
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        store.flash_desktop_player_hud(true);
-                                        store.open_in_external_player();
-                                    })
-                                    .child(
-                                        text("外部播放")
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .number_of_lines(1)
-                                            .text_color(move || theme().secondary_foreground),
-                                    ),
-                            )
-                            .child(hud_icon_btn(
-                                "btn-player-ontop",
-                                "窗口置顶",
-                                AppIcon::Pin,
-                                is_dark,
-                                false,
-                                toggle_ontop,
-                            ))
+                            .child(store.is_demo_or_headless().then(|| {
+                                hud_icon_btn(
+                                    "btn-player-ontop",
+                                    "窗口置顶",
+                                    AppIcon::Pin,
+                                    is_dark,
+                                    false,
+                                    toggle_ontop,
+                                )
+                            }))
                             .child(hud_icon_btn(
                                 "btn-player-mini",
                                 "小窗播放",
@@ -625,73 +570,77 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                             .border_t_1()
                             .border_color(move || theme().border.opacity(0.5))
                             .flex_row()
-                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(app_icon(
+                            .child(view().flex_shrink_0().child(app_icon(
                                 AppIcon::Shared(TvIcon::SwitchSource),
                                 14.0,
                                 IconColors::muted(is_dark),
-                            ))
+                            )))
                             .child(
                                 text("线路")
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .children(detail.play_sources.into_iter().enumerate().map(
-                                move |(idx, src)| {
-                                    let flag = src.flag.clone();
-                                    let label = friendly_line_name(&flag, idx);
-                                    let is_active = flag == active_flag;
-                                    let tid = format!("player-switch-source-{flag}");
-                                    let click_flag = flag;
-                                    button()
-                                        .test_id(&tid)
-                                        .max_w(px(180.0))
-                                        .px_3()
-                                        .py(px(4.0))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .justify_center()
-                                        .overflow_hidden()
-                                        .rounded(px(Radius::BADGE))
-                                        .border_curve(BorderCurve::Continuous)
-                                        .border_1()
-                                        .border_color(move || {
-                                            if is_active {
-                                                theme().primary
-                                            } else {
-                                                theme().border
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if is_active {
-                                                theme().primary
-                                            } else {
-                                                theme().secondary
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .on_press(move || {
-                                            store.flash_desktop_player_hud(true);
-                                            store.switch_player_source_preserve_episode(
-                                                click_flag.clone(),
-                                            );
-                                        })
-                                        .child(
-                                            text(label)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .number_of_lines(1)
-                                                .text_color(move || {
+                            .child(scroll().horizontal().flex_1().child(
+                                view().flex_row().items_center().gap_2().children(
+                                    detail.play_sources.into_iter().enumerate().map(
+                                        move |(idx, src)| {
+                                            let flag = src.flag.clone();
+                                            let label = friendly_line_name(&flag, idx);
+                                            let is_active = flag == active_flag;
+                                            let tid = format!("player-switch-source-{flag}");
+                                            let click_flag = flag;
+                                            button()
+                                                .test_id(&tid)
+                                                .max_w(px(180.0))
+                                                .px_3()
+                                                .py(px(4.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .overflow_hidden()
+                                                .rounded(px(Radius::BADGE))
+                                                .border_curve(BorderCurve::Continuous)
+                                                .border_1()
+                                                .border_color(move || {
                                                     if is_active {
-                                                        theme().primary_foreground
+                                                        theme().primary
                                                     } else {
-                                                        theme().secondary_foreground
+                                                        theme().border
                                                     }
-                                                }),
-                                        )
-                                },
+                                                })
+                                                .bg(move || {
+                                                    if is_active {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().secondary
+                                                    }
+                                                })
+                                                .cursor_pointer()
+                                                .on_press(move || {
+                                                    store.flash_desktop_player_hud(true);
+                                                    store.switch_player_source_preserve_episode(
+                                                        click_flag.clone(),
+                                                    );
+                                                })
+                                                .child(
+                                                    text(label)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
+                                                        .text_color(move || {
+                                                            if is_active {
+                                                                theme().primary_foreground
+                                                            } else {
+                                                                theme().secondary_foreground
+                                                            }
+                                                        }),
+                                                )
+                                        },
+                                    ),
+                                ),
                             )),
                     )
                 }),

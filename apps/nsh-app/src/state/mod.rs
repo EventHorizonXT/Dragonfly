@@ -30,9 +30,10 @@ use core_player::{
     PlayerState,
 };
 use core_spider::{
-    AggregateSearchConfig, AggregateSearcher, CloudDriveCredentials, SearchTarget,
-    create_spider_with_storage, is_searchable_for_aggregate, is_site_runnable,
-    resolve_play_via_parses, set_global_cloud_credentials, should_try_external_parses,
+    AggregateSearchConfig, AggregateSearcher, CloudDriveCredentials, CloudQrPollResult,
+    CloudQrProvider, SearchTarget, create_spider_with_storage, is_searchable_for_aggregate,
+    is_site_runnable, poll_cloud_qr_login, resolve_play_via_parses, set_global_cloud_credentials,
+    should_try_external_parses, start_cloud_qr_login,
 };
 use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
@@ -73,6 +74,9 @@ struct StoreRuntime {
     repo_gen: std::sync::atomic::AtomicU64,
     play_seq: std::sync::atomic::AtomicU64,
     live_seq: std::sync::atomic::AtomicU64,
+    cloud_qr_active_seq: std::sync::atomic::AtomicU64,
+    cloud_qr_commit_lock: Arc<std::sync::Mutex<()>>,
+    cloud_qr_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl StoreRuntime {
@@ -331,6 +335,9 @@ impl StoreRuntime {
             repo_gen: std::sync::atomic::AtomicU64::new(0),
             play_seq: std::sync::atomic::AtomicU64::new(0),
             live_seq: std::sync::atomic::AtomicU64::new(0),
+            cloud_qr_active_seq: std::sync::atomic::AtomicU64::new(0),
+            cloud_qr_commit_lock: Arc::new(std::sync::Mutex::new(())),
+            cloud_qr_abort: std::sync::Mutex::new(None),
         }
     }
 }
@@ -408,12 +415,16 @@ pub struct AppStore {
     desktop_player_hud_nonce: Signal<u64>,
     pub desktop_hud_interacting: Signal<bool>,
     pub desktop_player_inspector_open: Signal<bool>,
+    pub desktop_inspector_tab: Signal<u8>,
     pub mobile_player_hud_visible: Signal<bool>,
     mobile_player_hud_nonce: Signal<u64>,
     pub mobile_hud_interacting: Signal<bool>,
     pub mobile_saved_rate: Signal<f32>,
     pub mobile_grid_cols: Signal<usize>,
     pub desktop_window_width: Signal<f32>,
+    pub window_height: Signal<f32>,
+    pub mobile_player_drawer_open: Signal<bool>,
+    pub mobile_player_tune_open: Signal<bool>,
     pub confirm_clear_history_open: Signal<bool>,
     pub confirm_delete_history: Signal<Option<(String, String, String)>>,
     pub confirm_remove_favorite: Signal<Option<(String, String, String)>>,
@@ -546,6 +557,27 @@ pub struct AppStore {
     pub remote_jar_bridge_status: Signal<String>,
     // Captured NetDisk QR authorization prompt from local JavaHost JAR spiders
     pub pending_jar_qr: Signal<Option<core_spider::PendingJarQr>>,
+    // Built-in 5-provider Cloud-Drive QR Code Login modal state
+    pub cloud_qr_modal: Signal<Option<CloudQrModalState>>,
+    cloud_qr_seq: Signal<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudQrUiStatus {
+    Loading,
+    Waiting,
+    Scanned,
+    Success,
+    Expired,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudQrModalState {
+    pub provider: CloudQrProvider,
+    pub qr_content: Option<String>,
+    pub status: CloudQrUiStatus,
+    pub message: String,
 }
 
 impl AppStore {
@@ -607,12 +639,16 @@ impl AppStore {
             desktop_player_hud_nonce: signal(0),
             desktop_hud_interacting: signal(false),
             desktop_player_inspector_open: signal(false),
+            desktop_inspector_tab: signal(0),
             mobile_player_hud_visible: signal(true),
             mobile_player_hud_nonce: signal(0),
             mobile_hud_interacting: signal(false),
             mobile_saved_rate: signal(1.0),
             mobile_grid_cols: signal(2),
             desktop_window_width: signal(1280.0),
+            window_height: signal(760.0),
+            mobile_player_drawer_open: signal(false),
+            mobile_player_tune_open: signal(false),
             confirm_clear_history_open: signal(false),
             confirm_delete_history: signal(None),
             confirm_remove_favorite: signal(None),
@@ -735,6 +771,8 @@ impl AppStore {
                 "未连接（可填写同 Wi-Fi 下安卓端局域网爬虫桥地址，运行饭太硬等 JAR 源）".to_string()
             }),
             pending_jar_qr: signal(None),
+            cloud_qr_modal: signal(None),
+            cloud_qr_seq: signal(0),
         };
 
         store.bind_system_media_session();
@@ -5310,6 +5348,7 @@ impl AppStore {
                         && matches!(store.player_state.get_untracked(), PlayerState::Playing)
                         && !store.mobile_hud_interacting.get_untracked()
                     {
+                        store.mobile_player_tune_open.set(false);
                         store.mobile_player_hud_visible.set(false);
                     }
                 });
@@ -5474,23 +5513,14 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let res = async {
                     rt.storage
-                        .set_secret_kv("cloud_quark_cookie", &quark)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    rt.storage
-                        .set_secret_kv("cloud_uc_cookie", &uc)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    rt.storage
-                        .set_secret_kv("cloud_ali_token", &ali)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    rt.storage
-                        .set_secret_kv("cloud_115_cookie", &c115)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    rt.storage
-                        .set_secret_kv("cloud_bili_cookie", &bili)
+                        .set_secret_kv_batch(&[
+                            ("cloud_quark_cookie", &quark),
+                            ("cloud_uc_cookie", &uc),
+                            ("cloud_ali_token", &ali),
+                            ("cloud_ali_open_token", ""),
+                            ("cloud_115_cookie", &c115),
+                            ("cloud_bili_cookie", &bili),
+                        ])
                         .await
                         .map_err(|e| e.to_string())?;
                     set_global_cloud_credentials(CloudDriveCredentials {
@@ -5526,6 +5556,398 @@ impl AppStore {
                 Err(_) => {}
             }
         });
+    }
+
+    fn bump_cloud_qr_seq_and_cancel(&self) -> u64 {
+        let rt = self.rt();
+        let seq = {
+            let _guard = rt
+                .cloud_qr_commit_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = self.cloud_qr_seq.get_untracked().wrapping_add(1);
+            self.cloud_qr_seq.set(next);
+            rt.cloud_qr_active_seq
+                .store(next, std::sync::atomic::Ordering::Release);
+            next
+        };
+        if let Ok(mut guard) = rt.cloud_qr_abort.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        seq
+    }
+
+    fn clear_cloud_qr_abort(&self) {
+        let rt = self.rt();
+        if let Ok(mut guard) = rt.cloud_qr_abort.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn set_cloud_qr_abort(&self, handle: tokio::task::AbortHandle) {
+        let rt = self.rt();
+        if let Ok(mut guard) = rt.cloud_qr_abort.lock()
+            && let Some(prev) = guard.replace(handle)
+        {
+            prev.abort();
+        }
+    }
+
+    /// Starts native QR-code login for Quark / UC / Aliyun / 115 / Bilibili and polls until confirmed.
+    pub fn start_cloud_qr_login(&self, provider: CloudQrProvider) {
+        let seq = self.bump_cloud_qr_seq_and_cancel();
+        self.cloud_qr_modal.set(Some(CloudQrModalState {
+            provider,
+            qr_content: None,
+            status: CloudQrUiStatus::Loading,
+            message: format!("正在向 {} 请求登录二维码...", provider.display_name()),
+        }));
+
+        if self.is_headless_runtime.get_untracked() {
+            // Mirror real async Loading -> Waiting transition so E2E verifies reactive modal updates.
+            let store = *self;
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(25), move || {
+                    if store.cloud_qr_seq.get_untracked() != seq {
+                        return;
+                    }
+                    store.cloud_qr_modal.set(Some(CloudQrModalState {
+                        provider,
+                        qr_content: Some(format!(
+                            "https://dragonfly.local/cloud-qr/{}?seq={seq}",
+                            provider.id()
+                        )),
+                        status: CloudQrUiStatus::Waiting,
+                        message: format!("请使用 {} 扫描上方二维码", provider.app_hint()),
+                    }));
+                });
+            });
+            return;
+        }
+
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            let rt_start = Arc::clone(&rt);
+            let start_handle = tokio_rt().spawn(async move {
+                if rt_start
+                    .cloud_qr_active_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != seq
+                {
+                    return;
+                }
+                let _ = tx.send(start_cloud_qr_login(provider).await);
+            });
+            store.set_cloud_qr_abort(start_handle.abort_handle());
+
+            let session = match rx.await {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    if store.cloud_qr_seq.get_untracked() == seq {
+                        let msg = err.to_string();
+                        store.cloud_qr_modal.set(Some(CloudQrModalState {
+                            provider,
+                            qr_content: None,
+                            status: CloudQrUiStatus::Error(msg.clone()),
+                            message: msg,
+                        }));
+                    }
+                    return;
+                }
+                Err(_) => return,
+            };
+
+            if store.cloud_qr_seq.get_untracked() != seq {
+                return;
+            }
+            let qr_content = session.qr_content.clone();
+            store.cloud_qr_modal.set(Some(CloudQrModalState {
+                provider,
+                qr_content: Some(qr_content.clone()),
+                status: CloudQrUiStatus::Waiting,
+                message: format!("请使用 {} 扫描上方二维码", provider.app_hint()),
+            }));
+
+            let poll_delay = if provider == CloudQrProvider::Pan115 {
+                Duration::from_millis(800)
+            } else {
+                Duration::from_secs(2)
+            };
+            let mut transient_errors = 0u32;
+
+            for _ in 0..90 {
+                if store.cloud_qr_seq.get_untracked() != seq {
+                    return;
+                }
+                if session.is_expired_by_clock() {
+                    store.cloud_qr_modal.set(Some(CloudQrModalState {
+                        provider,
+                        qr_content: Some(qr_content),
+                        status: CloudQrUiStatus::Expired,
+                        message: "二维码已过期，请点击下方「刷新二维码」重新生成".to_string(),
+                    }));
+                    return;
+                }
+
+                let sess_clone = session.clone();
+                let rt_poll = Arc::clone(&rt);
+                let (ptx, prx) = oneshot::channel();
+                let poll_handle = tokio_rt().spawn(async move {
+                    tokio::time::sleep(poll_delay).await;
+                    if rt_poll
+                        .cloud_qr_active_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != seq
+                    {
+                        return;
+                    }
+                    let _ = ptx.send(poll_cloud_qr_login(&sess_clone).await);
+                });
+                store.set_cloud_qr_abort(poll_handle.abort_handle());
+
+                let poll_res = match prx.await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                if store.cloud_qr_seq.get_untracked() != seq {
+                    return;
+                }
+
+                match poll_res {
+                    Ok(CloudQrPollResult::Waiting) => {
+                        transient_errors = 0;
+                    }
+                    Ok(CloudQrPollResult::Scanned) => {
+                        transient_errors = 0;
+                        store.cloud_qr_modal.set(Some(CloudQrModalState {
+                            provider,
+                            qr_content: Some(qr_content.clone()),
+                            status: CloudQrUiStatus::Scanned,
+                            message: format!(
+                                "已扫描二维码，请在手机 {} 上点击「确认登录」",
+                                provider.app_hint()
+                            ),
+                        }));
+                    }
+                    Ok(CloudQrPollResult::Expired) => {
+                        store.cloud_qr_modal.set(Some(CloudQrModalState {
+                            provider,
+                            qr_content: Some(qr_content.clone()),
+                            status: CloudQrUiStatus::Expired,
+                            message: "二维码已过期，请点击下方「刷新二维码」重新生成".to_string(),
+                        }));
+                        return;
+                    }
+                    Ok(CloudQrPollResult::Cancelled) => {
+                        store.cloud_qr_modal.set(Some(CloudQrModalState {
+                            provider,
+                            qr_content: Some(qr_content.clone()),
+                            status: CloudQrUiStatus::Expired,
+                            message: "已在手机端取消授权，可点击「刷新二维码」重试".to_string(),
+                        }));
+                        return;
+                    }
+                    Ok(CloudQrPollResult::Confirmed {
+                        credential,
+                        account_hint,
+                    }) => {
+                        // Detach polling abort handle before entering commit: once SQLite commits
+                        // under `cloud_qr_commit_lock`, runtime/spider/proxy hot-sync MUST run to
+                        // completion unconditionally so DB and memory never diverge.
+                        store.clear_cloud_qr_abort();
+                        let cred_to_save = credential.trim().to_string();
+                        let rt_save = Arc::clone(&rt);
+                        let (stx, srx) = oneshot::channel();
+                        tokio_rt().spawn(async move {
+                            let res = async {
+                                let entries: Vec<(&str, &str)> = if provider == CloudQrProvider::Ali
+                                {
+                                    vec![
+                                        (provider.kv_key(), cred_to_save.as_str()),
+                                        ("cloud_ali_open_token", ""),
+                                    ]
+                                } else {
+                                    vec![(provider.kv_key(), cred_to_save.as_str())]
+                                };
+                                let rt_check = Arc::clone(&rt_save);
+                                let committed = rt_save
+                                    .storage
+                                    .set_secret_kv_batch_locked(
+                                        &entries,
+                                        Arc::clone(&rt_save.cloud_qr_commit_lock),
+                                        move || {
+                                            rt_check
+                                                .cloud_qr_active_seq
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                == seq
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|_| "写入本地加密配置失败".to_string())?;
+                                if !committed {
+                                    return Err("扫码会话已取消".to_string());
+                                }
+                                let quark = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_quark_cookie")
+                                    .await
+                                    .map_err(|_| "读取已保存夸克配置失败".to_string())?
+                                    .unwrap_or_default();
+                                let uc = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_uc_cookie")
+                                    .await
+                                    .map_err(|_| "读取已保存 UC 配置失败".to_string())?
+                                    .unwrap_or_default();
+                                let ali = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_ali_token")
+                                    .await
+                                    .map_err(|_| "读取已保存阿里云盘配置失败".to_string())?
+                                    .unwrap_or_default();
+                                let ali_open = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_ali_open_token")
+                                    .await
+                                    .map_err(|_| "读取已保存阿里 Open Token 失败".to_string())?
+                                    .unwrap_or_default();
+                                let c115 = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_115_cookie")
+                                    .await
+                                    .map_err(|_| "读取已保存 115 配置失败".to_string())?
+                                    .unwrap_or_default();
+                                let bili = rt_save
+                                    .storage
+                                    .get_secret_or_migrate_plain_kv("cloud_bili_cookie")
+                                    .await
+                                    .map_err(|_| "读取已保存 B 站配置失败".to_string())?
+                                    .unwrap_or_default();
+                                set_global_cloud_credentials(CloudDriveCredentials {
+                                    quark_cookie: quark.clone(),
+                                    uc_cookie: uc.clone(),
+                                    ali_token: ali.clone(),
+                                    ali_open_token: ali_open,
+                                    cookie_115: c115.clone(),
+                                    bili_cookie: bili.clone(),
+                                });
+                                core_spider::sync_jar_cloud_credentials();
+                                if let Some(ref proxy) = rt_save.media_proxy {
+                                    proxy.set_cloud_credentials(&quark, &uc, &ali, &c115, &bili);
+                                }
+                                Ok::<(), String>(())
+                            }
+                            .await;
+                            let _ = stx.send(res);
+                        });
+
+                        let save_outcome = srx.await;
+                        if store.cloud_qr_seq.get_untracked() != seq {
+                            return;
+                        }
+                        match save_outcome {
+                            Ok(Ok(())) => {
+                                match provider {
+                                    CloudQrProvider::Quark => {
+                                        store.cloud_quark_cookie.set(credential)
+                                    }
+                                    CloudQrProvider::Uc => store.cloud_uc_cookie.set(credential),
+                                    CloudQrProvider::Ali => store.cloud_ali_token.set(credential),
+                                    CloudQrProvider::Pan115 => {
+                                        store.cloud_115_cookie.set(credential)
+                                    }
+                                    CloudQrProvider::Bili => {
+                                        store.cloud_bili_cookie.set(credential)
+                                    }
+                                }
+                                let hint_suffix = account_hint
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(|h| format!("（{h}）"))
+                                    .unwrap_or_default();
+                                let ok_msg = format!(
+                                    "{}扫码登录成功{hint_suffix}，已自动加密保存并同步至爬虫",
+                                    provider.display_name()
+                                );
+                                store.cloud_drive_status.set(ok_msg.clone());
+                                store.cloud_qr_modal.set(Some(CloudQrModalState {
+                                    provider,
+                                    qr_content: Some(qr_content.clone()),
+                                    status: CloudQrUiStatus::Success,
+                                    message: ok_msg.clone(),
+                                }));
+                                store.show_toast(&ok_msg);
+                                store.root_owner.run(move || {
+                                    set_timeout(Duration::from_millis(1200), move || {
+                                        if store.cloud_qr_seq.get_untracked() == seq {
+                                            store.cloud_qr_modal.set(None);
+                                        }
+                                    });
+                                });
+                            }
+                            Ok(Err(save_err)) => {
+                                let err_msg = format!("扫码已确认，但保存失败：{save_err}");
+                                store.cloud_drive_status.set(err_msg.clone());
+                                store.cloud_qr_modal.set(Some(CloudQrModalState {
+                                    provider,
+                                    qr_content: Some(qr_content.clone()),
+                                    status: CloudQrUiStatus::Error(err_msg.clone()),
+                                    message: err_msg,
+                                }));
+                            }
+                            Err(_) => {
+                                let err_msg = "扫码已确认，但保存任务意外中断，请重试".to_string();
+                                store.cloud_qr_modal.set(Some(CloudQrModalState {
+                                    provider,
+                                    qr_content: Some(qr_content.clone()),
+                                    status: CloudQrUiStatus::Error(err_msg.clone()),
+                                    message: err_msg,
+                                }));
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        transient_errors += 1;
+                        if transient_errors >= 4 {
+                            let msg = format!("轮询扫码状态失败：{err}");
+                            store.cloud_qr_modal.set(Some(CloudQrModalState {
+                                provider,
+                                qr_content: Some(qr_content.clone()),
+                                status: CloudQrUiStatus::Error(msg.clone()),
+                                message: msg,
+                            }));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if store.cloud_qr_seq.get_untracked() == seq {
+                store.cloud_qr_modal.set(Some(CloudQrModalState {
+                    provider,
+                    qr_content: Some(qr_content),
+                    status: CloudQrUiStatus::Expired,
+                    message: "扫码等待超时，请点击「刷新二维码」重新生成".to_string(),
+                }));
+            }
+        });
+    }
+
+    /// Refreshes the QR code for the currently open cloud-drive login modal.
+    pub fn refresh_cloud_qr_login(&self) {
+        if let Some(cur) = self.cloud_qr_modal.get_untracked() {
+            self.start_cloud_qr_login(cur.provider);
+        }
+    }
+
+    /// Closes the cloud-drive QR login modal and cancels any in-flight polling loop.
+    pub fn close_cloud_qr_login(&self) {
+        let _ = self.bump_cloud_qr_seq_and_cancel();
+        self.cloud_qr_modal.set(None);
     }
 
     /// Persists and applies an optional Android LAN T4 Spider Bridge URL & PIN.

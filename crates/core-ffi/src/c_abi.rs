@@ -483,6 +483,26 @@ pub unsafe extern "C" fn omnibox_set_kv(key: *const c_char, value: *const c_char
     })
 }
 
+/// Atomically persists a JSON object of `{ "key": "value", ... }` pairs in a single SQLite
+/// transaction (encrypting `cloud_*` secrets at rest and hot-syncing cloud credentials once).
+///
+/// # Safety
+/// `entries_json` must be a valid NUL-terminated UTF-8 JSON object string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_set_kv_batch(entries_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let raw = unsafe { read_c_str(entries_json, "entries_json") }?;
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid entries_json object: {e}"))?;
+        let pairs: Vec<(String, String)> = map.into_iter().collect();
+        let core = get_core()?;
+        runtime()
+            .block_on(core.set_kv_batch(&pairs))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+}
+
 /// Registers a media stream in the embedded Rust loopback proxy (injecting custom HTTP headers,
 /// rewriting HLS `.m3u8` + stripping disguised PNG TS prefixes + live HTTP-TS -> HLS).
 ///

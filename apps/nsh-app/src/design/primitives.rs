@@ -203,7 +203,7 @@ fn segmented_control_inner(
                     }
                 });
             seg = if full_width {
-                seg.flex_1().min_w(px(0.0)).px_2()
+                seg.flex_1().min_w(px(0.0)).min_h(px(36.0)).px_2()
             } else {
                 seg.flex_shrink_0().px_3()
             };
@@ -255,6 +255,7 @@ pub fn toggle_switch(
         .child(
             button()
                 .test_id(tid)
+                .hit_slop(Edges::all(px(9.0)))
                 .w(px(44.0))
                 .h(px(26.0))
                 .p(px(3.0))

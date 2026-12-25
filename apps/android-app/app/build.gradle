@@ -2,8 +2,8 @@ plugins {
     id 'com.android.application'
 }
 
-def releaseVerName = project.hasProperty('dragonflyVersionName') ? project.property('dragonflyVersionName') : '26.12.24'
-def releaseVerCode = project.hasProperty('dragonflyVersionCode') ? project.property('dragonflyVersionCode').toInteger() : 2612241
+def releaseVerName = project.hasProperty('dragonflyVersionName') ? project.property('dragonflyVersionName') : '26.12.25'
+def releaseVerCode = project.hasProperty('dragonflyVersionCode') ? project.property('dragonflyVersionCode').toInteger() : 2612251
 def targetAbisProp = project.hasProperty('dragonflyAbis')
         ? project.property('dragonflyAbis')
         : (project.hasProperty('dragonflyAbi') ? project.property('dragonflyAbi') : 'arm64-v8a,armeabi-v7a')
@@ -129,6 +129,9 @@ dependencies {
     // Real remote poster image loader (Glide + OkHttp integration)
     implementation 'com.github.bumptech.glide:glide:4.16.0'
     implementation 'com.github.bumptech.glide:okhttp3-integration:4.16.0'
+
+    // Offline QR matrix encoder (Java 7 bytecode, Android 4.4 API 19 through Android 15 safe)
+    implementation 'com.google.zxing:core:3.3.3'
 
     // Unit testing
     testImplementation 'junit:junit:4.13.2'
