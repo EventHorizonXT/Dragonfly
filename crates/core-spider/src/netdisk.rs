@@ -513,6 +513,7 @@ impl NetDiskSpider {
             url: dl_url,
             headers,
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -694,6 +695,7 @@ impl NetDiskSpider {
             url: dl_url,
             headers,
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -1109,6 +1111,7 @@ impl SpiderEngine for NetDiskSpider {
                 url: trimmed.to_string(),
                 headers,
                 subtitles: Vec::new(),
+                danmaku: Vec::new(),
                 is_live: false,
             });
         }
@@ -1124,6 +1127,7 @@ impl SpiderEngine for NetDiskSpider {
             url: resolved.url,
             headers,
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }

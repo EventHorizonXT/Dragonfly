@@ -112,6 +112,7 @@ public final class Models {
         public String epg = "";
         public String ua = "";
         public boolean boot;
+        public boolean isCustom = false;
 
         public static LiveSourceItem fromJson(JSONObject obj) {
             LiveSourceItem l = new LiveSourceItem();
@@ -122,6 +123,132 @@ public final class Models {
             l.ua = obj.isNull("ua") ? "" : obj.optString("ua", "");
             l.boot = obj.optBoolean("boot", false);
             return l;
+        }
+    }
+
+    /**
+     * R4-01 + H16: Single unified Custom Live Source record shared across Android Settings,
+     * Live drawer editor, repository picker, and HybridSpiderService loader.
+     */
+    public static final class CustomLiveSource implements Serializable {
+        public final String name;
+        public final String url;
+
+        public CustomLiveSource(String name, String url) {
+            String u = url != null ? url.trim() : "";
+            String n = name != null ? name.trim() : "";
+            this.url = u;
+            this.name = u.isEmpty() ? "" : n;
+        }
+
+        public boolean hasUrl() {
+            return !url.isEmpty();
+        }
+
+        public String displayName() {
+            return !name.isEmpty() ? name : "自定义直播源";
+        }
+
+        public static CustomLiveSource fromKvValues(String jsonRaw, String legacyName, String legacyUrl) {
+            if (jsonRaw != null && !jsonRaw.trim().isEmpty()) {
+                try {
+                    JSONObject obj = new JSONObject(jsonRaw);
+                    return new CustomLiveSource(obj.optString("name", ""), obj.optString("url", ""));
+                } catch (Throwable ignored) {
+                }
+            }
+            return new CustomLiveSource(legacyName, legacyUrl);
+        }
+
+        public Map<String, String> toKvBatchMap() {
+            LinkedHashMap<String, String> batch = new LinkedHashMap<>();
+            batch.put("custom_live_name", name);
+            batch.put("custom_live_url", url);
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("name", name);
+                obj.put("url", url);
+                batch.put("custom_live_json", obj.toString());
+            } catch (Throwable ignored) {
+            }
+            return batch;
+        }
+
+        public static final int SOURCE_NOT_FOUND = -1;
+
+        /**
+         * H16: Resolves an explicit repository source selection by identity against the coherent
+         * built sources list (skipping custom slots so offset drift can never land on a custom source).
+         * Returns {@link #SOURCE_NOT_FOUND} (-1) if an explicitly requested repository URL vanished
+         * after a concurrent repository change — NEVER silently falls back to another repo or custom slot!
+         */
+        public static int resolveSourceStartIndex(
+                List<LiveSourceItem> builtSources,
+                String preferredRepoSourceUrl,
+                int fallbackIndex) {
+            if (builtSources == null || builtSources.isEmpty()) {
+                return (preferredRepoSourceUrl != null && !preferredRepoSourceUrl.trim().isEmpty())
+                        ? SOURCE_NOT_FOUND
+                        : 0;
+            }
+            if (preferredRepoSourceUrl != null && !preferredRepoSourceUrl.trim().isEmpty()) {
+                String target = preferredRepoSourceUrl.trim();
+                for (int i = 0; i < builtSources.size(); i++) {
+                    LiveSourceItem item = builtSources.get(i);
+                    if (item != null && !item.isCustom && target.equals(item.url != null ? item.url.trim() : "")) {
+                        return i;
+                    }
+                }
+                return SOURCE_NOT_FOUND;
+            }
+            return Math.max(0, Math.min(fallbackIndex, builtSources.size() - 1));
+        }
+    }
+
+    /** R4-01: Carries loaded live channel groups together with exact source identity (`isCustomSource`, `sourceUrl`)
+     *  so clearing a custom source can retire its displayed catalog independently of superseding load intents. */
+    public static final class LiveCatalogPayload {
+        public final List<LiveGroupItem> groups;
+        public final String sourceUrl;
+        public final boolean isCustomSource;
+
+        public LiveCatalogPayload(List<LiveGroupItem> groups, String sourceUrl, boolean isCustomSource) {
+            this.groups = groups != null ? groups : new ArrayList<>();
+            this.sourceUrl = sourceUrl != null ? sourceUrl.trim() : "";
+            this.isCustomSource = isCustomSource;
+        }
+
+        /**
+         * R4-01: Decides whether clearing the custom live source must retire the currently displayed
+         * catalog based on the monotonic `displayedCatalogGen` captured at clear intent — cleanly
+         * retiring custom A even when a failed intermediate save (C) diverged stored vs displayed URL,
+         * while preserving any newer repository (B) or newer custom display!
+         */
+        public static boolean shouldRetireDisplayedCatalogOnCustomClear(
+                boolean displayedIsCustom, long displayedCatalogGen, long clearTargetCatalogGen) {
+            return displayedIsCustom && clearTargetCatalogGen > 0L && displayedCatalogGen == clearTargetCatalogGen;
+        }
+    }
+
+    /** R7-02: Shared attempt budget capping total live cascade snapshot attempts (initial + retries across
+     *  both worker-thread and main-thread repo generation changes) to an exact count. */
+    public static final class LiveAttemptBudget {
+        private final java.util.concurrent.atomic.AtomicInteger remaining;
+
+        public LiveAttemptBudget(int maxTotalAttempts) {
+            this.remaining = new java.util.concurrent.atomic.AtomicInteger(Math.max(1, maxTotalAttempts));
+        }
+
+        public boolean tryConsumeAttempt() {
+            while (true) {
+                int cur = remaining.get();
+                if (cur <= 0) return false;
+                if (remaining.compareAndSet(cur, cur - 1)) return true;
+            }
+        }
+
+        public int remaining() {
+            return remaining.get();
         }
     }
 
@@ -157,6 +284,56 @@ public final class Models {
                 if (key.equals(s.key)) return s;
             }
             return null;
+        }
+
+        /** H15: Computes a content-sensitive SHA-256 fingerprint covering repo metadata, every site's
+         * key/type/api/ext/jar/playUrl, live sources, and parses so same-URL refreshes never keep stale caches. */
+        public static String computeFingerprint(ActiveRepo repo) {
+            if (repo == null) return "";
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                updateDigest(md, repo.id);
+                updateDigest(md, repo.url);
+                updateDigest(md, repo.spiderJar);
+                for (SiteItem s : repo.sites) {
+                    if (s == null) continue;
+                    updateDigest(md, s.key);
+                    updateDigest(md, String.valueOf(s.siteType));
+                    updateDigest(md, s.api);
+                    updateDigest(md, s.ext);
+                    updateDigest(md, s.jar);
+                    updateDigest(md, s.playUrl);
+                }
+                for (LiveSourceItem l : repo.lives) {
+                    if (l == null) continue;
+                    updateDigest(md, l.name);
+                    updateDigest(md, l.url);
+                    updateDigest(md, l.epg);
+                    updateDigest(md, l.ua);
+                }
+                for (ParseItem p : repo.parses) {
+                    if (p == null) continue;
+                    updateDigest(md, p.name);
+                    updateDigest(md, String.valueOf(p.type));
+                    updateDigest(md, p.url);
+                }
+                byte[] dig = md.digest();
+                StringBuilder sb = new StringBuilder(dig.length * 2);
+                for (byte b : dig) {
+                    sb.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+                }
+                return sb.toString();
+            } catch (Throwable t) {
+                return (repo.id != null ? repo.id : "") + "|" + (repo.spiderJar != null ? repo.spiderJar : "")
+                        + "|" + repo.sites.size() + "|" + repo.lives.size();
+            }
+        }
+
+        private static void updateDigest(java.security.MessageDigest md, String v) {
+            if (v != null && !v.isEmpty()) {
+                md.update(v.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            md.update((byte) 0x1F);
         }
 
         public static ActiveRepo fromJson(JSONObject obj) {
@@ -269,12 +446,18 @@ public final class Models {
         public String lang = "";
     }
 
+    public static final class DanmakuItem implements Serializable {
+        public String name = "";
+        public String url = "";
+    }
+
     public static final class PlayResolved implements Serializable {
         public String url = "";
         public HashMap<String, String> headers = new HashMap<>();
         public boolean needSniff;
         public boolean jx;
         public String danmaku = "";
+        public List<DanmakuItem> danmakuTracks = new ArrayList<>();
         public List<QualityVariant> variants = new ArrayList<>();
         public List<SubtitleItem> subtitles = new ArrayList<>();
     }
@@ -564,7 +747,7 @@ public final class Models {
 
             r.needSniff = root.optInt("parse", 0) == 1 || "1".equals(root.optString("parse", "0"));
             r.jx = root.optInt("jx", 0) == 1 || "1".equals(root.optString("jx", "0"));
-            r.danmaku = root.optString("danmaku", "");
+            extractDanmakuTracks(root, r);
 
             JSONArray subsArr = root.optJSONArray("subs");
             if (subsArr == null) subsArr = root.optJSONArray("subtitles");
@@ -615,6 +798,52 @@ public final class Models {
         } catch (Throwable ignored) {
         }
         return r;
+    }
+
+    private static void extractDanmakuTracks(JSONObject root, PlayResolved out) {
+        String[] keys = new String[]{"danmaku", "danmu", "dm"};
+        for (String key : keys) {
+            if (!root.has(key) || root.isNull(key)) continue;
+            Object val = root.opt(key);
+            if (val instanceof String) {
+                addDanmakuUrl(out, "", ((String) val).trim());
+            } else if (val instanceof JSONArray) {
+                JSONArray arr = (JSONArray) val;
+                for (int i = 0; i < arr.length(); i++) {
+                    Object item = arr.opt(i);
+                    if (item instanceof String) {
+                        addDanmakuUrl(out, "", ((String) item).trim());
+                    } else if (item instanceof JSONObject) {
+                        JSONObject obj = (JSONObject) item;
+                        String u = obj.isNull("url") ? "" : obj.optString("url", "").trim();
+                        String n = obj.isNull("name") ? "" : obj.optString("name", "").trim();
+                        addDanmakuUrl(out, n, u);
+                    }
+                }
+            } else if (val instanceof JSONObject) {
+                JSONObject obj = (JSONObject) val;
+                String u = obj.isNull("url") ? "" : obj.optString("url", "").trim();
+                String n = obj.isNull("name") ? "" : obj.optString("name", "").trim();
+                addDanmakuUrl(out, n, u);
+            }
+        }
+        if (out.danmaku.isEmpty() && !out.danmakuTracks.isEmpty()) {
+            out.danmaku = out.danmakuTracks.get(0).url;
+        }
+    }
+
+    private static void addDanmakuUrl(PlayResolved out, String name, String url) {
+        if (!isPlayableScheme(url)) return;
+        for (DanmakuItem existing : out.danmakuTracks) {
+            if (url.equals(existing.url)) return;
+        }
+        DanmakuItem dm = new DanmakuItem();
+        dm.url = url;
+        dm.name = (name != null && !name.isEmpty()) ? name : ("弹幕源 " + (out.danmakuTracks.size() + 1));
+        out.danmakuTracks.add(dm);
+        if (out.danmaku.isEmpty()) {
+            out.danmaku = url;
+        }
     }
 
     private static void extractHeaders(JSONObject obj, Map<String, String> out) {

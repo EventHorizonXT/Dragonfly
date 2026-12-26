@@ -17,16 +17,21 @@ use core_live::{
 };
 use core_model::{
     AppError, Category, EpgProgram, FavoriteItem, LiveGroup, PlayableStream, ProbeResult,
-    RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig, SiteRule, VodDetail,
-    VodSummary, WatchHistory,
+    RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig, SiteRule, UpdateAsset,
+    UpdateCheckResult, UpdateDownloadProgress, UpdateDownloadRoute, UpdatePlatform,
+    UpdatePreferences, VodDetail, VodSummary, WatchHistory,
 };
 use core_spider::{
     create_spider_with_storage, is_searchable_for_aggregate, resolve_play_via_parses,
     set_remote_jar_bridge, AggregateSearchConfig, AggregateSearcher, SearchTarget, SpiderEngine,
 };
 use core_storage::{RollingLogStore, Storage, SyncReport, WebDavSyncClient, WebDavSyncConfig};
+use core_update::{
+    check_update as run_update_check, load_update_preferences, save_update_preferences,
+    UpdateDownloadManager, UpdateServiceConfig,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// Response payload returned by [`OmniBoxCore::init_app`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +93,8 @@ pub struct OmniBoxCore {
     epg_templates: RwLock<Vec<String>>,
     active_repo: RwLock<Option<RepoConfig>>,
     spiders: RwLock<HashMap<String, Arc<dyn SpiderEngine>>>,
+    update_manager: Arc<UpdateDownloadManager>,
+    update_prefs_lock: Mutex<()>,
     player_backend_name: String,
 }
 
@@ -95,6 +102,14 @@ impl OmniBoxCore {
     /// Initializes SQLite storage (`<data_dir>/omnibox.db`), rolling logs, and loads any
     /// previously active subscription repository.
     pub async fn init_app(data_dir: impl Into<PathBuf>) -> Result<(Self, InitResult), AppError> {
+        Self::init_app_with_update_config(data_dir, UpdateServiceConfig::default()).await
+    }
+
+    /// Initializes `OmniBoxCore` with a custom [`UpdateServiceConfig`] (primarily for tests).
+    pub async fn init_app_with_update_config(
+        data_dir: impl Into<PathBuf>,
+        update_config: UpdateServiceConfig,
+    ) -> Result<(Self, InitResult), AppError> {
         let data_dir = data_dir.into();
         let storage = Storage::open(data_dir.join("omnibox.db"))?;
         let logs = RollingLogStore::open(data_dir.join("logs").join("omnibox.log"))?;
@@ -108,6 +123,8 @@ impl OmniBoxCore {
             epg_templates: RwLock::new(Vec::new()),
             active_repo: RwLock::new(None),
             spiders: RwLock::new(HashMap::new()),
+            update_manager: Arc::new(UpdateDownloadManager::with_config(update_config)),
+            update_prefs_lock: Mutex::new(()),
             player_backend_name: player_backend_name.clone(),
         };
 
@@ -167,6 +184,126 @@ impl OmniBoxCore {
 
     pub fn player_backend_name(&self) -> &str {
         &self.player_backend_name
+    }
+
+    pub fn update_manager(&self) -> &Arc<UpdateDownloadManager> {
+        &self.update_manager
+    }
+
+    // -------------------------------------------------------------------------
+    // In-App Update Engine Facade
+    // -------------------------------------------------------------------------
+
+    /// Loads persisted in-app update preferences (route, auto-check, skipped version, last check).
+    pub async fn get_update_preferences(&self) -> Result<UpdatePreferences, AppError> {
+        load_update_preferences(&self.storage).await
+    }
+
+    /// Persists in-app update preferences to SQLite KV in strictly serialized order and returns
+    /// the authoritative merged preferences (preserving existing `last_checked_at` when `None`).
+    pub async fn set_update_preferences(
+        &self,
+        prefs: UpdatePreferences,
+    ) -> Result<UpdatePreferences, AppError> {
+        let _guard = self.update_prefs_lock.lock().await;
+        save_update_preferences(&self.storage, &prefs).await?;
+        load_update_preferences(&self.storage).await
+    }
+
+    /// Checks GitHub Releases for a newer Dragonfly version using `route_override` (or the saved
+    /// preferred route when `None`).
+    ///
+    /// H04: This method is intentionally side-effect-free with respect to `update.last_checked_at`.
+    /// Callers (Android / Legacy TV / HarmonyOS) persist `last_checked_at` via `set_update_preferences`
+    /// ONLY AFTER accepting the check result for their active route & sequence, preventing a late
+    /// discarded check from racing ahead of a queued route-switch save and suppressing startup checks.
+    pub async fn check_update(
+        &self,
+        current_version: &str,
+        build_code: Option<u64>,
+        platform: UpdatePlatform,
+        route_override: Option<UpdateDownloadRoute>,
+    ) -> Result<UpdateCheckResult, AppError> {
+        let (prefs, effective_route) = {
+            let _guard = self.update_prefs_lock.lock().await;
+            let prefs = load_update_preferences(&self.storage).await?;
+            let effective_route = route_override.unwrap_or(prefs.download_route);
+            (prefs, effective_route)
+        };
+        let result = run_update_check(
+            self.update_manager.config(),
+            current_version,
+            build_code,
+            platform,
+            effective_route,
+            prefs.skipped_version.as_deref(),
+        )
+        .await?;
+        let _ = self.logs.record(
+            "INFO",
+            "update",
+            &format!(
+                "Update check ({}): current={}, latest={}, has_update={}, route={}",
+                platform.as_str(),
+                result.current_version,
+                result.latest_tag,
+                result.has_update,
+                result.resolved_route.as_str()
+            ),
+        );
+        Ok(result)
+    }
+
+    /// Starts a background verified installer download into `dest_dir`, using `route_override`
+    /// (or the saved preferred route when `None`), returning the initial progress with `task_id`.
+    pub async fn start_update_download(
+        &self,
+        asset: UpdateAsset,
+        dest_dir: impl Into<PathBuf>,
+        route_override: Option<UpdateDownloadRoute>,
+    ) -> Result<UpdateDownloadProgress, AppError> {
+        let route = match route_override {
+            Some(r) => r,
+            None => load_update_preferences(&self.storage).await?.download_route,
+        };
+        let dest = dest_dir.into();
+        let progress = self
+            .update_manager
+            .start_download(asset, dest.clone(), route)?;
+        let _ = self.logs.record(
+            "INFO",
+            "update",
+            &format!(
+                "Started update download task={} asset={} route={} dest={}",
+                progress.task_id,
+                progress.asset_name,
+                route.as_str(),
+                dest.display()
+            ),
+        );
+        Ok(progress)
+    }
+
+    /// Polls the live [`UpdateDownloadProgress`] snapshot for `task_id`.
+    pub async fn poll_update_download(
+        &self,
+        task_id: u64,
+    ) -> Result<UpdateDownloadProgress, AppError> {
+        self.update_manager.poll_download(task_id)
+    }
+
+    /// Cancels an active update download task and returns its updated [`UpdateDownloadProgress`].
+    pub async fn cancel_update_download(
+        &self,
+        task_id: u64,
+    ) -> Result<UpdateDownloadProgress, AppError> {
+        let progress = self.update_manager.cancel_download(task_id)?;
+        let _ = self.logs.record(
+            "INFO",
+            "update",
+            &format!("Cancelled update download task={task_id}"),
+        );
+        Ok(progress)
     }
 
     /// Fetches, parses, filters, persists, and activates a TVBox / CatVod subscription URL.

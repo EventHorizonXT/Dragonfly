@@ -40,6 +40,17 @@ public class ViewGroup extends View {
         if (child != null) children.add(child);
     }
 
+    public void addView(View child, int index) {
+        if (child != null) {
+            if (index >= 0 && index <= children.size()) children.add(index, child);
+            else children.add(child);
+        }
+    }
+
+    public int indexOfChild(View child) {
+        return children.indexOf(child);
+    }
+
     public void addView(View child, LayoutParams params) {
         if (child != null) {
             child.setLayoutParams(params);

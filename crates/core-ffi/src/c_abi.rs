@@ -750,3 +750,133 @@ pub extern "C" fn omnibox_export_logs(limit: u32) -> *mut c_char {
         core.export_logs(limit as usize).map_err(|e| e.to_string())
     })
 }
+
+/// Loads persisted in-app update preferences (`UpdatePreferences` JSON).
+#[no_mangle]
+pub extern "C" fn omnibox_update_get_prefs() -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.get_update_preferences())
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Persists in-app update preferences from `prefs_json` and returns the saved `UpdatePreferences`.
+///
+/// # Safety
+/// `prefs_json` must be a valid NUL-terminated UTF-8 JSON string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_update_set_prefs(prefs_json: *const c_char) -> *mut c_char {
+    ffi_guard(|| {
+        let raw = unsafe { read_c_str(prefs_json, "prefs_json") }?;
+        let prefs: core_model::UpdatePreferences = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid UpdatePreferences JSON: {e}"))?;
+        let core = get_core()?;
+        runtime()
+            .block_on(core.set_update_preferences(prefs))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Checks for a newer Dragonfly release for `(current_version, build_code, platform)`.
+///
+/// - `build_code == 0` is treated as `None`.
+/// - `route_override` may be null or empty to use the saved user preference.
+///
+/// # Safety
+/// `current_version` and `platform` must be valid NUL-terminated UTF-8 strings;
+/// `route_override` may be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_update_check(
+    current_version: *const c_char,
+    build_code: u64,
+    platform: *const c_char,
+    route_override: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let ver = unsafe { read_c_str(current_version, "current_version") }?;
+        let plat_raw = unsafe { read_c_str(platform, "platform") }?;
+        let plat: core_model::UpdatePlatform = plat_raw
+            .parse()
+            .map_err(|e: core_model::AppError| e.to_string())?;
+        let route_opt = if route_override.is_null() {
+            None
+        } else {
+            let s = unsafe { read_c_str(route_override, "route_override") }?;
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    s.parse::<core_model::UpdateDownloadRoute>()
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+        };
+        let build_opt = (build_code > 0).then_some(build_code);
+        let core = get_core()?;
+        runtime()
+            .block_on(core.check_update(&ver, build_opt, plat, route_opt))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Starts a background verified installer download and returns initial `UpdateDownloadProgress`.
+///
+/// `route_override` may be null or empty to use the saved user preference.
+///
+/// # Safety
+/// `asset_json` and `dest_dir` must be valid NUL-terminated UTF-8 strings;
+/// `route_override` may be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn omnibox_update_start_download(
+    asset_json: *const c_char,
+    dest_dir: *const c_char,
+    route_override: *const c_char,
+) -> *mut c_char {
+    ffi_guard(|| {
+        let raw_asset = unsafe { read_c_str(asset_json, "asset_json") }?;
+        let asset: core_model::UpdateAsset = serde_json::from_str(&raw_asset)
+            .map_err(|e| format!("Invalid UpdateAsset JSON: {e}"))?;
+        let dest = unsafe { read_c_str(dest_dir, "dest_dir") }?;
+        let route_opt = if route_override.is_null() {
+            None
+        } else {
+            let s = unsafe { read_c_str(route_override, "route_override") }?;
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    s.parse::<core_model::UpdateDownloadRoute>()
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+        };
+        let core = get_core()?;
+        runtime()
+            .block_on(core.start_update_download(asset, dest, route_opt))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Polls the live `UpdateDownloadProgress` JSON snapshot for `task_id`.
+#[no_mangle]
+pub extern "C" fn omnibox_update_poll_download(task_id: u64) -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.poll_update_download(task_id))
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Cancels an active update download task and returns the updated `UpdateDownloadProgress` JSON.
+#[no_mangle]
+pub extern "C" fn omnibox_update_cancel_download(task_id: u64) -> *mut c_char {
+    ffi_guard(|| {
+        let core = get_core()?;
+        runtime()
+            .block_on(core.cancel_update_download(task_id))
+            .map_err(|e| e.to_string())
+    })
+}

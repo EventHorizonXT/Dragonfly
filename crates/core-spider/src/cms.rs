@@ -477,6 +477,7 @@ impl SpiderEngine for CmsSpider {
                         url: target,
                         headers: self.extract_site_headers(),
                         subtitles: Vec::new(),
+                        danmaku: Vec::new(),
                         is_live: false,
                     });
                 }
@@ -487,6 +488,7 @@ impl SpiderEngine for CmsSpider {
             url: trimmed.to_string(),
             headers: self.extract_site_headers(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }

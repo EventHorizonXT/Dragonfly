@@ -137,4 +137,142 @@ public class JavaHostUnitTest {
         assertEquals("proxy", u.getScheme());
         assertEquals("42", u.getQueryParameter("id"));
     }
+
+    @Test
+    public void fixesReversedDex2JarArrayCopyAndNormalizesPkcs7Cipher() throws Exception {
+        short[] dst = new short[4];
+        short[] src = new short[]{101, 202, 303, 404};
+        OnDemandDexClassLoader.fixD2jArrayCopy(dst, 0, src, 0, src.length);
+        assertArrayEquals(src, dst);
+
+        javax.crypto.Cipher c1 = OnDemandDexClassLoader.getCipher("AES/CBC/PKCS7Padding");
+        assertNotNull(c1);
+        javax.crypto.Cipher c2 = OnDemandDexClassLoader.getCipher("AES/ECB/PKCS7Padding", "BC");
+        assertNotNull(c2);
+        assertEquals("AES/CBC/PKCS5Padding", OnDemandDexClassLoader.normalizeCipherTransformation("AES/CBC/PKCS7Padding"));
+
+        // L01: Run real synthetic dex2jar-translated bytecode through GuardRewritingClassVisitor
+        // and verify BOTH:
+        // 1) `$d2j$hex$0$decode_short -> iconst_0 -> iconst_4 -> System.arraycopy` IS rewritten to
+        //    `OnDemandDexClassLoader.fixD2jArrayCopy` and executes accurately with reversed args;
+        // 2) an ordinary `System.arraycopy(src, 0, dst, 0, 4)` is NOT rewritten and still works!
+        String fixtureInternalName = "dev/dragonfly/javahost/SyntheticD2jArrayCopyFixture";
+        org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(
+                org.objectweb.asm.ClassWriter.COMPUTE_FRAMES | org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+        cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC,
+                fixtureInternalName, null, "java/lang/Object", null);
+
+        // static short[] $d2j$hex$0$decode_short() { return new short[]{11, 22, 33, 44}; }
+        org.objectweb.asm.MethodVisitor mvDec = cw.visitMethod(
+                org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                "$d2j$hex$0$decode_short", "()[S", null, null);
+        mvDec.visitCode();
+        mvDec.visitInsn(org.objectweb.asm.Opcodes.ICONST_4);
+        mvDec.visitIntInsn(org.objectweb.asm.Opcodes.NEWARRAY, org.objectweb.asm.Opcodes.T_SHORT);
+        int[] vals = new int[]{11, 22, 33, 44};
+        for (int i = 0; i < vals.length; i++) {
+            mvDec.visitInsn(org.objectweb.asm.Opcodes.DUP);
+            mvDec.visitInsn(org.objectweb.asm.Opcodes.ICONST_0 + i);
+            mvDec.visitIntInsn(org.objectweb.asm.Opcodes.BIPUSH, vals[i]);
+            mvDec.visitInsn(org.objectweb.asm.Opcodes.SASTORE);
+        }
+        mvDec.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mvDec.visitMaxs(0, 0);
+        mvDec.visitEnd();
+
+        // static short[] runBuggyD2jCopy(): pushes (dst, 0, $d2j$hex$0$decode_short(), 0, 4) -> System.arraycopy
+        org.objectweb.asm.MethodVisitor mvBuggy = cw.visitMethod(
+                org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                "runBuggyD2jCopy", "()[S", null, null);
+        mvBuggy.visitCode();
+        mvBuggy.visitInsn(org.objectweb.asm.Opcodes.ICONST_4);
+        mvBuggy.visitIntInsn(org.objectweb.asm.Opcodes.NEWARRAY, org.objectweb.asm.Opcodes.T_SHORT);
+        mvBuggy.visitVarInsn(org.objectweb.asm.Opcodes.ASTORE, 0);
+        mvBuggy.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+        mvBuggy.visitInsn(org.objectweb.asm.Opcodes.ICONST_0);
+        mvBuggy.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                fixtureInternalName, "$d2j$hex$0$decode_short", "()[S", false);
+        mvBuggy.visitInsn(org.objectweb.asm.Opcodes.ICONST_0);
+        mvBuggy.visitInsn(org.objectweb.asm.Opcodes.ICONST_4);
+        mvBuggy.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", false);
+        mvBuggy.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+        mvBuggy.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mvBuggy.visitMaxs(0, 0);
+        mvBuggy.visitEnd();
+
+        // static short[] runOrdinaryCopy(short[] input): ordinary System.arraycopy(input, 0, dst, 0, 4)
+        org.objectweb.asm.MethodVisitor mvOrd = cw.visitMethod(
+                org.objectweb.asm.Opcodes.ACC_PUBLIC | org.objectweb.asm.Opcodes.ACC_STATIC,
+                "runOrdinaryCopy", "([S)[S", null, null);
+        mvOrd.visitCode();
+        mvOrd.visitInsn(org.objectweb.asm.Opcodes.ICONST_4);
+        mvOrd.visitIntInsn(org.objectweb.asm.Opcodes.NEWARRAY, org.objectweb.asm.Opcodes.T_SHORT);
+        mvOrd.visitVarInsn(org.objectweb.asm.Opcodes.ASTORE, 1);
+        mvOrd.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+        mvOrd.visitInsn(org.objectweb.asm.Opcodes.ICONST_0);
+        mvOrd.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1);
+        mvOrd.visitInsn(org.objectweb.asm.Opcodes.ICONST_0);
+        mvOrd.visitInsn(org.objectweb.asm.Opcodes.ICONST_4);
+        mvOrd.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESTATIC,
+                "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", false);
+        mvOrd.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 1);
+        mvOrd.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mvOrd.visitMaxs(0, 0);
+        mvOrd.visitEnd();
+        cw.visitEnd();
+
+        byte[] rawClassBytes = cw.toByteArray();
+        org.objectweb.asm.ClassWriter rewrittenCw = new org.objectweb.asm.ClassWriter(
+                org.objectweb.asm.ClassWriter.COMPUTE_FRAMES | org.objectweb.asm.ClassWriter.COMPUTE_MAXS);
+        new org.objectweb.asm.ClassReader(rawClassBytes).accept(
+                new OnDemandDexClassLoader.GuardRewritingClassVisitor(
+                        rewrittenCw, "unit-test-sha", java.util.Collections.emptyMap()),
+                0);
+        byte[] rewrittenBytes = rewrittenCw.toByteArray();
+
+        // Inspect rewritten bytecode calls in both methods!
+        final java.util.List<String> buggyCalls = new java.util.ArrayList<>();
+        final java.util.List<String> ordinaryCalls = new java.util.ArrayList<>();
+        new org.objectweb.asm.ClassReader(rewrittenBytes).accept(
+                new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                    @Override
+                    public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String desc, String sig, String[] ex) {
+                        return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean itf) {
+                                if ("runBuggyD2jCopy".equals(name)) {
+                                    buggyCalls.add(owner + "." + mName);
+                                } else if ("runOrdinaryCopy".equals(name)) {
+                                    ordinaryCalls.add(owner + "." + mName);
+                                }
+                            }
+                        };
+                    }
+                },
+                0);
+        assertTrue("dex2jar reversed arraycopy must be rewritten to fixD2jArrayCopy",
+                buggyCalls.contains("dev/dragonfly/javahost/OnDemandDexClassLoader.fixD2jArrayCopy"));
+        assertFalse("dex2jar reversed arraycopy must no longer call java/lang/System.arraycopy",
+                buggyCalls.contains("java/lang/System.arraycopy"));
+        assertTrue("ordinary System.arraycopy must stay untouched",
+                ordinaryCalls.contains("java/lang/System.arraycopy"));
+        assertFalse("ordinary System.arraycopy must NOT be rewritten to fixD2jArrayCopy",
+                ordinaryCalls.contains("dev/dragonfly/javahost/OnDemandDexClassLoader.fixD2jArrayCopy"));
+
+        // Execute the rewritten class and assert both methods return the exact expected arrays!
+        ClassLoader memLoader = new ClassLoader(JavaHostUnitTest.class.getClassLoader()) {
+            Class<?> defineFixture(byte[] bytes) {
+                return defineClass("dev.dragonfly.javahost.SyntheticD2jArrayCopyFixture", bytes, 0, bytes.length);
+            }
+        };
+        Class<?> fixtureCls = (Class<?>) memLoader.getClass()
+                .getDeclaredMethod("defineFixture", byte[].class)
+                .invoke(memLoader, (Object) rewrittenBytes);
+        short[] buggyOut = (short[]) fixtureCls.getMethod("runBuggyD2jCopy").invoke(null);
+        assertArrayEquals(new short[]{11, 22, 33, 44}, buggyOut);
+        short[] ordInput = new short[]{7, 8, 9, 10};
+        short[] ordOut = (short[]) fixtureCls.getMethod("runOrdinaryCopy", short[].class).invoke(null, (Object) ordInput);
+        assertArrayEquals(ordInput, ordOut);
+    }
 }

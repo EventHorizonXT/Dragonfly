@@ -14,7 +14,7 @@ use crate::components::media_art::{
     epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
     safe_url_summary,
 };
-use crate::components::native_video_surface;
+use crate::components::native_video_surface_live;
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Motion, Radius, StatusBadgeKind, app_button,
     apply_liquid_glass, is_store_dark, status_badge, ui_tooltip,
@@ -168,6 +168,67 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                                 .gap(px(8.0))
                                 .child(
                                     button()
+                                        .test_id("desktop-live-autoplay-toggle")
+                                        .accessibility_label(move || {
+                                            Some(SharedString::from(
+                                                if store.live_auto_play.get() {
+                                                    "进入直播页自动播放：已开启"
+                                                } else {
+                                                    "进入直播页自动播放：已关闭"
+                                                },
+                                            ))
+                                        })
+                                        .tooltip(ui_tooltip("切换进入直播页是否自动播放"))
+                                        .h(px(36.0))
+                                        .px_3()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .rounded(px(Radius::CONTROL))
+                                        .bg(move || {
+                                            if store.live_auto_play.get() {
+                                                theme().accent
+                                            } else {
+                                                theme().card
+                                            }
+                                        })
+                                        .border_1()
+                                        .border_color(move || {
+                                            if store.live_auto_play.get() {
+                                                theme().primary.opacity(0.55)
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .cursor_pointer()
+                                        .on_press(move || {
+                                            store.set_live_auto_play(
+                                                !store.live_auto_play.get_untracked(),
+                                            )
+                                        })
+                                        .child(
+                                            text(move || {
+                                                if store.live_auto_play.get() {
+                                                    "自动播放：开"
+                                                } else {
+                                                    "自动播放：关"
+                                                }
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .number_of_lines(1)
+                                            .text_color(move || {
+                                                if store.live_auto_play.get() {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    button()
                                         .test_id("btn-live-external-player")
                                         .h(px(36.0))
                                         .px_3()
@@ -300,7 +361,7 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                     }
                 })
                 .justify_between()
-                .child(native_video_surface(store))
+                .child(native_video_surface_live(store))
                 // Apple HIG Live Viewing Apps: instant visual channel-switch confirmation while stream connects
                 .child(dynamic(move || {
                     let banner = store.live_switching_banner.get()?;
@@ -445,23 +506,66 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                 .child(when(
                     move || {
                         store.is_headless_runtime.get()
+                            || !store.player_is_live.get()
                             || !matches!(store.player_state.get(), PlayerState::Playing)
                             || store.active_live_channel.with(Option::is_none)
                     },
                     move || {
-                        view().items_center().gap_2().child(
-                            text(move || {
-                                store
-                                    .active_live_channel
-                                    .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                                    .unwrap_or_else(|| {
+                        dynamic(move || {
+                            let is_live_active = store.player_is_live.get();
+                            let ch_name = store
+                                .active_live_channel
+                                .with(|c| c.as_ref().map(|ch| ch.name.clone()));
+                            let show_standby_cta = !is_live_active && ch_name.is_some();
+                            view()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    text(ch_name.unwrap_or_else(|| {
                                         "请选择右侧频道或拖入 M3U/TXT 文件".to_string()
-                                    })
-                            })
-                            .text_size(px(28.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(white()),
-                        )
+                                    }))
+                                    .text_size(px(28.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(white()),
+                                )
+                                .child(show_standby_cta.then(|| {
+                                    view()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            button()
+                                                .test_id("desktop-live-manual-play")
+                                                .accessibility_label("播放当前频道")
+                                                .h(px(42.0))
+                                                .px(px(22.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(8.0))
+                                                .rounded(px(Radius::PILL))
+                                                .bg(rgb(0x4a9eff))
+                                                .cursor_pointer()
+                                                .on_press(move || store.play_active_live_channel())
+                                                .child(app_icon(
+                                                    AppIcon::Shared(TvIcon::Play),
+                                                    15.0,
+                                                    "#06111E",
+                                                ))
+                                                .child(
+                                                    text("点击开始播放")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x06111e)),
+                                                ),
+                                        )
+                                        .child(
+                                            text("已关闭进入直播自动播放 · 点击播放或选择右侧频道")
+                                                .text_xs()
+                                                .text_color(rgba(0xffffffa8)),
+                                        )
+                                }))
+                                .into_element()
+                        })
                     },
                 ))
                 .child(
@@ -472,6 +576,7 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                         .gap_3()
                         .child(
                             button()
+                                .test_id("desktop-live-bottom-play")
                                 .accessibility_label("播放或暂停直播")
                                 .h(px(36.0))
                                 .px_3()
@@ -487,7 +592,13 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                                     }
                                 })
                                 .cursor_pointer()
-                                .on_press(move || store.toggle_play_pause())
+                                .on_press(move || {
+                                    if !store.player_is_live.get_untracked() {
+                                        store.play_active_live_channel();
+                                    } else {
+                                        store.toggle_play_pause();
+                                    }
+                                })
                                 .child(dynamic(move || {
                                     let playing =
                                         matches!(store.player_state.get(), PlayerState::Playing);

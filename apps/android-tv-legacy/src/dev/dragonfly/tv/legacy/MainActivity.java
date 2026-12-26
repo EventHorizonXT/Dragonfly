@@ -5,7 +5,10 @@ import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -20,6 +23,7 @@ import android.widget.GridView;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -27,8 +31,10 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Dragonfly TV (Android 4.4+ / 32-bit armeabi-v7a) thin native UI shell.
@@ -67,6 +73,38 @@ public class MainActivity extends Activity {
 
     // Detail overlay state
     private ScrollView detailOverlay;
+
+    // In-app update state (pure android.* API 19 safe; powered by Rust core-ffi + rustls-tls)
+    private static final String ROUTE_GH_PROXY_COM = "gh_proxy_com";
+    private static final String ROUTE_GH_PROXY_NET = "gh_proxy_net";
+    private static final String ROUTE_GITHUB_DIRECT = "github_direct";
+    private static final String[] UPDATE_ROUTES = new String[]{
+            ROUTE_GH_PROXY_COM, ROUTE_GH_PROXY_NET, ROUTE_GITHUB_DIRECT
+    };
+    private static final String UPDATE_PLATFORM_TV = "android_tv_universal";
+    private static final long AUTO_CHECK_THROTTLE_SEC = 6L * 3600L;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private String updateRoute = ROUTE_GH_PROXY_COM;
+    private boolean updateAutoCheck = true;
+    private String updateSkippedVersion = null;
+    private Long updateLastCheckedAt = null;
+    private JSONObject cachedUpdateData = null;
+    private String lastLegacyUpdateError = null;
+    private boolean coreInitInFlight = false;
+    private boolean coreInitFailed = false;
+    private String coreInitError = null;
+    private boolean initialUpdatePrefsLoaded = false;
+    private boolean updateCheckInFlight = false;
+    private boolean autoCheckAttempted = false;
+    private boolean legacyDestroyed = false;
+    private AlertDialog activeUpdateDialog = null;
+    private Runnable activeUpdatePollTask = null;
+    private long activeUpdateTaskId = 0L;
+    private boolean activeUpdateTaskTerminal = true;
+    private int updateDialogGen = 0;
+    private int updateCheckSeq = 0;
+    private int updatePrefsSeq = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -151,17 +189,34 @@ public class MainActivity extends Activity {
     }
 
     private void bootstrapCore() {
+        if (coreInitInFlight) return;
+        coreInitInFlight = true;
+        coreInitFailed = false;
+        coreInitError = null;
         String dataDir = getFilesDir().getAbsolutePath();
         headerStatus.setText("正在启动 Rust 核心...");
+        if (activeTab == TAB_SETTINGS) {
+            renderActiveTab();
+        }
         CoreBridge.initApp(dataDir, new CoreBridge.JsonCallback() {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
+                coreInitInFlight = false;
+                if (legacyDestroyed) return;
                 if (!ok) {
-                    headerStatus.setText("核心启动失败: " + error);
-                    toast("核心初始化失败: " + error);
+                    coreInitFailed = true;
+                    coreInitError = (error != null && error.length() > 0) ? error : "核心初始化异常";
+                    headerStatus.setText("核心启动失败: " + coreInitError);
+                    toast("核心初始化失败: " + coreInitError);
+                    if (activeTab == TAB_SETTINGS) {
+                        renderActiveTab();
+                    }
                     return;
                 }
+                coreInitFailed = false;
+                coreInitError = null;
                 refreshCoreState(true);
+                loadLegacyUpdatePrefs();
             }
         });
     }
@@ -1017,15 +1072,170 @@ public class MainActivity extends Activity {
             }
         }
 
+        LinearLayout.LayoutParams updTitleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        updTitleLp.topMargin = TvTheme.dp(this, 18);
+        box.addView(makeSectionTitle("应用更新"), updTitleLp);
+
+        String verName = getLegacyVersionName();
+        String verLine = "当前版本：v" + verName + "（TV 通用版 · Android 4.4+ 兼容模式）";
+        box.addView(makeMutedLine(verLine));
+
+        // M01 + H05 + R6-03: Inline mutually exclusive check status inside Settings (zero auto-popup!)
+        if (coreInitFailed) {
+            TextView initErrTv = makeMutedLine("核心初始化失败，应用内更新暂不可用："
+                    + (coreInitError != null ? coreInitError : "未知错误"));
+            initErrTv.setTextColor(TvTheme.LIVE_RED);
+            box.addView(initErrTv);
+        } else if (updateCheckInFlight) {
+            TextView chkTv = makeMutedLine("正在通过 " + legacyRouteShortName(updateRoute) + " 检查最新版本...");
+            chkTv.setTextColor(TvTheme.ACCENT_AMBER);
+            box.addView(chkTv);
+        } else if (lastLegacyUpdateError != null && lastLegacyUpdateError.length() > 0) {
+            TextView errTv = makeMutedLine("检查更新失败：" + lastLegacyUpdateError);
+            errTv.setTextColor(TvTheme.LIVE_RED);
+            box.addView(errTv);
+        } else if (cachedUpdateData != null && cachedUpdateData.optBoolean("has_update", false)) {
+            TextView newTv = makeMutedLine("发现新版本：v" + verName + " → v"
+                    + cachedUpdateData.optString("latest_version", "")
+                    + "（经由 " + legacyRouteShortName(cachedUpdateData.optString("resolved_route", updateRoute)) + " 检查）");
+            newTv.setTextColor(TvTheme.ACCENT_AMBER);
+            box.addView(newTv);
+        } else if (cachedUpdateData != null) {
+            TextView curTv = makeMutedLine("✓ 当前已是最新版本 v"
+                    + cachedUpdateData.optString("current_version", verName)
+                    + "（经由 " + legacyRouteShortName(cachedUpdateData.optString("resolved_route", updateRoute)) + " 检查）");
+            curTv.setTextColor(TvTheme.ACCENT_CYAN);
+            box.addView(curTv);
+        }
+
+        TextView routeTitle = new TextView(this);
+        routeTitle.setText("安装包下载线路");
+        routeTitle.setTextColor(TvTheme.TEXT_PRIMARY);
+        routeTitle.setTextSize(15);
+        routeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams rtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rtLp.topMargin = TvTheme.dp(this, 8);
+        box.addView(routeTitle, rtLp);
+
+        final TextView routeDescTv = makeMutedLine(legacyRouteDescription(updateRoute));
+        LinearLayout routeRow = buildLegacyRouteSelectorRow(updateRoute, routeDescTv, new LegacyRoutePickListener() {
+            @Override
+            public void onPick(String nextRoute) {
+                if (!initialUpdatePrefsLoaded) return;
+                invalidateLegacyUpdateCheck();
+                updateRoute = nextRoute;
+                saveLegacyUpdatePrefs("已切换下载线路：" + legacyRouteShortName(nextRoute));
+            }
+        });
+        if (!initialUpdatePrefsLoaded) {
+            @SuppressWarnings("unchecked")
+            List<Button> rBtns = (List<Button>) routeRow.getTag();
+            if (rBtns != null) {
+                for (int i = 0; i < rBtns.size(); i++) {
+                    rBtns.get(i).setEnabled(false);
+                    rBtns.get(i).setFocusable(false);
+                }
+            }
+        }
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rrLp.topMargin = TvTheme.dp(this, 6);
+        box.addView(routeRow, rrLp);
+        box.addView(routeDescTv);
+
+        LinearLayout updBtnRow = new LinearLayout(this);
+        updBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        updBtnRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        boolean hasLegacyErr = lastLegacyUpdateError != null && lastLegacyUpdateError.length() > 0;
+        if (coreInitFailed) {
+            // R6-03: Explicit recovery controls when core initialization failed (never strand on "reading prefs")
+            Button retryInitBtn = makePrimaryButton("重试初始化核心");
+            retryInitBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    bootstrapCore();
+                }
+            });
+            updBtnRow.addView(retryInitBtn);
+
+            Button releasePageBtn = makeChipButton("前往官方发布页", false);
+            releasePageBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String releaseUrl = "https://github.com/EventHorizonXT/Dragonfly/releases";
+                    try {
+                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        toast("无法打开浏览器: " + releaseUrl);
+                    }
+                }
+            });
+            LinearLayout.LayoutParams rpLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rpLp.leftMargin = TvTheme.dp(this, 10);
+            updBtnRow.addView(releasePageBtn, rpLp);
+        } else {
+            Button checkUpdateBtn = makePrimaryButton(
+                    !initialUpdatePrefsLoaded
+                            ? "正在读取更新设置..."
+                            : (updateCheckInFlight ? "正在检查更新..." : (hasLegacyErr ? "重试检查" : "检查更新")));
+            checkUpdateBtn.setEnabled(initialUpdatePrefsLoaded && !updateCheckInFlight);
+            checkUpdateBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    checkLegacyUpdateManually();
+                }
+            });
+            updBtnRow.addView(checkUpdateBtn);
+
+            final Button autoToggleBtn = makeChipButton("启动自动检查：" + (updateAutoCheck ? "开启" : "关闭"), updateAutoCheck);
+            autoToggleBtn.setEnabled(initialUpdatePrefsLoaded);
+            autoToggleBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (!initialUpdatePrefsLoaded) return;
+                    updateAutoCheck = !updateAutoCheck;
+                    autoToggleBtn.setText("启动自动检查：" + (updateAutoCheck ? "开启" : "关闭"));
+                    styleChipButton(autoToggleBtn, updateAutoCheck);
+                    saveLegacyUpdatePrefs(updateAutoCheck ? "已开启启动自动检查更新" : "已关闭启动自动检查更新");
+                }
+            });
+            LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            atLp.leftMargin = TvTheme.dp(this, 10);
+            updBtnRow.addView(autoToggleBtn, atLp);
+
+            if (!updateCheckInFlight && !hasLegacyErr && cachedUpdateData != null
+                    && cachedUpdateData.optBoolean("has_update", false)) {
+                Button openUpdBtn = makeChipButton("查看与下载 v" + cachedUpdateData.optString("latest_version", ""), true);
+                openUpdBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showLegacyUpdateDialog(cachedUpdateData);
+                    }
+                });
+                LinearLayout.LayoutParams ouLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ouLp.leftMargin = TvTheme.dp(this, 10);
+                updBtnRow.addView(openUpdBtn, ouLp);
+            }
+        }
+
+        LinearLayout.LayoutParams ubrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ubrLp.topMargin = TvTheme.dp(this, 10);
+        box.addView(updBtnRow, ubrLp);
+
         LinearLayout.LayoutParams envTitleLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         envTitleLp.topMargin = TvTheme.dp(this, 18);
         TextView envTitle = makeSectionTitle("当前运行环境");
         box.addView(envTitle, envTitleLp);
-        String verName = "26.12.23";
-        try {
-            verName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Throwable ignored) {}
         box.addView(makeMutedLine("版本：Dragonfly TV v" + verName + " (Android 4.4+ 32位兼容专版 · minSdk 19)"));
         box.addView(makeMutedLine("架构：armeabi-v7a · 100% 共享 Rust core-ffi（零模糊扁平大屏引擎）"));
         box.addView(makeMutedLine("当前仓库：" + activeRepoName + "（" + sites.length() + " 站点 / " + liveSources.length() + " 直播源）"));
@@ -1716,5 +1926,907 @@ public class MainActivity extends Activity {
 
     private void toast(String msg) {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy API-19 In-App Update Engine (pure android.* + Rust core-ffi)
+    // -------------------------------------------------------------------------
+
+    private interface LegacyRoutePickListener {
+        void onPick(String route);
+    }
+
+    private static String normalizeLegacyRoute(String raw) {
+        if (raw == null) return ROUTE_GH_PROXY_COM;
+        String s = raw.trim().toLowerCase(Locale.US);
+        if (ROUTE_GH_PROXY_NET.equals(s) || "ghproxy.net".equals(s)) return ROUTE_GH_PROXY_NET;
+        if (ROUTE_GITHUB_DIRECT.equals(s) || "github".equals(s) || "direct".equals(s)) return ROUTE_GITHUB_DIRECT;
+        return ROUTE_GH_PROXY_COM;
+    }
+
+    private static String legacyRouteTitle(String route) {
+        String r = normalizeLegacyRoute(route);
+        if (ROUTE_GH_PROXY_NET.equals(r)) return "ghproxy.net 加速";
+        if (ROUTE_GITHUB_DIRECT.equals(r)) return "GitHub 官方直连";
+        return "gh-proxy.com 加速（默认）";
+    }
+
+    private static String legacyRouteShortName(String route) {
+        String r = normalizeLegacyRoute(route);
+        if (ROUTE_GH_PROXY_NET.equals(r)) return "ghproxy.net";
+        if (ROUTE_GITHUB_DIRECT.equals(r)) return "GitHub";
+        return "gh-proxy.com";
+    }
+
+    private static String legacyRouteDescription(String route) {
+        String r = normalizeLegacyRoute(route);
+        if (ROUTE_GH_PROXY_NET.equals(r)) {
+            return "失败/超时/断流/校验不通过时自动回退 gh-proxy.com → GitHub";
+        }
+        if (ROUTE_GITHUB_DIRECT.equals(r)) {
+            return "仅直连 GitHub，不走任何第三方镜像";
+        }
+        return "失败/超时/断流/校验不通过时自动回退 ghproxy.net → GitHub";
+    }
+
+    private static String legacyFormatBytes(long bytes) {
+        if (bytes <= 0L) return "0 B";
+        if (bytes < 1024L) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb);
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0);
+    }
+
+    private static boolean legacyIsTerminalState(String state) {
+        return "completed".equals(state) || "failed".equals(state) || "cancelled".equals(state);
+    }
+
+    private static String legacyBrowserUrlForRoute(String canonicalAssetUrl, String htmlUrl, String route) {
+        String r = normalizeLegacyRoute(route);
+        if (canonicalAssetUrl != null && canonicalAssetUrl.length() > 0) {
+            if (ROUTE_GH_PROXY_COM.equals(r)) {
+                return "https://gh-proxy.com/" + canonicalAssetUrl;
+            }
+            if (ROUTE_GH_PROXY_NET.equals(r)) {
+                return "https://ghproxy.net/" + canonicalAssetUrl;
+            }
+            return canonicalAssetUrl;
+        }
+        return htmlUrl != null ? htmlUrl : "";
+    }
+
+    private String getLegacyVersionName() {
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && vn.length() > 0) return vn;
+        } catch (Throwable ignored) {}
+        return "26.12.25";
+    }
+
+    @SuppressWarnings("deprecation")
+    private long getLegacyVersionCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    private LinearLayout buildLegacyRouteSelectorRow(String initialRoute, final TextView descTv, final LegacyRoutePickListener listener) {
+        final String[] selected = new String[]{normalizeLegacyRoute(initialRoute)};
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final List<Button> buttons = new ArrayList<Button>();
+
+        for (int i = 0; i < UPDATE_ROUTES.length; i++) {
+            final String route = UPDATE_ROUTES[i];
+            boolean active = route.equals(selected[0]);
+            Button b = makeChipButton((active ? "● " : "○ ") + legacyRouteTitle(route), active);
+            b.setSingleLine(true);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (route.equals(selected[0])) return;
+                    selected[0] = route;
+                    for (int j = 0; j < UPDATE_ROUTES.length && j < buttons.size(); j++) {
+                        String rj = UPDATE_ROUTES[j];
+                        boolean a = rj.equals(selected[0]);
+                        Button bj = buttons.get(j);
+                        bj.setText((a ? "● " : "○ ") + legacyRouteTitle(rj));
+                        styleChipButton(bj, a);
+                    }
+                    if (descTv != null) {
+                        descTv.setText(legacyRouteDescription(route));
+                    }
+                    if (listener != null) {
+                        listener.onPick(route);
+                    }
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = TvTheme.dp(this, 8);
+            row.addView(b, lp);
+            buttons.add(b);
+        }
+        row.setTag(buttons);
+        return row;
+    }
+
+    private void restoreLegacyHeaderStatus() {
+        if (headerStatus == null) return;
+        if (activeRepoId != null && activeRepoId.length() > 0) {
+            headerStatus.setText(activeRepoName + " · " + sites.length() + " 站点 / " + liveSources.length() + " 直播源");
+        } else {
+            headerStatus.setText("请先在「订阅仓」导入 TVBox 配置地址");
+        }
+    }
+
+    private void invalidateLegacyUpdateCheck() {
+        updateCheckSeq++;
+        cachedUpdateData = null;
+        lastLegacyUpdateError = null;
+        updateCheckInFlight = false;
+        if (activeTab == TAB_SETTINGS && !legacyDestroyed) {
+            uiHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (activeTab == TAB_SETTINGS && !legacyDestroyed) {
+                        renderActiveTab();
+                    }
+                }
+            });
+        }
+    }
+
+    private void loadLegacyUpdatePrefs() {
+        final int initPrefSeq = updatePrefsSeq;
+        CoreBridge.updateGetPrefs(new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (legacyDestroyed) return;
+                if (ok && env != null && updatePrefsSeq == initPrefSeq) {
+                    JSONObject data = env.optJSONObject("data");
+                    if (data != null) {
+                        updateRoute = normalizeLegacyRoute(data.optString("download_route", ROUTE_GH_PROXY_COM));
+                        updateAutoCheck = data.optBoolean("auto_check", true);
+                        updateSkippedVersion = data.isNull("skipped_version") ? null : data.optString("skipped_version", null);
+                        long lastTs = data.isNull("last_checked_at") ? 0L : data.optLong("last_checked_at", 0L);
+                        updateLastCheckedAt = lastTs > 0L ? Long.valueOf(lastTs) : null;
+                    }
+                }
+                initialUpdatePrefsLoaded = true;
+                if (activeTab == TAB_SETTINGS) {
+                    renderActiveTab();
+                }
+                long nowSec = System.currentTimeMillis() / 1000L;
+                boolean due = updateAutoCheck
+                        && (updateLastCheckedAt == null || nowSec < updateLastCheckedAt.longValue()
+                        || (nowSec - updateLastCheckedAt.longValue()) >= AUTO_CHECK_THROTTLE_SEC);
+                if (!autoCheckAttempted && due) {
+                    autoCheckAttempted = true;
+                    uiHandler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            runLegacySilentUpdateCheck();
+                        }
+                    }, 3000L);
+                }
+            }
+        });
+    }
+
+    private void saveLegacyUpdatePrefs(final String successToast) {
+        final int prefSeq = ++updatePrefsSeq;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("download_route", normalizeLegacyRoute(updateRoute));
+            obj.put("auto_check", updateAutoCheck);
+            obj.put("skipped_version", updateSkippedVersion != null ? updateSkippedVersion : JSONObject.NULL);
+            obj.put("last_checked_at", updateLastCheckedAt != null ? updateLastCheckedAt : JSONObject.NULL);
+            CoreBridge.updateSetPrefs(obj.toString(), new CoreBridge.JsonCallback() {
+                @Override
+                public void onResult(boolean ok, JSONObject env, String error) {
+                    if (legacyDestroyed || updatePrefsSeq != prefSeq) return;
+                    if (ok && env != null) {
+                        JSONObject data = env.optJSONObject("data");
+                        if (data != null) {
+                            updateRoute = normalizeLegacyRoute(data.optString("download_route", updateRoute));
+                            updateAutoCheck = data.optBoolean("auto_check", updateAutoCheck);
+                            updateSkippedVersion = data.isNull("skipped_version") ? null : data.optString("skipped_version", null);
+                            long lastTs = data.isNull("last_checked_at") ? 0L : data.optLong("last_checked_at", 0L);
+                            updateLastCheckedAt = lastTs > 0L ? Long.valueOf(lastTs) : null;
+                        }
+                        if (successToast != null && successToast.length() > 0) {
+                            toast(successToast);
+                        }
+                    } else if (!ok && error != null) {
+                        toast("保存更新设置失败: " + error);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void runLegacySilentUpdateCheck() {
+        if (legacyDestroyed || !initialUpdatePrefsLoaded || updateCheckInFlight) return;
+        final int checkSeq = ++updateCheckSeq;
+        final String requestedRoute = normalizeLegacyRoute(updateRoute);
+        updateCheckInFlight = true;
+        CoreBridge.updateCheck(getLegacyVersionName(), getLegacyVersionCode(), UPDATE_PLATFORM_TV, requestedRoute, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (legacyDestroyed || updateCheckSeq != checkSeq) {
+                    return;
+                }
+                updateCheckInFlight = false;
+                if (!requestedRoute.equals(normalizeLegacyRoute(updateRoute))) {
+                    if (activeTab == TAB_SETTINGS) renderActiveTab();
+                    return;
+                }
+                JSONObject data = (ok && env != null) ? env.optJSONObject("data") : null;
+                if (data != null) {
+                    cachedUpdateData = data;
+                    lastLegacyUpdateError = null;
+                    long ts = data.optLong("checked_at", 0L);
+                    if (ts > 0L) {
+                        updateLastCheckedAt = Long.valueOf(ts);
+                        // H04: Persist cooldown strictly AFTER accepting the check on the active route!
+                        saveLegacyUpdatePrefs(null);
+                    }
+                    if (data.optBoolean("has_update", false) && !data.optBoolean("is_skipped", false)) {
+                        if (headerStatus != null) {
+                            headerStatus.setText("发现新版本 v" + data.optString("latest_version", "") + "（前往「订阅仓」更新）");
+                        }
+                    }
+                }
+                if (activeTab == TAB_SETTINGS) {
+                    renderActiveTab();
+                }
+            }
+        });
+    }
+
+    private void checkLegacyUpdateManually() {
+        if (legacyDestroyed || !initialUpdatePrefsLoaded || updateCheckInFlight) return;
+        final int checkSeq = ++updateCheckSeq;
+        final String requestedRoute = normalizeLegacyRoute(updateRoute);
+        updateCheckInFlight = true;
+        cachedUpdateData = null;
+        lastLegacyUpdateError = null;
+        if (activeTab == TAB_SETTINGS) renderActiveTab();
+        CoreBridge.updateCheck(getLegacyVersionName(), getLegacyVersionCode(), UPDATE_PLATFORM_TV, requestedRoute, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (legacyDestroyed || updateCheckSeq != checkSeq) {
+                    return;
+                }
+                updateCheckInFlight = false;
+                if (!requestedRoute.equals(normalizeLegacyRoute(updateRoute))) {
+                    if (activeTab == TAB_SETTINGS) renderActiveTab();
+                    return;
+                }
+                if (!ok || env == null) {
+                    cachedUpdateData = null;
+                    lastLegacyUpdateError = (error != null && error.length() > 0) ? error : "网络异常";
+                    if (activeTab == TAB_SETTINGS) renderActiveTab();
+                    return;
+                }
+                JSONObject data = env.optJSONObject("data");
+                if (data == null) {
+                    cachedUpdateData = null;
+                    lastLegacyUpdateError = "检查更新返回异常";
+                    if (activeTab == TAB_SETTINGS) renderActiveTab();
+                    return;
+                }
+                cachedUpdateData = data;
+                lastLegacyUpdateError = null;
+                long ts = data.optLong("checked_at", 0L);
+                if (ts > 0L) {
+                    updateLastCheckedAt = Long.valueOf(ts);
+                    // H04: Persist cooldown strictly AFTER accepting the check on the active route!
+                    saveLegacyUpdatePrefs(null);
+                }
+                // M01: Retain inline result inside Settings — NEVER auto-pop a dialog on check success!
+                if (activeTab == TAB_SETTINGS) renderActiveTab();
+            }
+        });
+    }
+
+    private void clearScheduledLegacyPoll() {
+        if (activeUpdatePollTask != null) {
+            uiHandler.removeCallbacks(activeUpdatePollTask);
+            activeUpdatePollTask = null;
+        }
+    }
+
+    private void stopLegacyUpdatePolling(boolean cancelInFlight) {
+        updateDialogGen++;
+        clearScheduledLegacyPoll();
+        long tid = activeUpdateTaskId;
+        boolean wasRunning = tid > 0L && !activeUpdateTaskTerminal;
+        activeUpdateTaskId = 0L;
+        activeUpdateTaskTerminal = true;
+        if (cancelInFlight && wasRunning) {
+            CoreBridge.updateCancelDownload(tid, null);
+        }
+    }
+
+    private File resolveLegacyUpdateDir() {
+        File ext = getExternalCacheDir();
+        if (ext != null) {
+            File dir = new File(ext, "updates");
+            if (dir.exists() || dir.mkdirs()) {
+                return dir;
+            }
+        }
+        File cacheDir = getCacheDir();
+        File dir = new File(cacheDir, "updates");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        //noinspection ResultOfMethodCallIgnored
+        cacheDir.setExecutable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        dir.setExecutable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        dir.setReadable(true, false);
+        return dir;
+    }
+
+    private void installLegacyApk(File apkFile) {
+        if (apkFile == null || !apkFile.exists()) {
+            toast("安装包文件不存在，请重新下载");
+            return;
+        }
+        try {
+            File parent = apkFile.getParentFile();
+            if (parent != null) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.setExecutable(true, false);
+                //noinspection ResultOfMethodCallIgnored
+                parent.setReadable(true, false);
+                File gp = parent.getParentFile();
+                if (gp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    gp.setExecutable(true, false);
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.setReadable(true, false);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.fromFile(apkFile), "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable t) {
+            toast("拉起系统安装器失败: " + t.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void showLegacyUpdateDialog(final JSONObject data) {
+        if (legacyDestroyed || data == null) return;
+        if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
+            try {
+                activeUpdateDialog.dismiss();
+            } catch (Throwable ignored) {}
+        }
+        stopLegacyUpdatePolling(true);
+        final int myGen = ++updateDialogGen;
+
+        final String curVer = data.optString("current_version", getLegacyVersionName());
+        final String latestVer = data.optString("latest_version", "");
+        final String latestTag = data.optString("latest_tag", "v" + latestVer);
+        final String notes = data.optString("release_notes", "");
+        final JSONObject assetObj = data.optJSONObject("asset");
+        final String expectedAssetSha = (assetObj != null && !assetObj.isNull("sha256"))
+                ? assetObj.optString("sha256", "").trim() : "";
+        final boolean canDirect = data.optBoolean("can_direct_download", false)
+                && assetObj != null && expectedAssetSha.length() > 0;
+        final String canonicalAssetUrl = assetObj != null ? assetObj.optString("download_url", "") : "";
+        final String fallbackHtmlUrl = data.optString("html_url", "");
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setBackgroundColor(TvTheme.BG_SURFACE);
+        body.setPadding(TvTheme.dp(this, 18), TvTheme.dp(this, 14), TvTheme.dp(this, 18), TvTheme.dp(this, 14));
+        scroll.addView(body);
+
+        TextView headTv = new TextView(this);
+        headTv.setText("v" + curVer + "  →  v" + latestVer);
+        headTv.setTextColor(TvTheme.ACCENT_AMBER);
+        headTv.setTextSize(18);
+        headTv.setTypeface(Typeface.DEFAULT_BOLD);
+        body.addView(headTv);
+
+        if (assetObj != null) {
+            long sz = assetObj.optLong("size", 0L);
+            String sha = assetObj.isNull("sha256") ? "" : assetObj.optString("sha256", "");
+            String shaShort = sha.length() > 20 ? (sha.substring(0, 12) + "…" + sha.substring(sha.length() - 8)) : sha;
+            String infoLine = "安装包：" + assetObj.optString("name", "")
+                    + (sz > 0L ? (" (" + legacyFormatBytes(sz) + ")") : "")
+                    + (shaShort.length() > 0 ? ("\nSHA-256：" + shaShort) : "");
+            body.addView(makeMutedLine(infoLine));
+        }
+
+        TextView notesTv = makeMutedLine(notes.trim().length() > 0 ? notes.trim() : "暂无更新说明");
+        notesTv.setTextColor(TvTheme.TEXT_PRIMARY);
+        notesTv.setPadding(TvTheme.dp(this, 10), TvTheme.dp(this, 8), TvTheme.dp(this, 10), TvTheme.dp(this, 8));
+        notesTv.setBackgroundColor(TvTheme.BG_ELEVATED);
+        LinearLayout.LayoutParams nlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlLp.topMargin = TvTheme.dp(this, 8);
+        body.addView(notesTv, nlLp);
+
+        TextView rTitle = new TextView(this);
+        rTitle.setText("安装包下载线路");
+        rTitle.setTextColor(TvTheme.TEXT_PRIMARY);
+        rTitle.setTextSize(14);
+        rTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams rtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rtLp.topMargin = TvTheme.dp(this, 10);
+        body.addView(rTitle, rtLp);
+
+        final String[] selectedRoute = new String[]{normalizeLegacyRoute(updateRoute)};
+        final boolean[] isDownloading = new boolean[]{false};
+        final boolean[] isCancelling = new boolean[]{false};
+        final boolean[] autoInstalled = new boolean[]{false};
+        final boolean[] dialogRouteChanged = new boolean[]{false};
+        final File[] completedFileRef = new File[]{null};
+        final Button[] primaryBtnRef = new Button[1];
+        final Button[] skipBtnRef = new Button[1];
+        final Button[] browserBtnRef = new Button[1];
+        final TextView[] progStatusRef = new TextView[1];
+        final LinearLayout[] progBoxRef = new LinearLayout[1];
+
+        final TextView routeDescTv = makeMutedLine(legacyRouteDescription(selectedRoute[0]));
+        final LinearLayout routeRow = buildLegacyRouteSelectorRow(selectedRoute[0], routeDescTv, new LegacyRoutePickListener() {
+            @Override
+            public void onPick(String route) {
+                invalidateLegacyUpdateCheck();
+                selectedRoute[0] = route;
+                updateRoute = route;
+                cachedUpdateData = null;
+                lastLegacyUpdateError = null;
+                saveLegacyUpdatePrefs(null);
+                if (activeTab == TAB_SETTINGS) {
+                    renderActiveTab();
+                }
+                if (!isDownloading[0]) {
+                    dialogRouteChanged[0] = true;
+                    completedFileRef[0] = null;
+                    if (skipBtnRef[0] != null) {
+                        skipBtnRef[0].setEnabled(false);
+                    }
+                    if (browserBtnRef[0] != null) {
+                        browserBtnRef[0].setVisibility(View.GONE);
+                    }
+                    if (progBoxRef[0] != null && progStatusRef[0] != null) {
+                        progBoxRef[0].setVisibility(View.VISIBLE);
+                        progStatusRef[0].setText("线路已切换，请按新线路重新检查更新");
+                        progStatusRef[0].setTextColor(TvTheme.ACCENT_AMBER);
+                    }
+                    if (primaryBtnRef[0] != null) {
+                        primaryBtnRef[0].setEnabled(true);
+                        primaryBtnRef[0].setText("按新线路重新检查");
+                    }
+                }
+            }
+        });
+        LinearLayout.LayoutParams rrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rrLp.topMargin = TvTheme.dp(this, 6);
+        body.addView(routeRow, rrLp);
+        body.addView(routeDescTv);
+
+        final LinearLayout progBox = new LinearLayout(this);
+        progBox.setOrientation(LinearLayout.VERTICAL);
+        progBox.setBackgroundColor(TvTheme.BG_ELEVATED);
+        progBox.setPadding(TvTheme.dp(this, 10), TvTheme.dp(this, 8), TvTheme.dp(this, 10), TvTheme.dp(this, 8));
+        progBox.setVisibility(View.GONE);
+
+        final ProgressBar progBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progBar.setMax(100);
+        progBar.setIndeterminate(true);
+        progBox.addView(progBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, TvTheme.dp(this, 14)));
+
+        final TextView progMetrics = makeMutedLine("准备下载...");
+        progMetrics.setTextColor(TvTheme.TEXT_PRIMARY);
+        progBox.addView(progMetrics);
+
+        final TextView progStatus = makeMutedLine("");
+        progBox.addView(progStatus);
+        progBoxRef[0] = progBox;
+        progStatusRef[0] = progStatus;
+
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbLp.topMargin = TvTheme.dp(this, 10);
+        body.addView(progBox, pbLp);
+
+        LinearLayout btnBar = new LinearLayout(this);
+        btnBar.setOrientation(LinearLayout.HORIZONTAL);
+        btnBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        final Button primaryBtn = makePrimaryButton(canDirect ? "立即下载更新" : "前往官方发布页");
+        primaryBtnRef[0] = primaryBtn;
+        final Button skipBtn = makeChipButton("跳过此版本", false);
+        skipBtnRef[0] = skipBtn;
+        final Button closeBtn = makeChipButton("关闭", false);
+        btnBar.addView(primaryBtn);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spLp.leftMargin = TvTheme.dp(this, 8);
+        btnBar.addView(skipBtn, spLp);
+        if ((canonicalAssetUrl.length() > 0 || fallbackHtmlUrl.length() > 0) && canDirect) {
+            Button brBtn = makeChipButton("浏览器打开", false);
+            browserBtnRef[0] = brBtn;
+            brBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    String targetUrl = legacyBrowserUrlForRoute(canonicalAssetUrl, fallbackHtmlUrl, selectedRoute[0]);
+                    try {
+                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        toast("无法打开浏览器: " + targetUrl);
+                    }
+                }
+            });
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brLp.leftMargin = TvTheme.dp(this, 8);
+            btnBar.addView(brBtn, brLp);
+        }
+        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clLp.leftMargin = TvTheme.dp(this, 8);
+        btnBar.addView(closeBtn, clLp);
+
+        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bbLp.topMargin = TvTheme.dp(this, 12);
+        body.addView(btnBar, bbLp);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("发现新版本 v" + latestVer)
+                .setView(scroll)
+                .create();
+        activeUpdateDialog = dialog;
+
+        final Runnable setRoutesEnabledOn = new Runnable() {
+            @Override
+            public void run() {
+                List<Button> btns = (List<Button>) routeRow.getTag();
+                if (btns != null) {
+                    for (int i = 0; i < btns.size(); i++) {
+                        btns.get(i).setEnabled(true);
+                        btns.get(i).setFocusable(true);
+                    }
+                }
+            }
+        };
+        final Runnable setRoutesEnabledOff = new Runnable() {
+            @Override
+            public void run() {
+                List<Button> btns = (List<Button>) routeRow.getTag();
+                if (btns != null) {
+                    for (int i = 0; i < btns.size(); i++) {
+                        btns.get(i).setEnabled(false);
+                        btns.get(i).setFocusable(false);
+                    }
+                }
+            }
+        };
+
+        final Runnable[] pollRunnableRef = new Runnable[1];
+        final CoreBridge.JsonCallback applyProgressSnapshot = new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (legacyDestroyed || updateDialogGen != myGen || env == null) return;
+                JSONObject p = env.optJSONObject("data");
+                if (p == null) return;
+                long respTaskId = p.optLong("task_id", 0L);
+                if (activeUpdateTaskId <= 0L || respTaskId != activeUpdateTaskId) return;
+
+                String state = p.optString("state", "queued");
+                String activeRoute = p.optString("active_route", selectedRoute[0]);
+                long dl = p.optLong("downloaded_bytes", 0L);
+                long tot = p.optLong("total_bytes", 0L);
+                long bps = p.optLong("speed_bytes_per_sec", 0L);
+                String statusMsg = p.optString("status_message", "");
+                String errMsg = p.isNull("error") ? "" : p.optString("error", "");
+                String savedPath = p.isNull("saved_path") ? "" : p.optString("saved_path", "");
+                String verifiedSha = p.isNull("verified_sha256") ? "" : p.optString("verified_sha256", "").trim();
+                String computedSha = p.isNull("computed_sha256") ? "" : p.optString("computed_sha256", "").trim();
+                boolean shaVerified = verifiedSha.length() > 0;
+
+                progBox.setVisibility(View.VISIBLE);
+                if ("completed".equals(state)) {
+                    progBar.setIndeterminate(false);
+                    progBar.setProgress(100);
+                    progMetrics.setText("100% · " + legacyFormatBytes(tot > 0L ? tot : dl)
+                            + " · 线路：" + legacyRouteShortName(activeRoute));
+                    if (shaVerified) {
+                        progStatus.setText("下载完成，SHA-256 校验通过");
+                        progStatus.setTextColor(TvTheme.ACCENT_CYAN);
+                    } else {
+                        progStatus.setText("下载完成但缺少官方 SHA-256 校验值"
+                                + (computedSha.length() > 0 ? ("（本地摘要：" + computedSha.substring(0, Math.min(12, computedSha.length())) + "…）") : "")
+                                + "，已禁止自动安装，请前往 GitHub 官方发布页核验");
+                        progStatus.setTextColor(TvTheme.ACCENT_AMBER);
+                    }
+                } else if ("downloading".equals(state) && tot > 0L) {
+                    int pct = (int) Math.min(100L, Math.max(0L, (dl * 100L) / tot));
+                    progBar.setIndeterminate(false);
+                    progBar.setProgress(pct);
+                    progMetrics.setText(pct + "% · " + legacyFormatBytes(dl) + " / " + legacyFormatBytes(tot)
+                            + (bps > 0L ? (" · " + legacyFormatBytes(bps) + "/s") : "")
+                            + " · 线路：" + legacyRouteShortName(activeRoute));
+                    progStatus.setText(statusMsg);
+                    progStatus.setTextColor(TvTheme.TEXT_MUTED);
+                } else if ("downloading".equals(state)) {
+                    progBar.setIndeterminate(true);
+                    progMetrics.setText("已下载 " + legacyFormatBytes(dl)
+                            + (bps > 0L ? (" · " + legacyFormatBytes(bps) + "/s") : "")
+                            + " · 线路：" + legacyRouteShortName(activeRoute));
+                    progStatus.setText(statusMsg);
+                    progStatus.setTextColor(TvTheme.TEXT_MUTED);
+                } else {
+                    progBar.setIndeterminate(!"failed".equals(state) && !"cancelled".equals(state));
+                    progMetrics.setText("线路：" + legacyRouteShortName(activeRoute) + " · " + statusMsg);
+                    progStatus.setText(errMsg.length() > 0 ? errMsg : statusMsg);
+                    progStatus.setTextColor("failed".equals(state) ? TvTheme.LIVE_RED : TvTheme.TEXT_MUTED);
+                }
+
+                if (legacyIsTerminalState(state)) {
+                    isDownloading[0] = false;
+                    activeUpdateTaskTerminal = true;
+                    clearScheduledLegacyPoll();
+                    setRoutesEnabledOn.run();
+                    skipBtn.setEnabled(true);
+                    if ("completed".equals(state)) {
+                        // B02: STRICT gate — NEVER launch OS installer unless SHA-256 verified against trusted metadata!
+                        if (shaVerified) {
+                            File saved = savedPath.length() > 0 ? new File(savedPath) : null;
+                            completedFileRef[0] = saved;
+                            primaryBtn.setEnabled(true);
+                            primaryBtn.setText("立即安装");
+                            primaryBtn.requestFocus();
+                            if (!autoInstalled[0] && saved != null && saved.exists()) {
+                                autoInstalled[0] = true;
+                                installLegacyApk(saved);
+                            }
+                        } else {
+                            completedFileRef[0] = null;
+                            primaryBtn.setEnabled(true);
+                            primaryBtn.setText("前往发布页");
+                        }
+                    } else {
+                        primaryBtn.setEnabled(true);
+                        primaryBtn.setText("重试下载");
+                    }
+                } else {
+                    isDownloading[0] = true;
+                    activeUpdateTaskTerminal = false;
+                    primaryBtn.setEnabled(true);
+                    primaryBtn.setText("取消下载");
+                    activeUpdatePollTask = pollRunnableRef[0];
+                    uiHandler.postDelayed(pollRunnableRef[0], 250L);
+                }
+            }
+        };
+
+        pollRunnableRef[0] = new Runnable() {
+            @Override
+            public void run() {
+                if (legacyDestroyed || updateDialogGen != myGen
+                        || activeUpdateTaskId <= 0L || isCancelling[0]) {
+                    return;
+                }
+                final long polledTaskId = activeUpdateTaskId;
+                CoreBridge.updatePollDownload(polledTaskId, new CoreBridge.JsonCallback() {
+                    @Override
+                    public void onResult(boolean ok, JSONObject env, String error) {
+                        if (legacyDestroyed || updateDialogGen != myGen
+                                || activeUpdateTaskId != polledTaskId || activeUpdateTaskId <= 0L
+                                || isCancelling[0]) {
+                            return;
+                        }
+                        if (!ok || env == null) {
+                            if (!activeUpdateTaskTerminal) {
+                                activeUpdatePollTask = pollRunnableRef[0];
+                                uiHandler.postDelayed(pollRunnableRef[0], 500L);
+                            }
+                            return;
+                        }
+                        applyProgressSnapshot.onResult(true, env, null);
+                    }
+                });
+            }
+        };
+
+        primaryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (dialogRouteChanged[0] && !isDownloading[0]) {
+                    dialog.dismiss();
+                    checkLegacyUpdateManually();
+                    return;
+                }
+                if (!canDirect || "前往发布页".equals(String.valueOf(primaryBtn.getText()))
+                        || "前往官方发布页".equals(String.valueOf(primaryBtn.getText()))) {
+                    String targetUrl = fallbackHtmlUrl.length() > 0
+                            ? fallbackHtmlUrl
+                            : "https://github.com/EventHorizonXT/Dragonfly/releases";
+                    try {
+                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        toast("无法打开浏览器: " + targetUrl);
+                    }
+                    return;
+                }
+                if (completedFileRef[0] != null && completedFileRef[0].exists()) {
+                    installLegacyApk(completedFileRef[0]);
+                    return;
+                }
+                if (isDownloading[0] && activeUpdateTaskId > 0L) {
+                    clearScheduledLegacyPoll();
+                    isCancelling[0] = true;
+                    primaryBtn.setEnabled(false);
+                    progStatus.setText("正在取消下载...");
+                    progStatus.setTextColor(TvTheme.TEXT_MUTED);
+                    final long cancelId = activeUpdateTaskId;
+                    CoreBridge.updateCancelDownload(cancelId, new CoreBridge.JsonCallback() {
+                        @Override
+                        public void onResult(boolean ok, JSONObject env, String error) {
+                            if (legacyDestroyed || updateDialogGen != myGen || activeUpdateTaskId != cancelId) {
+                                return;
+                            }
+                            isCancelling[0] = false;
+                            clearScheduledLegacyPoll();
+                            if (ok && env != null) {
+                                JSONObject p = env.optJSONObject("data");
+                                if (p != null && p.optLong("task_id", 0L) == cancelId) {
+                                    applyProgressSnapshot.onResult(true, env, null);
+                                    return;
+                                }
+                            }
+                            if (!activeUpdateTaskTerminal) {
+                                activeUpdatePollTask = pollRunnableRef[0];
+                                uiHandler.postDelayed(pollRunnableRef[0], 250L);
+                                return;
+                            }
+                            isDownloading[0] = false;
+                            activeUpdateTaskTerminal = true;
+                            setRoutesEnabledOn.run();
+                            skipBtn.setEnabled(true);
+                            primaryBtn.setEnabled(true);
+                            primaryBtn.setText("重试下载");
+                            progBar.setIndeterminate(false);
+                            progStatus.setText(error != null && error.length() > 0 ? ("取消失败: " + error) : "下载已停止");
+                            progStatus.setTextColor(TvTheme.TEXT_MUTED);
+                        }
+                    });
+                    return;
+                }
+
+                clearScheduledLegacyPoll();
+                activeUpdateTaskId = 0L;
+                isCancelling[0] = false;
+                isDownloading[0] = true;
+                activeUpdateTaskTerminal = false;
+                autoInstalled[0] = false;
+                completedFileRef[0] = null;
+                setRoutesEnabledOff.run();
+                skipBtn.setEnabled(false);
+                primaryBtn.setEnabled(false);
+                primaryBtn.setText("启动下载...");
+                progBox.setVisibility(View.VISIBLE);
+                progBar.setIndeterminate(true);
+                progMetrics.setText("正在通过 " + legacyRouteShortName(selectedRoute[0]) + " 下载...");
+                progStatus.setText("");
+
+                File destDir = resolveLegacyUpdateDir();
+                CoreBridge.updateStartDownload(assetObj.toString(), destDir.getAbsolutePath(), selectedRoute[0], new CoreBridge.JsonCallback() {
+                    @Override
+                    public void onResult(boolean ok, JSONObject env, String error) {
+                        if (legacyDestroyed || updateDialogGen != myGen) {
+                            if (ok && env != null) {
+                                JSONObject p = env.optJSONObject("data");
+                                long orphanTaskId = p != null ? p.optLong("task_id", 0L) : 0L;
+                                if (orphanTaskId > 0L) {
+                                    CoreBridge.updateCancelDownload(orphanTaskId, null);
+                                }
+                            }
+                            return;
+                        }
+                        if (!ok || env == null) {
+                            isDownloading[0] = false;
+                            activeUpdateTaskTerminal = true;
+                            setRoutesEnabledOn.run();
+                            skipBtn.setEnabled(true);
+                            primaryBtn.setEnabled(true);
+                            primaryBtn.setText("重试下载");
+                            progStatus.setText("启动下载失败: " + (error != null ? error : "未知错误"));
+                            progStatus.setTextColor(TvTheme.LIVE_RED);
+                            return;
+                        }
+                        JSONObject p = env.optJSONObject("data");
+                        if (p == null) {
+                            isDownloading[0] = false;
+                            activeUpdateTaskTerminal = true;
+                            setRoutesEnabledOn.run();
+                            skipBtn.setEnabled(true);
+                            primaryBtn.setEnabled(true);
+                            primaryBtn.setText("重试下载");
+                            return;
+                        }
+                        clearScheduledLegacyPoll();
+                        activeUpdateTaskId = p.optLong("task_id", 0L);
+                        applyProgressSnapshot.onResult(true, env, null);
+                    }
+                });
+            }
+        });
+
+        skipBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // H05: Reject Skip after route switch invalidated the captured release tag!
+                if (isDownloading[0] || dialogRouteChanged[0]) return;
+                updateSkippedVersion = latestTag;
+                if (cachedUpdateData != null && latestTag.equals(cachedUpdateData.optString("latest_tag", ""))) {
+                    try {
+                        cachedUpdateData.put("is_skipped", true);
+                    } catch (Throwable ignored) {}
+                }
+                restoreLegacyHeaderStatus();
+                saveLegacyUpdatePrefs("已跳过版本 " + latestTag);
+                dialog.dismiss();
+            }
+        });
+
+        closeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface d) {
+                if (activeUpdateDialog == dialog) activeUpdateDialog = null;
+                stopLegacyUpdatePolling(true);
+                if (activeTab == TAB_SETTINGS && !legacyDestroyed) {
+                    renderActiveTab();
+                }
+            }
+        });
+
+        dialog.show();
+        primaryBtn.requestFocus();
+    }
+
+    @Override
+    protected void onDestroy() {
+        legacyDestroyed = true;
+        stopLegacyUpdatePolling(true);
+        if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
+            try {
+                activeUpdateDialog.dismiss();
+            } catch (Throwable ignored) {}
+        }
+        activeUpdateDialog = null;
+        uiHandler.removeCallbacksAndMessages(null);
+        super.onDestroy();
     }
 }

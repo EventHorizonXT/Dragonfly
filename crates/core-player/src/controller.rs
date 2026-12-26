@@ -175,7 +175,15 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.duration_ms = duration_ms;
         self.reconnect_attempts = 0;
         self.outro_triggered = false;
-        self.flush_progress_to_storage().await?;
+        // R6-01: Backend stream replacement has already committed; do not fail `load_vod` on a
+        // transient initial watch-history write error (periodic ticks & pause flush retry it).
+        if let Err(err) = self.flush_progress_to_storage().await {
+            warn!(
+                target: "core_player",
+                error = %err,
+                "Initial watch-history flush failed after VOD load committed"
+            );
+        }
         Ok(())
     }
 
@@ -232,7 +240,15 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.current_stream = Some(new_stream);
         self.reconnect_attempts = 0;
         self.outro_triggered = false;
-        self.flush_progress_to_storage().await?;
+        // R6-01: Source switch already committed in backend; keep switch_source Ok on transient
+        // history flush error so ownership reconciliation stays consistent.
+        if let Err(err) = self.flush_progress_to_storage().await {
+            warn!(
+                target: "core_player",
+                error = %err,
+                "Watch-history flush failed after source switch committed"
+            );
+        }
         info!(
             target: "core_player",
             resume_pos,

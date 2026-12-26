@@ -158,12 +158,16 @@ impl LocalMediaProxy {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| format!("build proxy http client failed: {e}"))?;
         let insecure_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::limited(10))
             .danger_accept_invalid_certs(true)
             .build()
@@ -171,6 +175,8 @@ impl LocalMediaProxy {
         let local_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
@@ -239,12 +245,16 @@ impl LocalMediaProxy {
         let id = self.state.next_token.fetch_add(1, Ordering::Relaxed);
         let token = format!("s{id}");
 
-        let path_lower = trimmed
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let initial_kind = if path_lower.ends_with(".m3u8") || path_lower.contains("m3u8") {
+        let (path_part, query_part) = match trimmed.split_once('?') {
+            Some((p, q)) => (p, q.split('#').next().unwrap_or("")),
+            None => (trimmed.split('#').next().unwrap_or(""), ""),
+        };
+        let path_lower = path_part.to_ascii_lowercase();
+        let query_lower = query_part.to_ascii_lowercase();
+        let initial_kind = if path_lower.ends_with(".m3u8")
+            || path_lower.contains("m3u8")
+            || query_indicates_hls(&path_lower, &query_lower)
+        {
             Some(DetectedStreamKind::Hls)
         } else if is_live && (path_lower.ends_with(".ts") || path_lower.contains("/ts")) {
             Some(DetectedStreamKind::RawLiveTs)
@@ -545,6 +555,10 @@ impl LocalMediaProxy {
             "123_cookie": c123,
             "bili_cookie": b,
             "thread_limit": 32,
+            "vip_thread_limit": 32,
+            "quark_thread_limit": 32,
+            "uc_thread_limit": 32,
+            "chunk_size": 2048,
             "is_vip": true,
             "quark_is_vip": !q.is_empty(),
             "uc_is_vip": !u.is_empty(),
@@ -707,6 +721,30 @@ fn is_loopback_url(u: &str) -> bool {
         .ok()
         .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
         .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
+}
+
+/// Detects HLS playlists signalled via query parameters (e.g. TVBox JavaHost local proxy
+/// `http://127.0.0.1:9978/proxy?do=m3u8&url=...` or `...?type=m3u8` / `...%2Em3u8`) so Apple
+/// `AVPlayer` receives an explicit `.m3u8` path extension instead of extensionless `/media`.
+fn query_indicates_hls(path_lower: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return false;
+    }
+    const NON_HLS_EXTS: &[&str] = &[
+        ".mp4", ".mov", ".mkv", ".flv", ".webm", ".avi", ".m4v", ".mp3", ".aac", ".m4a",
+    ];
+    if NON_HLS_EXTS.iter().any(|ext| path_lower.ends_with(ext)) {
+        return false;
+    }
+    if query_lower.contains(".m3u8") || query_lower.contains("%2em3u8") {
+        return true;
+    }
+    query_lower.split('&').any(|pair| {
+        matches!(
+            pair,
+            "do=m3u8" | "type=m3u8" | "format=m3u8" | "ext=m3u8" | "fmt=m3u8"
+        )
+    })
 }
 
 fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
@@ -1138,6 +1176,344 @@ fn cache_detected_kind(state: &ProxyState, token: &str, kind: DetectedStreamKind
     }
 }
 
+/// Returns `true` when `url` targets a cloud-drive / netdisk CDN (Quark, UC, Aliyun, 115,
+/// Baidu, Tianyi, 123, PikPak, Xunlei, etc.) that benefits from multi-threaded HTTP Range
+/// concurrent chunk prefetch acceleration.
+pub fn is_netdisk_acceleratable_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    let path = low.split(['?', '#']).next().unwrap_or(&low);
+    if path.ends_with(".m3u8") || path.ends_with(".mpd") {
+        return false;
+    }
+    if low.contains("mt=1") || low.contains("dragonfly_mt=1") {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host.contains("quark.cn")
+        || host.contains("ucweb.com")
+        || host.contains("drive.uc.cn")
+        || host.contains("aliyundrive")
+        || host.contains("alipan.com")
+        || host.contains("115cdn")
+        || host.contains("115.com")
+        || host.contains("baidupcs.com")
+        || host.contains("cloud.189.cn")
+        || host.contains("123pan")
+        || host.contains("pikpak")
+        || host.contains("xunlei.com")
+        || host.contains("ctfile.com")
+}
+
+/// Parses a single HTTP `Range: bytes=START-[END]` header.
+fn parse_client_byte_range(range: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let r = range?.trim();
+    let rest = r
+        .strip_prefix("bytes=")
+        .or_else(|| r.strip_prefix("BYTES="))?;
+    if rest.contains(',') {
+        return None;
+    }
+    let (s, e) = rest.split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end = if e.trim().is_empty() {
+        None
+    } else {
+        Some(e.trim().parse::<u64>().ok()?)
+    };
+    if let Some(end_val) = end {
+        if end_val < start {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+/// Strictly parses `Content-Range: bytes <start>-<end>/<total>`.
+/// Rejects malformed ranges, `*` totals, or out-of-order bounds (`start > end` or `end >= total`).
+fn parse_content_range_strict(header_val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header_val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))
+        .or_else(|| {
+            let (unit, tail) = trimmed.split_once(' ')?;
+            unit.eq_ignore_ascii_case("bytes").then_some(tail)
+        })?
+        .trim();
+    let (range_part, total_str) = rest.split_once('/')?;
+    let total = total_str.trim().parse::<u64>().ok()?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Streams a bounded HTTP range chunk and verifies its exact byte length before returning.
+/// Immediately aborts if `Content-Length` or streamed bytes exceed `expected_len` (preventing
+/// OOM if an upstream server ignores `Range` and sends a multi-GB body) or if truncated.
+async fn read_bounded_range_chunk(
+    mut resp: reqwest::Response,
+    expected_len: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl != expected_len as u64 {
+            return Err(format!(
+                "range chunk Content-Length mismatch: expected {expected_len}, got {cl}"
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(expected_len.min(1024 * 1024));
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("range chunk read failed: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > expected_len {
+            return Err(format!(
+                "range chunk exceeded expected length {expected_len} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() != expected_len {
+        return Err(format!(
+            "short range chunk: expected {expected_len} bytes, got {}",
+            buf.len()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Multi-threaded sliding-window HTTP Range accelerator for cloud-drive CDNs (Quark / UC /
+/// Aliyun / 115 / etc.) that throttle single-TCP throughput.
+///
+/// - Uses a 512 KiB initial chunk for ultra-fast time-to-first-frame, then 1 MiB concurrent chunks
+///   across 4 parallel workers (max 6 chunks buffered ahead).
+/// - Aborts all in-flight tasks immediately when the player disconnects or seeks.
+/// - Returns `Ok(false)` cleanly when upstream doesn't support Range or the asset is `< 2 MiB`.
+async fn try_stream_netdisk_multithread(
+    socket: &mut TcpStream,
+    state: &Arc<ProxyState>,
+    reg: &RegisteredStream,
+    client_range: Option<&str>,
+) -> Result<bool, String> {
+    const MIN_ACCEL_TOTAL: u64 = 2 * 1024 * 1024;
+    const FIRST_CHUNK_BYTES: u64 = 512 * 1024;
+    const CHUNK_BYTES: u64 = 1024 * 1024;
+    const MAX_INFLIGHT: usize = 6;
+    const CONCURRENCY: usize = 4;
+
+    let (req_start, req_end_opt) = match client_range {
+        Some(r) => match parse_client_byte_range(Some(r)) {
+            Some(parsed) => parsed,
+            None => return Ok(false),
+        },
+        None => (0, None),
+    };
+
+    let first_end = match req_end_opt {
+        Some(e) => e.min(req_start.saturating_add(FIRST_CHUNK_BYTES - 1)),
+        None => req_start.saturating_add(FIRST_CHUNK_BYTES - 1),
+    };
+    let probe_hdr = format!("bytes={req_start}-{first_end}");
+    let first_resp = match send_upstream_request(
+        state,
+        &reg.url,
+        &reg.headers,
+        Some(&probe_hdr),
+        DEFAULT_MEDIA_UA,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    };
+
+    if first_resp.status().as_u16() != 206 {
+        return Ok(false);
+    }
+    let final_url = first_resp.url().to_string();
+    let ct = first_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ct.contains("mpegurl") {
+        return Ok(false);
+    }
+    let Some((probe_start, probe_end, total_size)) = first_resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_strict)
+    else {
+        return Ok(false);
+    };
+    if total_size < MIN_ACCEL_TOTAL || req_start >= total_size {
+        return Ok(false);
+    }
+    let expected_first_end = first_end.min(total_size - 1);
+    if probe_start != req_start || probe_end != expected_first_end {
+        return Ok(false);
+    }
+    let expected_first_len = match expected_first_end
+        .saturating_sub(req_start)
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        Some(n) if n > 0 => n,
+        _ => return Ok(false),
+    };
+
+    let first_bytes = match read_bounded_range_chunk(first_resp, expected_first_len).await {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    };
+    if looks_like_m3u8_bytes(&first_bytes) {
+        return Ok(false);
+    }
+
+    let effective_end = req_end_opt
+        .map(|e| e.min(total_size - 1))
+        .unwrap_or(total_size - 1);
+    let total_to_send = effective_end.saturating_sub(req_start) + 1;
+    let out_ct = if ct.is_empty() || ct == "application/octet-stream" {
+        guess_media_content_type_from_magic(&final_url, &first_bytes)
+    } else {
+        ct.as_str()
+    };
+
+    let hdr = if client_range.is_some() {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {out_ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{effective_end}/{total_size}\r\nContent-Length: {total_to_send}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {out_ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {total_to_send}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        )
+    };
+    if socket.write_all(hdr.as_bytes()).await.is_err() {
+        return Ok(true);
+    }
+
+    if socket.write_all(&first_bytes).await.is_err() {
+        return Ok(true);
+    }
+
+    let mut next_offset = req_start + first_bytes.len() as u64;
+    if next_offset > effective_end {
+        return Ok(true);
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+    let mut inflight: VecDeque<JoinHandle<Result<Vec<u8>, String>>> =
+        VecDeque::with_capacity(MAX_INFLIGHT);
+
+    let spawn_chunk = |start: u64, end: u64| {
+        let st = Arc::clone(state);
+        let url = final_url.clone();
+        let headers = reg.headers.clone();
+        let permit_sem = Arc::clone(&sem);
+        let expected_total = total_size;
+        tokio::spawn(async move {
+            let _permit = permit_sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "semaphore closed".to_string())?;
+            let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
+                .map_err(|_| "chunk length overflow".to_string())?;
+            let range_hdr = format!("bytes={start}-{end}");
+            let mut last_err = String::new();
+            for attempt in 0..2 {
+                match send_upstream_request(&st, &url, &headers, Some(&range_hdr), DEFAULT_MEDIA_UA)
+                    .await
+                {
+                    Ok(resp) if resp.status().as_u16() == 206 => {
+                        let cr = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range_strict);
+                        match cr {
+                            Some((cr_start, cr_end, cr_total))
+                                if cr_start == start
+                                    && cr_end == end
+                                    && cr_total == expected_total =>
+                            {
+                                match read_bounded_range_chunk(resp, expected_len).await {
+                                    Ok(b) => return Ok(b),
+                                    Err(e) => last_err = e,
+                                }
+                            }
+                            other => {
+                                last_err = format!(
+                                    "unexpected Content-Range {other:?} for bytes={start}-{end}/{expected_total}"
+                                );
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        last_err = format!(
+                            "range chunk rejected non-206 status HTTP {}",
+                            resp.status().as_u16()
+                        );
+                    }
+                    Err(e) => last_err = e,
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+            Err(last_err)
+        })
+    };
+
+    while inflight.len() < MAX_INFLIGHT && next_offset <= effective_end {
+        let end = next_offset
+            .saturating_add(CHUNK_BYTES - 1)
+            .min(effective_end);
+        inflight.push_back(spawn_chunk(next_offset, end));
+        next_offset = end + 1;
+    }
+
+    while let Some(task) = inflight.pop_front() {
+        // Keep the sliding window topped up as chunks complete
+        while inflight.len() < MAX_INFLIGHT && next_offset <= effective_end {
+            let end = next_offset
+                .saturating_add(CHUNK_BYTES - 1)
+                .min(effective_end);
+            inflight.push_back(spawn_chunk(next_offset, end));
+            next_offset = end + 1;
+        }
+        match task.await {
+            Ok(Ok(bytes)) => {
+                if socket.write_all(&bytes).await.is_err() {
+                    for rem in inflight {
+                        rem.abort();
+                    }
+                    return Ok(true);
+                }
+            }
+            _ => {
+                for rem in inflight {
+                    rem.abort();
+                }
+                return Ok(true);
+            }
+        }
+    }
+    Ok(true)
+}
+
 async fn handle_stream_proxy(
     socket: &mut TcpStream,
     state: &Arc<ProxyState>,
@@ -1156,6 +1532,19 @@ async fn handle_stream_proxy(
 
     let client_range = req_headers.get("range").map(String::as_str);
     let small_probe = parse_small_prefix_range(client_range);
+
+    // Accelerate direct cloud-drive VOD streams (Quark / UC / Aliyun / 115 / etc.) with
+    // 4-worker parallel HTTP Range sliding-window prefetching!
+    if !head_only
+        && !reg.is_live
+        && small_probe.is_none()
+        && is_netdisk_acceleratable_url(&reg.url)
+        && try_stream_netdisk_multithread(socket, state, &reg, client_range)
+            .await
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
 
     // CRITICAL FIX FOR APPLE AVPLAYER `resource unavailable`:
     // 1. If stream is already known HLS -> NEVER forward client's `Range: bytes=0-1` to upstream!
@@ -2907,5 +3296,305 @@ mod tests {
             "expected valid fragmented MP4 stream starting with ftyp, got {} bytes",
             body.len()
         );
+    }
+
+    #[tokio::test]
+    async fn netdisk_multithread_range_proxy_assembles_exact_bytes_and_supports_seek() {
+        assert!(is_netdisk_acceleratable_url(
+            "https://dl-pc-zb.quark.cn/download/video.mkv?auth=1"
+        ));
+        assert!(is_netdisk_acceleratable_url(
+            "https://bj29.cn-beijing.data.alipan.com/video.mp4"
+        ));
+        assert!(!is_netdisk_acceleratable_url(
+            "https://cdn.example.com/hls/index.m3u8"
+        ));
+
+        // Build a deterministic 2.4 MiB payload with MP4 magic prefix so total >= 2 MiB triggers MT path
+        let total = 2_500_000usize;
+        let mut payload = vec![0u8; total];
+        payload[4..8].copy_from_slice(b"ftyp");
+        for (i, b) in payload.iter_mut().enumerate().skip(8) {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        let payload = Arc::new(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        let data_srv = Arc::clone(&payload);
+        let range_hits = Arc::new(AtomicU64::new(0));
+        let range_hits_srv = Arc::clone(&range_hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data_srv);
+                let hits = Arc::clone(&range_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_line = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                    if let Some((start, end_opt)) = parse_client_byte_range(range_line.as_deref()) {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let st = (start as usize).min(data.len().saturating_sub(1));
+                        let en = end_opt
+                            .map(|e| (e as usize).min(data.len() - 1))
+                            .unwrap_or(data.len() - 1);
+                        let slice = &data[st..=en];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {st}-{en}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let proxy_url = proxy.register_stream(
+            &format!("http://127.0.0.1:{origin_port}/video.mp4?mt=1"),
+            HashMap::new(),
+            false,
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let full = client
+            .get(&proxy_url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(full.len(), payload.len());
+        assert_eq!(full.as_ref(), payload.as_slice());
+        assert!(
+            range_hits.load(Ordering::Relaxed) >= 3,
+            "expected multi-chunk range requests, got {}",
+            range_hits.load(Ordering::Relaxed)
+        );
+
+        // Seek into middle of stream
+        let seek_resp = client
+            .get(&proxy_url)
+            .header("Range", "bytes=1200000-1899999")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seek_resp.status(), 206);
+        let slice = seek_resp.bytes().await.unwrap();
+        assert_eq!(slice.as_ref(), &payload[1_200_000..=1_899_999]);
+    }
+
+    #[tokio::test]
+    async fn register_stream_detects_query_hls_proxy_urls_as_m3u8() {
+        let proxy = LocalMediaProxy::start().await.unwrap();
+
+        let javahost_m3u8 = proxy.register_stream(
+            "http://127.0.0.1:9978/proxy?do=m3u8&url=https%3A%2F%2Fcdn.example.com%2Fstream%2F123",
+            HashMap::new(),
+            false,
+        );
+        assert!(
+            javahost_m3u8.ends_with("/playlist.m3u8"),
+            "JavaHost do=m3u8 proxy URL must end with /playlist.m3u8 for iOS AVPlayer, got {javahost_m3u8}"
+        );
+
+        let encoded_dot_m3u8 = proxy.register_stream(
+            "https://proxy.example.com/play?src=https%3A%2F%2Fcdn.example.com%2Fmaster%2Em3u8",
+            HashMap::new(),
+            false,
+        );
+        assert!(
+            encoded_dot_m3u8.ends_with("/playlist.m3u8"),
+            "percent-encoded %2Em3u8 query URL must end with /playlist.m3u8, got {encoded_dot_m3u8}"
+        );
+
+        let mixed_case_query = proxy.register_stream(
+            "http://127.0.0.1:9978/proxy?DO=M3U8&src=https%3A%2F%2Fcdn.example.com%2Fstream%2Fabc",
+            HashMap::new(),
+            false,
+        );
+        assert!(
+            mixed_case_query.ends_with("/playlist.m3u8"),
+            "mixed-case DO=M3U8 query must end with /playlist.m3u8, got {mixed_case_query}"
+        );
+
+        let literal_dot_m3u8 = proxy.register_stream(
+            "https://proxy.example.com/play?src=https%3A%2F%2Fcdn.example.com%2Fmaster.m3u8",
+            HashMap::new(),
+            false,
+        );
+        assert!(
+            literal_dot_m3u8.ends_with("/playlist.m3u8"),
+            "query-encoded .m3u8 URL must end with /playlist.m3u8, got {literal_dot_m3u8}"
+        );
+
+        for (raw_url, expected_suffix) in [
+            ("https://cdn.example.com/movie.mp4?ref=m3u8&do=m3u8", "/video.mp4"),
+            ("https://cdn.example.com/movie.mkv?type=m3u8", "/video.mkv"),
+            ("https://cdn.example.com/movie.flv?src=master%2em3u8", "/video.flv"),
+        ] {
+            let direct = proxy.register_stream(raw_url, HashMap::new(), false);
+            assert!(
+                direct.ends_with(expected_suffix),
+                "explicit media path {raw_url} must end with {expected_suffix}, got {direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_content_range_parser_rejects_shifted_and_malformed_headers() {
+        assert_eq!(
+            parse_content_range_strict("bytes 0-524287/4194304"),
+            Some((0, 524287, 4_194_304))
+        );
+        assert_eq!(
+            parse_content_range_strict("BYTES 100-199/1000"),
+            Some((100, 199, 1000))
+        );
+        assert_eq!(parse_content_range_strict("bytes */1000"), None);
+        assert_eq!(parse_content_range_strict("bytes 0-100/*"), None);
+        assert_eq!(parse_content_range_strict("bytes 200-100/1000"), None);
+        assert_eq!(parse_content_range_strict("bytes 0-1000/1000"), None);
+        assert_eq!(parse_content_range_strict("items 0-10/100"), None);
+    }
+
+    #[tokio::test]
+    async fn multithread_proxy_rejects_ignored_shifted_and_short_ranges_without_corrupting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_range_upstream(mode: &'static str, total_size: usize) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let payload: Arc<Vec<u8>> = Arc::new(
+                (0..total_size).map(|i| (i % 251) as u8).collect(),
+            );
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let idx = req_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let data = Arc::clone(&payload);
+                    tokio::spawn(async move {
+                        let mut req_buf = vec![0u8; 4096];
+                        let n = s.read(&mut req_buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let range_line = req_str
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .and_then(|l| l.split_once(':'))
+                            .map(|(_, v)| v.trim().to_string());
+                        let (start, end) = match parse_client_byte_range(range_line.as_deref()) {
+                            Some((st, Some(en))) => (st as usize, (en as usize).min(total_size - 1)),
+                            Some((st, None)) => (st as usize, total_size - 1),
+                            None => (0, total_size - 1),
+                        };
+
+                        if mode == "probe_shifted" && idx == 0 {
+                            // Shifted Content-Range on probe -> accelerator must fall back cleanly to single-stream!
+                            let body = &data[start..=end];
+                            let shifted_start = start + 1;
+                            let shifted_end = (end + 1).min(total_size - 1);
+                            let h = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {shifted_start}-{shifted_end}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(h.as_bytes()).await;
+                            let _ = s.write_all(body).await;
+                            return;
+                        }
+                        if mode == "chunk2_ignores_range_200" && idx >= 1 {
+                            // Upstream ignores Range on chunk 2 and returns 200 OK with full file!
+                            let h = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {total_size}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = s.write_all(h.as_bytes()).await;
+                            let _ = s.write_all(&data).await;
+                            return;
+                        }
+                        if mode == "chunk2_short_body" && idx >= 1 {
+                            // Upstream claims 206 with valid range but truncates the body early!
+                            let body = &data[start..=end];
+                            let short_len = body.len() / 2;
+                            let h = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(h.as_bytes()).await;
+                            let _ = s.write_all(&body[..short_len]).await;
+                            return;
+                        }
+
+                        // Normal valid 206 / 200 response
+                        let body = &data[start..=end];
+                        let h = if range_line.is_some() {
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{total_size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        };
+                        let _ = s.write_all(h.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{port}/video.mp4?mt=1")
+        }
+
+        let total = 2 * 1024 * 1024 + 4096; // > 2 MiB so multithread accelerator engages
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Shifted probe Content-Range falls back BEFORE committing headers -> full valid body!
+        let u_shifted = spawn_mock_range_upstream("probe_shifted", total).await;
+        let reg_shifted = proxy.register_stream(&u_shifted, HashMap::new(), false);
+        let resp = client.get(&reg_shifted).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body.len(), total);
+
+        // 2. Chunk 2 returns HTTP 200 (ignoring Range) -> MUST abort without splicing full file at offset 512 KiB!
+        let u_200 = spawn_mock_range_upstream("chunk2_ignores_range_200", total).await;
+        let reg_200 = proxy.register_stream(&u_200, HashMap::new(), false);
+        let resp_200 = client.get(&reg_200).send().await.unwrap();
+        let err_or_short = resp_200.bytes().await;
+        match err_or_short {
+            Err(_) => {} // Connection cleanly aborted before corrupting stream
+            Ok(b) => assert!(
+                b.len() < total,
+                "must NOT splice full 200 OK body into chunk 2 (got {} bytes)",
+                b.len()
+            ),
+        }
+
+        // 3. Chunk 2 returns truncated short body -> MUST abort without delivering short/corrupted slice!
+        let u_short = spawn_mock_range_upstream("chunk2_short_body", total).await;
+        let reg_short = proxy.register_stream(&u_short, HashMap::new(), false);
+        let resp_short = client.get(&reg_short).send().await.unwrap();
+        match resp_short.bytes().await {
+            Err(_) => {}
+            Ok(b) => assert!(
+                b.len() < total,
+                "must NOT deliver truncated chunk 2 as complete stream (got {} bytes)",
+                b.len()
+            ),
+        }
     }
 }

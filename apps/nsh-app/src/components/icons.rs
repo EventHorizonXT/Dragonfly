@@ -41,6 +41,7 @@ pub enum TvIcon {
     Folder,
     Sparkles,
     Edit,
+    Download,
 }
 
 impl TvIcon {
@@ -142,6 +143,9 @@ impl TvIcon {
             Self::Edit => format!(
                 r#"<path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
             ),
+            Self::Download => format!(
+                r#"<path d="M12 3v12M7.5 10.5L12 15l4.5-4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+            ),
         }
     }
 }
@@ -173,8 +177,12 @@ pub enum AppIcon {
     Info,
     Alert,
     Export,
+    Download,
     Copy,
     FavoriteFilled,
+    Lock,
+    Unlock,
+    Danmaku,
 }
 
 impl AppIcon {
@@ -247,11 +255,21 @@ impl AppIcon {
             Self::Export => format!(
                 r#"<path d="M12 3v12M7.5 7.5L12 3l4.5 4.5M4 15v3.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V15" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
             ),
+            Self::Download => TvIcon::Download.body(color),
             Self::Copy => format!(
                 r#"<rect x="9" y="9" width="11" height="11" rx="2" stroke="{color}" stroke-width="2" fill="none"/><path d="M6 15H5.5A2.5 2.5 0 0 1 3 12.5v-7A2.5 2.5 0 0 1 5.5 3h7A2.5 2.5 0 0 1 15 5.5V6" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/>"#
             ),
             Self::FavoriteFilled => format!(
                 r#"<path d="M12 2.6l2.9 5.9 6.5.95-4.7 4.58 1.1 6.47L12 17.45 6.2 20.5l1.1-6.47-4.7-4.58 6.5-.95L12 2.6z" fill="{color}" stroke="{color}" stroke-width="1.4" stroke-linejoin="round"/>"#
+            ),
+            Self::Lock => format!(
+                r#"<rect x="5" y="11" width="14" height="10" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><circle cx="12" cy="16" r="1.4" fill="{color}"/>"#
+            ),
+            Self::Unlock => format!(
+                r#"<rect x="5" y="11" width="14" height="10" rx="2.5" stroke="{color}" stroke-width="2" fill="none"/><path d="M8 11V7.5a4 4 0 0 1 7.6-1.7" stroke="{color}" stroke-width="2" stroke-linecap="round" fill="none"/><circle cx="12" cy="16" r="1.4" fill="{color}"/>"#
+            ),
+            Self::Danmaku => format!(
+                r#"<rect x="2.5" y="4.5" width="19" height="15" rx="3" stroke="{color}" stroke-width="2" fill="none"/><path d="M6.5 9.5h6M15.5 9.5h2M6.5 14.5h3M12 14.5h5.5" stroke="{color}" stroke-width="2" stroke-linecap="round"/>"#
             ),
         }
     }

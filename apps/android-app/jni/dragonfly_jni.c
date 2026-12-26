@@ -42,6 +42,12 @@ extern char *omnibox_list_favorites(uint32_t limit, uint32_t offset);
 extern char *omnibox_toggle_favorite(const char *favorite_json);
 extern char *omnibox_load_live(const char *url);
 extern char *omnibox_sync_webdav(const char *config_json, const char *device_id);
+extern char *omnibox_update_get_prefs(void);
+extern char *omnibox_update_set_prefs(const char *prefs_json);
+extern char *omnibox_update_check(const char *current_version, uint64_t build_code, const char *platform, const char *route_override);
+extern char *omnibox_update_start_download(const char *asset_json, const char *dest_dir, const char *route_override);
+extern char *omnibox_update_poll_download(uint64_t task_id);
+extern char *omnibox_update_cancel_download(uint64_t task_id);
 
 /* Decodes standard UTF-8 (including 4-byte supplementary emojis) to Java UTF-16 jstring. */
 static jstring utf8_to_jstring(JNIEnv *env, const char *src) {
@@ -402,6 +408,62 @@ Java_dev_dragonfly_android_core_CoreBridge_nativeSyncWebdav(JNIEnv *env, jclass 
     return take_rust_json(env, res);
 }
 
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateGetPrefs(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return take_rust_json(env, omnibox_update_get_prefs());
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateSetPrefs(JNIEnv *env, jclass cls, jstring prefsJson) {
+    (void)cls;
+    char *p = jstring_to_utf8(env, prefsJson);
+    char *res = omnibox_update_set_prefs(p);
+    free(p);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateCheck(JNIEnv *env, jclass cls, jstring currentVersion, jlong buildCode, jstring platform, jstring routeOverride) {
+    (void)cls;
+    char *ver = jstring_to_utf8(env, currentVersion);
+    char *plat = jstring_to_utf8(env, platform);
+    char *route = jstring_to_utf8(env, routeOverride);
+    uint64_t bc = buildCode > 0 ? (uint64_t)buildCode : 0;
+    char *res = omnibox_update_check(ver, bc, plat, route);
+    free(ver);
+    free(plat);
+    free(route);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateStartDownload(JNIEnv *env, jclass cls, jstring assetJson, jstring destDir, jstring routeOverride) {
+    (void)cls;
+    char *asset = jstring_to_utf8(env, assetJson);
+    char *dest = jstring_to_utf8(env, destDir);
+    char *route = jstring_to_utf8(env, routeOverride);
+    char *res = omnibox_update_start_download(asset, dest, route);
+    free(asset);
+    free(dest);
+    free(route);
+    return take_rust_json(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdatePollDownload(JNIEnv *env, jclass cls, jlong taskId) {
+    (void)cls;
+    uint64_t tid = taskId > 0 ? (uint64_t)taskId : 0;
+    return take_rust_json(env, omnibox_update_poll_download(tid));
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateCancelDownload(JNIEnv *env, jclass cls, jlong taskId) {
+    (void)cls;
+    uint64_t tid = taskId > 0 ? (uint64_t)taskId : 0;
+    return take_rust_json(env, omnibox_update_cancel_download(tid));
+}
+
 /* ============================================================================
  * Android 4.4 (API 19) Legacy TV Shell JNI aliases (`dev.dragonfly.tv.legacy.CoreBridge`)
  * Bundled into the SAME `libdragonfly_core.so` so ONE Universal Android TV APK
@@ -510,4 +572,34 @@ Java_dev_dragonfly_tv_legacy_CoreBridge_nativeToggleFavorite(JNIEnv *env, jclass
 JNIEXPORT jstring JNICALL
 Java_dev_dragonfly_tv_legacy_CoreBridge_nativeLoadLive(JNIEnv *env, jclass cls, jstring url) {
     return Java_dev_dragonfly_android_core_CoreBridge_nativeLoadLive(env, cls, url);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdateGetPrefs(JNIEnv *env, jclass cls) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateGetPrefs(env, cls);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdateSetPrefs(JNIEnv *env, jclass cls, jstring prefsJson) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateSetPrefs(env, cls, prefsJson);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdateCheck(JNIEnv *env, jclass cls, jstring currentVersion, jlong buildCode, jstring platform, jstring routeOverride) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateCheck(env, cls, currentVersion, buildCode, platform, routeOverride);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdateStartDownload(JNIEnv *env, jclass cls, jstring assetJson, jstring destDir, jstring routeOverride) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateStartDownload(env, cls, assetJson, destDir, routeOverride);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdatePollDownload(JNIEnv *env, jclass cls, jlong taskId) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdatePollDownload(env, cls, taskId);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_dragonfly_tv_legacy_CoreBridge_nativeUpdateCancelDownload(JNIEnv *env, jclass cls, jlong taskId) {
+    return Java_dev_dragonfly_android_core_CoreBridge_nativeUpdateCancelDownload(env, cls, taskId);
 }

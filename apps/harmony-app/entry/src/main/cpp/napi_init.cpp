@@ -13,8 +13,17 @@
 namespace {
 
 std::string ReadStringArg(napi_env env, napi_value value) {
+  if (value == nullptr) {
+    return {};
+  }
+  napi_valuetype type = napi_undefined;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_string) {
+    return {};
+  }
   size_t length = 0;
-  napi_get_value_string_utf8(env, value, nullptr, 0, &length);
+  if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok) {
+    return {};
+  }
   std::string out(length, '\0');
   if (length > 0) {
     napi_get_value_string_utf8(env, value, out.data(), length + 1, &length);
@@ -26,6 +35,21 @@ uint32_t ReadUint32Arg(napi_env env, napi_value value) {
   uint32_t out = 0;
   napi_get_value_uint32(env, value, &out);
   return out;
+}
+
+uint64_t ReadUint64Arg(napi_env env, napi_value value) {
+  if (value == nullptr) {
+    return 0;
+  }
+  napi_valuetype type = napi_undefined;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_number) {
+    return 0;
+  }
+  int64_t signed_val = 0;
+  if (napi_get_value_int64(env, value, &signed_val) != napi_ok || signed_val <= 0) {
+    return 0;
+  }
+  return static_cast<uint64_t>(signed_val);
 }
 
 std::string TakeRustString(char *ptr) {
@@ -45,6 +69,7 @@ struct AsyncJsonWork {
   std::string arg2;
   uint32_t u0 = 0;
   uint32_t u1 = 0;
+  uint64_t u64 = 0;
   std::string result_json;
   napi_threadsafe_function tsfn = nullptr;
 };
@@ -248,6 +273,83 @@ napi_value SyncWebDav(napi_env env, napi_callback_info info) {
   });
 }
 
+napi_value UpdateGetPrefs(napi_env env, napi_callback_info /*info*/) {
+  auto *ctx = new AsyncJsonWork();
+  return QueueAsync(env, ctx, "omnibox_update_get_prefs", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_update_get_prefs());
+  });
+}
+
+napi_value UpdateSetPrefs(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->arg0 = (argc >= 1) ? ReadStringArg(env, args[0]) : "";
+  return QueueAsync(env, ctx, "omnibox_update_set_prefs", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_update_set_prefs(c->arg0.c_str()));
+  });
+}
+
+napi_value UpdateCheck(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value args[4];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->arg0 = (argc >= 1) ? ReadStringArg(env, args[0]) : "";
+  ctx->u64 = (argc >= 2) ? ReadUint64Arg(env, args[1]) : 0;
+  ctx->arg1 = (argc >= 3) ? ReadStringArg(env, args[2]) : "";
+  ctx->arg2 = (argc >= 4) ? ReadStringArg(env, args[3]) : "";
+  return QueueAsync(env, ctx, "omnibox_update_check", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    const char *route_override = c->arg2.empty() ? nullptr : c->arg2.c_str();
+    c->result_json = TakeRustString(
+        omnibox_update_check(c->arg0.c_str(), c->u64, c->arg1.c_str(), route_override));
+  });
+}
+
+napi_value UpdateStartDownload(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value args[3];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->arg0 = (argc >= 1) ? ReadStringArg(env, args[0]) : "";
+  ctx->arg1 = (argc >= 2) ? ReadStringArg(env, args[1]) : "";
+  ctx->arg2 = (argc >= 3) ? ReadStringArg(env, args[2]) : "";
+  return QueueAsync(env, ctx, "omnibox_update_start_download", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    const char *route_override = c->arg2.empty() ? nullptr : c->arg2.c_str();
+    c->result_json = TakeRustString(
+        omnibox_update_start_download(c->arg0.c_str(), c->arg1.c_str(), route_override));
+  });
+}
+
+napi_value UpdatePollDownload(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->u64 = (argc >= 1) ? ReadUint64Arg(env, args[0]) : 0;
+  return QueueAsync(env, ctx, "omnibox_update_poll_download", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_update_poll_download(c->u64));
+  });
+}
+
+napi_value UpdateCancelDownload(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->u64 = (argc >= 1) ? ReadUint64Arg(env, args[0]) : 0;
+  return QueueAsync(env, ctx, "omnibox_update_cancel_download", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_update_cancel_download(c->u64));
+  });
+}
+
 napi_value InitModule(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"initApp", nullptr, InitApp, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -259,6 +361,12 @@ napi_value InitModule(napi_env env, napi_value exports) {
       {"saveHistory", nullptr, SaveHistory, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"listHistory", nullptr, ListHistory, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"syncWebDav", nullptr, SyncWebDav, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updateGetPrefs", nullptr, UpdateGetPrefs, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updateSetPrefs", nullptr, UpdateSetPrefs, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updateCheck", nullptr, UpdateCheck, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updateStartDownload", nullptr, UpdateStartDownload, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updatePollDownload", nullptr, UpdatePollDownload, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"updateCancelDownload", nullptr, UpdateCancelDownload, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
   return exports;

@@ -11,9 +11,12 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, brand_logo};
 use crate::components::media_art::{friendly_site, media_art_frame};
+use crate::components::update_modal::{
+    update_inline_panel, update_route_description, update_route_selector,
+};
 use crate::design::{
     ButtonVariant, GlassConfig, Radius, app_button, hit_slop_touch, is_store_dark,
-    segmented_control_full_width, toggle_switch,
+    segmented_control_full_width, signal_success, toggle_switch,
 };
 use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
@@ -383,7 +386,17 @@ fn mine_home(
                     "切换为实色高对比面板。",
                     move |enabled| store.set_reduce_transparency(enabled),
                 ))
+                .child(view().h(px(1.0)).bg(move || theme().border.opacity(0.6)))
+                .child(toggle_switch(
+                    "mobile-toggle-live-auto-play",
+                    move || store.live_auto_play.get(),
+                    "进入直播页自动播放",
+                    "关闭后点进直播页不自动出声，手动选台后再开始播放。",
+                    move |enabled| store.set_live_auto_play(enabled),
+                ))
         })
+        // In-App Update Card (current version, auto-check, 3 parallel download routes, check button)
+        .child(mobile_update_card(store))
         // LAN Push trigger button
         .child(
             button()
@@ -1493,4 +1506,163 @@ fn full_favorites_subview(
                 move || store.load_more_favorites(),
             ))
         }))
+}
+
+fn mobile_update_card(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let is_dark = is_store_dark(store);
+        let current_ver = store.current_version_display();
+        let selected_route = store.update_prefs.with(|p| p.download_route);
+        let checking = store.update_checking.get();
+        let check_result = store.update_check_result.get();
+        let is_downloading = store.is_update_download_active();
+        let has_update = check_result.as_ref().is_some_and(|r| r.has_update);
+        let latest_tag = check_result
+            .as_ref()
+            .filter(|r| r.has_update)
+            .map(|r| r.latest_tag.clone());
+
+        view()
+            .test_id("mobile-update-card")
+            .p(px(14.0))
+            .gap(px(10.0))
+            .rounded(px(Radius::CARD))
+            .bg(move || theme().card)
+            .border_1()
+            .border_color(move || theme().border)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(app_icon(
+                                AppIcon::Download,
+                                17.0,
+                                IconColors::primary(is_dark),
+                            ))
+                            .child(
+                                text("应用更新")
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                view()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        text(current_ver)
+                                            .test_id("mobile-current-version")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(latest_tag.map(|tag| {
+                                view()
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(AdaptiveColor::new(rgba(0x10b98122), rgba(0x10b9812b)))
+                                    .child(
+                                        text(format!("新版本 {tag}"))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(signal_success()),
+                                    )
+                            })),
+                    ),
+            )
+            .child(toggle_switch(
+                "mobile-toggle-update-auto-check",
+                move || store.update_prefs.with(|p| p.auto_check),
+                "自动检查更新",
+                "启动时静默检测新版本，不打断播放。",
+                move |enabled| store.set_update_auto_check(enabled),
+            ))
+            .child(view().h(px(1.0)).bg(move || theme().border.opacity(0.6)))
+            .child(
+                view()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .gap(px(2.0))
+                            .child(
+                                text("安装包下载线路")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(format!(
+                                    "当前：{} — {}",
+                                    selected_route.display_name(),
+                                    update_route_description(selected_route)
+                                ))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(update_route_selector(
+                        store,
+                        "mobile-update-route",
+                        is_downloading,
+                    )),
+            )
+            .child(update_inline_panel(store))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(app_button(
+                        "mobile-check-update-btn",
+                        ButtonVariant::Primary,
+                        if checking {
+                            "检查中..."
+                        } else {
+                            "检查更新"
+                        },
+                        move || {
+                            if !store.update_checking.get_untracked() {
+                                store.check_for_updates(true);
+                            }
+                        },
+                    ))
+                    .child((has_update || is_downloading).then(|| {
+                        app_button(
+                            "mobile-open-update-modal-btn",
+                            ButtonVariant::Secondary,
+                            if is_downloading {
+                                "弹窗进度"
+                            } else {
+                                "弹窗详情"
+                            },
+                            move || store.open_update_modal(),
+                        )
+                    })),
+            )
+    })
 }

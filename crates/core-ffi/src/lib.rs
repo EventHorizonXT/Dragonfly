@@ -18,6 +18,8 @@ pub use c_abi::{
     omnibox_resolve_play, omnibox_save_history, omnibox_search_json, omnibox_search_stream,
     omnibox_set_home_site, omnibox_set_kv, omnibox_set_kv_batch, omnibox_set_remote_jar_bridge,
     omnibox_sync_repo, omnibox_sync_repo_named, omnibox_sync_webdav, omnibox_toggle_favorite,
+    omnibox_update_cancel_download, omnibox_update_check, omnibox_update_get_prefs,
+    omnibox_update_poll_download, omnibox_update_set_prefs, omnibox_update_start_download,
     omnibox_upsert_site_rule, SearchEventCallback,
 };
 pub use service::{
@@ -302,8 +304,398 @@ mod tests {
         assert!(del_res["data"]["active_repo"].is_null());
         assert_eq!(del_res["data"]["repos"].as_array().unwrap().len(), 0);
 
+        // 6d. Update prefs & C-ABI update boundary checks
+        let kv_batch = CString::new(r#"{"test_batch_k1":"v1","test_batch_k2":"v2"}"#).unwrap();
+        let batch_res = take_c_json(unsafe { omnibox_set_kv_batch(kv_batch.as_ptr()) });
+        assert_eq!(batch_res["ok"], true);
+
+        let default_prefs = take_c_json(omnibox_update_get_prefs());
+        assert_eq!(default_prefs["ok"], true);
+        assert_eq!(default_prefs["data"]["download_route"], "gh_proxy_com");
+        assert_eq!(default_prefs["data"]["auto_check"], true);
+
+        let new_prefs = CString::new(
+            r#"{"download_route":"gh_proxy_net","auto_check":false,"skipped_version":"v26.12.25_fix1"}"#,
+        )
+        .unwrap();
+        let saved_prefs = take_c_json(unsafe { omnibox_update_set_prefs(new_prefs.as_ptr()) });
+        assert_eq!(saved_prefs["ok"], true);
+        assert_eq!(saved_prefs["data"]["download_route"], "gh_proxy_net");
+        assert_eq!(saved_prefs["data"]["auto_check"], false);
+        assert_eq!(saved_prefs["data"]["skipped_version"], "v26.12.25_fix1");
+
+        let reloaded_prefs = take_c_json(omnibox_update_get_prefs());
+        assert_eq!(reloaded_prefs["data"]["download_route"], "gh_proxy_net");
+
+        let poll_missing = take_c_json(omnibox_update_poll_download(99_999));
+        assert_eq!(poll_missing["ok"], false);
+        let cancel_missing = take_c_json(omnibox_update_cancel_download(99_999));
+        assert_eq!(cancel_missing["ok"], false);
+
         // 7. Null pointer safety check at FFI boundary (must never crash)
         let null_err = take_c_json(unsafe { omnibox_get_home(std::ptr::null()) });
         assert_eq!(null_err["ok"], false);
+        let null_update_err = take_c_json(unsafe {
+            omnibox_update_check(std::ptr::null(), 0, std::ptr::null(), std::ptr::null())
+        });
+        assert_eq!(null_update_err["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn omnibox_core_update_facade_full_flow() {
+        use core_model::{
+            UpdateDownloadRoute, UpdateDownloadState, UpdatePlatform, UpdatePreferences,
+        };
+        use core_update::UpdateServiceConfig;
+
+        let mut payload = vec![0x42u8; 2048];
+        payload[0..4].copy_from_slice(b"PK\x03\x04");
+
+        // Spin up a local mock GitHub server that serves release API and binary APK.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload_req = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path.contains("/repos/EventHorizonXT/Dragonfly/releases/latest") {
+                        let api_json = serde_json::json!({
+                            "tag_name": "v26.12.26",
+                            "body": "FFI 更新测试",
+                            "published_at": "2026-12-26T08:00:00Z",
+                            "assets": [
+                                {
+                                    "name": "Dragonfly-Mobile-26.12.26-android.apk",
+                                    "size": payload_req.len()
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "size": 128
+                                }
+                            ]
+                        })
+                        .to_string();
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            api_json.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(api_json.as_bytes()).await;
+                    } else if path.ends_with("/SHA256SUMS.txt") {
+                        let sums = "825f2455ff771e24c5667f80b0af8cc79b645cda170d6725fb3169141b7bc652  Dragonfly-Mobile-26.12.26-android.apk\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sums.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(sums.as_bytes()).await;
+                    } else if path.ends_with("/Dragonfly-Mobile-26.12.26-android.apk") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_req.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&payload_req).await;
+                    } else {
+                        let hdr =
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let temp = TempDir::new("ffi_update");
+        let base = format!("http://{addr}");
+        let cfg = UpdateServiceConfig {
+            github_web_base: base.clone(),
+            github_api_base: base,
+            require_https: false,
+            no_proxy: true,
+            ..UpdateServiceConfig::default()
+        };
+
+        let (core, _) = OmniBoxCore::init_app_with_update_config(&temp.0, cfg)
+            .await
+            .unwrap();
+
+        // Default prefs
+        let prefs = core.get_update_preferences().await.unwrap();
+        assert_eq!(prefs.download_route, UpdateDownloadRoute::GhProxyCom);
+        assert!(prefs.auto_check);
+
+        // Switch saved route to github_direct
+        let saved = core
+            .set_update_preferences(UpdatePreferences {
+                download_route: UpdateDownloadRoute::GithubDirect,
+                auto_check: true,
+                skipped_version: None,
+                last_checked_at: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.download_route, UpdateDownloadRoute::GithubDirect);
+
+        // Check update (uses saved route github_direct)
+        let check = core
+            .check_update(
+                "26.12.25",
+                Some(2612252),
+                UpdatePlatform::AndroidMobile,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(check.has_update);
+        assert_eq!(check.latest_tag, "v26.12.26");
+        assert_eq!(check.resolved_route, UpdateDownloadRoute::GithubDirect);
+        let asset = check.asset.unwrap();
+
+        // H04: check_update is side-effect-free until the owning UI accepts the check & commits cooldown!
+        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+        let accepted = core
+            .set_update_preferences(UpdatePreferences {
+                download_route: UpdateDownloadRoute::GithubDirect,
+                auto_check: true,
+                skipped_version: None,
+                last_checked_at: Some(check.checked_at),
+            })
+            .await
+            .unwrap();
+        let recorded_ts = accepted
+            .last_checked_at
+            .expect("recorded last_checked_at");
+
+        // Concurrent set_update_preferences with last_checked_at=None must serialize cleanly and
+        // preserve the recorded last_checked_at cooldown timestamp!
+        let core = std::sync::Arc::new(core);
+        let c1 = std::sync::Arc::clone(&core);
+        let c2 = std::sync::Arc::clone(&core);
+        let (r1, r2) = tokio::join!(
+            c1.set_update_preferences(UpdatePreferences {
+                download_route: UpdateDownloadRoute::GhProxyNet,
+                auto_check: false,
+                skipped_version: None,
+                last_checked_at: None,
+            }),
+            c2.set_update_preferences(UpdatePreferences {
+                download_route: UpdateDownloadRoute::GithubDirect,
+                auto_check: true,
+                skipped_version: Some("v26.12.26".into()),
+                last_checked_at: None,
+            })
+        );
+        assert_eq!(r1.unwrap().last_checked_at, Some(recorded_ts));
+        assert_eq!(r2.unwrap().last_checked_at, Some(recorded_ts));
+        let merged = core.get_update_preferences().await.unwrap();
+        assert_eq!(merged.last_checked_at, Some(recorded_ts));
+
+        // Restore github_direct for the download step below
+        core.set_update_preferences(UpdatePreferences {
+            download_route: UpdateDownloadRoute::GithubDirect,
+            auto_check: true,
+            skipped_version: None,
+            last_checked_at: None,
+        })
+        .await
+        .unwrap();
+
+        // Start & poll download
+        let dl_dir = temp.0.join("downloads");
+        let init_prog = core
+            .start_update_download(asset, &dl_dir, None)
+            .await
+            .unwrap();
+        assert!(init_prog.task_id >= 1);
+
+        let final_prog = loop {
+            let snap = core.poll_update_download(init_prog.task_id).await.unwrap();
+            if snap.state == UpdateDownloadState::Completed {
+                break snap;
+            }
+            assert_ne!(snap.state, UpdateDownloadState::Failed);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(final_prog.active_route, UpdateDownloadRoute::GithubDirect);
+        assert_eq!(
+            std::fs::read(final_prog.saved_path.unwrap()).unwrap(),
+            payload
+        );
+        assert_eq!(
+            final_prog.verified_sha256.as_deref(),
+            Some("825f2455ff771e24c5667f80b0af8cc79b645cda170d6725fb3169141b7bc652")
+        );
+        assert_eq!(final_prog.computed_sha256, final_prog.verified_sha256);
+
+        // Cancelling an already-completed task preserves Completed state cleanly
+        let after_cancel = core
+            .cancel_update_download(init_prog.task_id)
+            .await
+            .unwrap();
+        assert_eq!(after_cancel.state, UpdateDownloadState::Completed);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h04_superseded_old_route_check_does_not_overwrite_cooldown() {
+        use core_model::{UpdateDownloadRoute, UpdatePlatform, UpdatePreferences};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let temp = TempDir::new("ffi_h04_cooldown");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release_gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate_srv = std::sync::Arc::clone(&release_gate);
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered_srv = std::sync::Arc::clone(&entered);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let gate = std::sync::Arc::clone(&gate_srv);
+                let ent = std::sync::Arc::clone(&entered_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    if path.contains("releases/latest") {
+                        ent.notify_one();
+                        gate.notified().await;
+                        let body = r#"{"tag_name":"v26.12.26","body":"test","published_at":"2026-12-26T00:00:00Z","assets":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = core_update::UpdateServiceConfig {
+            github_api_base: base.clone(),
+            github_web_base: base.clone(),
+            gh_proxy_com_base: format!("{base}/proxy_com"),
+            gh_proxy_net_base: format!("{base}/proxy_net"),
+            require_https: false,
+            no_proxy: true,
+            ..core_update::UpdateServiceConfig::default()
+        };
+        let (core, _) = OmniBoxCore::init_app_with_update_config(&temp.0, cfg)
+            .await
+            .unwrap();
+        let core = std::sync::Arc::new(core);
+        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+
+        // Start a slow check on default GhProxyCom route
+        let c_slow = std::sync::Arc::clone(&core);
+        let slow_check = tokio::spawn(async move {
+            c_slow
+                .check_update(
+                    "26.12.25",
+                    Some(2612251),
+                    UpdatePlatform::AndroidMobile,
+                    Some(UpdateDownloadRoute::GhProxyCom),
+                )
+                .await
+        });
+
+        // Order 1 (H04): Slow old-route check finishes BEFORE delayed route-B save reaches core ->
+        // UI discards old check, delayed route-B save commits, and last_checked_at stays None even after reopen!
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("slow check should hit mock server");
+        release_gate.notify_waiters();
+        let discarded_res = slow_check.await.unwrap().unwrap();
+        assert_eq!(discarded_res.selected_route, UpdateDownloadRoute::GhProxyCom);
+        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+
+        // Delayed route-B save commits AFTER slow check finished
+        core.set_update_preferences(UpdatePreferences {
+            download_route: UpdateDownloadRoute::GithubDirect,
+            auto_check: true,
+            skipped_version: None,
+            last_checked_at: None,
+        })
+        .await
+        .unwrap();
+        let prefs_after_discard = core.get_update_preferences().await.unwrap();
+        assert_eq!(
+            prefs_after_discard.download_route,
+            UpdateDownloadRoute::GithubDirect
+        );
+        assert!(
+            prefs_after_discard.last_checked_at.is_none(),
+            "H04: discarded old-route check must NOT pollute last_checked_at even when completing before delayed route save"
+        );
+
+        // Order 2 (H04): Accepted new-route check completes -> UI commits accepted last_checked_at ->
+        // persists across cold storage reopen!
+        let accepted_task = {
+            let c2 = std::sync::Arc::clone(&core);
+            tokio::spawn(async move {
+                c2.check_update(
+                    "26.12.25",
+                    Some(2612251),
+                    UpdatePlatform::AndroidMobile,
+                    Some(UpdateDownloadRoute::GithubDirect),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("accepted check should hit mock server");
+        release_gate.notify_waiters();
+        let accepted_res = accepted_task.await.unwrap().unwrap();
+        core.set_update_preferences(UpdatePreferences {
+            download_route: UpdateDownloadRoute::GithubDirect,
+            auto_check: true,
+            skipped_version: None,
+            last_checked_at: Some(accepted_res.checked_at),
+        })
+        .await
+        .unwrap();
+        drop(core);
+
+        let (reopened, _) = OmniBoxCore::init_app_with_update_config(
+            &temp.0,
+            core_update::UpdateServiceConfig::default(),
+        )
+        .await
+        .unwrap();
+        let reopened_prefs = reopened.get_update_preferences().await.unwrap();
+        assert_eq!(
+            reopened_prefs.download_route,
+            UpdateDownloadRoute::GithubDirect
+        );
+        assert_eq!(reopened_prefs.last_checked_at, Some(accepted_res.checked_at));
+
+        server_task.abort();
     }
 }

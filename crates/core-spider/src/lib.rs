@@ -161,6 +161,70 @@ pub fn is_android_only_jar_site(site: &SiteConfig) -> bool {
     true
 }
 
+/// Resilient spider wrapper that falls back to `fallback` whenever `primary` fails or returns empty.
+struct FallbackSpider {
+    primary: Arc<dyn SpiderEngine>,
+    fallback: Arc<dyn SpiderEngine>,
+}
+
+#[async_trait]
+impl SpiderEngine for FallbackSpider {
+    async fn home(&self) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
+        match self.primary.home().await {
+            Ok((cats, items)) if !cats.is_empty() || !items.is_empty() => Ok((cats, items)),
+            first => match self.fallback.home().await {
+                Ok((cats, items)) if !cats.is_empty() || !items.is_empty() => Ok((cats, items)),
+                _ => first,
+            },
+        }
+    }
+
+    async fn category(
+        &self,
+        tid: &str,
+        page: u32,
+        filters: &HashMap<String, String>,
+    ) -> Result<Vec<VodSummary>, AppError> {
+        match self.primary.category(tid, page, filters).await {
+            Ok(items) if !items.is_empty() => Ok(items),
+            first => match self.fallback.category(tid, page, filters).await {
+                Ok(items) if !items.is_empty() => Ok(items),
+                _ => first,
+            },
+        }
+    }
+
+    async fn detail(&self, vod_id: &str) -> Result<VodDetail, AppError> {
+        match self.primary.detail(vod_id).await {
+            Ok(d) => Ok(d),
+            Err(first_err) => match self.fallback.detail(vod_id).await {
+                Ok(d) => Ok(d),
+                Err(_) => Err(first_err),
+            },
+        }
+    }
+
+    async fn search(&self, keyword: &str, page: u32) -> Result<Vec<VodSummary>, AppError> {
+        match self.primary.search(keyword, page).await {
+            Ok(items) if !items.is_empty() => Ok(items),
+            first => match self.fallback.search(keyword, page).await {
+                Ok(items) if !items.is_empty() => Ok(items),
+                _ => first,
+            },
+        }
+    }
+
+    async fn resolve_play_url(&self, flag: &str, url: &str) -> Result<PlayableStream, AppError> {
+        match self.primary.resolve_play_url(flag, url).await {
+            Ok(s) => Ok(s),
+            Err(first_err) => match self.fallback.resolve_play_url(flag, url).await {
+                Ok(s) => Ok(s),
+                Err(_) => Err(first_err),
+            },
+        }
+    }
+}
+
 /// Returns `true` when `site` should run through the local cross-platform `JarSpider` runtime.
 pub fn should_run_via_local_jar(site: &SiteConfig) -> bool {
     if site.site_type != SiteType::Js || !is_local_jar_runtime_available() {
@@ -175,10 +239,15 @@ pub fn should_run_via_local_jar(site: &SiteConfig) -> bool {
     if !is_jar_api || effective_jar_for_site(site).is_none() {
         return false;
     }
-    // Always run non-native `csp_*` spiders through local JavaHost; for `*Guard` sites (like
-    // `csp_BiliGuard` / `csp_DouDouGuard`) also prefer local JavaHost when a repo JAR is present
-    // so guard decryption & loopback `/proxy` work identically to Android TVBox/FongMi!
-    detect_native_csp(site).is_none() || api_lower.ends_with("guard")
+    // Pure catalog Douban sites (`csp_DouDouGuard` / `片单`) load in ~0.3s via native Rust
+    // `DoubanSpider` (with `JarSpider` fallback) instead of stalling cold app launch on JVM + Unicorn.
+    // All other non-native `csp_*` and guarded sites (`csp_BiliGuard`, `csp_WoGGGuard`, etc.) run
+    // via local JavaHost, with native Rust fallback whenever available!
+    match detect_native_csp(site) {
+        None => true,
+        Some(NativeCspKind::Douban) => false,
+        Some(_) => api_lower.ends_with("guard"),
+    }
 }
 
 /// Returns `true` if `site` should participate in aggregate search (skips catalog-only Douban sites).
@@ -272,15 +341,40 @@ pub fn create_spider(
         SiteType::Js => {
             if should_run_via_local_jar(&site) {
                 if let Some(jar_url) = effective_jar_for_site(&site) {
-                    return Ok(Arc::new(JarSpider::new(
-                        site,
+                    let jar_engine: Arc<dyn SpiderEngine> = Arc::new(JarSpider::new(
+                        site.clone(),
                         jar_url,
                         Duration::from_secs(30),
-                    )?));
+                    )?);
+                    if let Some(kind) = detect_native_csp(&site) {
+                        if let Ok(native_engine) =
+                            create_native_csp_spider(kind, site, Duration::from_secs(10))
+                        {
+                            return Ok(Arc::new(FallbackSpider {
+                                primary: jar_engine,
+                                fallback: native_engine,
+                            }));
+                        }
+                    }
+                    return Ok(jar_engine);
                 }
             }
             if let Some(kind) = detect_native_csp(&site) {
-                return create_native_csp_spider(kind, site, Duration::from_secs(10));
+                let native_engine =
+                    create_native_csp_spider(kind, site.clone(), Duration::from_secs(10))?;
+                if kind == NativeCspKind::Douban && is_local_jar_runtime_available() {
+                    if let Some(jar_url) = effective_jar_for_site(&site) {
+                        if let Ok(jar_engine) =
+                            JarSpider::new(site, jar_url, Duration::from_secs(30))
+                        {
+                            return Ok(Arc::new(FallbackSpider {
+                                primary: native_engine,
+                                fallback: Arc::new(jar_engine),
+                            }));
+                        }
+                    }
+                }
+                return Ok(native_engine);
             }
             if is_android_only_jar_site(&site) {
                 if let Some(bridge) = remote_jar_bridge() {
@@ -369,11 +463,32 @@ pub fn create_spider_with_storage(
         SiteType::Js => {
             if should_run_via_local_jar(&site) {
                 if let Some(jar_url) = effective_jar_for_site(&site) {
-                    return Ok(Arc::new(JarSpider::new(site, jar_url, timeout)?));
+                    let jar_engine: Arc<dyn SpiderEngine> =
+                        Arc::new(JarSpider::new(site.clone(), jar_url, timeout)?);
+                    if let Some(kind) = detect_native_csp(&site) {
+                        if let Ok(native_engine) = create_native_csp_spider(kind, site, timeout) {
+                            return Ok(Arc::new(FallbackSpider {
+                                primary: jar_engine,
+                                fallback: native_engine,
+                            }));
+                        }
+                    }
+                    return Ok(jar_engine);
                 }
             }
             if let Some(kind) = detect_native_csp(&site) {
-                return create_native_csp_spider(kind, site, timeout);
+                let native_engine = create_native_csp_spider(kind, site.clone(), timeout)?;
+                if kind == NativeCspKind::Douban && is_local_jar_runtime_available() {
+                    if let Some(jar_url) = effective_jar_for_site(&site) {
+                        if let Ok(jar_engine) = JarSpider::new(site, jar_url, timeout) {
+                            return Ok(Arc::new(FallbackSpider {
+                                primary: native_engine,
+                                fallback: Arc::new(jar_engine),
+                            }));
+                        }
+                    }
+                }
+                return Ok(native_engine);
             }
             if is_android_only_jar_site(&site) {
                 if let Some(bridge) = remote_jar_bridge() {
@@ -1079,6 +1194,7 @@ mod tests {
                 url: url.to_string(),
                 headers: HashMap::new(),
                 subtitles: Vec::new(),
+                danmaku: Vec::new(),
                 is_live: false,
             })
         }
@@ -1776,5 +1892,203 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_spider_recovers_on_error_or_empty_and_routes_douban_guard_natively() {
+        struct MockSpider {
+            fail: bool,
+            empty: bool,
+            tag: &'static str,
+        }
+
+        #[async_trait]
+        impl SpiderEngine for MockSpider {
+            async fn home(&self) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
+                if self.fail {
+                    return Err(AppError::Spider {
+                        site_key: "mock".into(),
+                        message: format!("{} failed", self.tag),
+                    });
+                }
+                if self.empty {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                Ok((
+                    vec![Category {
+                        type_id: "1".into(),
+                        type_name: self.tag.into(),
+                        filters: Vec::new(),
+                    }],
+                    vec![VodSummary {
+                        vod_id: format!("id-{}", self.tag),
+                        title: format!("title-{}", self.tag),
+                        poster: String::new(),
+                        remarks: String::new(),
+                        year: None,
+                        site_key: "mock".into(),
+                    }],
+                ))
+            }
+
+            async fn category(
+                &self,
+                _tid: &str,
+                _page: u32,
+                _filters: &HashMap<String, String>,
+            ) -> Result<Vec<VodSummary>, AppError> {
+                if self.fail {
+                    return Err(AppError::Spider {
+                        site_key: "mock".into(),
+                        message: format!("{} cat failed", self.tag),
+                    });
+                }
+                if self.empty {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![VodSummary {
+                    vod_id: format!("cat-{}", self.tag),
+                    title: self.tag.into(),
+                    poster: String::new(),
+                    remarks: String::new(),
+                    year: None,
+                    site_key: "mock".into(),
+                }])
+            }
+
+            async fn detail(&self, vod_id: &str) -> Result<VodDetail, AppError> {
+                if self.fail {
+                    return Err(AppError::Spider {
+                        site_key: "mock".into(),
+                        message: format!("{} detail failed", self.tag),
+                    });
+                }
+                Ok(VodDetail {
+                    summary: VodSummary {
+                        vod_id: vod_id.into(),
+                        title: self.tag.into(),
+                        poster: String::new(),
+                        remarks: String::new(),
+                        year: None,
+                        site_key: "mock".into(),
+                    },
+                    director: None,
+                    actors: None,
+                    area: None,
+                    content: None,
+                    play_sources: Vec::new(),
+                })
+            }
+
+            async fn search(
+                &self,
+                _keyword: &str,
+                _page: u32,
+            ) -> Result<Vec<VodSummary>, AppError> {
+                if self.fail {
+                    return Err(AppError::Spider {
+                        site_key: "mock".into(),
+                        message: format!("{} search failed", self.tag),
+                    });
+                }
+                if self.empty {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![VodSummary {
+                    vod_id: format!("s-{}", self.tag),
+                    title: self.tag.into(),
+                    poster: String::new(),
+                    remarks: String::new(),
+                    year: None,
+                    site_key: "mock".into(),
+                }])
+            }
+
+            async fn resolve_play_url(
+                &self,
+                _flag: &str,
+                _url: &str,
+            ) -> Result<PlayableStream, AppError> {
+                if self.fail {
+                    return Err(AppError::Spider {
+                        site_key: "mock".into(),
+                        message: format!("{} play failed", self.tag),
+                    });
+                }
+                Ok(PlayableStream {
+                    url: format!("https://{}.test/index.m3u8", self.tag),
+                    headers: HashMap::new(),
+                    subtitles: Vec::new(),
+                    danmaku: Vec::new(),
+                    is_live: false,
+                })
+            }
+        }
+
+        // Primary fails -> fallback takes over seamlessly
+        let err_fallback = FallbackSpider {
+            primary: Arc::new(MockSpider {
+                fail: true,
+                empty: false,
+                tag: "primary",
+            }),
+            fallback: Arc::new(MockSpider {
+                fail: false,
+                empty: false,
+                tag: "backup",
+            }),
+        };
+        let (cats, items) = err_fallback.home().await.unwrap();
+        assert_eq!(cats[0].type_name, "backup");
+        assert_eq!(items[0].title, "title-backup");
+        assert_eq!(
+            err_fallback
+                .category("1", 1, &HashMap::new())
+                .await
+                .unwrap()[0]
+                .title,
+            "backup"
+        );
+        assert_eq!(
+            err_fallback.detail("v1").await.unwrap().summary.title,
+            "backup"
+        );
+        assert_eq!(
+            err_fallback.search("q", 1).await.unwrap()[0].title,
+            "backup"
+        );
+        assert_eq!(
+            err_fallback.resolve_play_url("f", "u").await.unwrap().url,
+            "https://backup.test/index.m3u8"
+        );
+
+        // Primary returns empty home/category/search -> fallback populates non-empty catalog
+        let empty_fallback = FallbackSpider {
+            primary: Arc::new(MockSpider {
+                fail: false,
+                empty: true,
+                tag: "empty_primary",
+            }),
+            fallback: Arc::new(MockSpider {
+                fail: false,
+                empty: false,
+                tag: "backup",
+            }),
+        };
+        let (cats2, items2) = empty_fallback.home().await.unwrap();
+        assert_eq!(cats2[0].type_name, "backup");
+        assert_eq!(items2[0].title, "title-backup");
+
+        // Douban Guard (`csp_DouDouGuard`) MUST prefer fast native Rust primary, NOT local JAR primary
+        let mut douban_guard = test_site("豆", SiteType::Js, "csp_DouDouGuard", false);
+        douban_guard.jar = Some("https://cdn.test/fan.jar".into());
+        assert_eq!(
+            detect_native_csp(&douban_guard),
+            Some(NativeCspKind::Douban)
+        );
+        assert!(
+            !should_run_via_local_jar(&douban_guard),
+            "csp_DouDouGuard must use fast native Rust DoubanSpider as primary (with JarSpider fallback)"
+        );
     }
 }

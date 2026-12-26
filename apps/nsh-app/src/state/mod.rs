@@ -16,13 +16,15 @@ use core_config::{
     parse_subscription_bytes,
 };
 use core_live::{
-    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, fetch_epg_for_channel,
-    fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url, parse_playlist,
-    probe_channels_with_headers,
+    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, ParsedXmltv,
+    fetch_epg_for_channel, fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url,
+    parse_playlist, probe_channels_with_headers,
 };
 use core_model::{
     Category, EpgProgram, Episode, FavoriteItem, LiveChannel, LiveGroup, LiveSourceConfig,
-    PlayableStream, ProbeResult, RepoConfig, RepoIndexEntry, RepoRecord, SearchEvent, SiteConfig,
+    PlayableStream, ProbeResult, RepoConfig, RepoIndexEntry, RepoRecord, RouteAttemptRecord,
+    SearchEvent, SiteConfig, UpdateAsset, UpdateCheckResult, UpdateDownloadProgress,
+    UpdateDownloadRoute, UpdateDownloadState, UpdateFailureKind, UpdatePlatform, UpdatePreferences,
     VodDetail, VodSummary, WatchHistory, media_record_id,
 };
 use core_player::{
@@ -39,6 +41,11 @@ use core_storage::{
     RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
     save_webdav_config,
 };
+use core_update::{
+    DragonflyVersion, UpdateDownloadManager, UpdateServiceConfig, check_update,
+    load_update_preferences, record_last_checked_at, save_update_preferences,
+};
+use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -206,11 +213,42 @@ impl NativeProgressGuard {
     }
 }
 
+#[derive(Default)]
+struct LiveLifecycleState {
+    live_req_seq: u64,
+    controller_is_live: bool,
+    live_stream_gen: u64,
+}
+
+const KV_LIVE_AUTO_PLAY: &str = "live_auto_play";
+
+fn parse_live_auto_play_kv(raw: Option<&str>) -> bool {
+    raw.map(|v| v != "false" && v != "0").unwrap_or(true)
+}
+
+fn format_live_auto_play_kv(enabled: bool) -> &'static str {
+    if enabled { "true" } else { "false" }
+}
+
+/// RAII guard ensuring every Live catalog loader (cascade, single-source, or local import)
+/// releases `live_catalog_loading` on EVERY exit path when it is still the active catalog seq (R3-02).
+struct CatalogLoadGuard {
+    rt: Arc<StoreRuntime>,
+    seq: u64,
+}
+
+impl Drop for CatalogLoadGuard {
+    fn drop(&mut self) {
+        self.rt.finish_live_catalog_load(self.seq);
+    }
+}
+
 struct StoreRuntime {
     storage: Storage,
     logs: RollingLogStore,
     epg_cache: Arc<EpgCache>,
     epg_templates: std::sync::Mutex<Vec<String>>,
+    epg_commit_lock: std::sync::Mutex<()>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     playback_cmd_tx: mpsc::UnboundedSender<PlaybackCommand>,
     playback_op_seq: std::sync::atomic::AtomicU64,
@@ -224,11 +262,26 @@ struct StoreRuntime {
     storage_open_warning: Option<String>,
     repo_gen: std::sync::atomic::AtomicU64,
     play_seq: std::sync::atomic::AtomicU64,
-    live_seq: std::sync::atomic::AtomicU64,
+    live_lifecycle: std::sync::Mutex<LiveLifecycleState>,
+    live_catalog_seq: std::sync::atomic::AtomicU64,
+    live_source_epoch: std::sync::atomic::AtomicU64,
+    live_nav_intent_seq: std::sync::atomic::AtomicU64,
+    live_catalog_loading: std::sync::atomic::AtomicBool,
     cloud_qr_active_seq: std::sync::atomic::AtomicU64,
     cloud_qr_commit_lock: Arc<std::sync::Mutex<()>>,
     cloud_qr_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
     video_host_mount_gen: std::sync::atomic::AtomicU64,
+    update_check_seq: std::sync::atomic::AtomicU64,
+    update_silent_in_flight: std::sync::atomic::AtomicBool,
+    update_manager: UpdateDownloadManager,
+    update_download_seq: std::sync::atomic::AtomicU64,
+    update_active_task_id: std::sync::Mutex<Option<u64>>,
+    update_headless_cancel: std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    update_prefs_save_seq: std::sync::atomic::AtomicU64,
+    update_prefs_save_lock: AsyncMutex<()>,
+    kv_save_lock: AsyncMutex<()>,
+    kv_save_seqs: std::sync::Mutex<HashMap<&'static str, u64>>,
+    danmaku_interp_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StoreRuntime {
@@ -292,13 +345,31 @@ impl StoreRuntime {
             .unwrap_or_default()
     }
 
-    async fn load_epg_sources(
-        &self,
+    fn bump_live_catalog_seq(&self) -> u64 {
+        self.live_catalog_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    fn bump_live_source_epoch(&self) -> u64 {
+        self.live_source_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    fn current_live_source_epoch(&self) -> u64 {
+        self.live_source_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Fetches EPG sources into an isolated snapshot WITHOUT mutating shared `epg_templates` or
+    /// `epg_cache` until the caller validates `repo_gen`, `live_catalog_seq`, and `live_source_epoch` (H07).
+    async fn fetch_epg_snapshot(
         src_epg: Option<&str>,
         parsed_epg_urls: &[String],
         is_demo: bool,
         epg_date: &str,
-    ) {
+    ) -> PreparedEpgSnapshot {
         let mut all_urls: Vec<String> = Vec::new();
         if let Some(raw) = src_epg {
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -323,7 +394,6 @@ impl StoreRuntime {
                 bulk_urls.push(u);
             }
         }
-        self.set_epg_templates(templates);
 
         let tz_offset_secs = Local::now().offset().local_minus_utc();
         let today = Local::now().date_naive();
@@ -335,20 +405,166 @@ impl StoreRuntime {
             })
             .collect();
 
+        let mut xmltv_payload = None;
         for epg_u in bulk_urls {
             if let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(10)).await
                 && !xmltv.programs.is_empty()
             {
-                if is_demo {
-                    self.epg_cache.insert_xmltv(epg_date, xmltv);
-                } else {
-                    self.epg_cache
-                        .insert_xmltv_by_program_date(xmltv, tz_offset_secs);
-                    self.epg_cache.retain_dates(&keep_dates);
-                }
+                xmltv_payload = Some((is_demo, epg_date.to_string(), tz_offset_secs, keep_dates, xmltv));
                 break;
             }
         }
+        PreparedEpgSnapshot {
+            templates,
+            xmltv_payload,
+        }
+    }
+
+    fn bump_live_nav_intent(&self) -> u64 {
+        self.live_nav_intent_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    fn current_live_nav_intent(&self) -> u64 {
+        self.live_nav_intent_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Starts a pending catalog fetch with dedicated `live_catalog_seq` and RAII `CatalogLoadGuard`.
+    /// H07: Does NOT prematurely advance `live_source_epoch` (the committed catalog/EPG epoch) so
+    /// channels still visible from the prior committed source cannot inherit a pending source's epoch!
+    fn begin_live_catalog_load(self: &Arc<Self>) -> (u64, CatalogLoadGuard) {
+        let catalog_seq = self.bump_live_catalog_seq();
+        self.live_catalog_loading
+            .store(true, std::sync::atomic::Ordering::Release);
+        (
+            catalog_seq,
+            CatalogLoadGuard {
+                rt: Arc::clone(self),
+                seq: catalog_seq,
+            },
+        )
+    }
+
+    fn finish_live_catalog_load(&self, seq: u64) {
+        if self
+            .live_catalog_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+            == seq
+        {
+            self.live_catalog_loading
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// H08: Allocates the next live playback request sequence under `live_lifecycle`.
+    fn begin_live_request(&self) -> u64 {
+        let mut st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.live_req_seq = st.live_req_seq.wrapping_add(1);
+        st.live_req_seq
+    }
+
+    /// H08 + R5-02: Atomically validates `(repo_gen, live_req_seq)`, bumps `stream_gen`, and marks
+    /// the controller live-owned WHILE holding `rt.player.lock().await`, returning `(next_gen, prev_was_live)`
+    /// so a synchronous failure in `ctrl.load_live()` can reconcile ownership accurately.
+    fn try_claim_live_load(
+        &self,
+        expected_repo_gen: u64,
+        expected_live_seq: u64,
+    ) -> Option<(u64, bool)> {
+        let mut st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.repo_gen.load(std::sync::atomic::Ordering::Acquire) != expected_repo_gen
+            || st.live_req_seq != expected_live_seq
+        {
+            return None;
+        }
+        let prev_was_live = st.controller_is_live;
+        let next_gen = self.bump_stream_gen();
+        st.controller_is_live = true;
+        st.live_stream_gen = next_gen;
+        Some((next_gen, prev_was_live))
+    }
+
+    /// R5-02: Reconciles live ownership after `ctrl.load_live()` returns `Err` while still holding
+    /// `rt.player.lock().await`. If a prior live stream A was retained (`prev_was_live || retained_live_stream`),
+    /// preserve `controller_is_live = true` at `claimed_gen` so Back / standby still pauses Live A!
+    /// Never re-arms ownership if teardown already cleared `controller_is_live`.
+    fn reconcile_failed_live_load(
+        &self,
+        claimed_gen: u64,
+        prev_was_live: bool,
+        retained_live_stream: bool,
+    ) {
+        let mut st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.live_stream_gen == claimed_gen
+            && st.controller_is_live
+            && !prev_was_live
+            && !retained_live_stream
+        {
+            st.controller_is_live = false;
+        }
+    }
+
+    /// H08 + R6-01: Atomically clears live ownership AND bumps `stream_gen` under `live_lifecycle`
+    /// ONLY AFTER a VOD load/switch actually committed replacement in `rt.player`, so a rejected
+    /// VOD load NEVER surrenders Live A's teardown owner or generation!
+    fn commit_vod_stream_claim(&self) -> u64 {
+        let mut st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.controller_is_live = false;
+        self.bump_stream_gen()
+    }
+
+    /// H08: Atomically advances `live_req_seq` (fencing any in-flight live loader before it can
+    /// claim `rt.player`) and returns the exact `live_stream_gen` ONLY when the backend controller
+    /// is actually owned by Live. Once a newer VOD claims `rt.player` (`on_vod_stream_claimed`),
+    /// `controller_is_live` is false so a stale UI live flag can NEVER pause the newer VOD!
+    fn invalidate_and_take_live_teardown(&self) -> (u64, Option<u64>) {
+        let mut st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.live_req_seq = st.live_req_seq.wrapping_add(1);
+        if st.controller_is_live {
+            st.controller_is_live = false;
+            (st.live_req_seq, Some(st.live_stream_gen))
+        } else {
+            (st.live_req_seq, None)
+        }
+    }
+
+    /// Atomically replaces shared EPG templates, dates, AND aliases ONLY when committing an
+    /// accepted live catalog, advancing and returning the new committed `live_source_epoch` (H07).
+    fn commit_epg_snapshot(&self, snapshot: PreparedEpgSnapshot) -> u64 {
+        let _guard = self
+            .epg_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.epg_cache.clear_all();
+        self.set_epg_templates(snapshot.templates);
+        if let Some((is_demo, epg_date, tz_offset_secs, keep_dates, xmltv)) = snapshot.xmltv_payload
+        {
+            if is_demo {
+                self.epg_cache.insert_xmltv(&epg_date, xmltv);
+            } else {
+                self.epg_cache
+                    .insert_xmltv_by_program_date(xmltv, tz_offset_secs);
+                self.epg_cache.retain_dates(&keep_dates);
+            }
+        }
+        self.bump_live_source_epoch()
     }
 
     async fn query_channel_epg(
@@ -357,7 +573,11 @@ impl StoreRuntime {
         is_demo: bool,
         epg_date: &str,
         epg_ts: i64,
+        expected_source_epoch: u64,
     ) -> (Option<EpgProgram>, Option<EpgProgram>) {
+        if self.current_live_source_epoch() != expected_source_epoch {
+            return (None, None);
+        }
         let mut candidates: Vec<&str> = Vec::with_capacity(3);
         if let Some(ref id) = ch.tvg_id
             && !id.trim().is_empty()
@@ -374,17 +594,34 @@ impl StoreRuntime {
             candidates.push(ch.name.trim());
         }
 
-        for name in &candidates {
-            let (curr, next) = self.epg_cache.current_and_next(epg_date, name, epg_ts);
-            if curr.is_some() || next.is_some() {
-                return (curr, next);
+        // H07: Read cache & templates atomically under `epg_commit_lock` verifying the committed epoch.
+        let templates = {
+            let _commit_guard = self
+                .epg_commit_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.current_live_source_epoch() != expected_source_epoch {
+                return (None, None);
             }
-        }
+            for name in &candidates {
+                let (curr, next) = self.epg_cache.current_and_next(epg_date, name, epg_ts);
+                if curr.is_some() || next.is_some() {
+                    return (curr, next);
+                }
+            }
+            if is_demo {
+                Vec::new()
+            } else {
+                self.get_epg_templates()
+            }
+        };
 
         if !is_demo {
-            let templates = self.get_epg_templates();
             let tz_offset_secs = Local::now().offset().local_minus_utc();
             for tpl in templates {
+                if self.current_live_source_epoch() != expected_source_epoch {
+                    return (None, None);
+                }
                 for name in &candidates {
                     if let Ok(progs) = fetch_epg_for_channel(
                         &tpl,
@@ -396,6 +633,13 @@ impl StoreRuntime {
                     .await
                         && !progs.is_empty()
                     {
+                        let _commit_guard = self
+                            .epg_commit_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if self.current_live_source_epoch() != expected_source_epoch {
+                            return (None, None);
+                        }
                         self.epg_cache.insert_programs(epg_date, progs);
                         let (curr, next) = self.epg_cache.current_and_next(epg_date, name, epg_ts);
                         if curr.is_some() || next.is_some() {
@@ -600,6 +844,7 @@ impl StoreRuntime {
             logs,
             epg_cache: Arc::new(EpgCache::new()),
             epg_templates: std::sync::Mutex::new(Vec::new()),
+            epg_commit_lock: std::sync::Mutex::new(()),
             player,
             playback_cmd_tx,
             playback_op_seq: std::sync::atomic::AtomicU64::new(0),
@@ -613,13 +858,34 @@ impl StoreRuntime {
             storage_open_warning,
             repo_gen: std::sync::atomic::AtomicU64::new(0),
             play_seq: std::sync::atomic::AtomicU64::new(0),
-            live_seq: std::sync::atomic::AtomicU64::new(0),
+            live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
+            live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+            live_source_epoch: std::sync::atomic::AtomicU64::new(0),
+            live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
+            live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
             cloud_qr_active_seq: std::sync::atomic::AtomicU64::new(0),
             cloud_qr_commit_lock: Arc::new(std::sync::Mutex::new(())),
             cloud_qr_abort: std::sync::Mutex::new(None),
             video_host_mount_gen: std::sync::atomic::AtomicU64::new(0),
+            update_check_seq: std::sync::atomic::AtomicU64::new(0),
+            update_silent_in_flight: std::sync::atomic::AtomicBool::new(false),
+            update_manager: UpdateDownloadManager::new(),
+            update_download_seq: std::sync::atomic::AtomicU64::new(0),
+            update_active_task_id: std::sync::Mutex::new(None),
+            update_headless_cancel: std::sync::Mutex::new(None),
+            update_prefs_save_seq: std::sync::atomic::AtomicU64::new(0),
+            update_prefs_save_lock: AsyncMutex::new(()),
+            kv_save_lock: AsyncMutex::new(()),
+            kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
+            danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
+}
+
+/// Isolated EPG payload fetched off-thread and committed only when its source epoch wins (H07).
+struct PreparedEpgSnapshot {
+    templates: Vec<String>,
+    xmltv_payload: Option<(bool, String, i32, Vec<String>, ParsedXmltv)>,
 }
 
 /// Shared reactive application state. `Copy` because all fields are NSH `Signal` handles.
@@ -732,16 +998,29 @@ pub struct AppStore {
     detail_req_seq: Signal<u64>,
     play_req_seq: Signal<u64>,
     live_req_seq: Signal<u64>,
+    live_epg_seq: Signal<u64>,
     probe_req_seq: Signal<u64>,
     fav_req_seq: Signal<u64>,
     pending_quick_play: Signal<Option<PendingQuickPlay>>,
 
     // Mobile layout shared state (Milestone 2 ready)
     pub mobile_landscape: Signal<bool>,
+    /// 1 = Force LandscapeLeft (deterministic initial entry), 2 = Force LandscapeRight
+    /// (allows deterministic 180° flip on iOS even when system Portrait Orientation Lock is enabled).
+    pub mobile_landscape_side: Signal<u8>,
+    /// Strictly monotonic token incremented on every fullscreen exit so rapid exit->enter->exit
+    /// within 450ms NEVER reuses an earlier token or lets an older timer cancel a newer restore (H10).
+    pub mobile_portrait_restore_seq: Signal<u64>,
+    /// True while the shell-root Portrait + visible-status-bar restore guard is actively mounted (H10).
+    pub mobile_portrait_restore_active: Signal<bool>,
+    pub mobile_screen_locked: Signal<bool>,
     pub mobile_brightness: Signal<u8>,
     pub mobile_long_press_2x: Signal<bool>,
     pub mobile_live_drawer_open: Signal<bool>,
     pub player_pip_active: Signal<bool>,
+    pub auto_pip_enabled: Signal<bool>,
+    /// Whether entering the Live IPTV screen immediately tunes and starts playback (persisted in SQLite KV).
+    pub live_auto_play: Signal<bool>,
     pub player_cast_status: Signal<String>,
 
     // Repo config modal & subscriptions
@@ -802,7 +1081,22 @@ pub struct AppStore {
     pub player_subtitles: Signal<Vec<core_model::SubtitleTrack>>,
     pub player_active_subtitle_index: Signal<Option<usize>>,
     pub player_subtitle_cues: Signal<Vec<core_player::SubtitleCue>>,
+    pub subtitle_style: Signal<core_model::SubtitleStyleConfig>,
+    pub online_subtitle_query: Signal<String>,
+    pub online_subtitle_results: Signal<Vec<core_model::OnlineSubtitleResult>>,
+    pub online_subtitle_loading: Signal<bool>,
+    pub online_subtitle_error: Signal<Option<String>>,
+    online_sub_req_seq: Signal<u64>,
+    online_sub_apply_seq: Signal<u64>,
     pub subtitle_req_seq: Signal<u64>,
+    pub player_danmaku_sources: Signal<Vec<core_model::DanmakuSource>>,
+    pub player_active_danmaku_index: Signal<Option<usize>>,
+    pub player_danmaku_comments: Signal<Vec<core_player::DanmakuComment>>,
+    pub danmaku_settings: Signal<core_model::DanmakuSettings>,
+    pub custom_danmaku_url_draft: Signal<String>,
+    danmaku_req_seq: Signal<u64>,
+    danmaku_pos_anchor: Signal<(u64, std::time::Instant)>,
+    danmaku_interp_tick: Signal<u64>,
     pub player_notice: Signal<String>,
 
     // Live IPTV
@@ -841,6 +1135,14 @@ pub struct AppStore {
     // Built-in 5-provider Cloud-Drive QR Code Login modal state
     pub cloud_qr_modal: Signal<Option<CloudQrModalState>>,
     cloud_qr_seq: Signal<u64>,
+
+    // In-App Update Engine state (`crates/core-update`)
+    pub update_prefs: Signal<UpdatePreferences>,
+    pub update_checking: Signal<bool>,
+    pub update_check_result: Signal<Option<UpdateCheckResult>>,
+    pub update_error: Signal<Option<String>>,
+    pub update_modal_open: Signal<bool>,
+    pub update_download_progress: Signal<Option<UpdateDownloadProgress>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -962,14 +1264,21 @@ impl AppStore {
             detail_req_seq: signal(0),
             play_req_seq: signal(0),
             live_req_seq: signal(0),
+            live_epg_seq: signal(0),
             probe_req_seq: signal(0),
             fav_req_seq: signal(0),
             pending_quick_play: signal(None),
             mobile_landscape: signal(false),
+            mobile_landscape_side: signal(0),
+            mobile_portrait_restore_seq: signal(0),
+            mobile_portrait_restore_active: signal(false),
+            mobile_screen_locked: signal(false),
             mobile_brightness: signal(80),
             mobile_long_press_2x: signal(false),
             mobile_live_drawer_open: signal(false),
             player_pip_active: signal(false),
+            auto_pip_enabled: signal(true),
+            live_auto_play: signal(true),
             player_cast_status: signal(String::new()),
             repo_modal_open: signal(false),
             repo_input_name: signal(String::new()),
@@ -1020,7 +1329,22 @@ impl AppStore {
             player_subtitles: signal(Vec::new()),
             player_active_subtitle_index: signal(None),
             player_subtitle_cues: signal(Vec::new()),
+            subtitle_style: signal(core_model::SubtitleStyleConfig::default()),
+            online_subtitle_query: signal(String::new()),
+            online_subtitle_results: signal(Vec::new()),
+            online_subtitle_loading: signal(false),
+            online_subtitle_error: signal(None),
+            online_sub_req_seq: signal(0),
+            online_sub_apply_seq: signal(0),
             subtitle_req_seq: signal(0),
+            player_danmaku_sources: signal(Vec::new()),
+            player_active_danmaku_index: signal(None),
+            player_danmaku_comments: signal(Vec::new()),
+            danmaku_settings: signal(core_model::DanmakuSettings::default()),
+            custom_danmaku_url_draft: signal(String::new()),
+            danmaku_req_seq: signal(0),
+            danmaku_pos_anchor: signal((0, std::time::Instant::now())),
+            danmaku_interp_tick: signal(0),
             player_notice: signal(String::new()),
             live_sources: signal(Vec::new()),
             active_live_source_index: signal(0),
@@ -1055,6 +1379,12 @@ impl AppStore {
             pending_jar_qr: signal(None),
             cloud_qr_modal: signal(None),
             cloud_qr_seq: signal(0),
+            update_prefs: signal(UpdatePreferences::default()),
+            update_checking: signal(false),
+            update_check_result: signal(None),
+            update_error: signal(None),
+            update_modal_open: signal(false),
+            update_download_progress: signal(None),
         };
 
         store.bind_system_media_session();
@@ -1068,7 +1398,12 @@ impl AppStore {
         let store = *self;
         self.root_owner.run(move || {
             set_media_action_handler(MediaSessionAction::Play, move || {
-                if matches!(store.player_state.get_untracked(), PlayerState::Paused) {
+                // M04: Route OS/remote Play action to the highlighted Live standby channel when idle!
+                if store.route.get_untracked() == Route::Live
+                    && !store.player_is_live.get_untracked()
+                {
+                    store.play_active_live_channel();
+                } else if matches!(store.player_state.get_untracked(), PlayerState::Paused) {
                     store.toggle_play_pause();
                 }
             });
@@ -1259,10 +1594,22 @@ impl AppStore {
     // Navigation
     // -------------------------------------------------------------------------
 
+    /// Centralizes leaving mobile fullscreen landscape whenever navigating away from media routes
+    /// or switching layouts so shortcuts (`mod+k`/`mod+,`) can never leave a hidden status bar (H10).
+    fn reset_fullscreen_if_leaving_media(&self, next: &Route) {
+        if !matches!(next, Route::Player | Route::Live) && self.mobile_landscape.get_untracked() {
+            self.set_mobile_landscape(false);
+        }
+    }
+
     pub fn navigate(&self, next: Route) {
         let current = self.route.get_untracked();
         if current != next {
-            if current == Route::Live && !self.is_tv_active() {
+            if next != Route::Live {
+                self.rt().bump_live_nav_intent();
+            }
+            self.reset_fullscreen_if_leaving_media(&next);
+            if current == Route::Live {
                 self.leave_live_view();
             }
             self.route_stack.update(|s| s.push(current));
@@ -1273,17 +1620,19 @@ impl AppStore {
     pub fn navigate_root(&self, next: Route) {
         let current = self.route.get_untracked();
         self.pending_quick_play.set(None);
-        if !self.is_tv_active() {
-            if current == Route::Player
-                && next != Route::Player
-                && !self.player_mini_mode.get_untracked()
-                && !self.player_pip_active.get_untracked()
-            {
-                self.leave_player_view();
-            }
-            if current == Route::Live && next != Route::Live {
-                self.leave_live_view();
-            }
+        if next != Route::Live {
+            self.rt().bump_live_nav_intent();
+        }
+        self.reset_fullscreen_if_leaving_media(&next);
+        if current == Route::Player
+            && next != Route::Player
+            && !self.player_mini_mode.get_untracked()
+            && !self.player_pip_active.get_untracked()
+        {
+            self.leave_player_view();
+        }
+        if current == Route::Live && next != Route::Live {
+            self.leave_live_view();
         }
         self.route_stack.set(Vec::new());
         if !self.is_tv_active() && next == Route::Live && self.player_mini_mode.get_untracked() {
@@ -1299,19 +1648,22 @@ impl AppStore {
     pub fn go_back(&self) {
         let current = self.route.get_untracked();
         self.pending_quick_play.set(None);
-        if !self.is_tv_active() {
-            if current == Route::Player
-                && !self.player_mini_mode.get_untracked()
-                && !self.player_pip_active.get_untracked()
-            {
-                self.leave_player_view();
-            }
-            if current == Route::Live {
-                self.leave_live_view();
-            }
+        let prev = self.route_stack.with(|s| s.last().cloned());
+        let next_route = prev.clone().unwrap_or(Route::Discover);
+        if next_route != Route::Live {
+            self.rt().bump_live_nav_intent();
+        }
+        self.reset_fullscreen_if_leaving_media(&next_route);
+        if current == Route::Player
+            && !self.player_mini_mode.get_untracked()
+            && !self.player_pip_active.get_untracked()
+        {
+            self.leave_player_view();
+        }
+        if current == Route::Live {
+            self.leave_live_view();
         }
 
-        let prev = self.route_stack.with(|s| s.last().cloned());
         if let Some(target) = prev {
             self.route_stack.update(|s| {
                 s.pop();
@@ -1496,6 +1848,42 @@ impl AppStore {
                     }
                 });
 
+                let update_prefs = load_update_preferences(&rt.storage)
+                    .await
+                    .unwrap_or_default();
+                let subtitle_style = rt
+                    .storage
+                    .get_kv("player_subtitle_style")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<core_model::SubtitleStyleConfig>(&s).ok())
+                    .unwrap_or_default();
+                let danmaku_settings = rt
+                    .storage
+                    .get_kv("player_danmaku_settings")
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<core_model::DanmakuSettings>(&s).ok())
+                    .unwrap_or_default();
+                let auto_pip_enabled = rt
+                    .storage
+                    .get_kv("player_auto_pip_enabled")
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v != "false" && v != "0")
+                    .unwrap_or(true);
+                let live_auto_play = parse_live_auto_play_kv(
+                    rt.storage
+                        .get_kv(KV_LIVE_AUTO_PLAY)
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                );
+
                 let _ = tx.send((
                     repos,
                     active_parsed,
@@ -1511,6 +1899,13 @@ impl AppStore {
                     cloud_creds,
                     bridge_cfg,
                     live_favs,
+                    update_prefs,
+                    (
+                        subtitle_style,
+                        danmaku_settings,
+                        auto_pip_enabled,
+                        live_auto_play,
+                    ),
                 ));
             });
 
@@ -1529,10 +1924,17 @@ impl AppStore {
                 (c_quark, c_uc, c_ali, c_115, c_bili),
                 (b_url, b_pin),
                 live_favs,
+                update_prefs,
+                (subtitle_style, danmaku_settings, auto_pip_enabled, live_auto_play),
             )) = rx.await
             {
                 store.repos.set(repos);
                 store.live_favorite_channels.set(live_favs);
+                store.update_prefs.set(update_prefs.clone());
+                store.subtitle_style.set(subtitle_style);
+                store.danmaku_settings.set(danmaku_settings);
+                store.auto_pip_enabled.set(auto_pip_enabled);
+                store.live_auto_play.set(live_auto_play);
                 store.history_has_more.set(history.len() >= 50);
                 store.favorites_has_more.set(favorites.len() >= 50);
                 store.history_items.set(history);
@@ -1580,6 +1982,17 @@ impl AppStore {
                     store.apply_loaded_repo(repo);
                 } else if let Some(refetch_id) = synced_active_id_needing_fetch {
                     store.switch_saved_repo(refetch_id);
+                }
+                if should_auto_check_updates(
+                    &update_prefs,
+                    store.is_headless_runtime.get_untracked(),
+                    Utc::now().timestamp(),
+                ) {
+                    store.root_owner.run(move || {
+                        set_timeout(Duration::from_millis(2500), move || {
+                            store.check_for_updates(false);
+                        });
+                    });
                 }
             }
         });
@@ -2283,11 +2696,9 @@ impl AppStore {
             self.play_req_seq.get_untracked(),
             std::sync::atomic::Ordering::Release,
         );
-        self.live_req_seq.update(|s| *s = s.wrapping_add(1));
-        self.rt().live_seq.store(
-            self.live_req_seq.get_untracked(),
-            std::sync::atomic::Ordering::Release,
-        );
+        let next_live_seq = self.rt().begin_live_request();
+        self.live_req_seq.set(next_live_seq);
+        self.rt().bump_live_nav_intent();
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.pending_quick_play.set(None);
         self.repo_modal_error.set(None);
@@ -3190,11 +3601,16 @@ impl AppStore {
                 {
                     return;
                 }
-                rt.bump_stream_gen();
-                if let Err(e) = ctrl
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                let load_res = ctrl
                     .load_vod(session, stream.clone(), start_pos_ms, default_duration_ms)
-                    .await
+                    .await;
+                if load_res.is_ok()
+                    || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
                 {
+                    rt.commit_vod_stream_claim();
+                }
+                if let Err(e) = load_res {
                     let _ = tx.send(Err(e.to_string()));
                     return;
                 }
@@ -3213,6 +3629,7 @@ impl AppStore {
                     proxied_url,
                     stream.headers,
                     stream.subtitles,
+                    stream.danmaku,
                     state,
                     pos,
                     dur,
@@ -3237,6 +3654,7 @@ impl AppStore {
                     proxied_url,
                     headers,
                     subtitles,
+                    danmaku,
                     state,
                     pos,
                     dur,
@@ -3246,9 +3664,10 @@ impl AppStore {
                     store.active_episode_index.set(episode_index);
                     store.selected_play_flag.set(play_flag_store);
                     store.sync_episode_range_for_active();
-                    store.player_title.set(title);
+                    store.player_title.set(title.clone());
                     store.player_subtitle.set(subtitle);
                     store.player_is_live.set(false);
+                    store.mobile_screen_locked.set(false);
                     store.prepare_for_new_stream(
                         &url,
                         &proxied_url,
@@ -3259,13 +3678,12 @@ impl AppStore {
                     store.player_proxy_url.set(proxied_url);
                     store.player_stream_headers.set(headers);
                     let has_subs = !subtitles.is_empty();
-                    store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                    store.invalidate_stream_subtitles_and_search(Some(&title));
                     store.player_subtitles.set(subtitles);
-                    store.player_active_subtitle_index.set(None);
-                    store.player_subtitle_cues.set(Vec::new());
                     if has_subs {
                         store.select_subtitle_track(Some(0));
                     }
+                    store.apply_stream_danmaku(danmaku);
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_state.set(state);
@@ -3415,7 +3833,7 @@ impl AppStore {
                 {
                     return;
                 }
-                rt.bump_stream_gen();
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
                 let res = ctrl
                     .switch_source(
                         new_flag.clone(),
@@ -3424,6 +3842,9 @@ impl AppStore {
                         stream.clone(),
                     )
                     .await;
+                if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
+                    rt.commit_vod_stream_claim();
+                }
                 let confirmed_state = ctrl.state();
                 let confirmed_rate = ctrl.rate();
                 drop(ctrl);
@@ -3439,6 +3860,7 @@ impl AppStore {
                             proxied_url,
                             stream.headers,
                             stream.subtitles,
+                            stream.danmaku,
                             pos,
                             confirmed_state,
                             confirmed_rate,
@@ -3465,6 +3887,7 @@ impl AppStore {
                         proxied_url,
                         headers,
                         subtitles,
+                        danmaku,
                         pos,
                         confirmed_state,
                         confirmed_rate,
@@ -3484,13 +3907,12 @@ impl AppStore {
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(headers);
                         let has_subs = !subtitles.is_empty();
-                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.invalidate_stream_subtitles_and_search(None);
                         store.player_subtitles.set(subtitles);
-                        store.player_active_subtitle_index.set(None);
-                        store.player_subtitle_cues.set(Vec::new());
                         if has_subs {
                             store.select_subtitle_track(Some(0));
                         }
+                        store.apply_stream_danmaku(danmaku);
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_position_ms.set(pos);
@@ -3570,10 +3992,13 @@ impl AppStore {
                 {
                     return;
                 }
-                rt.bump_stream_gen();
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
                 let res = ctrl
                     .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
                     .await;
+                if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
+                    rt.commit_vod_stream_claim();
+                }
                 drop(ctrl);
                 let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
                 let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
@@ -3586,6 +4011,7 @@ impl AppStore {
                             proxied_url,
                             stream.headers,
                             stream.subtitles,
+                            stream.danmaku,
                             pos,
                             history,
                         )
@@ -3597,7 +4023,17 @@ impl AppStore {
             let switch_res = rx.await;
             store.refresh_pending_jar_qr();
             match switch_res {
-                Ok(Ok((flag, ep_name, url, proxied_url, headers, subtitles, pos, history))) => {
+                Ok(Ok((
+                    flag,
+                    ep_name,
+                    url,
+                    proxied_url,
+                    headers,
+                    subtitles,
+                    danmaku,
+                    pos,
+                    history,
+                ))) => {
                     if store.repo_gen.get_untracked() != cur_repo_gen
                         || store.play_req_seq.get_untracked() != play_seq
                     {
@@ -3616,13 +4052,12 @@ impl AppStore {
                     store.player_proxy_url.set(proxied_url);
                     store.player_stream_headers.set(headers);
                     let has_subs = !subtitles.is_empty();
-                    store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                    store.invalidate_stream_subtitles_and_search(None);
                     store.player_subtitles.set(subtitles);
-                    store.player_active_subtitle_index.set(None);
-                    store.player_subtitle_cues.set(Vec::new());
                     if has_subs {
                         store.select_subtitle_track(Some(0));
                     }
+                    store.apply_stream_danmaku(danmaku);
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_position_ms.set(pos);
@@ -3692,6 +4127,12 @@ impl AppStore {
     /// Apple HIG Direct Manipulation: immediately toggles playback state on the UI/video thread
     /// with 0ms latency, serializing backend controller & SQLite history sync on a FIFO channel.
     pub fn toggle_play_pause(&self) {
+        // M04: When sitting in Live standby (`live_auto_play == false`), Play/Space immediately
+        // starts the highlighted live channel instead of no-oping on Idle!
+        if self.route.get_untracked() == Route::Live && !self.player_is_live.get_untracked() {
+            self.play_active_live_channel();
+            return;
+        }
         let has_stream = !self.player_proxy_url.get_untracked().trim().is_empty()
             || !self.player_stream_url.get_untracked().trim().is_empty();
         let cur_state = self.player_state.get_untracked();
@@ -3833,9 +4274,12 @@ impl AppStore {
             self.player_duration_ms.get_untracked()
         };
         self.player_position_ms.set(pos_ms);
+        self.danmaku_pos_anchor
+            .set((pos_ms, std::time::Instant::now()));
         if dur_ms > 0 {
             self.player_duration_ms.set(dur_ms);
         }
+        self.ensure_danmaku_interp_loop();
         if !self.player_is_live.get_untracked() {
             let stream_gen = rt.current_stream_gen();
             let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
@@ -4003,11 +4447,585 @@ impl AppStore {
         }
     }
 
-    /// Returns the currently active external subtitle line synced to `player_position_ms`.
+    /// Returns the currently active external subtitle line synced to `player_position_ms` and user offset.
     pub fn active_subtitle_line(&self) -> Option<String> {
         let pos = self.player_position_ms.get();
+        let offset = self.subtitle_style.with(|s| s.offset_ms);
         self.player_subtitle_cues
-            .with(|cues| core_player::active_subtitle_at(cues, pos))
+            .with(|cues| core_player::active_subtitle_at_with_offset(cues, pos, offset))
+    }
+
+    /// Serializes async SQLite KV preference writes per key so rapid user toggles can never
+    /// persist out-of-order stale snapshots, and logs any persistence failure (M06).
+    fn persist_kv_serialized(&self, key: &'static str, value: String) {
+        let rt = self.rt();
+        let store = *self;
+        let seq = {
+            let mut map = rt.kv_save_seqs.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(key).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            let rt_bg = Arc::clone(&rt);
+            tokio_rt().spawn(async move {
+                let _guard = rt_bg.kv_save_lock.lock().await;
+                let latest = {
+                    let map = rt_bg
+                        .kv_save_seqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.get(key).copied().unwrap_or(0)
+                };
+                if latest != seq {
+                    let _ = tx.send(Ok(()));
+                    return;
+                }
+                let res = rt_bg
+                    .storage
+                    .set_kv(key, value)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            if let Ok(Err(err)) = rx.await {
+                store.log_error("storage", &format!("保存偏好 `{key}` 失败: {err}"));
+            }
+        });
+    }
+
+    /// Invalidates all in-flight subtitle fetches, online subtitle searches, and online subtitle
+    /// resolutions on every stream change so late responses can never apply to the next episode (H12).
+    fn invalidate_stream_subtitles_and_search(&self, next_title: Option<&str>) {
+        self.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.online_sub_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.online_sub_apply_seq.update(|s| *s = s.wrapping_add(1));
+        self.player_active_subtitle_index.set(None);
+        self.player_subtitle_cues.set(Vec::new());
+        self.online_subtitle_loading.set(false);
+        self.online_subtitle_results.set(Vec::new());
+        self.online_subtitle_error.set(None);
+        if let Some(title) = next_title {
+            self.online_subtitle_query
+                .set(core_player::clean_subtitle_search_query(title, None));
+        }
+    }
+
+    /// Updates persisted subtitle visual styling (font family, bold, color, edge, bg opacity, position, offset).
+    pub fn set_subtitle_style(&self, style: core_model::SubtitleStyleConfig) {
+        self.subtitle_style.set(style);
+        if let Ok(json) = serde_json::to_string(&style) {
+            self.persist_kv_serialized("player_subtitle_style", json);
+        }
+    }
+
+    /// Shifts subtitle sync offset by `delta_ms` (clamped to ±60s) and persists it.
+    pub fn adjust_subtitle_offset_ms(&self, delta_ms: i64) {
+        let mut s = self.subtitle_style.get_untracked();
+        s.offset_ms = (s.offset_ms + delta_ms).clamp(-60_000, 60_000);
+        let off = s.offset_ms;
+        self.set_subtitle_style(s);
+        self.player_notice
+            .set(format!("字幕同步偏移：{:+.1}s", off as f64 / 1000.0));
+    }
+
+    /// Resets subtitle sync offset back to `0.0s`.
+    pub fn reset_subtitle_offset(&self) {
+        let mut s = self.subtitle_style.get_untracked();
+        s.offset_ms = 0;
+        self.set_subtitle_style(s);
+        self.player_notice.set("字幕同步偏移已重置".to_string());
+    }
+
+    /// Searches public online subtitle repositories (OpenSubtitles REST + SubtitleCat) inside the app.
+    pub fn search_online_subtitles(&self, raw_query: String) {
+        let query = if raw_query.trim().is_empty() {
+            core_player::clean_subtitle_search_query(&self.player_title.get_untracked(), None)
+        } else {
+            raw_query.trim().to_string()
+        };
+        if query.is_empty() {
+            self.online_subtitle_error
+                .set(Some("请输入要搜索的影片名或关键词".to_string()));
+            return;
+        }
+        self.online_subtitle_query.set(query.clone());
+        let seq = self.online_sub_req_seq.get_untracked().wrapping_add(1);
+        self.online_sub_req_seq.set(seq);
+        self.online_subtitle_loading.set(true);
+        self.online_subtitle_error.set(None);
+        // M11: Clear stale hits when starting a new search so errors never display stale results
+        self.online_subtitle_results.set(Vec::new());
+        let store = *self;
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = core_player::search_online_subtitles(&query)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(items)) => {
+                    if store.online_sub_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    store.online_subtitle_loading.set(false);
+                    if items.is_empty() {
+                        store.online_subtitle_error.set(Some(
+                            "未找到匹配字幕，可尝试英文原名或精简关键词".to_string(),
+                        ));
+                    } else {
+                        store.online_subtitle_error.set(None);
+                    }
+                    store.online_subtitle_results.set(items);
+                }
+                Ok(Err(err)) => {
+                    if store.online_sub_req_seq.get_untracked() != seq {
+                        return;
+                    }
+                    store.online_subtitle_loading.set(false);
+                    store.online_subtitle_results.set(Vec::new());
+                    store
+                        .online_subtitle_error
+                        .set(Some(format!("搜索失败：{err}")));
+                }
+                Err(_) => {
+                    if store.online_sub_req_seq.get_untracked() == seq {
+                        store.online_subtitle_loading.set(false);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Resolves and loads an online subtitle search hit directly into the active playback stream.
+    /// Guarded by both `online_sub_apply_seq` and `stream_gen` so late responses after an episode
+    /// or source change can never apply to the next stream (H12).
+    pub fn apply_online_subtitle(&self, item: core_model::OnlineSubtitleResult) {
+        let store = *self;
+        let rt = self.rt();
+        let apply_seq = self.online_sub_apply_seq.get_untracked().wrapping_add(1);
+        self.online_sub_apply_seq.set(apply_seq);
+        let stream_gen = rt.current_stream_gen();
+        self.player_notice
+            .set(format!("正在下载在线字幕：{}...", item.title));
+        self.spawn_app(async move {
+            let label = format!("[{}] {}", item.language, item.title);
+            let format = item.format.clone();
+            let lang = item.language.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = core_player::resolve_online_subtitle_url(&item)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(direct_url)) => {
+                    if store.online_sub_apply_seq.get_untracked() != apply_seq
+                        || rt.current_stream_gen() != stream_gen
+                    {
+                        return;
+                    }
+                    let mut new_idx = 0usize;
+                    store.player_subtitles.update(|list| {
+                        list.push(core_model::SubtitleTrack {
+                            url: direct_url,
+                            name: label,
+                            lang: Some(lang),
+                            format: Some(format),
+                        });
+                        new_idx = list.len() - 1;
+                    });
+                    store.select_subtitle_track(Some(new_idx));
+                }
+                Ok(Err(err)) => {
+                    if store.online_sub_apply_seq.get_untracked() == apply_seq
+                        && rt.current_stream_gen() == stream_gen
+                    {
+                        store.show_toast(format!("在线字幕解析失败：{err}"));
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Applies danmaku sources extracted from the active stream and auto-loads the first track if enabled.
+    pub fn apply_stream_danmaku(&self, sources: Vec<core_model::DanmakuSource>) {
+        self.danmaku_req_seq.update(|s| *s = s.wrapping_add(1));
+        let has_sources = !sources.is_empty();
+        self.player_danmaku_sources.set(sources);
+        self.player_active_danmaku_index.set(None);
+        self.player_danmaku_comments.set(Vec::new());
+        if has_sources && self.danmaku_settings.with(|s| s.enabled) {
+            self.select_danmaku_source(Some(0));
+        }
+    }
+
+    /// Clears danmaku sources and loaded comments (used when switching to live TV or local files).
+    pub fn clear_stream_danmaku(&self) {
+        self.danmaku_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.player_danmaku_sources.set(Vec::new());
+        self.player_active_danmaku_index.set(None);
+        self.player_danmaku_comments.set(Vec::new());
+    }
+
+    /// Loads or disables a danmaku source asynchronously (supports Bilibili XML, DandanPlay & DPlayer JSON).
+    pub fn select_danmaku_source(&self, index: Option<usize>) {
+        let req_seq = self.danmaku_req_seq.get_untracked().wrapping_add(1);
+        self.danmaku_req_seq.set(req_seq);
+        let Some(idx) = index else {
+            self.player_active_danmaku_index.set(None);
+            self.player_danmaku_comments.set(Vec::new());
+            return;
+        };
+        let source = self
+            .player_danmaku_sources
+            .with(|list| list.get(idx).cloned());
+        let Some(source) = source else {
+            return;
+        };
+        self.player_active_danmaku_index.set(Some(idx));
+        let headers = self.player_stream_headers.get_untracked();
+        let store = *self;
+        self.spawn_app(async move {
+            let url = source.url.clone();
+            let name = source.name.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let res = core_player::fetch_danmaku(&url, &headers)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+            });
+            match rx.await {
+                Ok(Ok(comments)) => {
+                    if store.danmaku_req_seq.get_untracked() != req_seq {
+                        return;
+                    }
+                    let count = comments.len();
+                    store.player_danmaku_comments.set(comments);
+                    store.danmaku_pos_anchor.set((
+                        store.player_position_ms.get_untracked(),
+                        std::time::Instant::now(),
+                    ));
+                    store.ensure_danmaku_interp_loop();
+                    store
+                        .player_notice
+                        .set(format!("已加载弹幕：{name}（{count} 条）"));
+                }
+                Ok(Err(err)) => {
+                    if store.danmaku_req_seq.get_untracked() != req_seq {
+                        return;
+                    }
+                    store.player_danmaku_comments.set(Vec::new());
+                    store.show_toast(format!("弹幕加载失败：{err}"));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// Appends a manual danmaku XML/JSON URL and immediately loads it.
+    pub fn add_custom_danmaku_url(&self, raw_url: String) {
+        let trimmed = raw_url.trim().to_string();
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            self.show_toast("请输入有效的 http(s):// 弹幕地址");
+            return;
+        }
+        let mut new_idx = 0usize;
+        self.player_danmaku_sources.update(|list| {
+            list.push(core_model::DanmakuSource {
+                name: format!("自定义弹幕 {}", list.len() + 1),
+                url: trimmed,
+            });
+            new_idx = list.len() - 1;
+        });
+        let mut cfg = self.danmaku_settings.get_untracked();
+        if !cfg.enabled {
+            cfg.enabled = true;
+            self.set_danmaku_settings(cfg);
+        }
+        self.custom_danmaku_url_draft.set(String::new());
+        self.select_danmaku_source(Some(new_idx));
+    }
+
+    /// Updates and persists danmaku rendering preferences.
+    pub fn set_danmaku_settings(&self, settings: core_model::DanmakuSettings) {
+        let turning_on = settings.enabled && !self.danmaku_settings.with(|s| s.enabled);
+        self.danmaku_settings.set(settings);
+        if let Ok(json) = serde_json::to_string(&settings) {
+            self.persist_kv_serialized("player_danmaku_settings", json);
+        }
+        if turning_on
+            && self.player_danmaku_comments.with(Vec::is_empty)
+            && !self.player_danmaku_sources.with(Vec::is_empty)
+        {
+            let target = self
+                .player_active_danmaku_index
+                .get_untracked()
+                .unwrap_or(0);
+            self.select_danmaku_source(Some(target));
+        }
+    }
+
+    /// Quick toggle for Danmaku overlay visibility.
+    pub fn toggle_danmaku(&self) {
+        let mut cfg = self.danmaku_settings.get_untracked();
+        cfg.enabled = !cfg.enabled;
+        let on = cfg.enabled;
+        self.set_danmaku_settings(cfg);
+        if on {
+            self.danmaku_pos_anchor.set((
+                self.player_position_ms.get_untracked(),
+                std::time::Instant::now(),
+            ));
+            self.ensure_danmaku_interp_loop();
+        }
+        self.player_notice.set(
+            if on {
+                "已开启弹幕"
+            } else {
+                "已关闭弹幕"
+            }
+            .to_string(),
+        );
+    }
+
+    /// M10: Starts a lightweight 40ms interpolation timer only while danmaku is visible and
+    /// actively playing on a real UI runtime, smoothing scrolling motion between 250ms native samples.
+    fn ensure_danmaku_interp_loop(&self) {
+        if self.is_headless_runtime.get_untracked()
+            || !self.danmaku_settings.with_untracked(|s| s.enabled)
+            || self.player_danmaku_comments.with_untracked(Vec::is_empty)
+            || !matches!(self.player_state.get_untracked(), PlayerState::Playing)
+            || self.player_user_paused.get_untracked()
+        {
+            return;
+        }
+        let flag = self.rt().danmaku_interp_running.clone();
+        if flag
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            loop {
+                let (tx, rx) = oneshot::channel();
+                tokio_rt().spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let _ = tx.send(());
+                });
+                let _ = rx.await;
+                let keep_going = !store.is_headless_runtime.get_untracked()
+                    && store.danmaku_settings.with_untracked(|s| s.enabled)
+                    && !store.player_danmaku_comments.with_untracked(Vec::is_empty)
+                    && matches!(store.player_state.get_untracked(), PlayerState::Playing)
+                    && !store.player_user_paused.get_untracked();
+                if !keep_going {
+                    break;
+                }
+                store.danmaku_interp_tick.update(|n| *n = n.wrapping_add(1));
+            }
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    /// Returns interpolated playback position (ms) for smooth danmaku motion between 250ms samples.
+    pub fn interpolated_danmaku_position_ms(&self) -> u64 {
+        let _ = self.danmaku_interp_tick.get();
+        let base_pos = self.player_position_ms.get();
+        if !self.is_headless_runtime.get_untracked()
+            && matches!(self.player_state.get(), PlayerState::Playing)
+            && !self.player_user_paused.get()
+        {
+            let (anchor_pos, anchor_at) = self.danmaku_pos_anchor.get_untracked();
+            let rate = self.player_rate.get_untracked().clamp(0.25, 4.0) as f64;
+            let elapsed_ms = (anchor_at.elapsed().as_millis().min(320) as f64 * rate).round() as u64;
+            return anchor_pos.saturating_add(elapsed_ms).max(base_pos);
+        }
+        base_pos
+    }
+
+    /// Returns currently active danmaku comments in the live playback window for UI overlay rendering.
+    pub fn active_danmaku_items(&self) -> Vec<(usize, core_player::DanmakuComment)> {
+        self.active_danmaku_items_at(self.player_position_ms.get())
+    }
+
+    /// Returns active danmaku comments evaluated at a specific (possibly interpolated) playback timestamp.
+    pub fn active_danmaku_items_at(
+        &self,
+        pos_ms: u64,
+    ) -> Vec<(usize, core_player::DanmakuComment)> {
+        let settings = self.danmaku_settings.get();
+        if !settings.enabled {
+            return Vec::new();
+        }
+        let window_ms = (8500.0 / settings.speed_scale.clamp(0.6, 2.0)).round() as u64;
+        self.player_danmaku_comments.with(|list| {
+            core_player::active_danmaku_window(list, pos_ms, window_ms, 18)
+                .into_iter()
+                .map(|(i, c)| (i, c.clone()))
+                .collect()
+        })
+    }
+
+    /// Persists the Auto-PiP preference shared with Android/mobile shells.
+    pub fn set_auto_pip_enabled(&self, enabled: bool) {
+        self.auto_pip_enabled.set(enabled);
+        let val = if enabled { "true" } else { "false" }.to_string();
+        self.persist_kv_serialized("player_auto_pip_enabled", val);
+        self.show_toast(if enabled {
+            "已开启返回桌面自动画中画"
+        } else {
+            "已关闭自动画中画"
+        });
+    }
+
+    /// Persists whether entering the Live IPTV screen immediately auto-plays the active channel.
+    pub fn set_live_auto_play(&self, enabled: bool) {
+        if self.live_auto_play.get_untracked() == enabled {
+            return;
+        }
+        self.live_auto_play.set(enabled);
+        let val = format_live_auto_play_kv(enabled).to_string();
+        self.persist_kv_serialized(KV_LIVE_AUTO_PLAY, val);
+        self.show_toast(if enabled {
+            "已开启：进入直播页自动播放"
+        } else {
+            "已关闭：进入直播页需手动点击播放"
+        });
+    }
+
+    /// Enters or exits mobile fullscreen landscape.
+    /// - Entering selects a deterministic initial side (`1` = `LandscapeLeft`, H11) so the very
+    ///   first tap on 「翻转」 always turns 180° to the opposite side (`2` = `LandscapeRight`).
+    /// - Exiting resets lock state and pulses an explicit iOS Portrait + visible status bar guard
+    ///   (`mobile_portrait_restore_active`, H10) mounted at the shell root so iOS cleanly restores
+    ///   Portrait + visible status bar even across rapid exit->enter->exit or layout switches.
+    pub fn set_mobile_landscape(&self, landscape: bool) {
+        let was_landscape = self.mobile_landscape.get_untracked();
+        if landscape {
+            // H10: Keep `mobile_portrait_restore_seq` strictly monotonic (never reset to 0!)
+            self.mobile_portrait_restore_active.set(false);
+            if !was_landscape || self.mobile_landscape_side.get_untracked() == 0 {
+                self.mobile_landscape_side.set(1);
+            }
+            self.mobile_landscape.set(true);
+        } else {
+            self.mobile_landscape_side.set(0);
+            self.mobile_screen_locked.set(false);
+            self.mobile_landscape.set(false);
+            let is_ios = cfg!(target_os = "ios")
+                || matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios));
+            if was_landscape && is_ios {
+                let token = self
+                    .mobile_portrait_restore_seq
+                    .get_untracked()
+                    .wrapping_add(1)
+                    .max(1);
+                self.mobile_portrait_restore_seq.set(token);
+                self.mobile_portrait_restore_active.set(true);
+                let store = *self;
+                self.root_owner.run(move || {
+                    set_timeout(Duration::from_millis(450), move || {
+                        if store.mobile_portrait_restore_seq.get_untracked() != token
+                            || !store.mobile_portrait_restore_active.get_untracked()
+                        {
+                            return;
+                        }
+                        let w = store.desktop_window_width.get_untracked();
+                        let h = store.window_height.get_untracked();
+                        if store.is_headless_runtime.get_untracked() || h >= w {
+                            store.mobile_portrait_restore_active.set(false);
+                        } else {
+                            // Keep portrait guard mounted up to 900ms until confirmed portrait geometry
+                            set_timeout(Duration::from_millis(450), move || {
+                                if store.mobile_portrait_restore_seq.get_untracked() != token
+                                    || !store.mobile_portrait_restore_active.get_untracked()
+                                {
+                                    return;
+                                }
+                                let w2 = store.desktop_window_width.get_untracked();
+                                let h2 = store.window_height.get_untracked();
+                                store.mobile_portrait_restore_active.set(false);
+                                if !store.is_headless_runtime.get_untracked() && w2 > h2 {
+                                    store.log_info(
+                                        "orientation",
+                                        "iOS Portrait restore geometry remained landscape after 900ms",
+                                    );
+                                    store.show_toast("请旋转设备或解锁方向以恢复竖屏");
+                                }
+                            });
+                        }
+                    });
+                });
+            } else {
+                self.mobile_portrait_restore_active.set(false);
+            }
+        }
+    }
+
+    /// Flips mobile fullscreen landscape orientation 180° deterministically
+    /// (`1` = `LandscapeLeft` <-> `2` = `LandscapeRight`, H11).
+    pub fn flip_mobile_landscape_side(&self) {
+        if !self.mobile_landscape.get_untracked() {
+            self.set_mobile_landscape(true);
+            haptic(Haptic::Selection);
+            return;
+        }
+        let next = match self.mobile_landscape_side.get_untracked() {
+            1 => 2,
+            _ => 1,
+        };
+        self.mobile_landscape_side.set(next);
+        haptic(Haptic::Selection);
+    }
+
+    /// Manually starts playing the currently highlighted live channel (or first available channel).
+    pub fn play_active_live_channel(&self) {
+        let ch = self.active_live_channel.get_untracked().or_else(|| {
+            let active_grp = self.active_live_group.get_untracked();
+            self.live_groups.with(|groups| {
+                groups
+                    .iter()
+                    .find(|g| g.name == active_grp)
+                    .or_else(|| groups.first())
+                    .and_then(|g| g.channels.first().cloned())
+            })
+        });
+        if let Some(ch) = ch {
+            let line_idx = self.tv_live_line_index.get_untracked();
+            self.select_live_channel_at_line(ch, line_idx);
+        } else {
+            self.show_toast("当前暂无可播放的直播频道");
+        }
+    }
+
+    /// Toggles mobile landscape screen lock (locks gestures & hides HUD, keeping left-center unlock unified).
+    pub fn toggle_mobile_screen_lock(&self) {
+        let next = !self.mobile_screen_locked.get_untracked();
+        self.mobile_screen_locked.set(next);
+        if next {
+            self.mobile_player_hud_visible.set(false);
+            self.mobile_player_drawer_open.set(false);
+            self.mobile_player_tune_open.set(false);
+            self.show_toast("屏幕已锁定，点击左侧锁图标解锁");
+        } else {
+            self.mobile_player_hud_visible.set(true);
+            self.flash_mobile_player_hud(true);
+            self.show_toast("屏幕已解锁");
+        }
     }
 
     /// Switches or disables the active external subtitle track and parses SRT/VTT/ASS cues asynchronously.
@@ -4523,10 +5541,13 @@ impl AppStore {
         let store = *self;
         let rt = self.rt();
         let cur_repo_gen = self.repo_gen.get_untracked();
-        let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
-        self.live_req_seq.set(live_seq);
+        // H08 + H07 + R3-02: Catalog fetches use dedicated `live_catalog_seq`, RAII `CatalogLoadGuard`,
+        // and separable `live_nav_intent_seq`, advancing committed `live_source_epoch` ONLY on commit!
+        let (catalog_seq, load_guard) = rt.begin_live_catalog_load();
+        let nav_intent_seq = open_live_view.then(|| rt.bump_live_nav_intent());
 
         self.spawn_app(async move {
+            let _load_guard = load_guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let mut last_err = String::new();
@@ -4551,14 +5572,21 @@ impl AppStore {
                     .await
                     {
                         Ok(parsed) if !parsed.groups.is_empty() => {
-                            rt.load_epg_sources(
+                            let epg_snap = StoreRuntime::fetch_epg_snapshot(
                                 src.epg.as_deref(),
                                 &parsed.epg_urls,
                                 is_demo,
                                 &epg_date,
                             )
                             .await;
-                            let _ = tx.send(Ok((offset, parsed.groups, is_demo, epg_date, epg_ts)));
+                            let _ = tx.send(Ok((
+                                offset,
+                                parsed.groups,
+                                is_demo,
+                                epg_date,
+                                epg_ts,
+                                epg_snap,
+                            )));
                             return;
                         }
                         Ok(_) => last_err = format!("直播源「{}」无可用频道", src.name),
@@ -4569,53 +5597,30 @@ impl AppStore {
             });
 
             let result = rx.await;
+            drop(_load_guard);
             if store.repo_gen.get_untracked() != cur_repo_gen
-                || store.live_req_seq.get_untracked() != live_seq
+                || rt
+                    .live_catalog_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != catalog_seq
             {
                 return;
             }
             match result {
-                Ok(Ok((chosen_idx, groups, is_demo, epg_date, epg_ts))) => {
+                Ok(Ok((chosen_idx, groups, is_demo, epg_date, epg_ts, epg_snap))) => {
+                    let committed_epoch = rt.commit_epg_snapshot(epg_snap);
                     store.active_live_source_index.set(chosen_idx);
-                    let first_group_name =
-                        groups.first().map(|g| g.name.clone()).unwrap_or_default();
-                    let first_channel = groups.first().and_then(|g| g.channels.first().cloned());
-                    store.live_epg_is_demo.set(is_demo);
-                    store.live_epg_query_ts.set(epg_ts);
-                    store.live_groups.set(groups);
-                    store.active_live_group.set(first_group_name.clone());
-                    store.active_live_playing_group.set(first_group_name);
-                    if let Some(ch) = first_channel {
-                        let should_start_stream = open_live_view
-                            || store.route.get_untracked() == Route::Live
-                            || store.is_tv_active();
-                        if should_start_stream {
-                            store.select_live_channel(ch);
-                        } else {
-                            store.active_live_channel.set(Some(ch.clone()));
-                            store.tv_live_line_index.set(0);
-                            store.live_probe_results.set(Vec::new());
-                            let rt_epg = store.rt();
-                            store.spawn_app(async move {
-                                let (etx, erx) = oneshot::channel();
-                                tokio_rt().spawn(async move {
-                                    let pair = rt_epg
-                                        .query_channel_epg(&ch, is_demo, &epg_date, epg_ts)
-                                        .await;
-                                    let _ = etx.send(pair);
-                                });
-                                if let Ok((curr, next)) = erx.await
-                                    && store.repo_gen.get_untracked() == cur_repo_gen
-                                {
-                                    store.live_epg_current.set(curr);
-                                    store.live_epg_next.set(next);
-                                }
-                            });
-                        }
-                    }
-                    if open_live_view {
-                        store.navigate_root(Route::Live);
-                    }
+                    let should_open_live =
+                        nav_intent_seq.is_some_and(|seq| rt.current_live_nav_intent() == seq);
+                    store.apply_loaded_live_groups(
+                        groups,
+                        is_demo,
+                        epg_date,
+                        epg_ts,
+                        should_open_live,
+                        cur_repo_gen,
+                        committed_epoch,
+                    );
                 }
                 Ok(Err(err)) => store.log_error("live", &format!("加载直播源失败: {err}")),
                 Err(_) => {}
@@ -4623,12 +5628,137 @@ impl AppStore {
         });
     }
 
+    /// Stops any active live stream cleanly before entering standby (so switching live sources
+    /// with `live_auto_play == false` never keeps playing the previous channel under a new label, H07/H08).
+    fn stop_live_to_standby(&self) {
+        self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
+        self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.live_probe_pending.set(false);
+        self.live_switching_banner.set(None);
+        let rt = self.rt();
+        let (next_live_seq, teardown_gen) = rt.invalidate_and_take_live_teardown();
+        self.live_req_seq.set(next_live_seq);
+        self.player_is_live.set(false);
+        if let Some(leaving_gen) = teardown_gen {
+            self.player_user_paused.set(true);
+            self.player_state.set(PlayerState::Idle);
+            self.player_stream_url.set(String::new());
+            self.player_proxy_url.set(String::new());
+            let (tx, _rx) = oneshot::channel();
+            let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
+                expected_gen: leaving_gen,
+                is_live_leave: true,
+                reply: tx,
+            });
+        }
+    }
+
+    /// Queries EPG asynchronously for `ch` bound strictly to `(cur_repo_gen, source_epoch, epg_seq, group, name)`
+    /// so delayed EPG replies can never overwrite a newer channel/source selection (H07/H08).
+    fn spawn_channel_epg_lookup(
+        &self,
+        ch: LiveChannel,
+        is_demo: bool,
+        epg_date: String,
+        epg_ts: i64,
+        cur_repo_gen: u64,
+        source_epoch: u64,
+    ) {
+        let epg_seq = self.live_epg_seq.get_untracked().wrapping_add(1);
+        self.live_epg_seq.set(epg_seq);
+        let target_group = ch.group.clone();
+        let target_name = ch.name.clone();
+        let store = *self;
+        let rt_epg = self.rt();
+        self.spawn_app(async move {
+            let (etx, erx) = oneshot::channel();
+            let rt_bg = Arc::clone(&rt_epg);
+            tokio_rt().spawn(async move {
+                let pair = rt_bg
+                    .query_channel_epg(&ch, is_demo, &epg_date, epg_ts, source_epoch)
+                    .await;
+                let _ = etx.send(pair);
+            });
+            if let Ok((curr, next)) = erx.await
+                && store.repo_gen.get_untracked() == cur_repo_gen
+                && rt_epg.current_live_source_epoch() == source_epoch
+                && store.live_epg_seq.get_untracked() == epg_seq
+            {
+                let still_selected = store.active_live_channel.with(|c| {
+                    c.as_ref()
+                        .is_some_and(|x| x.group == target_group && x.name == target_name)
+                });
+                if still_selected {
+                    store.live_epg_current.set(curr);
+                    store.live_epg_next.set(next);
+                }
+            }
+        });
+    }
+
+    /// Shared live source transition honoring `live_auto_play` across cascade, single-source, and
+    /// local M3U/TXT playlist imports (H07).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_loaded_live_groups(
+        &self,
+        groups: Vec<LiveGroup>,
+        is_demo: bool,
+        epg_date: String,
+        epg_ts: i64,
+        open_live_view: bool,
+        cur_repo_gen: u64,
+        source_epoch: u64,
+    ) {
+        let first_group_name = groups.first().map(|g| g.name.clone()).unwrap_or_default();
+        let first_channel = groups.first().and_then(|g| g.channels.first().cloned());
+        self.live_epg_is_demo.set(is_demo);
+        self.live_epg_query_ts.set(epg_ts);
+        self.live_groups.set(groups);
+        self.active_live_group.set(first_group_name.clone());
+        self.active_live_playing_group.set(first_group_name);
+        if let Some(ch) = first_channel {
+            let auto_play = self.live_auto_play.get_untracked();
+            let should_start_stream =
+                auto_play && (open_live_view || self.route.get_untracked() == Route::Live);
+            if open_live_view {
+                self.navigate_root(Route::Live);
+            }
+            if should_start_stream {
+                self.select_live_channel(ch);
+            } else {
+                // Stop any previously playing live stream BEFORE entering standby (H07).
+                self.stop_live_to_standby();
+                self.active_live_channel.set(Some(ch.clone()));
+                self.tv_live_line_index.set(0);
+                self.live_probe_results.set(Vec::new());
+                self.live_epg_current.set(None);
+                self.live_epg_next.set(None);
+                self.spawn_channel_epg_lookup(
+                    ch,
+                    is_demo,
+                    epg_date,
+                    epg_ts,
+                    cur_repo_gen,
+                    source_epoch,
+                );
+            }
+        } else {
+            self.stop_live_to_standby();
+            self.active_live_channel.set(None);
+            self.live_epg_current.set(None);
+            self.live_epg_next.set(None);
+            if open_live_view {
+                self.navigate_root(Route::Live);
+            }
+        }
+    }
+
     pub fn load_live_source(&self, source: LiveSourceConfig, open_live_view: bool) {
         let store = *self;
         let rt = self.rt();
         let cur_repo_gen = self.repo_gen.get_untracked();
-        let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
-        self.live_req_seq.set(live_seq);
+        let (catalog_seq, load_guard) = rt.begin_live_catalog_load();
+        let nav_intent_seq = open_live_view.then(|| rt.bump_live_nav_intent());
         let is_demo = source.url.starts_with("http://127.0.0.1:");
         let epg_date = if is_demo {
             DEMO_EPG_DATE.to_string()
@@ -4642,6 +5772,7 @@ impl AppStore {
         };
 
         self.spawn_app(async move {
+            let _load_guard = load_guard;
             let (tx, rx) = oneshot::channel();
             let epg_date_bg = epg_date.clone();
             tokio_rt().spawn(async move {
@@ -4660,7 +5791,7 @@ impl AppStore {
                     }
                 };
 
-                rt.load_epg_sources(
+                let epg_snap = StoreRuntime::fetch_epg_snapshot(
                     source.epg.as_deref(),
                     &parsed.epg_urls,
                     is_demo,
@@ -4668,58 +5799,33 @@ impl AppStore {
                 )
                 .await;
 
-                let _ = tx.send(Ok(parsed.groups));
+                let _ = tx.send(Ok((parsed.groups, epg_snap)));
             });
 
             let result = rx.await;
+            drop(_load_guard);
             if store.repo_gen.get_untracked() != cur_repo_gen
-                || store.live_req_seq.get_untracked() != live_seq
+                || rt
+                    .live_catalog_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != catalog_seq
             {
                 return;
             }
             match result {
-                Ok(Ok(groups)) => {
-                    let first_group_name =
-                        groups.first().map(|g| g.name.clone()).unwrap_or_default();
-                    let first_channel = groups.first().and_then(|g| g.channels.first().cloned());
-                    store.live_epg_is_demo.set(is_demo);
-                    store.live_epg_query_ts.set(epg_ts);
-                    store.live_groups.set(groups);
-                    store.active_live_group.set(first_group_name.clone());
-                    store.active_live_playing_group.set(first_group_name);
-                    if let Some(ch) = first_channel {
-                        // Prefetch-only on background import so we NEVER clobber active VOD playback (P1 #3)!
-                        let should_start_stream = open_live_view
-                            || store.route.get_untracked() == Route::Live
-                            || store.is_tv_active();
-                        if should_start_stream {
-                            store.select_live_channel(ch);
-                        } else {
-                            store.active_live_channel.set(Some(ch.clone()));
-                            store.tv_live_line_index.set(0);
-                            store.live_probe_results.set(Vec::new());
-                            let rt_epg = store.rt();
-                            let epg_d = epg_date.clone();
-                            store.spawn_app(async move {
-                                let (etx, erx) = oneshot::channel();
-                                tokio_rt().spawn(async move {
-                                    let pair = rt_epg
-                                        .query_channel_epg(&ch, is_demo, &epg_d, epg_ts)
-                                        .await;
-                                    let _ = etx.send(pair);
-                                });
-                                if let Ok((curr, next)) = erx.await
-                                    && store.repo_gen.get_untracked() == cur_repo_gen
-                                {
-                                    store.live_epg_current.set(curr);
-                                    store.live_epg_next.set(next);
-                                }
-                            });
-                        }
-                    }
-                    if open_live_view {
-                        store.navigate_root(Route::Live);
-                    }
+                Ok(Ok((groups, epg_snap))) => {
+                    let committed_epoch = rt.commit_epg_snapshot(epg_snap);
+                    let should_open_live =
+                        nav_intent_seq.is_some_and(|seq| rt.current_live_nav_intent() == seq);
+                    store.apply_loaded_live_groups(
+                        groups,
+                        is_demo,
+                        epg_date,
+                        epg_ts,
+                        should_open_live,
+                        cur_repo_gen,
+                        committed_epoch,
+                    );
                 }
                 Ok(Err(err)) => store.log_error("live", &format!("加载直播源失败: {err}")),
                 Err(_) => {}
@@ -4727,13 +5833,42 @@ impl AppStore {
         });
     }
 
-    /// Starts the confirmed live channel & line upon entering Desktop/Mobile `Route::Live`
-    /// so `player_is_live` and controller state always match the displayed channel (P1 #3).
+    /// Starts the confirmed live channel & line upon entering `Route::Live` when `live_auto_play`
+    /// is enabled; when disabled, ensures a highlighted standby channel exists without auto-playing.
+    /// Also restarts catalog fetching if groups are empty and no fetch is currently in flight (H08).
     pub fn ensure_live_session_started(&self) {
         if self.player_is_live.get_untracked() {
             return;
         }
-        if let Some(ch) = self.active_live_channel.get_untracked() {
+        if self.live_groups.with(Vec::is_empty) {
+            let sources = self.live_sources.get_untracked();
+            if !sources.is_empty()
+                && !self
+                    .rt()
+                    .live_catalog_loading
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let start_idx = self
+                    .active_live_source_index
+                    .get_untracked()
+                    .min(sources.len().saturating_sub(1));
+                self.load_live_sources_cascade(sources, start_idx, false);
+            }
+            return;
+        }
+        let ch = self.active_live_channel.get_untracked().or_else(|| {
+            let first = self
+                .live_groups
+                .with(|groups| groups.first().and_then(|g| g.channels.first().cloned()));
+            if let Some(ref c) = first {
+                self.active_live_channel.set(Some(c.clone()));
+            }
+            first
+        });
+        if !self.live_auto_play.get_untracked() {
+            return;
+        }
+        if let Some(ch) = ch {
             let line_idx = self.tv_live_line_index.get_untracked();
             self.select_live_channel_at_line(ch, line_idx);
         }
@@ -4781,28 +5916,26 @@ impl AppStore {
         });
     }
 
-    /// Stops live playback cleanly when leaving `Route::Live` via the serialized FIFO queue,
-    /// guarded by `stream_gen` so it NEVER clobbers a newly entered VOD or Live session.
+    /// Stops live playback cleanly AND invalidates ALL pending live/EPG/probe tasks when leaving
+    /// `Route::Live` (including when leaving before the first stream/EPG finishes, and on TV Back, H08).
     pub fn leave_live_view(&self) {
-        if !self.player_is_live.get_untracked() {
-            return;
-        }
-        self.live_req_seq.update(|s| *s = s.wrapping_add(1));
-        let rt = self.rt();
-        let leaving_gen = rt.current_stream_gen();
-        rt.live_seq.store(
-            self.live_req_seq.get_untracked(),
-            std::sync::atomic::Ordering::Release,
-        );
+        // Always bump live playback/EPG/probe generations & nav intent (never live_catalog_seq, H08/H07)
+        self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
+        self.live_switching_banner.set(None);
+        let rt = self.rt();
+        rt.bump_live_nav_intent();
+        let (next_live_seq, teardown_gen) = rt.invalidate_and_take_live_teardown();
+        self.live_req_seq.set(next_live_seq);
+        self.player_is_live.set(false);
+        let Some(leaving_gen) = teardown_gen else {
+            return;
+        };
         self.player_user_paused.set(true);
-        if matches!(
-            self.player_state.get_untracked(),
-            PlayerState::Playing | PlayerState::Buffering
-        ) {
-            self.player_state.set(PlayerState::Paused);
-        }
+        self.player_state.set(PlayerState::Idle);
+        self.player_stream_url.set(String::new());
+        self.player_proxy_url.set(String::new());
         let store = *self;
         let (tx, rx) = oneshot::channel();
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
@@ -4811,12 +5944,14 @@ impl AppStore {
             reply: tx,
         });
         self.spawn_app(async move {
-            if let Ok((applied, state, _pos, _history)) = rx.await
+            if let Ok((applied, _state, _pos, _history)) = rx.await
                 && applied
                 && rt.current_stream_gen() == leaving_gen
             {
-                store.player_state.set(state);
                 store.player_is_live.set(false);
+                if store.route.get_untracked() != Route::Live {
+                    store.player_state.set(PlayerState::Idle);
+                }
             }
         });
     }
@@ -4885,11 +6020,9 @@ impl AppStore {
         });
 
         let cur_repo_gen = self.repo_gen.get_untracked();
-        let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
+        let rt = self.rt();
+        let live_seq = rt.begin_live_request();
         self.live_req_seq.set(live_seq);
-        self.rt()
-            .live_seq
-            .store(live_seq, std::sync::atomic::Ordering::Release);
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
 
@@ -4906,7 +6039,6 @@ impl AppStore {
         };
 
         let store = *self;
-        let rt = self.rt();
 
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
@@ -4915,41 +6047,47 @@ impl AppStore {
                     url: stream_url.clone(),
                     headers: channel.headers.clone(),
                     subtitles: Vec::new(),
+                    danmaku: Vec::new(),
                     is_live: true,
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
-                if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
-                    || rt.live_seq.load(std::sync::atomic::Ordering::Acquire) != live_seq
-                {
+                // H08: Atomically check `(repo_gen, live_seq)`, bump `stream_gen`, and claim live
+                // controller ownership under `live_lifecycle` WHILE holding `rt.player.lock()`.
+                let Some((claimed_gen, prev_was_live)) =
+                    rt.try_claim_live_load(cur_repo_gen, live_seq)
+                else {
                     return;
-                }
-                rt.bump_stream_gen();
+                };
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                if res.is_err() {
+                    let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                    rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
+                }
                 let state = ctrl.state();
                 drop(ctrl);
 
+                // H08: Publish playback immediately WITHOUT blocking on EPG network lookups!
                 let proxied_url = rt.proxy_stream_url(&stream_url, channel.headers.clone(), true);
-                let (curr, next) = rt
-                    .query_channel_epg(&channel, is_demo, &epg_date, epg_ts)
-                    .await;
-                let _ = tx.send((res, state, channel, stream_url, proxied_url, curr, next));
+                let _ = tx.send((res, state, channel, stream_url, proxied_url));
             });
 
-            if let Ok((res, state, ch, url, proxied_url, curr, next)) = rx.await {
+            if let Ok((res, state, ch, url, proxied_url)) = rx.await {
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.live_req_seq.get_untracked() != live_seq
+                    || store.route.get_untracked() != Route::Live
                 {
                     return;
                 }
+                let source_epoch = store.rt().current_live_source_epoch();
                 match res {
                     Ok(()) => {
                         store.active_live_playing_group.set(ch.group.clone());
                         store.active_live_channel.set(Some(ch.clone()));
                         store.tv_live_line_index.set(clamped_idx);
                         store.live_epg_query_ts.set(epg_ts);
-                        store.live_epg_current.set(curr);
-                        store.live_epg_next.set(next);
+                        store.live_epg_current.set(None);
+                        store.live_epg_next.set(None);
                         store.live_probe_results.set(Vec::new());
                         store.mobile_live_drawer_open.set(false);
                         store.player_title.set(ch.name.clone());
@@ -4964,16 +6102,24 @@ impl AppStore {
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(ch.headers.clone());
-                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.invalidate_stream_subtitles_and_search(None);
                         store.player_subtitles.set(Vec::new());
-                        store.player_active_subtitle_index.set(None);
-                        store.player_subtitle_cues.set(Vec::new());
+                        store.clear_stream_danmaku();
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_state.set(state);
                         store.player_notice.set(format!("正在直播：{}", ch.name));
                         announce_for_accessibility(format!("正在播放直播频道 {}", ch.name));
                         store.flash_tv_live_info();
+                        // Query EPG independently, bound to `(cur_repo_gen, source_epoch, live_epg_seq, channel)`.
+                        store.spawn_channel_epg_lookup(
+                            ch,
+                            is_demo,
+                            epg_date,
+                            epg_ts,
+                            cur_repo_gen,
+                            source_epoch,
+                        );
                     }
                     Err(err) => {
                         store.log_error("live", &format!("切换频道「{}」失败: {err}", ch.name));
@@ -5061,7 +6207,15 @@ impl AppStore {
     }
 
     /// Switches directly to a specific 0-based backup stream line index on the active Live channel.
+    /// In standby mode (`!player_is_live`), ALWAYS starts playback via `select_live_channel_at_line`
+    /// even when clicking the already-highlighted line (H06).
     pub fn switch_live_line_to(&self, target_idx: usize) {
+        if !self.player_is_live.get_untracked() {
+            if let Some(ch) = self.active_live_channel.get_untracked() {
+                self.select_live_channel_at_line(ch, target_idx);
+            }
+            return;
+        }
         let cur = self.tv_live_line_index.get_untracked();
         if target_idx == cur {
             return;
@@ -5099,7 +6253,15 @@ impl AppStore {
 
         if matches!(ext.as_str(), "m3u" | "m3u8" | "txt") {
             let store = *self;
+            let rt = self.rt();
+            let cur_repo_gen = self.repo_gen.get_untracked();
+            // H07 + R3-02: Local M3U/TXT import owns `live_catalog_loading` via RAII `CatalogLoadGuard`,
+            // binds to `live_catalog_seq` (advancing committed `live_source_epoch` ONLY on commit),
+            // and separates auto-open intent via `live_nav_intent_seq`!
+            let (catalog_seq, load_guard) = rt.begin_live_catalog_load();
+            let nav_intent_seq = rt.bump_live_nav_intent();
             self.spawn_app(async move {
+                let _load_guard = load_guard;
                 let (tx, rx) = oneshot::channel();
                 tokio_rt().spawn(async move {
                     let res = std::fs::read_to_string(&path)
@@ -5109,26 +6271,52 @@ impl AppStore {
                 });
                 match rx.await {
                     Ok(Ok(parsed)) => {
-                        let first_group = parsed
-                            .groups
-                            .first()
-                            .map(|g| g.name.clone())
-                            .unwrap_or_default();
-                        let first_ch = parsed
-                            .groups
-                            .first()
-                            .and_then(|g| g.channels.first().cloned());
-                        store.live_groups.set(parsed.groups);
-                        store.active_live_group.set(first_group);
-                        if let Some(ch) = first_ch {
-                            store.select_live_channel(ch);
+                        if store.repo_gen.get_untracked() != cur_repo_gen
+                            || rt
+                                .live_catalog_seq
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                != catalog_seq
+                        {
+                            return;
                         }
-                        store.navigate_root(Route::Live);
+                        let epg_date = Local::now().format("%Y-%m-%d").to_string();
+                        let epg_ts = Utc::now().timestamp();
+                        let epg_snap = StoreRuntime::fetch_epg_snapshot(
+                            None,
+                            &parsed.epg_urls,
+                            false,
+                            &epg_date,
+                        )
+                        .await;
+                        if store.repo_gen.get_untracked() != cur_repo_gen
+                            || rt
+                                .live_catalog_seq
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                != catalog_seq
+                        {
+                            return;
+                        }
+                        drop(_load_guard);
+                        let committed_epoch = rt.commit_epg_snapshot(epg_snap);
+                        let should_open_live = rt.current_live_nav_intent() == nav_intent_seq;
+                        // H07: Honor `live_auto_play` AND active navigation intent via shared transition!
+                        store.apply_loaded_live_groups(
+                            parsed.groups,
+                            false,
+                            epg_date,
+                            epg_ts,
+                            should_open_live,
+                            cur_repo_gen,
+                            committed_epoch,
+                        );
                         store
                             .status_banner
                             .set(Some("已导入本地直播源".to_string()));
                     }
-                    Ok(Err(err)) => store.log_error("live", &err),
+                    Ok(Err(err)) => {
+                        drop(_load_guard);
+                        store.log_error("live", &err);
+                    }
                     Err(_) => {}
                 }
             });
@@ -5151,11 +6339,12 @@ impl AppStore {
                     url: file_url.clone(),
                     headers: HashMap::new(),
                     subtitles: Vec::new(),
+                    danmaku: Vec::new(),
                     is_live: false,
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
-                rt.bump_stream_gen();
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
                 let res = ctrl
                     .load_vod(
                         PlaybackSession {
@@ -5175,39 +6364,49 @@ impl AppStore {
                     )
                     .await
                     .map_err(|e| e.to_string());
+                // R6-01: Keep Live ownership & generation intact unless local VOD replacement
+                // actually committed in the backend!
+                if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
+                    rt.commit_vod_stream_claim();
+                }
                 let state = ctrl.state();
                 let _ = tx.send((res, state, title, file_url));
             });
 
-            if let Ok((Ok(()), state, title, file_url)) = rx.await {
-                store.current_detail.set(None);
-                store.selected_play_flag.set(String::new());
-                store.active_episode_index.set(0);
-                store.detail_resume_hint.set(None);
-                store.player_position_ms.set(0);
-                store.player_duration_ms.set(0);
-                store.player_title.set(title);
-                store.player_subtitle.set("本地文件播放".to_string());
-                store.player_is_live.set(false);
-                store.prepare_for_new_stream(
-                    &file_url,
-                    &file_url,
-                    0,
-                    matches!(state, PlayerState::Paused),
-                );
-                store.player_stream_url.set(file_url.clone());
-                store.player_proxy_url.set(file_url);
-                store.player_stream_headers.set(HashMap::new());
-                store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
-                store.player_subtitles.set(Vec::new());
-                store.player_active_subtitle_index.set(None);
-                store.player_subtitle_cues.set(Vec::new());
-                store.player_compat_remux.set(false);
-                store.player_fallback_attempted.set(false);
-                store.player_state.set(state);
-                // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
-                store.navigate(Route::Player);
-                store.player_mini_mode.set(false);
+            match rx.await {
+                Ok((Ok(()), state, title, file_url)) => {
+                    store.current_detail.set(None);
+                    store.selected_play_flag.set(String::new());
+                    store.active_episode_index.set(0);
+                    store.detail_resume_hint.set(None);
+                    store.player_position_ms.set(0);
+                    store.player_duration_ms.set(0);
+                    store.player_title.set(title);
+                    store.player_subtitle.set("本地文件播放".to_string());
+                    store.player_is_live.set(false);
+                    store.prepare_for_new_stream(
+                        &file_url,
+                        &file_url,
+                        0,
+                        matches!(state, PlayerState::Paused),
+                    );
+                    store.player_stream_url.set(file_url.clone());
+                    store.player_proxy_url.set(file_url);
+                    store.player_stream_headers.set(HashMap::new());
+                    store.invalidate_stream_subtitles_and_search(None);
+                    store.player_subtitles.set(Vec::new());
+                    store.clear_stream_danmaku();
+                    store.player_compat_remux.set(false);
+                    store.player_fallback_attempted.set(false);
+                    store.player_state.set(state);
+                    // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
+                    store.navigate(Route::Player);
+                    store.player_mini_mode.set(false);
+                }
+                Ok((Err(err), _, title, _)) => {
+                    store.log_error("player", &format!("打开本地视频「{title}」失败: {err}"));
+                }
+                Err(_) => {}
             }
         });
     }
@@ -5244,12 +6443,9 @@ impl AppStore {
         self.mobile_site_picker_open.set(false);
         self.desktop_sidebar_drawer_open.set(false);
         self.mobile_live_drawer_open.set(false);
-        self.mobile_landscape.set(false);
+        self.set_mobile_landscape(false);
         self.layout_override.set(mode_str.clone());
-        let rt = self.rt();
-        tokio_rt().spawn(async move {
-            let _ = rt.storage.set_kv("ui_layout_override", mode_str).await;
-        });
+        self.persist_kv_serialized("ui_layout_override", mode_str);
     }
 
     pub fn set_appearance_mode(&self, mode: &str) {
@@ -5260,11 +6456,7 @@ impl AppStore {
         };
         self.appearance_mode.set(normalized.to_string());
         apply_color_scheme(normalized);
-        let value = normalized.to_string();
-        let rt = self.rt();
-        tokio_rt().spawn(async move {
-            let _ = rt.storage.set_kv("ui_appearance", value).await;
-        });
+        self.persist_kv_serialized("ui_appearance", normalized.to_string());
     }
 
     pub fn set_glass_intensity(&self, val: f32) {
@@ -5433,6 +6625,18 @@ impl AppStore {
             return;
         };
         let total = ch.urls.len();
+        // H06: Handle standby BEFORE the `total <= 1` early return so explicit single-line
+        // activation in standby always starts live playback cleanly!
+        if !self.player_is_live.get_untracked() {
+            let cur = self.tv_live_line_index.get_untracked() as isize;
+            let next_idx = if total <= 1 {
+                0
+            } else {
+                (cur + delta).rem_euclid(total as isize) as usize
+            };
+            self.select_live_channel_at_line(ch, next_idx);
+            return;
+        }
         if total <= 1 {
             let msg = format!("{} · 当前仅 1 条可用线路", ch.name);
             if self.is_tv_active() {
@@ -5458,15 +6662,19 @@ impl AppStore {
         }
         let cur = self.tv_live_line_index.get_untracked() as isize;
         let next_idx = (cur + delta).rem_euclid(total as isize) as usize;
+        // H06: If standing by (`!player_is_live`), route line stepping through `select_live_channel_at_line`
+        // so `player_is_live`, title, subtitle, and native video surface mount atomically!
+        if !self.player_is_live.get_untracked() {
+            self.select_live_channel_at_line(ch, next_idx);
+            return;
+        }
         let next_url = ch.urls[next_idx].clone();
 
         let cur_repo_gen = self.repo_gen.get_untracked();
-        let live_seq = self.live_req_seq.get_untracked().wrapping_add(1);
-        self.live_req_seq.set(live_seq);
         let store = *self;
         let rt = self.rt();
-        rt.live_seq
-            .store(live_seq, std::sync::atomic::Ordering::Release);
+        let live_seq = rt.begin_live_request();
+        self.live_req_seq.set(live_seq);
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             let live_headers = ch.headers.clone();
@@ -5476,17 +6684,21 @@ impl AppStore {
                     url: next_url.clone(),
                     headers: live_headers_bg.clone(),
                     subtitles: Vec::new(),
+                    danmaku: Vec::new(),
                     is_live: true,
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
-                if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
-                    || rt.live_seq.load(std::sync::atomic::Ordering::Acquire) != live_seq
-                {
+                let Some((claimed_gen, prev_was_live)) =
+                    rt.try_claim_live_load(cur_repo_gen, live_seq)
+                else {
                     return;
-                }
-                rt.bump_stream_gen();
+                };
                 let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                if res.is_err() {
+                    let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                    rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
+                }
                 let state = ctrl.state();
                 drop(ctrl);
                 let proxied_url = rt.proxy_stream_url(&next_url, live_headers_bg, true);
@@ -5500,6 +6712,12 @@ impl AppStore {
                 }
                 match res {
                     Ok(()) => {
+                        if store.route.get_untracked() != Route::Live {
+                            return;
+                        }
+                        store.player_is_live.set(true);
+                        store.player_title.set(ch.name.clone());
+                        store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.tv_live_line_index.set(next_idx);
                         store.prepare_for_new_stream(
                             &url,
@@ -5510,10 +6728,9 @@ impl AppStore {
                         store.player_stream_url.set(url);
                         store.player_proxy_url.set(proxied_url);
                         store.player_stream_headers.set(live_headers);
-                        store.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+                        store.invalidate_stream_subtitles_and_search(None);
                         store.player_subtitles.set(Vec::new());
-                        store.player_active_subtitle_index.set(None);
-                        store.player_subtitle_cues.set(Vec::new());
+                        store.clear_stream_danmaku();
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_state.set(state);
@@ -6608,6 +7825,892 @@ impl AppStore {
             }
         });
     }
+
+    // -------------------------------------------------------------------------
+    // In-App Update Engine (`crates/core-update`)
+    // -------------------------------------------------------------------------
+
+    /// Returns the canonical Dragonfly display version string (e.g. `v26.12.25_fix1`),
+    /// disambiguating `nsh.json` `(version, build)` via `DragonflyVersion::parse`.
+    pub fn current_version_display(&self) -> String {
+        current_app_version_info().2
+    }
+
+    /// Detects the active distribution artifact platform for this host/runtime.
+    pub fn current_update_platform(&self) -> UpdatePlatform {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        detect_update_platform_for_env(
+            nsh_core::element::try_os(),
+            exe_dir.as_deref(),
+            self.is_tv_active(),
+        )
+    }
+
+    /// Returns `true` while an update installer download/verification task is actively running.
+    pub fn is_update_download_active(&self) -> bool {
+        self.update_download_progress.with(|p| {
+            p.as_ref().is_some_and(|prog| {
+                matches!(
+                    prog.state,
+                    UpdateDownloadState::Queued
+                        | UpdateDownloadState::Downloading
+                        | UpdateDownloadState::Verifying
+                        | UpdateDownloadState::SwitchingRoute
+                )
+            })
+        })
+    }
+
+    /// Serializes async `UpdatePreferences` SQLite writes under a runtime mutex + sequence guard
+    /// so rapid route/toggle clicks can never persist out-of-order stale snapshots.
+    fn persist_update_prefs_serialized(&self, prefs: UpdatePreferences) {
+        let rt = self.rt();
+        let save_seq = rt
+            .update_prefs_save_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        tokio_rt().spawn(async move {
+            let _guard = rt.update_prefs_save_lock.lock().await;
+            if rt
+                .update_prefs_save_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                != save_seq
+            {
+                return;
+            }
+            let _ = save_update_preferences(&rt.storage, &prefs).await;
+        });
+    }
+
+    /// Selects one of the 3 parallel download routes (`gh_proxy_com`, `gh_proxy_net`, `github_direct`),
+    /// immediately recomputes any cached routed URL, and persists to SQLite KV.
+    pub fn set_update_download_route(&self, route: UpdateDownloadRoute) {
+        if self.is_update_download_active() {
+            self.show_toast("安装包正在下载中，取消下载后可切换下载线路");
+            return;
+        }
+        let mut prefs = self.update_prefs.get_untracked();
+        if prefs.download_route == route {
+            return;
+        }
+        prefs.download_route = route;
+        self.update_prefs.set(prefs.clone());
+        self.persist_update_prefs_serialized(prefs);
+        self.show_toast(format!("下载线路已切换为：{}", route.display_name()));
+
+        // H04/H05: Route change ALWAYS invalidates prior check result/error and any in-flight check
+        // (manual OR silent) without relabeling stale metadata, while preserving independent active downloads.
+        self.rt()
+            .update_check_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.rt()
+            .update_silent_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.update_check_result.set(None);
+        self.update_error.set(None);
+        if self.update_checking.get_untracked() {
+            self.update_checking.set(false);
+            self.check_for_updates(true);
+        }
+    }
+
+    /// Enables or disables silent background update checks on startup and persists to SQLite KV.
+    pub fn set_update_auto_check(&self, enabled: bool) {
+        let mut prefs = self.update_prefs.get_untracked();
+        if prefs.auto_check == enabled {
+            return;
+        }
+        prefs.auto_check = enabled;
+        self.update_prefs.set(prefs.clone());
+
+        self.persist_update_prefs_serialized(prefs);
+        self.show_toast(if enabled {
+            "已开启启动自动检查更新"
+        } else {
+            "已关闭启动自动检查更新"
+        });
+    }
+
+    /// Opens the in-app update modal, automatically triggering a manual check if none exists yet.
+    pub fn open_update_modal(&self) {
+        self.update_modal_open.set(true);
+        if self.update_check_result.with(Option::is_none) && !self.update_checking.get_untracked() {
+            self.check_for_updates(true);
+        }
+    }
+
+    /// Closes the update modal without killing any background download task so users can reopen
+    /// the modal later to inspect progress or install once complete.
+    pub fn close_update_modal(&self) {
+        self.update_modal_open.set(false);
+    }
+
+    /// Checks GitHub Releases (via the user's selected route & fallback chain) for a newer version.
+    /// - `manual == false`: silent startup check respecting `auto_check`, `!is_headless_runtime`,
+    ///   and a 6-hour cooldown (`21600s`), never opening a modal or interrupting active playback.
+    /// - `manual == true`: checks **inline** inside Settings (Apple HIG Software Update pattern —
+    ///   never popping up a redundant modal just to show progress, up-to-date, or errors!).
+    pub fn check_for_updates(&self, manual: bool) {
+        let prefs = self.update_prefs.get_untracked();
+        let is_headless = self.is_headless_runtime.get_untracked();
+        let now_ts = Utc::now().timestamp();
+
+        if !manual && !should_auto_check_updates(&prefs, is_headless, now_ts) {
+            return;
+        }
+        let rt = self.rt();
+        // H04: Track silent startup checks separately so duplicate silent checks don't overlap
+        // and manual checks ALWAYS preempt silent checks cleanly.
+        if !manual
+            && (self.update_checking.get_untracked()
+                || rt
+                    .update_silent_in_flight
+                    .swap(true, std::sync::atomic::Ordering::AcqRel))
+        {
+            return;
+        }
+        let seq = rt
+            .update_check_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+
+        if manual {
+            rt.update_silent_in_flight
+                .store(false, std::sync::atomic::Ordering::Release);
+            // H05: Mutually exclusive checking / failed / result states — clear any stale check
+            // result & error before starting a manual recheck (preserving independent downloads).
+            self.update_checking.set(true);
+            self.update_error.set(None);
+            self.update_check_result.set(None);
+        }
+
+        let platform = self.current_update_platform();
+        let (cur_raw, cur_build, cur_display) = current_app_version_info();
+        let selected_route = prefs.download_route;
+        let skipped_version = prefs.skipped_version.clone();
+        let store = *self;
+
+        if is_headless {
+            let simulated = headless_simulated_check_result(
+                &cur_display,
+                platform,
+                selected_route,
+                skipped_version.as_deref(),
+                now_ts,
+            );
+            let rt_bg = Arc::clone(&rt);
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(40), move || {
+                    if rt_bg
+                        .update_check_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != seq
+                        || store.update_prefs.get_untracked().download_route != selected_route
+                    {
+                        return;
+                    }
+                    let checked_at = simulated.checked_at;
+                    store.update_prefs.update(|p| {
+                        p.last_checked_at = Some(checked_at);
+                    });
+                    let storage_rt = Arc::clone(&rt_bg);
+                    tokio_rt().spawn(async move {
+                        let _ = record_last_checked_at(&storage_rt.storage, checked_at).await;
+                    });
+                    if !store.is_update_download_active() {
+                        let should_clear = store.update_download_progress.with(|cur| {
+                            cur.as_ref().is_some_and(|p| {
+                                should_clear_download_progress_for_check(p, &simulated)
+                            })
+                        });
+                        if should_clear {
+                            store.update_download_progress.set(None);
+                        }
+                    }
+                    store.update_check_result.set(Some(simulated));
+                    store.update_error.set(None);
+                    store.update_checking.set(false);
+                });
+            });
+            return;
+        }
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let config = UpdateServiceConfig::default();
+                let res = check_update(
+                    &config,
+                    &cur_raw,
+                    cur_build,
+                    platform,
+                    selected_route,
+                    skipped_version.as_deref(),
+                )
+                .await;
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            });
+
+            let Ok(outcome) = rx.await else {
+                if !manual {
+                    rt.update_silent_in_flight
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                return;
+            };
+            if !manual {
+                rt.update_silent_in_flight
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            // H04: Re-check BOTH sequence AND currently selected route BEFORE persisting cooldown
+            // or publishing results so superseded silent checks NEVER poison the 6-hour cooldown!
+            if rt
+                .update_check_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                != seq
+                || store.update_prefs.get_untracked().download_route != selected_route
+            {
+                return;
+            }
+
+            match outcome {
+                Ok(result) => {
+                    let checked_at = result.checked_at;
+                    store.update_prefs.update(|p| {
+                        p.last_checked_at = Some(checked_at);
+                    });
+                    let storage_rt = Arc::clone(&rt);
+                    tokio_rt().spawn(async move {
+                        let _ = record_last_checked_at(&storage_rt.storage, checked_at).await;
+                    });
+                    if !store.is_update_download_active() {
+                        let should_clear = store.update_download_progress.with(|cur| {
+                            cur.as_ref().is_some_and(|p| {
+                                should_clear_download_progress_for_check(p, &result)
+                            })
+                        });
+                        if should_clear {
+                            store.update_download_progress.set(None);
+                        }
+                    }
+                    let latest_tag = result.latest_tag.clone();
+                    let notify_silently = !manual && result.has_update && !result.is_skipped;
+                    store.update_check_result.set(Some(result));
+                    store.update_checking.set(false);
+                    store.update_error.set(None);
+
+                    if notify_silently {
+                        let in_playback =
+                            matches!(store.route.get_untracked(), Route::Player | Route::Live);
+                        if !in_playback {
+                            store.show_toast(format!(
+                                "发现新版本 {latest_tag}，可在「设置 → 应用更新」查看"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    store.update_checking.set(false);
+                    if manual {
+                        store.update_check_result.set(None);
+                        store.update_error.set(Some(err.clone()));
+                    }
+                    store.log_info("update", &format!("Update check failed: {err}"));
+                }
+            }
+        });
+    }
+
+    /// Marks the currently discovered latest version as skipped, persists preferences, and closes
+    /// the update modal.
+    pub fn skip_latest_update_version(&self) {
+        let Some(tag) = self
+            .update_check_result
+            .with(|r| r.as_ref().map(|x| x.latest_tag.clone()))
+        else {
+            self.close_update_modal();
+            return;
+        };
+        let mut prefs = self.update_prefs.get_untracked();
+        prefs.skipped_version = Some(tag.clone());
+        self.update_prefs.set(prefs.clone());
+        self.update_check_result.update(|res| {
+            if let Some(info) = res.as_mut() {
+                info.is_skipped = true;
+            }
+        });
+        self.persist_update_prefs_serialized(prefs);
+        self.update_modal_open.set(false);
+        self.show_toast(format!("已跳过版本 {tag}，后续自动检查将不再提醒"));
+    }
+
+    /// Starts downloading the matched platform installer using the user's currently selected route
+    /// (`gh_proxy_com` / `gh_proxy_net` / `github_direct`) with automatic fallback & SHA-256 verification.
+    pub fn start_update_download(&self) {
+        let Some(check) = self.update_check_result.get_untracked() else {
+            self.show_toast("请先检查更新");
+            return;
+        };
+        if !check.can_direct_download {
+            if self.current_update_platform() == UpdatePlatform::IosUniversal
+                && check.asset.is_some()
+            {
+                self.open_update_routed_download();
+            } else {
+                self.open_update_release_page();
+            }
+            return;
+        }
+        let Some(asset) = check.asset.clone() else {
+            self.open_update_release_page();
+            return;
+        };
+
+        let rt = self.rt();
+        // Cancel any previous task cleanly before starting a fresh one.
+        if let Ok(mut guard) = rt.update_active_task_id.lock()
+            && let Some(prev_id) = guard.take()
+        {
+            let _ = rt.update_manager.cancel_download(prev_id);
+        }
+        if let Ok(mut guard) = rt.update_headless_cancel.lock()
+            && let Some(prev_flag) = guard.take()
+        {
+            prev_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let selected_route = self.update_prefs.get_untracked().download_route;
+        let dest_dir = nsh_core::cache_dir()
+            .or_else(nsh_core::data_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("updates");
+
+        let store = *self;
+        if self.is_headless_runtime.get_untracked() {
+            let task_id = rt
+                .update_download_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Ok(mut guard) = rt.update_headless_cancel.lock() {
+                *guard = Some(Arc::clone(&cancel_flag));
+            }
+            let initial = UpdateDownloadProgress {
+                task_id,
+                state: UpdateDownloadState::Queued,
+                selected_route,
+                active_route: selected_route,
+                asset_name: asset.name.clone(),
+                downloaded_bytes: 0,
+                total_bytes: asset.size,
+                speed_bytes_per_sec: 0,
+                saved_path: None,
+                computed_sha256: None,
+                verified_sha256: None,
+                cache_hit: false,
+                status_message: format!("准备通过 {} 下载...", selected_route.short_name()),
+                error: None,
+                attempts: Vec::new(),
+            };
+            self.update_download_progress.set(Some(initial));
+            self.run_headless_simulated_download(
+                rt,
+                task_id,
+                selected_route,
+                asset,
+                dest_dir,
+                cancel_flag,
+            );
+            return;
+        }
+
+        // H03: Delegate to `UpdateDownloadManager` so cancellation and atomic file commit are
+        // strictly serialized under a single commit gate and UI always reports the winning outcome!
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<UpdateDownloadProgress>();
+        let initial = match rt.update_manager.start_download_on_with_callback(
+            tokio_rt().handle(),
+            asset.clone(),
+            dest_dir,
+            selected_route,
+            move |snapshot| {
+                let _ = prog_tx.send(snapshot);
+            },
+        ) {
+            Ok(init) => init,
+            Err(err) => {
+                self.update_download_progress.set(Some(UpdateDownloadProgress {
+                    task_id: 0,
+                    state: UpdateDownloadState::Failed,
+                    selected_route,
+                    active_route: selected_route,
+                    asset_name: asset.name,
+                    downloaded_bytes: 0,
+                    total_bytes: asset.size,
+                    speed_bytes_per_sec: 0,
+                    saved_path: None,
+                    computed_sha256: None,
+                    verified_sha256: None,
+                    cache_hit: false,
+                    status_message: format!("启动下载失败：{err}"),
+                    error: Some(err.to_string()),
+                    attempts: Vec::new(),
+                }));
+                return;
+            }
+        };
+
+        let task_id = initial.task_id;
+        rt.update_download_seq
+            .store(task_id, std::sync::atomic::Ordering::Release);
+        if let Ok(mut guard) = rt.update_active_task_id.lock() {
+            *guard = Some(task_id);
+        }
+        self.update_download_progress.set(Some(initial));
+
+        self.spawn_app(async move {
+            let mut notified_complete = false;
+            while let Some(snapshot) = prog_rx.recv().await {
+                if rt
+                    .update_download_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != task_id
+                {
+                    break;
+                }
+                let is_completed = snapshot.state == UpdateDownloadState::Completed;
+                let is_verified = snapshot.verified_sha256.is_some();
+                store.update_download_progress.set(Some(snapshot));
+                if is_completed && !notified_complete {
+                    notified_complete = true;
+                    if !store.update_modal_open.get_untracked() {
+                        if is_verified {
+                            store.show_toast(
+                                "安装包已下载并校验完成，请在「设置 → 应用更新」打开安装",
+                            );
+                        } else {
+                            store.show_toast(
+                                "安装包下载完成但缺少官方 SHA-256 校验，请前往 GitHub Releases 核验",
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn run_headless_simulated_download(
+        &self,
+        rt: Arc<StoreRuntime>,
+        task_id: u64,
+        selected_route: UpdateDownloadRoute,
+        asset: UpdateAsset,
+        dest_dir: PathBuf,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let store = *self;
+        let total = asset.size.max(52_428_800);
+        let final_route = match selected_route {
+            UpdateDownloadRoute::GhProxyCom => UpdateDownloadRoute::GhProxyNet,
+            UpdateDownloadRoute::GhProxyNet => UpdateDownloadRoute::GhProxyNet,
+            UpdateDownloadRoute::GithubDirect => UpdateDownloadRoute::GithubDirect,
+        };
+        let fallback_attempt =
+            (selected_route == UpdateDownloadRoute::GhProxyCom).then(|| RouteAttemptRecord {
+                route: UpdateDownloadRoute::GhProxyCom,
+                succeeded: false,
+                failure_kind: Some(UpdateFailureKind::Timeout),
+                message: "gh-proxy.com 连接超时，自动切换至 ghproxy.net".to_string(),
+                elapsed_ms: 1_200,
+            });
+
+        let saved_path = dest_dir.join(&asset.name).to_string_lossy().into_owned();
+        let sha = asset.sha256.clone().unwrap_or_else(|| {
+            "a3f8c2e19b7d4056e12a8b9c3d4e5f60123456789abcdef0123456789abcdef0".to_string()
+        });
+
+        // Step 1 (40ms): SwitchingRoute (for default GhProxyCom fallback demo) or Downloading
+        {
+            let rt1 = Arc::clone(&rt);
+            let flag1 = Arc::clone(&cancel_flag);
+            let asset_name = asset.name.clone();
+            let attempt1 = fallback_attempt.clone();
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(40), move || {
+                    if flag1.load(std::sync::atomic::Ordering::SeqCst)
+                        || rt1
+                            .update_download_seq
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != task_id
+                    {
+                        return;
+                    }
+                    let snap = if let Some(att) = attempt1 {
+                        UpdateDownloadProgress {
+                            task_id,
+                            state: UpdateDownloadState::SwitchingRoute,
+                            selected_route,
+                            active_route: final_route,
+                            asset_name,
+                            downloaded_bytes: 0,
+                            total_bytes: total,
+                            speed_bytes_per_sec: 0,
+                            saved_path: None,
+                            computed_sha256: None,
+                            verified_sha256: None,
+                            cache_hit: false,
+                            status_message: format!(
+                                "gh-proxy.com 连接超时，正在自动切换至 {}...",
+                                final_route.short_name()
+                            ),
+                            error: None,
+                            attempts: vec![att],
+                        }
+                    } else {
+                        UpdateDownloadProgress {
+                            task_id,
+                            state: UpdateDownloadState::Downloading,
+                            selected_route,
+                            active_route: final_route,
+                            asset_name,
+                            downloaded_bytes: total * 45 / 100,
+                            total_bytes: total,
+                            speed_bytes_per_sec: 11_534_336,
+                            saved_path: None,
+                            computed_sha256: None,
+                            verified_sha256: None,
+                            cache_hit: false,
+                            status_message: format!(
+                                "正在通过 {} 下载...",
+                                final_route.short_name()
+                            ),
+                            error: None,
+                            attempts: Vec::new(),
+                        }
+                    };
+                    store.update_download_progress.set(Some(snap));
+                });
+            });
+        }
+
+        // Step 2 (85ms): Downloading 75% on active route
+        {
+            let rt2 = Arc::clone(&rt);
+            let flag2 = Arc::clone(&cancel_flag);
+            let asset_name = asset.name.clone();
+            let attempts2: Vec<RouteAttemptRecord> = fallback_attempt.clone().into_iter().collect();
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(85), move || {
+                    if flag2.load(std::sync::atomic::Ordering::SeqCst)
+                        || rt2
+                            .update_download_seq
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != task_id
+                    {
+                        return;
+                    }
+                    store
+                        .update_download_progress
+                        .set(Some(UpdateDownloadProgress {
+                            task_id,
+                            state: UpdateDownloadState::Downloading,
+                            selected_route,
+                            active_route: final_route,
+                            asset_name,
+                            downloaded_bytes: total * 75 / 100,
+                            total_bytes: total,
+                            speed_bytes_per_sec: 14_680_064,
+                            saved_path: None,
+                            computed_sha256: None,
+                            verified_sha256: None,
+                            cache_hit: false,
+                            status_message: format!(
+                                "正在通过 {} 下载...",
+                                final_route.short_name()
+                            ),
+                            error: None,
+                            attempts: attempts2,
+                        }));
+                });
+            });
+        }
+
+        // Step 3 (125ms): Verifying SHA-256
+        {
+            let rt3 = Arc::clone(&rt);
+            let flag3 = Arc::clone(&cancel_flag);
+            let asset_name = asset.name.clone();
+            let attempts3: Vec<RouteAttemptRecord> = fallback_attempt.clone().into_iter().collect();
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(125), move || {
+                    if flag3.load(std::sync::atomic::Ordering::SeqCst)
+                        || rt3
+                            .update_download_seq
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != task_id
+                    {
+                        return;
+                    }
+                    store
+                        .update_download_progress
+                        .set(Some(UpdateDownloadProgress {
+                            task_id,
+                            state: UpdateDownloadState::Verifying,
+                            selected_route,
+                            active_route: final_route,
+                            asset_name,
+                            downloaded_bytes: total,
+                            total_bytes: total,
+                            speed_bytes_per_sec: 0,
+                            saved_path: None,
+                            computed_sha256: None,
+                            verified_sha256: None,
+                            cache_hit: false,
+                            status_message: "正在校验安装包 SHA-256 完整性...".to_string(),
+                            error: None,
+                            attempts: attempts3,
+                        }));
+                });
+            });
+        }
+
+        // Step 4 (165ms): Completed with verified SHA-256 and preserved attempt history
+        {
+            let rt4 = Arc::clone(&rt);
+            let flag4 = Arc::clone(&cancel_flag);
+            let asset_name = asset.name;
+            let mut attempts4: Vec<RouteAttemptRecord> = fallback_attempt.into_iter().collect();
+            attempts4.push(RouteAttemptRecord {
+                route: final_route,
+                succeeded: true,
+                failure_kind: None,
+                message: format!("{} 下载并校验 SHA-256 成功", final_route.short_name()),
+                elapsed_ms: 820,
+            });
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(165), move || {
+                    if flag4.load(std::sync::atomic::Ordering::SeqCst)
+                        || rt4
+                            .update_download_seq
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != task_id
+                    {
+                        return;
+                    }
+                    store
+                        .update_download_progress
+                        .set(Some(UpdateDownloadProgress {
+                            task_id,
+                            state: UpdateDownloadState::Completed,
+                            selected_route,
+                            active_route: final_route,
+                            asset_name,
+                            downloaded_bytes: total,
+                            total_bytes: total,
+                            speed_bytes_per_sec: 0,
+                            saved_path: Some(saved_path),
+                            computed_sha256: Some(sha.clone()),
+                            verified_sha256: Some(sha),
+                            cache_hit: false,
+                            status_message: format!(
+                                "安装包已就绪，已通过 SHA-256 校验（{}）",
+                                final_route.short_name()
+                            ),
+                            error: None,
+                            attempts: attempts4,
+                        }));
+                });
+            });
+        }
+    }
+
+    /// Cancels any active installer download task through the commit-gate-serialized
+    /// `UpdateDownloadManager`, reporting whichever transition won (`Cancelled` or `Completed`, H03).
+    pub fn cancel_update_download(&self) {
+        let rt = self.rt();
+        if let Ok(mut guard) = rt.update_headless_cancel.lock()
+            && let Some(flag) = guard.take()
+        {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            rt.update_download_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.update_download_progress.update(|cur| {
+                if let Some(prog) = cur.as_mut()
+                    && !matches!(
+                        prog.state,
+                        UpdateDownloadState::Completed | UpdateDownloadState::Failed
+                    )
+                {
+                    prog.state = UpdateDownloadState::Cancelled;
+                    prog.speed_bytes_per_sec = 0;
+                    prog.status_message = "已取消下载".to_string();
+                }
+            });
+            self.show_toast("已取消更新安装包下载");
+            return;
+        }
+
+        let active_id = rt
+            .update_active_task_id
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(task_id) = active_id
+            && let Ok(outcome) = rt.update_manager.cancel_download(task_id)
+        {
+            let won_commit = outcome.state == UpdateDownloadState::Completed;
+            self.update_download_progress.set(Some(outcome));
+            if won_commit {
+                self.show_toast("安装包已下载完成，可直接打开安装");
+            } else {
+                self.show_toast("已取消更新安装包下载");
+            }
+            return;
+        }
+        self.update_download_progress.update(|cur| {
+            if let Some(prog) = cur.as_mut()
+                && !matches!(
+                    prog.state,
+                    UpdateDownloadState::Completed | UpdateDownloadState::Failed
+                )
+            {
+                prog.state = UpdateDownloadState::Cancelled;
+                prog.speed_bytes_per_sec = 0;
+                prog.status_message = "已取消下载".to_string();
+            }
+        });
+        self.show_toast("已取消更新安装包下载");
+    }
+
+    /// Launches the downloaded & SHA-256-verified installer package via the OS default handler
+    /// (macOS `.dmg` mount, Windows `.exe`/`.zip` open, Linux open).
+    /// B02 security gate: refuses to launch any package without a trusted verified SHA-256 digest!
+    pub fn open_downloaded_update(&self) {
+        let info = self.update_download_progress.with(|p| {
+            p.as_ref().map(|x| {
+                (
+                    x.state,
+                    x.saved_path.clone(),
+                    x.verified_sha256.is_some(),
+                )
+            })
+        });
+        let Some((state, Some(saved_path), is_verified)) = info else {
+            self.show_toast("尚未找到已下载的安装包");
+            return;
+        };
+        if state != UpdateDownloadState::Completed || !is_verified {
+            self.show_toast("安装包未通过官方 SHA-256 校验，已禁止自动打开，请前往 GitHub Releases 核验");
+            return;
+        }
+        if self.is_headless_runtime.get_untracked() {
+            self.show_toast("已调用系统打开安装包");
+            return;
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            match open_path(PathBuf::from(&saved_path)).await {
+                Ok(()) => store.show_toast("已打开安装包，请按系统提示完成更新"),
+                Err(err) => {
+                    store.show_toast(format!("打开安装包失败：{err}（可尝试打开所在目录）"))
+                }
+            }
+        });
+    }
+
+    /// Reveals the downloaded installer package in Finder / File Explorer.
+    pub fn reveal_downloaded_update(&self) {
+        let Some(saved_path) = self
+            .update_download_progress
+            .with(|p| p.as_ref().and_then(|x| x.saved_path.clone()))
+        else {
+            self.show_toast("尚未找到已下载的安装包");
+            return;
+        };
+        if self.is_headless_runtime.get_untracked() {
+            self.show_toast("已在文件管理器中定位安装包");
+            return;
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            if let Err(err) = reveal_path(PathBuf::from(&saved_path)).await {
+                store.show_toast(format!("无法定位安装包目录：{err}"));
+            }
+        });
+    }
+
+    /// Opens the official GitHub Release HTML page in the system browser.
+    pub fn open_update_release_page(&self) {
+        let url = self
+            .update_check_result
+            .with(|r| {
+                r.as_ref()
+                    .map(|x| x.html_url.clone())
+                    .filter(|u| !u.trim().is_empty())
+            })
+            .unwrap_or_else(|| "https://github.com/EventHorizonXT/Dragonfly/releases".to_string());
+        if self.is_headless_runtime.get_untracked() {
+            self.show_toast("已在浏览器中打开发布页面");
+            return;
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            if !open_url(url).await {
+                store.show_toast("无法打开系统浏览器");
+            }
+        });
+    }
+
+    /// Opens the matched release asset URL in the system browser strictly honoring the user's
+    /// selected download route (used for iOS IPA sideloading or manual browser download).
+    /// B02: If official origin SHA-256 verification is unavailable, NEVER rewrites to a third-party
+    /// mirror — falls back strictly to the official GitHub Releases page (`html_url`).
+    pub fn open_update_routed_download(&self) {
+        let selected_route = self.update_prefs.get_untracked().download_route;
+        let url = self
+            .update_check_result
+            .with(|r| r.as_ref().map(|info| resolve_routed_browser_url(info, selected_route)))
+            .unwrap_or_else(|| "https://github.com/EventHorizonXT/Dragonfly/releases".to_string());
+
+        if self.is_headless_runtime.get_untracked() {
+            self.show_toast(format!(
+                "已通过 {} 打开安装包链接",
+                selected_route.short_name()
+            ));
+            return;
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            if !open_url(url).await {
+                store.show_toast("无法在系统浏览器中打开下载链接");
+            }
+        });
+    }
+}
+
+/// B02 helper: resolves the browser download URL for an update check result, strictly falling back
+/// to the official GitHub Releases HTML page whenever trusted official SHA-256 metadata is absent.
+fn resolve_routed_browser_url(
+    info: &UpdateCheckResult,
+    selected_route: UpdateDownloadRoute,
+) -> String {
+    let has_trusted_sha = info
+        .asset
+        .as_ref()
+        .and_then(|a| a.sha256.as_deref())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_trusted_sha
+        && let Some(ref asset) = info.asset
+    {
+        return selected_route.rewrite_github_url(&asset.download_url);
+    }
+    if !info.html_url.trim().is_empty() {
+        info.html_url.clone()
+    } else {
+        "https://github.com/EventHorizonXT/Dragonfly/releases".to_string()
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -6632,6 +8735,207 @@ pub fn format_duration_ms(ms: u64) -> String {
         format!("{hours:02}:{mins:02}:{secs:02}")
     } else {
         format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Formats a byte count into human-readable MB / KB / B for installer metadata & progress UI.
+pub fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a download speed in bytes/sec as `MB/s` or `KB/s`.
+pub fn format_update_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        return "--".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes_per_sec as f64;
+    if b >= MB {
+        format!("{:.1} MB/s", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB/s", b / KB)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+const AUTO_UPDATE_COOLDOWN_SECS: i64 = 21_600; // 6 hours
+
+fn should_clear_download_progress_for_check(
+    existing: &UpdateDownloadProgress,
+    new_result: &UpdateCheckResult,
+) -> bool {
+    match existing.state {
+        UpdateDownloadState::Failed | UpdateDownloadState::Cancelled => true,
+        UpdateDownloadState::Completed => {
+            let new_asset_name = new_result.asset.as_ref().map(|a| a.name.as_str());
+            new_asset_name != Some(existing.asset_name.as_str())
+        }
+        UpdateDownloadState::Queued
+        | UpdateDownloadState::Downloading
+        | UpdateDownloadState::Verifying
+        | UpdateDownloadState::SwitchingRoute => false,
+    }
+}
+
+fn should_auto_check_updates(
+    prefs: &UpdatePreferences,
+    is_headless: bool,
+    now_unix_secs: i64,
+) -> bool {
+    if !prefs.auto_check || is_headless {
+        return false;
+    }
+    match prefs.last_checked_at {
+        Some(last) => now_unix_secs.saturating_sub(last) >= AUTO_UPDATE_COOLDOWN_SECS,
+        None => true,
+    }
+}
+
+fn current_app_version_info() -> (String, Option<u64>, String) {
+    let info = app_info();
+    resolve_current_app_version(
+        info.as_ref().and_then(|i| i.version.as_deref()),
+        info.as_ref().and_then(|i| i.build),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Resolves `(raw_version, build_code, canonical_display_tag)` from runtime `AppInfo` with safe
+/// fallback to `CARGO_PKG_VERSION`, ensuring `("26.12.25", Some(2612252))` formats as `v26.12.25_fix1`.
+fn resolve_current_app_version(
+    info_version: Option<&str>,
+    info_build: Option<u64>,
+    pkg_version: &str,
+) -> (String, Option<u64>, String) {
+    if let Some(raw) = info_version.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(parsed) = DragonflyVersion::parse(raw, info_build)
+    {
+        return (raw.to_string(), info_build, parsed.to_tag());
+    }
+    let fallback_raw = pkg_version.trim().to_string();
+    let display = DragonflyVersion::parse(&fallback_raw, None)
+        .map(|v| v.to_tag())
+        .unwrap_or_else(|_| format!("v{}", fallback_raw.trim_start_matches(['v', 'V'])));
+    (fallback_raw, None, display)
+}
+
+fn detect_windows_platform_in_dir(exe_dir: Option<&std::path::Path>) -> UpdatePlatform {
+    if let Some(dir) = exe_dir {
+        if dir.join("Uninstall.exe").exists() {
+            return UpdatePlatform::WindowsX64Setup;
+        }
+        if dir.join("runtime").join("dragonfly-javahost.jar").exists() {
+            return UpdatePlatform::WindowsX64Portable;
+        }
+    }
+    UpdatePlatform::WindowsX64Setup
+}
+
+fn detect_update_platform_for_env(
+    runtime_os: Option<Os>,
+    exe_dir: Option<&std::path::Path>,
+    is_tv: bool,
+) -> UpdatePlatform {
+    match runtime_os {
+        Some(Os::Ios) => return UpdatePlatform::IosUniversal,
+        Some(Os::Android) => {
+            return if is_tv {
+                UpdatePlatform::AndroidTvUniversal
+            } else {
+                UpdatePlatform::AndroidMobile
+            };
+        }
+        _ => {}
+    }
+
+    if cfg!(target_os = "macos") {
+        UpdatePlatform::MacosArm64
+    } else if cfg!(target_os = "windows") {
+        detect_windows_platform_in_dir(exe_dir)
+    } else if cfg!(target_os = "ios") {
+        UpdatePlatform::IosUniversal
+    } else if cfg!(target_os = "linux") {
+        UpdatePlatform::LinuxX64
+    } else {
+        match runtime_os {
+            Some(Os::Windows) => detect_windows_platform_in_dir(exe_dir),
+            Some(Os::Linux) => UpdatePlatform::LinuxX64,
+            _ => UpdatePlatform::MacosArm64,
+        }
+    }
+}
+
+fn headless_simulated_check_result(
+    current_display: &str,
+    platform: UpdatePlatform,
+    selected_route: UpdateDownloadRoute,
+    skipped_version: Option<&str>,
+    now_ts: i64,
+) -> UpdateCheckResult {
+    let latest_tag = "v26.12.26".to_string();
+    let latest_version = "26.12.26".to_string();
+    let current_ver = current_display.trim_start_matches('v').to_string();
+    let (asset_name, asset_size) = match platform {
+        UpdatePlatform::MacosArm64 => ("Dragonfly-v26.12.26-macos-arm64.dmg", 52_428_800u64),
+        UpdatePlatform::WindowsX64Setup => {
+            ("Dragonfly-v26.12.26-windows-x64-setup.exe", 48_234_496u64)
+        }
+        UpdatePlatform::WindowsX64Portable => (
+            "Dragonfly-v26.12.26-windows-x64-portable.zip",
+            64_880_640u64,
+        ),
+        UpdatePlatform::IosUniversal => ("Dragonfly-v26.12.26-ios-universal.ipa", 41_943_040u64),
+        UpdatePlatform::LinuxX64 => ("Dragonfly-v26.12.26-linux-x64.AppImage", 55_574_528u64),
+        UpdatePlatform::AndroidMobile | UpdatePlatform::AndroidTvUniversal => {
+            ("Dragonfly-v26.12.26-android-universal.apk", 38_797_312u64)
+        }
+        UpdatePlatform::HarmonyOs => ("Dragonfly-v26.12.26-harmonyos.hap", 36_700_160u64),
+    };
+    let canonical_url = format!(
+        "https://github.com/EventHorizonXT/Dragonfly/releases/download/{latest_tag}/{asset_name}"
+    );
+    let routed_url = selected_route.rewrite_github_url(&canonical_url);
+    let is_skipped = skipped_version.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case(&latest_tag) || s.eq_ignore_ascii_case(&latest_version)
+    });
+
+    UpdateCheckResult {
+        current_version: current_ver,
+        latest_version,
+        latest_tag: latest_tag.clone(),
+        has_update: true,
+        is_skipped,
+        release_notes: "### 更新亮点\n- 新增应用内自动更新引擎，支持 3 条下载线路并行切换与自动故障回退\n- 完整校验 SHA-256 哈希与文件头魔数，确保安装包安全完整\n- 优化跨端播放器缓冲体验与稳定性"
+            .to_string(),
+        published_at: Some("2026-12-26T08:00:00Z".to_string()),
+        html_url: format!("https://github.com/EventHorizonXT/Dragonfly/releases/tag/{latest_tag}"),
+        asset: Some(UpdateAsset {
+            name: asset_name.to_string(),
+            download_url: canonical_url,
+            size: asset_size,
+            sha256: Some(
+                "a3f8c2e19b7d4056e12a8b9c3d4e5f60123456789abcdef0123456789abcdef0".to_string(),
+            ),
+        }),
+        routed_download_url: Some(routed_url),
+        can_direct_download: platform.allows_direct_download(),
+        selected_route,
+        resolved_route: selected_route,
+        checked_at: now_ts,
     }
 }
 
@@ -6716,5 +9020,719 @@ mod playback_continuity_tests {
         guard.arm_seek_guard_at(2_000, 150_000, 600);
         assert!(!guard.should_accept_progress_at(2_400, 91_000));
         assert!(guard.should_accept_progress_at(2_600, 91_000));
+    }
+}
+
+#[cfg(test)]
+mod update_state_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_nsh_version_and_build_code_without_false_positive_update() {
+        let (raw, build, display) =
+            resolve_current_app_version(Some("26.12.25"), Some(2612252), "26.12.25");
+        assert_eq!(raw, "26.12.25");
+        assert_eq!(build, Some(2612252));
+        assert_eq!(display, "v26.12.25_fix1");
+
+        // Compare against release tag v26.12.25_fix1: must NOT report a false update!
+        let current = DragonflyVersion::parse(&raw, build).unwrap();
+        let release = DragonflyVersion::parse("v26.12.25_fix1", None).unwrap();
+        assert_eq!(current, release);
+        assert!(!(release > current));
+
+        // Invalid or missing runtime app_info falls back to CARGO_PKG_VERSION
+        let (fb_raw, fb_build, fb_display) =
+            resolve_current_app_version(Some("1.0.0"), Some(1), "26.12.25");
+        assert_eq!(fb_raw, "26.12.25");
+        assert_eq!(fb_build, None);
+        assert_eq!(fb_display, "v26.12.25");
+    }
+
+    #[test]
+    fn detects_windows_setup_vs_portable_and_ios_runtime_override() {
+        // Runtime iOS override takes precedence so headless mobile tests get IosUniversal
+        assert_eq!(
+            detect_update_platform_for_env(Some(Os::Ios), None, false),
+            UpdatePlatform::IosUniversal
+        );
+        assert_eq!(
+            detect_update_platform_for_env(Some(Os::Android), None, true),
+            UpdatePlatform::AndroidTvUniversal
+        );
+        assert_eq!(
+            detect_update_platform_for_env(Some(Os::Android), None, false),
+            UpdatePlatform::AndroidMobile
+        );
+
+        let base =
+            std::env::temp_dir().join(format!("dragonfly_win_detect_test_{}", std::process::id()));
+        let setup_dir = base.join("setup");
+        let portable_dir = base.join("portable");
+        let empty_dir = base.join("empty");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        std::fs::write(setup_dir.join("Uninstall.exe"), b"MZ").unwrap();
+        std::fs::create_dir_all(portable_dir.join("runtime")).unwrap();
+        std::fs::write(
+            portable_dir.join("runtime").join("dragonfly-javahost.jar"),
+            b"PK",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        assert_eq!(
+            detect_windows_platform_in_dir(Some(&setup_dir)),
+            UpdatePlatform::WindowsX64Setup
+        );
+        assert_eq!(
+            detect_windows_platform_in_dir(Some(&portable_dir)),
+            UpdatePlatform::WindowsX64Portable
+        );
+        assert_eq!(
+            detect_windows_platform_in_dir(Some(&empty_dir)),
+            UpdatePlatform::WindowsX64Setup
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_check_respects_toggle_headless_and_six_hour_cooldown() {
+        let mut prefs = UpdatePreferences::default();
+        assert!(should_auto_check_updates(&prefs, false, 1_000_000));
+        assert!(!should_auto_check_updates(&prefs, true, 1_000_000));
+
+        prefs.last_checked_at = Some(1_000_000);
+        assert!(!should_auto_check_updates(
+            &prefs,
+            false,
+            1_000_000 + 21_599
+        ));
+        assert!(should_auto_check_updates(&prefs, false, 1_000_000 + 21_600));
+
+        prefs.auto_check = false;
+        assert!(!should_auto_check_updates(
+            &prefs,
+            false,
+            1_000_000 + 86_400
+        ));
+    }
+
+    #[test]
+    fn headless_simulated_check_honors_route_and_ios_direct_download_flag() {
+        let mac_res = headless_simulated_check_result(
+            "v26.12.25_fix1",
+            UpdatePlatform::MacosArm64,
+            UpdateDownloadRoute::GhProxyCom,
+            None,
+            1_735_000_000,
+        );
+        assert!(mac_res.has_update);
+        assert!(mac_res.can_direct_download);
+        assert!(
+            mac_res
+                .routed_download_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://gh-proxy.com/https://github.com/")
+        );
+
+        let ios_direct = headless_simulated_check_result(
+            "v26.12.25_fix1",
+            UpdatePlatform::IosUniversal,
+            UpdateDownloadRoute::GithubDirect,
+            None,
+            1_735_000_000,
+        );
+        assert!(ios_direct.has_update);
+        assert!(!ios_direct.can_direct_download);
+        assert!(
+            ios_direct
+                .routed_download_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://github.com/")
+        );
+        assert!(ios_direct.asset.as_ref().unwrap().name.ends_with(".ipa"));
+    }
+
+    #[test]
+    fn fresh_check_clears_completed_progress_when_asset_changes_but_preserves_matching_or_active() {
+        let newer_result = headless_simulated_check_result(
+            "v26.12.25_fix1",
+            UpdatePlatform::MacosArm64,
+            UpdateDownloadRoute::GhProxyCom,
+            None,
+            1_735_000_000,
+        );
+        let matching_name = newer_result.asset.as_ref().unwrap().name.clone();
+
+        let completed_old = UpdateDownloadProgress {
+            state: UpdateDownloadState::Completed,
+            asset_name: "Dragonfly-v26.12.25-macos-arm64.dmg".to_string(),
+            ..Default::default()
+        };
+        assert!(should_clear_download_progress_for_check(
+            &completed_old,
+            &newer_result
+        ));
+
+        let completed_same = UpdateDownloadProgress {
+            state: UpdateDownloadState::Completed,
+            asset_name: matching_name,
+            ..Default::default()
+        };
+        assert!(!should_clear_download_progress_for_check(
+            &completed_same,
+            &newer_result
+        ));
+
+        let failed = UpdateDownloadProgress {
+            state: UpdateDownloadState::Failed,
+            asset_name: "Dragonfly-v26.12.26-macos-arm64.dmg".to_string(),
+            ..Default::default()
+        };
+        assert!(should_clear_download_progress_for_check(
+            &failed,
+            &newer_result
+        ));
+
+        let active = UpdateDownloadProgress {
+            state: UpdateDownloadState::Downloading,
+            asset_name: "Dragonfly-v26.12.25-macos-arm64.dmg".to_string(),
+            ..Default::default()
+        };
+        assert!(!should_clear_download_progress_for_check(
+            &active,
+            &newer_result
+        ));
+    }
+
+    #[test]
+    fn b02_routed_browser_url_blocks_mirror_without_trusted_official_sha256() {
+        let mut res = headless_simulated_check_result(
+            "v26.12.25_fix1",
+            UpdatePlatform::IosUniversal,
+            UpdateDownloadRoute::GhProxyCom,
+            None,
+            1_735_000_000,
+        );
+        // With trusted official SHA-256 -> mirror routing allowed
+        assert!(
+            resolve_routed_browser_url(&res, UpdateDownloadRoute::GhProxyCom)
+                .starts_with("https://gh-proxy.com/https://github.com/")
+        );
+        // Without official SHA-256 -> strictly official GitHub Releases page ONLY!
+        if let Some(ref mut asset) = res.asset {
+            asset.sha256 = None;
+        }
+        res.can_direct_download = false;
+        assert_eq!(
+            resolve_routed_browser_url(&res, UpdateDownloadRoute::GhProxyCom),
+            res.html_url
+        );
+        assert_eq!(
+            resolve_routed_browser_url(&res, UpdateDownloadRoute::GhProxyNet),
+            res.html_url
+        );
+    }
+
+    #[test]
+    fn h08_live_load_vs_exit_serialization_prevents_leaked_backend_and_preserves_newer_vod() {
+        let rt_tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt_tokio.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_h08_test_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            let logs = RollingLogStore::open(tmp.join("test.log")).unwrap();
+            let ctrl = PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(storage.clone()),
+            );
+            let player = Arc::new(AsyncMutex::new(ctrl));
+            let stream_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (tx, mut rx) = mpsc::unbounded_channel::<PlaybackCommand>();
+            let player_w = Arc::clone(&player);
+            let gen_w = Arc::clone(&stream_gen);
+            let worker = tokio::spawn(async move {
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        PlaybackCommand::PauseAndFlush {
+                            expected_gen,
+                            is_live_leave,
+                            reply,
+                        } => {
+                            let mut c = player_w.lock().await;
+                            let applied =
+                                if gen_w.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+                                {
+                                    if is_live_leave {
+                                        let _ = c.pause().await;
+                                    } else {
+                                        let _ = c.pause_and_flush().await;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
+                            let _ = reply.send((applied, c.state(), c.position_ms(), Vec::new()));
+                        }
+                        PlaybackCommand::Barrier { reply } => {
+                            let _ = reply.send(());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let runtime = Arc::new(StoreRuntime {
+                storage,
+                logs,
+                epg_cache: Arc::new(EpgCache::new()),
+                epg_templates: std::sync::Mutex::new(Vec::new()),
+                epg_commit_lock: std::sync::Mutex::new(()),
+                player,
+                playback_cmd_tx: tx,
+                playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+                stream_gen,
+                progress_guard: NativeProgressGuard::new(),
+                media_proxy: None,
+                backend_name: "headless".to_string(),
+                demo_url: AsyncMutex::new(None),
+                lan_push_handle: AsyncMutex::new(None),
+                spider_pool: std::sync::Mutex::new(HashMap::new()),
+                storage_open_warning: None,
+                repo_gen: std::sync::atomic::AtomicU64::new(1),
+                play_seq: std::sync::atomic::AtomicU64::new(0),
+                live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
+                live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+                live_source_epoch: std::sync::atomic::AtomicU64::new(0),
+                live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
+                live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
+                cloud_qr_active_seq: std::sync::atomic::AtomicU64::new(0),
+                cloud_qr_commit_lock: Arc::new(std::sync::Mutex::new(())),
+                cloud_qr_abort: std::sync::Mutex::new(None),
+                video_host_mount_gen: std::sync::atomic::AtomicU64::new(0),
+                update_check_seq: std::sync::atomic::AtomicU64::new(0),
+                update_silent_in_flight: std::sync::atomic::AtomicBool::new(false),
+                update_manager: UpdateDownloadManager::new(),
+                update_download_seq: std::sync::atomic::AtomicU64::new(0),
+                update_active_task_id: std::sync::Mutex::new(None),
+                update_headless_cancel: std::sync::Mutex::new(None),
+                update_prefs_save_seq: std::sync::atomic::AtomicU64::new(0),
+                update_prefs_save_lock: AsyncMutex::new(()),
+                kv_save_lock: AsyncMutex::new(()),
+                kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
+                danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+
+            // Case A: Exit arrives at a barrier BEFORE worker enters try_claim_live_load -> worker aborts cleanly!
+            let seq_a = runtime.begin_live_request();
+            let (_next_a, teardown_a) = runtime.invalidate_and_take_live_teardown();
+            assert!(teardown_a.is_none());
+            {
+                let _ctrl = runtime.player.lock().await;
+                assert!(runtime.try_claim_live_load(1, seq_a).is_none());
+                assert_eq!(_ctrl.state(), PlayerState::Idle);
+            }
+
+            // Case B: Worker claims live load & loads backend BEFORE exit arrives ->
+            // exit MUST see controller_is_live=true with the exact claimed_gen and pause it!
+            let seq_b = runtime.begin_live_request();
+            let claimed_b = {
+                let mut ctrl = runtime.player.lock().await;
+                let (g, prev) = runtime.try_claim_live_load(1, seq_b).expect("claim live");
+                assert!(!prev);
+                ctrl.load_live(PlayableStream {
+                    url: "http://127.0.0.1:9/live.m3u8".into(),
+                    headers: HashMap::new(),
+                    subtitles: Vec::new(),
+                    danmaku: Vec::new(),
+                    is_live: true,
+                })
+                .unwrap();
+                assert_eq!(ctrl.state(), PlayerState::Playing);
+                g
+            };
+            let (_next_b, teardown_b) = runtime.invalidate_and_take_live_teardown();
+            assert_eq!(teardown_b, Some(claimed_b));
+            let (ptx, prx) = oneshot::channel();
+            runtime
+                .playback_cmd_tx
+                .send(PlaybackCommand::PauseAndFlush {
+                    expected_gen: claimed_b,
+                    is_live_leave: true,
+                    reply: ptx,
+                })
+                .unwrap();
+            let (applied, state_after, _, _) = prx.await.unwrap();
+            assert!(applied);
+            assert_eq!(state_after, PlayerState::Paused);
+
+            // Case B2 (R5-02): Live A playing -> Live B synchronously rejected before replacement ->
+            // retained Live A MUST keep live teardown ownership at genB for BOTH Back and standby!
+            for _exit_kind in ["back", "standby"] {
+                let seq_a_live = runtime.begin_live_request();
+                {
+                    let mut ctrl = runtime.player.lock().await;
+                    let (_ga, _) = runtime
+                        .try_claim_live_load(1, seq_a_live)
+                        .expect("claim live A");
+                    ctrl.load_live(PlayableStream {
+                        url: "http://127.0.0.1:9/live_a.m3u8".into(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: true,
+                    })
+                    .unwrap();
+                    assert_eq!(ctrl.state(), PlayerState::Playing);
+                }
+                // Attempt replacement with invalid empty URL B -> load_live fails while Live A stays active!
+                let seq_b_fail = runtime.begin_live_request();
+                let failed_gen = {
+                    let mut ctrl = runtime.player.lock().await;
+                    let (gb, prev_was_live) = runtime
+                        .try_claim_live_load(1, seq_b_fail)
+                        .expect("claim live B");
+                    assert!(prev_was_live);
+                    let err = ctrl.load_live(PlayableStream {
+                        url: "".into(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: true,
+                    });
+                    assert!(err.is_err());
+                    let retained = ctrl.current_stream().is_some_and(|s| s.is_live);
+                    assert!(retained);
+                    runtime.reconcile_failed_live_load(gb, prev_was_live, retained);
+                    gb
+                };
+                let (_next_after_fail, teardown_after_fail) =
+                    runtime.invalidate_and_take_live_teardown();
+                assert_eq!(
+                    teardown_after_fail,
+                    Some(failed_gen),
+                    "R5-02: failed replacement must preserve teardown ownership for retained Live A"
+                );
+                let (ftx, frx) = oneshot::channel();
+                runtime
+                    .playback_cmd_tx
+                    .send(PlaybackCommand::PauseAndFlush {
+                        expected_gen: failed_gen,
+                        is_live_leave: true,
+                        reply: ftx,
+                    })
+                    .unwrap();
+                let (fail_applied, fail_state, _, _) = frx.await.unwrap();
+                assert!(fail_applied);
+                assert_eq!(fail_state, PlayerState::Paused);
+            }
+
+            // Case C0 (R6-01): Live A playing -> local VOD handoff synchronously rejected BEFORE
+            // replacement -> Live A MUST retain its exact teardown ownership & generation so BOTH
+            // Back and standby still pause Live A cleanly!
+            for _exit_kind in ["back", "standby"] {
+                let seq_vod_fail = runtime.begin_live_request();
+                let live_gen = {
+                    let mut ctrl = runtime.player.lock().await;
+                    let (gl, _) = runtime
+                        .try_claim_live_load(1, seq_vod_fail)
+                        .expect("claim live before failed VOD handoff");
+                    ctrl.load_live(PlayableStream {
+                        url: "http://127.0.0.1:9/live_before_bad_vod.m3u8".into(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: true,
+                    })
+                    .unwrap();
+                    assert_eq!(ctrl.state(), PlayerState::Playing);
+                    gl
+                };
+                // Attempt rejected local VOD replacement (empty URL fails before backend replacement)
+                {
+                    let mut ctrl = runtime.player.lock().await;
+                    let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                    let vod_err = ctrl
+                        .load_vod(
+                            PlaybackSession {
+                                site_key: "local_file".into(),
+                                vod_id: "".into(),
+                                title: "Bad Local".into(),
+                                poster: None,
+                                play_flag: "本地文件".into(),
+                                episode_index: 0,
+                                episode_name: "Bad Local".into(),
+                                intro_skip_ms: 0,
+                                outro_skip_ms: 0,
+                            },
+                            PlayableStream {
+                                url: "".into(),
+                                headers: HashMap::new(),
+                                subtitles: Vec::new(),
+                                danmaku: Vec::new(),
+                                is_live: false,
+                            },
+                            0,
+                            0,
+                        )
+                        .await;
+                    assert!(vod_err.is_err());
+                    if vod_err.is_ok()
+                        || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
+                    {
+                        runtime.commit_vod_stream_claim();
+                    }
+                    assert!(ctrl.current_stream().is_some_and(|s| s.is_live));
+                }
+                let (_next_after_bad_vod, teardown_after_bad_vod) =
+                    runtime.invalidate_and_take_live_teardown();
+                assert_eq!(
+                    teardown_after_bad_vod,
+                    Some(live_gen),
+                    "R6-01: rejected local VOD handoff must preserve Live teardown owner & gen"
+                );
+                let (vtx, vrx) = oneshot::channel();
+                runtime
+                    .playback_cmd_tx
+                    .send(PlaybackCommand::PauseAndFlush {
+                        expected_gen: live_gen,
+                        is_live_leave: true,
+                        reply: vtx,
+                    })
+                    .unwrap();
+                let (v_applied, v_state, _, _) = vrx.await.unwrap();
+                assert!(v_applied);
+                assert_eq!(v_state, PlayerState::Paused);
+            }
+
+            // Case C (H08 + R6-01): Live is playing -> local VOD succeeds & commits via
+            // `commit_vod_stream_claim()` BEFORE UI clears `player_is_live` -> calling the REAL
+            // `invalidate_and_take_live_teardown()` MUST return `None`, AND even a pre-captured
+            // stale `PauseAndFlush` targeting the old live gen is rejected so VOD stays Playing!
+            let seq_c = runtime.begin_live_request();
+            let old_live_gen_c = {
+                let mut ctrl = runtime.player.lock().await;
+                let (gc, _) = runtime.try_claim_live_load(1, seq_c).expect("claim live C");
+                ctrl.load_live(PlayableStream {
+                    url: "http://127.0.0.1:9/live_c.m3u8".into(),
+                    headers: HashMap::new(),
+                    subtitles: Vec::new(),
+                    danmaku: Vec::new(),
+                    is_live: true,
+                })
+                .unwrap();
+                gc
+            };
+            let vod_gen = {
+                let mut ctrl = runtime.player.lock().await;
+                ctrl.load_vod(
+                    PlaybackSession {
+                        site_key: "demo".into(),
+                        vod_id: "1".into(),
+                        title: "Movie".into(),
+                        poster: None,
+                        play_flag: "HD".into(),
+                        episode_index: 0,
+                        episode_name: "EP1".into(),
+                        intro_skip_ms: 0,
+                        outro_skip_ms: 0,
+                    },
+                    PlayableStream {
+                        url: "http://127.0.0.1:9/vod.m3u8".into(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: false,
+                    },
+                    0,
+                    60_000,
+                )
+                .await
+                .unwrap();
+                runtime.commit_vod_stream_claim()
+            };
+            assert!(vod_gen > claimed_b);
+            assert_ne!(vod_gen, old_live_gen_c);
+            let (_next_c, teardown_after_vod) = runtime.invalidate_and_take_live_teardown();
+            assert_eq!(
+                teardown_after_vod, None,
+                "H08: teardown after VOD claim must NEVER return VOD stream_gen!"
+            );
+            // Even a stale PauseAndFlush queued with old_live_gen_c right before commit is ignored:
+            let (stx, srx) = oneshot::channel();
+            runtime
+                .playback_cmd_tx
+                .send(PlaybackCommand::PauseAndFlush {
+                    expected_gen: old_live_gen_c,
+                    is_live_leave: true,
+                    reply: stx,
+                })
+                .unwrap();
+            let (stale_applied, _, _, _) = srx.await.unwrap();
+            assert!(!stale_applied);
+            {
+                let ctrl = runtime.player.lock().await;
+                assert_eq!(ctrl.state(), PlayerState::Playing);
+                assert!(ctrl.current_stream().is_some_and(|s| !s.is_live));
+            }
+
+            // H07: Committed EPG epoch stays at source A while source B is pending; delayed A DIYP
+            // response arriving AFTER source B commits MUST NOT pollute B's cleared EPG cache!
+            let epg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let epg_addr = epg_listener.local_addr().unwrap();
+            let epg_entered = Arc::new(tokio::sync::Notify::new());
+            let epg_release = Arc::new(tokio::sync::Notify::new());
+            let epg_ent_srv = Arc::clone(&epg_entered);
+            let epg_rel_srv = Arc::clone(&epg_release);
+            let epg_srv = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut s, _)) = epg_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    epg_ent_srv.notify_one();
+                    epg_rel_srv.notified().await;
+                    let body = r#"{"channel_name":"CCTV-1","date":"2026-12-26","epg_data":[{"start":"19:00","end":"20:00","title":"Source A Stale Show"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            let epoch_a = runtime.commit_epg_snapshot(PreparedEpgSnapshot {
+                templates: vec![format!("http://{epg_addr}/epg?ch={{name}}&date={{date}}")],
+                xmltv_payload: None,
+            });
+            // Source B starts fetching -> committed epoch MUST STILL equal epoch_a!
+            let (cat_seq_b, guard_b) = runtime.begin_live_catalog_load();
+            assert_eq!(runtime.current_live_source_epoch(), epoch_a);
+            let rt_epg_q = Arc::clone(&runtime);
+            let ch_a = LiveChannel {
+                group: "央视频道".into(),
+                name: "CCTV-1".into(),
+                tvg_id: Some("CCTV-1".into()),
+                tvg_name: None,
+                tvg_logo: None,
+                urls: vec!["http://127.0.0.1:9/a.m3u8".into()],
+                headers: HashMap::new(),
+            };
+            let delayed_epg_task = tokio::spawn(async move {
+                rt_epg_q
+                    .query_channel_epg(&ch_a, false, "2026-12-26", 1798284600, epoch_a)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), epg_entered.notified())
+                .await
+                .expect("DIYP EPG request should reach mock server");
+            // Source B commits BEFORE source A's delayed DIYP reply arrives
+            drop(guard_b);
+            let epoch_b = runtime.commit_epg_snapshot(PreparedEpgSnapshot {
+                templates: Vec::new(),
+                xmltv_payload: None,
+            });
+            assert!(epoch_b > epoch_a);
+            assert!(cat_seq_b >= 1);
+            epg_release.notify_waiters();
+            let (stale_curr, stale_next) = delayed_epg_task.await.unwrap();
+            assert!(stale_curr.is_none() && stale_next.is_none());
+            assert!(
+                runtime
+                    .epg_cache
+                    .get_programs("2026-12-26", "CCTV-1")
+                    .is_empty(),
+                "H07: delayed source-A DIYP reply must NOT insert into committed source-B cache"
+            );
+            epg_srv.abort();
+
+            // L03 + R3-02: Real held remote playlist HTTP fetch + exit before resolve + real empty
+            // `.m3u` local import failure superseding it releases `live_catalog_loading` cleanly!
+            let pl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let pl_addr = pl_listener.local_addr().unwrap();
+            let pl_entered = Arc::new(tokio::sync::Notify::new());
+            let pl_release = Arc::new(tokio::sync::Notify::new());
+            let pl_ent_srv = Arc::clone(&pl_entered);
+            let pl_rel_srv = Arc::clone(&pl_release);
+            let pl_srv = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut s, _)) = pl_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    pl_ent_srv.notify_one();
+                    pl_rel_srv.notified().await;
+                    let body = "#EXTM3U\n#EXTINF:-1 group-title=\"Held\",HeldChannel\nhttp://127.0.0.1:9/h.m3u8\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            let (remote_seq, remote_guard) = runtime.begin_live_catalog_load();
+            let remote_url = format!("http://{pl_addr}/live.m3u");
+            let remote_fetch = tokio::spawn(async move {
+                let _g = remote_guard;
+                fetch_playlist_with_headers(&remote_url, None, &HashMap::new(), Duration::from_secs(5)).await
+            });
+            tokio::time::timeout(Duration::from_secs(3), pl_entered.notified())
+                .await
+                .expect("held catalog fetch should reach mock server");
+            // Exit Live BEFORE remote fetch resolves -> remote_seq is NOT cancelled and still holds loading!
+            let _ = runtime.invalidate_and_take_live_teardown();
+            assert_eq!(
+                runtime
+                    .live_catalog_seq
+                    .load(std::sync::atomic::Ordering::Acquire),
+                remote_seq
+            );
+            // Now drop a REAL empty local `.m3u` file superseding remote fetch -> parse_playlist("") fails ->
+            // guard drops -> `live_catalog_loading` MUST return to false immediately!
+            let empty_m3u = tmp.join("empty.m3u");
+            std::fs::write(&empty_m3u, "").unwrap();
+            {
+                let (_local_seq, _local_guard) = runtime.begin_live_catalog_load();
+                let parsed = std::fs::read_to_string(&empty_m3u)
+                    .map_err(|e| e.to_string())
+                    .and_then(|txt| parse_playlist(&txt).map_err(|e| e.to_string()));
+                assert!(parsed.is_err());
+            }
+            assert!(
+                !runtime
+                    .live_catalog_loading
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "R3-02: real empty local M3U import error must release live_catalog_loading so re-entry retries"
+            );
+            pl_release.notify_waiters();
+            assert!(remote_fetch.await.unwrap().is_ok());
+            pl_srv.abort();
+
+            // L03: Exercise REAL production KV key (`KV_LIVE_AUTO_PLAY` = "live_auto_play") and
+            // production serializer/parser (`format_live_auto_play_kv` / `parse_live_auto_play_kv`)
+            // across cold SQLite storage reopen!
+            runtime
+                .storage
+                .set_kv(KV_LIVE_AUTO_PLAY, format_live_auto_play_kv(false))
+                .await
+                .unwrap();
+            drop(runtime);
+            let reopened = Storage::open(tmp.join("test.db")).unwrap();
+            let raw_val = reopened.get_kv(KV_LIVE_AUTO_PLAY).await.unwrap();
+            assert_eq!(raw_val.as_deref(), Some("false"));
+            assert!(!parse_live_auto_play_kv(raw_val.as_deref()));
+
+            worker.abort();
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
     }
 }

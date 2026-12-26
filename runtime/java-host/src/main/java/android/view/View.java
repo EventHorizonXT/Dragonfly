@@ -41,6 +41,8 @@ public class View {
     private int id = -1;
     private int visibility = VISIBLE;
     private Object tag;
+    private Drawable background;
+    private int paddingLeft, paddingTop, paddingRight, paddingBottom;
     private ViewGroup.LayoutParams layoutParams;
 
     public View(Context context) {
@@ -55,9 +57,16 @@ public class View {
     public void setTag(Object tag) { this.tag = tag; }
     public Object getTag() { return tag; }
     public void setBackgroundColor(int color) {}
-    public void setBackground(Drawable d) {}
-    public void setBackgroundDrawable(Drawable d) {}
-    public void setPadding(int l, int t, int r, int b) {}
+    public void setBackground(Drawable d) { this.background = d; }
+    public void setBackgroundDrawable(Drawable d) { this.background = d; }
+    public Drawable getBackground() { return background; }
+    public void setPadding(int l, int t, int r, int b) {
+        this.paddingLeft = l; this.paddingTop = t; this.paddingRight = r; this.paddingBottom = b;
+    }
+    public int getPaddingLeft() { return paddingLeft; }
+    public int getPaddingTop() { return paddingTop; }
+    public int getPaddingRight() { return paddingRight; }
+    public int getPaddingBottom() { return paddingBottom; }
     public void setLayoutParams(ViewGroup.LayoutParams lp) { this.layoutParams = lp; }
     public ViewGroup.LayoutParams getLayoutParams() { return layoutParams; }
     public void setOnClickListener(OnClickListener l) {}

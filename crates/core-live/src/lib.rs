@@ -731,4 +731,36 @@ http://live.example.com/c1.m3u8?tok=a$b&x=1$高清线路
 
         server.abort();
     }
+
+    #[test]
+    fn epg_clear_all_evicts_old_source_aliases_h07() {
+        let cache = EpgCache::new();
+        let xml_a = r#"<tv>
+            <channel id="srcA_id"><display-name>SharedName</display-name></channel>
+            <programme start="20261221190000 +0800" stop="20261221200000 +0800" channel="srcA_id">
+                <title>Old Source Show</title>
+            </programme>
+        </tv>"#;
+        cache.insert_xmltv("2026-12-21", parse_xmltv(xml_a).unwrap());
+        assert_eq!(cache.get_programs("2026-12-21", "SharedName").len(), 1);
+
+        // H07: clear_all() must wipe BOTH dates and aliases so a reused channel ID in source B
+        // cannot resolve through source A's stale display-name alias!
+        cache.clear_all();
+        let xml_b = r#"<tv>
+            <channel id="srcA_id"><display-name>CompletelyDifferentChannel</display-name></channel>
+            <programme start="20261221190000 +0800" stop="20261221200000 +0800" channel="srcA_id">
+                <title>New Source Show</title>
+            </programme>
+        </tv>"#;
+        cache.insert_xmltv("2026-12-21", parse_xmltv(xml_b).unwrap());
+        assert!(
+            cache.get_programs("2026-12-21", "SharedName").is_empty(),
+            "stale alias from source A must not hijack reused channel id in source B"
+        );
+        assert_eq!(
+            cache.get_programs("2026-12-21", "CompletelyDifferentChannel")[0].title,
+            "New Source Show"
+        );
+    }
 }

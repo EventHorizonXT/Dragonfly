@@ -13,9 +13,45 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$APP_ROOT/../.." && pwd)"
-VER="${1:-v26.12.25}"
+# M12: Parse single source of truth from app/build.gradle only when CLI version args are omitted
+# (supports single-quoted, double-quoted, and unquoted Groovy defaults cleanly).
+read_gradle_default() {
+  python3 - "$APP_ROOT/app/build.gradle" "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+prop = sys.argv[2]
+m = re.search(
+    rf"project\.hasProperty\(\s*['\"]{re.escape(prop)}['\"]\s*\)[^\n]*?:\s*(?:['\"]([^'\"]+)['\"]|([0-9]+))",
+    text,
+)
+if m:
+    print(m.group(1) or m.group(2))
+PY
+}
+
+if [[ -n "${1:-}" ]]; then
+  VER="$1"
+else
+  GRADLE_VER_NAME="$(read_gradle_default dragonflyVersionName)"
+  if [[ -z "$GRADLE_VER_NAME" ]]; then
+    echo "FAIL: Could not read default dragonflyVersionName from $APP_ROOT/app/build.gradle" >&2
+    exit 1
+  fi
+  VER="v${GRADLE_VER_NAME}"
+fi
 VER_NAME="${VER#v}"
-VER_CODE="${2:-2612251}"
+
+if [[ -n "${2:-}" ]]; then
+  VER_CODE="$2"
+else
+  GRADLE_VER_CODE="$(read_gradle_default dragonflyVersionCode)"
+  if [[ -z "$GRADLE_VER_CODE" ]]; then
+    echo "FAIL: Could not read default dragonflyVersionCode from $APP_ROOT/app/build.gradle" >&2
+    exit 1
+  fi
+  VER_CODE="$GRADLE_VER_CODE"
+fi
+echo "Building Dragonfly Android APKs: versionName=${VER_NAME}, versionCode=${VER_CODE} (tag=${VER})"
 
 SDK="${ANDROID_HOME:-/Volumes/HarmonySSD/DevWorkspace/Toolchains/android-sdk}"
 NDK27="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
@@ -166,6 +202,15 @@ cp "$APP_ROOT/app/build/outputs/apk/tv/release/app-tv-release.apk" "$TV_APK"
 echo "=== Badging Verification ==="
 for apk in "$MOBILE_APK" "$TV_APK"; do
   echo "--- $apk ($(du -h "$apk" | cut -f1)) ---"
-  "$AAPT2" dump badging "$apk" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|leanback|application-label"
+  BADGING="$("$AAPT2" dump badging "$apk")"
+  echo "$BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|leanback|application-label"
+  if ! echo "$BADGING" | grep -q "versionCode='${VER_CODE}'"; then
+    echo "FAIL: $apk versionCode mismatch (expected ${VER_CODE})" >&2
+    exit 1
+  fi
+  if ! echo "$BADGING" | grep -q "versionName='${VER_NAME}'"; then
+    echo "FAIL: $apk versionName mismatch (expected ${VER_NAME})" >&2
+    exit 1
+  fi
 done
 echo "UNIVERSAL_ANDROID_APKS_READY"

@@ -112,6 +112,73 @@ export interface SyncReport {
   merged_site_rules: number;
 }
 
+export type UpdateDownloadRoute = 'gh_proxy_com' | 'gh_proxy_net' | 'github_direct';
+
+export type UpdateDownloadState =
+  | 'queued'
+  | 'downloading'
+  | 'verifying'
+  | 'switching_route'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface UpdatePreferences {
+  download_route: UpdateDownloadRoute;
+  auto_check: boolean;
+  skipped_version: string | null;
+  last_checked_at: number | null;
+}
+
+export interface UpdateAsset {
+  name: string;
+  download_url: string;
+  size: number;
+  sha256: string | null;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  is_skipped: boolean;
+  release_notes: string;
+  published_at: string | null;
+  html_url: string;
+  asset: UpdateAsset | null;
+  routed_download_url: string | null;
+  can_direct_download: boolean;
+  selected_route: UpdateDownloadRoute;
+  resolved_route: UpdateDownloadRoute;
+  checked_at: number;
+}
+
+export interface UpdateRouteAttempt {
+  route: UpdateDownloadRoute;
+  succeeded: boolean;
+  failure_kind: string | null;
+  message: string;
+  elapsed_ms: number;
+}
+
+export interface UpdateDownloadProgress {
+  task_id: number;
+  state: UpdateDownloadState;
+  selected_route: UpdateDownloadRoute;
+  active_route: UpdateDownloadRoute;
+  asset_name: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bytes_per_sec: number;
+  saved_path: string | null;
+  verified_sha256: string | null;
+  cache_hit: boolean;
+  status_message: string;
+  error: string | null;
+  attempts: UpdateRouteAttempt[];
+}
+
 function unwrap<T>(rawJson: string): T {
   const parsed = JSON.parse(rawJson) as FfiEnvelope<T>;
   if (!parsed.ok || parsed.data === undefined) {
@@ -168,5 +235,56 @@ export class OmniBoxBridge {
   static async syncWebDav(configJson: string, deviceId: string = 'omnibox-harmony'): Promise<SyncReport> {
     const raw = await omniboxNative.syncWebDav(configJson, deviceId);
     return unwrap<SyncReport>(raw);
+  }
+
+  static async updateGetPrefs(): Promise<UpdatePreferences> {
+    const raw = await omniboxNative.updateGetPrefs();
+    return unwrap<UpdatePreferences>(raw);
+  }
+
+  static async updateSetPrefs(prefs: UpdatePreferences): Promise<UpdatePreferences> {
+    const raw = await omniboxNative.updateSetPrefs(JSON.stringify(prefs));
+    return unwrap<UpdatePreferences>(raw);
+  }
+
+  static async updateCheck(
+    currentVersion: string,
+    buildCode: number,
+    platform: string,
+    routeOverride?: UpdateDownloadRoute
+  ): Promise<UpdateCheckResult> {
+    const safeBuildCode = Number.isFinite(buildCode) && buildCode > 0 ? Math.floor(buildCode) : 0;
+    const raw = await omniboxNative.updateCheck(
+      currentVersion,
+      safeBuildCode,
+      platform,
+      routeOverride ?? ''
+    );
+    return unwrap<UpdateCheckResult>(raw);
+  }
+
+  static async updateStartDownload(
+    asset: UpdateAsset,
+    destDir: string,
+    routeOverride?: UpdateDownloadRoute
+  ): Promise<UpdateDownloadProgress> {
+    const raw = await omniboxNative.updateStartDownload(
+      JSON.stringify(asset),
+      destDir,
+      routeOverride ?? ''
+    );
+    return unwrap<UpdateDownloadProgress>(raw);
+  }
+
+  static async updatePollDownload(taskId: number): Promise<UpdateDownloadProgress> {
+    const safeTaskId = Number.isFinite(taskId) && taskId > 0 ? Math.floor(taskId) : 0;
+    const raw = await omniboxNative.updatePollDownload(safeTaskId);
+    return unwrap<UpdateDownloadProgress>(raw);
+  }
+
+  static async updateCancelDownload(taskId: number): Promise<UpdateDownloadProgress> {
+    const safeTaskId = Number.isFinite(taskId) && taskId > 0 ? Math.floor(taskId) : 0;
+    const raw = await omniboxNative.updateCancelDownload(safeTaskId);
+    return unwrap<UpdateDownloadProgress>(raw);
   }
 }

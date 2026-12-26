@@ -141,10 +141,20 @@ public final class LocalProxyHost {
             Headers respHeaders = ex.getResponseHeaders();
             respHeaders.set("Content-Type", mime);
             respHeaders.set("Access-Control-Allow-Origin", "*");
+            long explicitContentLen = -1L;
             if (res.length >= 4 && res[3] instanceof Map<?, ?> hdrMap) {
                 for (Map.Entry<?, ?> e : hdrMap.entrySet()) {
                     if (e.getKey() != null && e.getValue() != null) {
-                        respHeaders.set(String.valueOf(e.getKey()), String.valueOf(e.getValue()));
+                        String k = String.valueOf(e.getKey());
+                        String v = String.valueOf(e.getValue());
+                        if ("content-length".equalsIgnoreCase(k)) {
+                            try {
+                                explicitContentLen = Long.parseLong(v.trim());
+                            } catch (NumberFormatException ignored) {
+                            }
+                            continue;
+                        }
+                        respHeaders.set(k, v);
                     }
                 }
             }
@@ -155,12 +165,14 @@ public final class LocalProxyHost {
                 return;
             }
             if (bodyObj instanceof byte[] bytes) {
+                maybeNormalizeHlsContentType(respHeaders, mime, bytes);
                 ex.sendResponseHeaders(status, bytes.length);
                 try (OutputStream os = ex.getResponseBody()) {
                     os.write(bytes);
                 }
             } else if (bodyObj instanceof String str) {
                 byte[] bytes = str.getBytes(StandardCharsets.UTF_8);
+                maybeNormalizeHlsContentType(respHeaders, mime, bytes);
                 ex.sendResponseHeaders(status, bytes.length);
                 try (OutputStream os = ex.getResponseBody()) {
                     os.write(bytes);
@@ -168,14 +180,18 @@ public final class LocalProxyHost {
             } else if (bodyObj instanceof InputStream is) {
                 if (is instanceof ByteArrayInputStream bais) {
                     byte[] bytes = bais.readAllBytes();
+                    maybeNormalizeHlsContentType(respHeaders, mime, bytes);
                     ex.sendResponseHeaders(status, bytes.length);
                     try (OutputStream os = ex.getResponseBody()) {
                         os.write(bytes);
                     }
                 } else {
-                    ex.sendResponseHeaders(status, 0);
+                    if ("m3u8".equalsIgnoreCase(params.get("do")) && isGenericMime(mime)) {
+                        respHeaders.set("Content-Type", "application/vnd.apple.mpegurl");
+                    }
+                    ex.sendResponseHeaders(status, explicitContentLen > 0 ? explicitContentLen : 0);
                     try (InputStream in = is; OutputStream os = ex.getResponseBody()) {
-                        byte[] buf = new byte[16384];
+                        byte[] buf = new byte[128 * 1024];
                         int n;
                         while ((n = in.read(buf)) > 0) {
                             os.write(buf, 0, n);
@@ -184,6 +200,7 @@ public final class LocalProxyHost {
                 }
             } else {
                 byte[] bytes = String.valueOf(bodyObj).getBytes(StandardCharsets.UTF_8);
+                maybeNormalizeHlsContentType(respHeaders, mime, bytes);
                 ex.sendResponseHeaders(status, bytes.length);
                 try (OutputStream os = ex.getResponseBody()) {
                     os.write(bytes);
@@ -229,6 +246,35 @@ public final class LocalProxyHost {
         ex.sendResponseHeaders(200, qr.pngBytes.length);
         try (OutputStream os = ex.getResponseBody()) {
             os.write(qr.pngBytes);
+        }
+    }
+
+    private static boolean isGenericMime(String mime) {
+        if (mime == null || mime.isEmpty()) return true;
+        String low = mime.toLowerCase(java.util.Locale.ROOT);
+        return low.startsWith("application/octet-stream")
+                || low.startsWith("text/plain")
+                || low.startsWith("text/html");
+    }
+
+    private static void maybeNormalizeHlsContentType(Headers respHeaders, String mime, byte[] bytes) {
+        if (!isGenericMime(mime) || bytes == null || bytes.length < 7) return;
+        int off = 0;
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            off = 3;
+        }
+        while (off < bytes.length && (bytes[off] == ' ' || bytes[off] == '\t' || bytes[off] == '\r' || bytes[off] == '\n')) {
+            off++;
+        }
+        if (off + 7 <= bytes.length
+                && bytes[off] == '#'
+                && bytes[off + 1] == 'E'
+                && bytes[off + 2] == 'X'
+                && bytes[off + 3] == 'T'
+                && bytes[off + 4] == 'M'
+                && bytes[off + 5] == '3'
+                && bytes[off + 6] == 'U') {
+            respHeaders.set("Content-Type", "application/vnd.apple.mpegurl");
         }
     }
 

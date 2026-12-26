@@ -8,6 +8,8 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.util.TypedValue;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,6 +44,7 @@ import dev.dragonfly.android.core.HttpClients;
 import dev.dragonfly.android.core.LocalProxyServer;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
+import dev.dragonfly.android.ui.Theme;
 
 /**
  * Factory and helper for Dragonfly Android playback engines:
@@ -56,6 +59,14 @@ public final class ExoPlayerHolder {
     private static final String KEY_ENGINE = "player_engine";
     private static final String KEY_DECODER = "decoder_mode";
     private static final String KEY_SUB_SIZE = "subtitle_size_preset";
+    private static final String KEY_SUB_FONT = "subtitle_font_family";
+    private static final String KEY_SUB_BOLD = "subtitle_font_bold";
+    private static final String KEY_SUB_COLOR = "subtitle_color_preset";
+    private static final String KEY_SUB_EDGE = "subtitle_edge_style";
+    private static final String KEY_SUB_BG = "subtitle_bg_style";
+    private static final String KEY_SUB_POS = "subtitle_pos_preset";
+    private static final String KEY_AUTO_PIP = "auto_pip_enabled";
+    private static final String KEY_LIVE_AUTO_PLAY = "live_auto_play";
 
     /** Playback engine choices. */
     public static final int ENGINE_EXO = 0;
@@ -72,6 +83,85 @@ public final class ExoPlayerHolder {
     public static final int SUB_SIZE_NORMAL = 1;
     public static final int SUB_SIZE_LARGE = 2;
     public static final int SUB_SIZE_XL = 3;
+
+    /** Rich persisted subtitle typography, color, edge, background & placement configuration. */
+    public static final class SubtitleStyle {
+        public static final int[] COLOR_PALETTE = new int[]{
+                0xFFF8FAFC, // 象牙白
+                0xFFFFE066, // 暖黄
+                0xFF7DD3FC, // 天青
+                0xFF86EFAC, // 淡绿
+                0xFFFBCFE8  // 浅粉
+        };
+        public static final String[] COLOR_LABELS = new String[]{"白", "暖黄", "天青", "淡绿", "浅粉"};
+        public static final String[] FONT_LABELS = new String[]{"无衬线", "宋体", "等宽"};
+        public static final String[] EDGE_LABELS = new String[]{"阴影", "描边", "无"};
+        public static final String[] BG_LABELS = new String[]{"透明", "半透", "深底"};
+        public static final String[] POS_LABELS = new String[]{"偏低", "标准", "偏高"};
+
+        public int sizePreset = SUB_SIZE_NORMAL;
+        public int fontFamily = 0;      // 0=SANS_SERIF, 1=SERIF, 2=MONOSPACE
+        public boolean bold = true;
+        public int colorPreset = 0;     // index into COLOR_PALETTE
+        public int edgeStyle = 0;       // 0=DROP_SHADOW, 1=OUTLINE, 2=NONE
+        public int bgStyle = 1;         // 0=transparent, 1=translucent, 2=dark
+        public int positionPreset = 1;  // 0=low, 1=standard, 2=high
+
+        public int textColor() {
+            return COLOR_PALETTE[Math.max(0, Math.min(COLOR_PALETTE.length - 1, colorPreset))];
+        }
+
+        public int backgroundColor() {
+            if (bgStyle == 0) return Color.TRANSPARENT;
+            if (bgStyle == 2) return 0xD905070D;
+            return 0x9A080B12;
+        }
+
+        public Typeface typeface() {
+            Typeface base;
+            if (fontFamily == 1) base = Typeface.SERIF;
+            else if (fontFamily == 2) base = Typeface.MONOSPACE;
+            else base = Typeface.SANS_SERIF;
+            return Typeface.create(base, bold ? Typeface.BOLD : Typeface.NORMAL);
+        }
+
+        public float textSizeSp(boolean isTv) {
+            if (sizePreset == SUB_SIZE_SMALL) return isTv ? 20f : 14.5f;
+            if (sizePreset == SUB_SIZE_LARGE) return isTv ? 30f : 22f;
+            if (sizePreset == SUB_SIZE_XL) return isTv ? 36f : 26f;
+            return isTv ? 25f : 18f;
+        }
+
+        public float bottomFraction() {
+            if (positionPreset == 0) return 0.04f;
+            if (positionPreset == 2) return 0.16f;
+            return 0.08f;
+        }
+
+        public int bottomMarginDp(boolean isTv) {
+            if (positionPreset == 0) return isTv ? 22 : 16;
+            if (positionPreset == 2) return isTv ? 84 : 68;
+            return isTv ? 48 : 36;
+        }
+
+        public int captionEdgeType() {
+            if (edgeStyle == 1) return CaptionStyleCompat.EDGE_TYPE_OUTLINE;
+            if (edgeStyle == 2) return CaptionStyleCompat.EDGE_TYPE_NONE;
+            return CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW;
+        }
+
+        public SubtitleStyle copy() {
+            SubtitleStyle c = new SubtitleStyle();
+            c.sizePreset = sizePreset;
+            c.fontFamily = fontFamily;
+            c.bold = bold;
+            c.colorPreset = colorPreset;
+            c.edgeStyle = edgeStyle;
+            c.bgStyle = bgStyle;
+            c.positionPreset = positionPreset;
+            return c;
+        }
+    }
 
     /** Represents one selectable embedded or external subtitle track inside Media3. */
     public static final class SubtitleTrackOption {
@@ -144,6 +234,57 @@ public final class ExoPlayerHolder {
         int safe = Math.max(SUB_SIZE_SMALL, Math.min(SUB_SIZE_XL, preset));
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putInt(KEY_SUB_SIZE, safe).apply();
+    }
+
+    public static SubtitleStyle loadSubtitleStyle(Context ctx) {
+        SubtitleStyle s = new SubtitleStyle();
+        if (ctx == null) return s;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        s.sizePreset = Math.max(SUB_SIZE_SMALL, Math.min(SUB_SIZE_XL, sp.getInt(KEY_SUB_SIZE, SUB_SIZE_NORMAL)));
+        s.fontFamily = Math.max(0, Math.min(2, sp.getInt(KEY_SUB_FONT, 0)));
+        s.bold = sp.getBoolean(KEY_SUB_BOLD, true);
+        s.colorPreset = Math.max(0, Math.min(SubtitleStyle.COLOR_PALETTE.length - 1, sp.getInt(KEY_SUB_COLOR, 0)));
+        s.edgeStyle = Math.max(0, Math.min(2, sp.getInt(KEY_SUB_EDGE, 0)));
+        s.bgStyle = Math.max(0, Math.min(2, sp.getInt(KEY_SUB_BG, 1)));
+        s.positionPreset = Math.max(0, Math.min(2, sp.getInt(KEY_SUB_POS, 1)));
+        return s;
+    }
+
+    public static void saveSubtitleStyle(Context ctx, SubtitleStyle style) {
+        if (ctx == null || style == null) return;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_SUB_SIZE, Math.max(SUB_SIZE_SMALL, Math.min(SUB_SIZE_XL, style.sizePreset)))
+                .putInt(KEY_SUB_FONT, Math.max(0, Math.min(2, style.fontFamily)))
+                .putBoolean(KEY_SUB_BOLD, style.bold)
+                .putInt(KEY_SUB_COLOR, Math.max(0, Math.min(SubtitleStyle.COLOR_PALETTE.length - 1, style.colorPreset)))
+                .putInt(KEY_SUB_EDGE, Math.max(0, Math.min(2, style.edgeStyle)))
+                .putInt(KEY_SUB_BG, Math.max(0, Math.min(2, style.bgStyle)))
+                .putInt(KEY_SUB_POS, Math.max(0, Math.min(2, style.positionPreset)))
+                .apply();
+    }
+
+    public static boolean loadAutoPipEnabled(Context ctx) {
+        if (ctx == null) return true;
+        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_PIP, true);
+    }
+
+    public static void saveAutoPipEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_AUTO_PIP, enabled).apply();
+    }
+
+    public static boolean loadLiveAutoPlay(Context ctx) {
+        if (ctx == null) return true;
+        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_LIVE_AUTO_PLAY, true);
+    }
+
+    public static void saveLiveAutoPlay(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_LIVE_AUTO_PLAY, enabled).apply();
     }
 
     public static String engineLabel(int engine) {
@@ -282,7 +423,11 @@ public final class ExoPlayerHolder {
             Map<String, String> headers,
             boolean forceLocalProxy,
             List<Models.SubtitleItem> ignoredExternalSubtitles) {
-        String playUrl = (forceLocalProxy && !WebViewSniffer.isLocalProxyUrl(rawUrl))
+        // Automatically route direct cloud-drive / NetDisk CDN URLs (Quark, UC, Aliyun, 115, etc.)
+        // through LocalProxyServer's multi-threaded Range accelerator so 玩偶哥哥 & 网盘 sources play smoothly!
+        boolean autoAccelerateNetDisk = !WebViewSniffer.isLocalProxyUrl(rawUrl)
+                && LocalProxyServer.isNetDiskAcceleratableUrl(rawUrl);
+        String playUrl = ((forceLocalProxy || autoAccelerateNetDisk) && !WebViewSniffer.isLocalProxyUrl(rawUrl))
                 ? LocalProxyServer.registerMedia(rawUrl, headers)
                 : rawUrl;
         MediaItem.Builder mb = new MediaItem.Builder().setUri(Uri.parse(playUrl));
@@ -471,45 +616,86 @@ public final class ExoPlayerHolder {
     /** Applies clean high-contrast Cinema subtitle styling to Media3 `SubtitleView`. */
     @OptIn(markerClass = UnstableApi.class)
     public static void applySubtitleStyle(SubtitleView subtitleView, int sizePreset, boolean isTv) {
+        SubtitleStyle st = new SubtitleStyle();
+        st.sizePreset = sizePreset;
+        applySubtitleStyle(subtitleView, st, isTv);
+    }
+
+    /** Applies full user-customized typography, color, edge, background & position to Media3 `SubtitleView`. */
+    @OptIn(markerClass = UnstableApi.class)
+    public static void applySubtitleStyle(SubtitleView subtitleView, SubtitleStyle style, boolean isTv) {
         if (subtitleView == null) return;
+        SubtitleStyle st = style != null ? style : new SubtitleStyle();
         subtitleView.setApplyEmbeddedStyles(false);
         subtitleView.setApplyEmbeddedFontSizes(false);
-        CaptionStyleCompat style = new CaptionStyleCompat(
-                0xFFF8FAFC,
-                0x9A080B12,
+        CaptionStyleCompat compat = new CaptionStyleCompat(
+                st.textColor(),
+                st.backgroundColor(),
                 Color.TRANSPARENT,
-                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                0xDD000000,
-                Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
-        subtitleView.setStyle(style);
-        float sp;
-        if (sizePreset == SUB_SIZE_SMALL) {
-            sp = isTv ? 20f : 14.5f;
-        } else if (sizePreset == SUB_SIZE_LARGE) {
-            sp = isTv ? 30f : 22f;
-        } else if (sizePreset == SUB_SIZE_XL) {
-            sp = isTv ? 36f : 26f;
-        } else {
-            sp = isTv ? 25f : 18f;
-        }
-        subtitleView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        subtitleView.setBottomPaddingFraction(0.08f);
+                st.captionEdgeType(),
+                0xEE000000,
+                st.typeface());
+        subtitleView.setStyle(compat);
+        subtitleView.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, st.textSizeSp(isTv));
+        subtitleView.setBottomPaddingFraction(st.bottomFraction());
     }
 
     /** Applies matching Cinema typography sizing to the decoupled external subtitle overlay. */
     public static void applyExternalSubtitleTextSize(TextView textView, int sizePreset, boolean isTv) {
         if (textView == null) return;
-        float sp;
-        if (sizePreset == SUB_SIZE_SMALL) {
-            sp = isTv ? 20f : 14.5f;
-        } else if (sizePreset == SUB_SIZE_LARGE) {
-            sp = isTv ? 30f : 22f;
-        } else if (sizePreset == SUB_SIZE_XL) {
-            sp = isTv ? 36f : 26f;
+        SubtitleStyle st = new SubtitleStyle();
+        st.sizePreset = sizePreset;
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, st.textSizeSp(isTv));
+    }
+
+    /** Applies full user-customized subtitle styling to external / system `TextView` subtitle overlays. */
+    public static void applyExternalSubtitleStyle(TextView textView, SubtitleStyle style, boolean isTv) {
+        applyExternalSubtitleStyle(textView, style, isTv, false);
+    }
+
+    /**
+     * M08: Shared external subtitle renderer styling across fullscreen ({@code PlayerActivity})
+     * and inline preview ({@code DetailActivity}), applying text size scaling, color, typeface,
+     * background opacity, edge shadow/outline, and vertical position consistently across handoff.
+     */
+    public static void applyExternalSubtitleStyle(
+            TextView textView,
+            SubtitleStyle style,
+            boolean isTv,
+            boolean isInlinePreview) {
+        if (textView == null) return;
+        SubtitleStyle st = style != null ? style : new SubtitleStyle();
+        float sizeSp = isInlinePreview
+                ? Math.max(10.5f, Math.min(18f, st.textSizeSp(isTv) * 0.68f))
+                : st.textSizeSp(isTv);
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        textView.setTextColor(st.textColor());
+        textView.setTypeface(st.typeface());
+        if (st.bgStyle == 0) {
+            textView.setBackground(null);
         } else {
-            sp = isTv ? 25f : 18f;
+            float radius = isInlinePreview ? 6f : 8f;
+            textView.setBackground(Theme.roundedRect(st.backgroundColor(), 0, 0f, radius, textView.getContext()));
         }
-        textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        if (st.edgeStyle == 2) {
+            textView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT);
+        } else if (st.edgeStyle == 1) {
+            textView.setShadowLayer(isInlinePreview ? 4.0f : 5.5f, 0f, 0f, 0xFF000000);
+        } else {
+            textView.setShadowLayer(isInlinePreview ? 3.0f : 4f, 0f, isInlinePreview ? 1.5f : 2f, 0xDD000000);
+        }
+        ViewGroup.LayoutParams rawLp = textView.getLayoutParams();
+        if (rawLp instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+            int targetMarginDp = isInlinePreview
+                    ? (st.positionPreset == 0 ? 38 : (st.positionPreset == 2 ? 58 : 46))
+                    : st.bottomMarginDp(isTv);
+            int targetMargin = Theme.dp(textView.getContext(), targetMarginDp);
+            if (lp.bottomMargin != targetMargin) {
+                lp.bottomMargin = targetMargin;
+                textView.setLayoutParams(lp);
+            }
+        }
     }
 
     public static String friendlyLanguage(String lang) {

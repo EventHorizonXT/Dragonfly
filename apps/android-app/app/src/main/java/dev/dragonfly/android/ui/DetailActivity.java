@@ -106,6 +106,7 @@ public class DetailActivity extends AppCompatActivity {
     private int previewDecoderMode = ExoPlayerHolder.DECODER_AUTO;
     private int previewActiveExtSubIdx = ActivePlaybackSession.EXT_SUB_AUTO;
     private boolean previewUserDisabledSub = false;
+    private long previewSubtitleOffsetMs = 0L;
     private final ActivePlaybackSession.OwnerDetachCallback detailDetachCallback =
             this::detachForcedFromSession;
     private ExternalSubtitleEngine.CueTrack previewExternalSubTrack;
@@ -140,6 +141,7 @@ public class DetailActivity extends AppCompatActivity {
     private HashMap<String, String> previewHeaders = new HashMap<>();
     private ArrayList<Models.QualityVariant> previewVariants = new ArrayList<>();
     private ArrayList<Models.SubtitleItem> previewSubtitles = new ArrayList<>();
+    private ArrayList<Models.DanmakuItem> previewDanmaku = new ArrayList<>();
     private TextView previewHint;
     private ProgressBar previewLoading;
     private final Runnable showPreviewLoadingTask = () -> {
@@ -302,8 +304,10 @@ public class DetailActivity extends AppCompatActivity {
         previewHeaders = session.getHeadersCopy();
         previewVariants = session.getVariantsCopy();
         previewSubtitles = session.getSubtitlesCopy();
+        previewDanmaku = session.getDanmakuTracksCopy();
         previewActiveExtSubIdx = session.getActiveExternalSubIdx();
         previewUserDisabledSub = session.isUserDisabledSubtitles();
+        previewSubtitleOffsetMs = session.getSubtitleOffsetMs();
         previewUseProxy = session.isForceLocalProxy();
         previewDecoderMode = session.getDecoderMode();
         attachPreviewPlayer(session.getPlayer(), previewUseProxy, session.isPrepared());
@@ -379,7 +383,7 @@ public class DetailActivity extends AppCompatActivity {
         previewView.setBackgroundColor(0x00000000);
         ExoPlayerHolder.applySubtitleStyle(
                 previewView.getSubtitleView(),
-                ExoPlayerHolder.loadSubtitleSizePreset(this),
+                ExoPlayerHolder.loadSubtitleStyle(this),
                 BuildConfig.IS_TV);
         previewFrame.addView(previewView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -399,15 +403,10 @@ public class DetailActivity extends AppCompatActivity {
         previewFrame.addView(previewLoading, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-        // Decoupled external subtitle overlay inside preview stage
+        // Decoupled external subtitle overlay inside preview stage (M08: shared style/edge/position)
         previewExternalSubtitleView = new TextView(this);
-        previewExternalSubtitleView.setTextColor(0xFFF8FAFC);
-        previewExternalSubtitleView.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         previewExternalSubtitleView.setGravity(Gravity.CENTER);
-        previewExternalSubtitleView.setBackground(Theme.roundedRect(0xA6080B12, 0, 0f, 6f, this));
         previewExternalSubtitleView.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
-        previewExternalSubtitleView.setShadowLayer(3f, 0f, 1.5f, 0xDD000000);
-        previewExternalSubtitleView.setTextSize(12.5f);
         previewExternalSubtitleView.setVisibility(View.GONE);
         FrameLayout.LayoutParams pSubLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -416,6 +415,11 @@ public class DetailActivity extends AppCompatActivity {
         pSubLp.leftMargin = Theme.dp(this, 14);
         pSubLp.rightMargin = Theme.dp(this, 14);
         previewFrame.addView(previewExternalSubtitleView, pSubLp);
+        ExoPlayerHolder.applyExternalSubtitleStyle(
+                previewExternalSubtitleView,
+                ExoPlayerHolder.loadSubtitleStyle(this),
+                BuildConfig.IS_TV,
+                true);
 
         // Bottom overlay bar inside preview: status hint + inline Play/Pause + Mute + Fullscreen
         LinearLayout previewBotRow = new LinearLayout(this);
@@ -1122,6 +1126,7 @@ public class DetailActivity extends AppCompatActivity {
                 previewHeaders = data.headers != null ? data.headers : new HashMap<>();
                 previewVariants = data.variants != null ? new ArrayList<>(data.variants) : new ArrayList<>();
                 previewSubtitles = data.subtitles != null ? new ArrayList<>(data.subtitles) : new ArrayList<>();
+                previewDanmaku = data.danmakuTracks != null ? new ArrayList<>(data.danmakuTracks) : new ArrayList<>();
                 if (ImageHelper.looksLikeQrImageUrl(previewResolvedUrl)) {
                     hidePreviewLoadingNow();
                     previewHint.setText("需要网盘扫码授权 · 请扫描屏幕居中二维码");
@@ -1334,7 +1339,7 @@ public class DetailActivity extends AppCompatActivity {
             }
             return;
         }
-        String line = previewExternalSubTrack.activeTextAt(posMs);
+        String line = previewExternalSubTrack.activeTextAt(posMs, previewSubtitleOffsetMs);
         if (line.equals(lastPreviewExtSubText)) return;
         lastPreviewExtSubText = line;
         if (line.isEmpty()) {
@@ -1418,6 +1423,7 @@ public class DetailActivity extends AppCompatActivity {
                 ? ActivePlaybackSession.EXT_SUB_AUTO
                 : 0;
         previewUserDisabledSub = false;
+        previewSubtitleOffsetMs = 0L;
 
         int prefDecoder = ExoPlayerHolder.loadPreferredDecoder(this);
         previewDecoderMode = prefDecoder;
@@ -1444,6 +1450,8 @@ public class DetailActivity extends AppCompatActivity {
                 previewSubtitles,
                 previewActiveExtSubIdx,
                 previewUserDisabledSub);
+
+        ActivePlaybackSession.get().syncDanmakuTracks(detailOwnerToken, previewDanmaku);
 
         attachPreviewPlayer(exo, useProxy, false);
 
@@ -1480,10 +1488,15 @@ public class DetailActivity extends AppCompatActivity {
         previewPrepared = alreadyPrepared || initialState == Player.STATE_READY;
         previewPlayer.setVolume(previewMuted ? 0f : 1f);
         previewView.setPlayer(previewPlayer);
+        ExoPlayerHolder.SubtitleStyle subStyle = ExoPlayerHolder.loadSubtitleStyle(this);
         ExoPlayerHolder.applySubtitleStyle(
                 previewView.getSubtitleView(),
-                ExoPlayerHolder.loadSubtitleSizePreset(this),
+                subStyle,
                 BuildConfig.IS_TV);
+        if (previewExternalSubtitleView != null) {
+            ExoPlayerHolder.applyExternalSubtitleStyle(
+                    previewExternalSubtitleView, subStyle, BuildConfig.IS_TV, true);
+        }
 
         if (previewPlayerListener != null) {
             try {
@@ -1599,6 +1612,8 @@ public class DetailActivity extends AppCompatActivity {
                     previewActiveExtSubIdx,
                     previewUserDisabledSub,
                     previewPrepared);
+            ActivePlaybackSession.get().syncSubtitleOffset(detailOwnerToken, previewSubtitleOffsetMs);
+            ActivePlaybackSession.get().syncDanmakuTracks(detailOwnerToken, previewDanmaku);
             uiHandler.removeCallbacks(showPreviewLoadingTask);
             cancelPreviewExternalSub();
             if (previewPlayerListener != null) {
@@ -1622,6 +1637,7 @@ public class DetailActivity extends AppCompatActivity {
                         previewHeaders,
                         previewVariants,
                         previewSubtitles,
+                        previewDanmaku,
                         true);
                 return;
             }
@@ -1638,6 +1654,7 @@ public class DetailActivity extends AppCompatActivity {
                 previewHeaders,
                 previewVariants,
                 previewSubtitles,
+                previewDanmaku,
                 true);
     }
 

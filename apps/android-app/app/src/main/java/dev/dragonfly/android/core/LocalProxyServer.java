@@ -6,22 +6,32 @@ import android.net.wifi.WifiManager;
 import android.util.Base64;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import fi.iki.elonen.NanoHTTPD;
+import okhttp3.Call;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
@@ -43,6 +53,39 @@ public final class LocalProxyServer extends NanoHTTPD {
     private static volatile String sLanBridgePin = "";
 
     private static final AtomicLong TOKEN_SEQ = new AtomicLong(1);
+    private static final ExecutorService RANGE_WORKERS = Executors.newCachedThreadPool();
+
+    /**
+     * Returns true when {@code rawUrl} targets a cloud-drive / netdisk CDN (Quark, UC, Aliyun,
+     * 115, Baidu, Tianyi, 123, PikPak, Xunlei, etc.) that benefits from multi-threaded Range
+     * concurrent prefetch acceleration.
+     */
+    public static boolean isNetDiskAcceleratableUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String low = rawUrl.trim().toLowerCase(Locale.ROOT);
+        if (!(low.startsWith("http://") || low.startsWith("https://"))) return false;
+        String path = low.split("[?#]", 2)[0];
+        if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return false;
+        if (low.contains("mt=1") || low.contains("dragonfly_mt=1")) return true;
+        try {
+            String host = new URL(rawUrl.trim()).getHost().toLowerCase(Locale.ROOT);
+            return host.contains("quark.cn")
+                    || host.contains("ucweb.com")
+                    || host.contains("drive.uc.cn")
+                    || host.contains("aliyundrive")
+                    || host.contains("alipan.com")
+                    || host.contains("115cdn")
+                    || host.contains("115.com")
+                    || host.contains("baidupcs.com")
+                    || host.contains("cloud.189.cn")
+                    || host.contains("123pan")
+                    || host.contains("pikpak")
+                    || host.contains("xunlei.com")
+                    || host.contains("ctfile.com");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
     private static final Map<String, MediaEntry> MEDIA_MAP = Collections.synchronizedMap(
             new LinkedHashMap<String, MediaEntry>(128, 0.75f, true) {
                 @Override
@@ -277,6 +320,15 @@ public final class LocalProxyServer extends NanoHTTPD {
                     params.put(h.getKey(), h.getValue());
                 }
             }
+            // Compatibility: many TVBox / 玩偶哥哥 / 夸克 JAR spiders read capitalized `Range` or `User-Agent`
+            String range = reqHeaders.get("range");
+            if (range != null && !range.isEmpty() && !params.containsKey("Range")) {
+                params.put("Range", range);
+            }
+            String ua = reqHeaders.get("user-agent");
+            if (ua != null && !ua.isEmpty() && !params.containsKey("User-Agent")) {
+                params.put("User-Agent", ua);
+            }
         }
         Object[] rs = JarLoader.get().proxyInvoke(params);
         if (rs == null || rs.length < 3) {
@@ -287,9 +339,29 @@ public final class LocalProxyServer extends NanoHTTPD {
         Response.Status status = Response.Status.lookup(code);
         if (status == null) status = Response.Status.OK;
 
+        long explicitContentLen = -1L;
+        Map<Object, Object> respHdrs = (rs.length >= 4 && rs[3] instanceof Map)
+                ? (Map<Object, Object>) rs[3] : null;
+        if (respHdrs != null) {
+            for (Map.Entry<Object, Object> e : respHdrs.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null
+                        && "content-length".equalsIgnoreCase(e.getKey().toString())) {
+                    try {
+                        explicitContentLen = Long.parseLong(e.getValue().toString().trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+
         Response resp;
         if (rs[2] instanceof InputStream) {
-            resp = newChunkedResponse(status, mime, (InputStream) rs[2]);
+            InputStream buffered = new BufferedInputStream((InputStream) rs[2], 128 * 1024);
+            if (explicitContentLen >= 0L) {
+                resp = newFixedLengthResponse(status, mime, buffered, explicitContentLen);
+            } else {
+                resp = newChunkedResponse(status, mime, buffered);
+            }
         } else if (rs[2] instanceof byte[]) {
             byte[] b = (byte[]) rs[2];
             resp = newFixedLengthResponse(status, mime, new ByteArrayInputStream(b), b.length);
@@ -297,16 +369,292 @@ public final class LocalProxyServer extends NanoHTTPD {
             String body = rs[2] != null ? rs[2].toString() : "";
             resp = newFixedLengthResponse(status, mime, body);
         }
-        if (rs.length >= 4 && rs[3] instanceof Map) {
-            Map<Object, Object> hdrs = (Map<Object, Object>) rs[3];
-            for (Map.Entry<Object, Object> e : hdrs.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
+        if (respHdrs != null) {
+            for (Map.Entry<Object, Object> e : respHdrs.entrySet()) {
+                if (e.getKey() != null && e.getValue() != null
+                        && !"content-length".equalsIgnoreCase(e.getKey().toString())) {
                     resp.addHeader(e.getKey().toString(), e.getValue().toString());
                 }
             }
         }
         resp.addHeader("Access-Control-Allow-Origin", "*");
         return resp;
+    }
+
+    private static long[] parseByteRangeHeader(String range) {
+        if (range == null || range.trim().isEmpty()) return new long[]{0L, -1L};
+        String t = range.trim();
+        if (!t.regionMatches(true, 0, "bytes=", 0, 6)) return null;
+        String spec = t.substring(6).trim();
+        if (spec.contains(",")) return null;
+        int dash = spec.indexOf('-');
+        if (dash < 0) return null;
+        try {
+            long start = Long.parseLong(spec.substring(0, dash).trim());
+            String endStr = spec.substring(dash + 1).trim();
+            long end = endStr.isEmpty() ? -1L : Long.parseLong(endStr);
+            if (start < 0L || (end >= 0L && end < start)) return null;
+            return new long[]{start, end};
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Strictly parses `Content-Range: bytes <start>-<end>/<total>` (B01).
+     * Returns `long[]{start, end, total}` or `null` if malformed / `*` / out of bounds.
+     */
+    public static long[] parseContentRangeStrict(String cr) {
+        if (cr == null) return null;
+        String t = cr.trim();
+        if (!t.regionMatches(true, 0, "bytes ", 0, 6)) return null;
+        String rest = t.substring(6).trim();
+        int slash = rest.indexOf('/');
+        if (slash <= 0 || slash + 1 >= rest.length()) return null;
+        String rangePart = rest.substring(0, slash).trim();
+        String totalPart = rest.substring(slash + 1).trim();
+        int dash = rangePart.indexOf('-');
+        if (dash <= 0 || dash + 1 >= rangePart.length()) return null;
+        try {
+            long start = Long.parseLong(rangePart.substring(0, dash).trim());
+            long end = Long.parseLong(rangePart.substring(dash + 1).trim());
+            long total = Long.parseLong(totalPart);
+            if (start < 0L || end < start || end >= total) return null;
+            return new long[]{start, end, total};
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Reads an exact, strictly bounded byte slice from an OkHttp response body (B01).
+     * Rejects Content-Length mismatches, oversized bodies (preventing OOM if an upstream ignores
+     * `Range` and sends a multi-GB file), and premature truncated reads.
+     */
+    public static byte[] readBoundedExactChunk(okhttp3.ResponseBody body, int expectedLen) throws IOException {
+        if (body == null || expectedLen <= 0) {
+            throw new IOException("empty or invalid range chunk body");
+        }
+        long cl = body.contentLength();
+        if (cl >= 0L && cl != expectedLen) {
+            throw new IOException("range chunk Content-Length mismatch: expected " + expectedLen + ", got " + cl);
+        }
+        byte[] out = new byte[expectedLen];
+        int totalRead = 0;
+        java.io.InputStream in = body.byteStream();
+        while (totalRead < expectedLen) {
+            int n = in.read(out, totalRead, expectedLen - totalRead);
+            if (n < 0) {
+                throw new IOException("short range chunk: expected " + expectedLen + " bytes, got " + totalRead);
+            }
+            totalRead += n;
+        }
+        // Reject any extra trailing byte (upstream sent more than the requested interval).
+        if (in.read() != -1) {
+            throw new IOException("oversized range chunk: exceeded expected " + expectedLen + " bytes");
+        }
+        return out;
+    }
+
+    /**
+     * Sliding-window multi-threaded HTTP Range InputStream (4 concurrent OkHttp workers, 1 MiB chunks,
+     * 6-chunk prefetch buffer) multiplying single-connection-throttled NetDisk CDN speeds 3-6x.
+     * Cancels every in-flight OkHttp Call immediately on {@link #close()} for instant seeking.
+     */
+    private static final class MultiThreadRangeInputStream extends InputStream {
+        private static final int CHUNK_SIZE = 1024 * 1024;
+        private static final int MAX_PREFETCH = 6;
+
+        private final String url;
+        private final Map<String, String> headers;
+        private final long endByte;
+        private final long expectedTotalSize;
+        private long nextOffset;
+        private byte[] curBuf;
+        private int curPos;
+        private final ArrayDeque<Future<byte[]>> queue = new ArrayDeque<>(MAX_PREFETCH);
+        private final Set<Call> activeCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+
+        MultiThreadRangeInputStream(
+                String url,
+                Map<String, String> headers,
+                byte[] firstChunk,
+                long startByte,
+                long endByte,
+                long expectedTotalSize) {
+            this.url = url;
+            this.headers = headers;
+            this.endByte = endByte;
+            this.expectedTotalSize = expectedTotalSize;
+            this.curBuf = firstChunk != null ? firstChunk : new byte[0];
+            this.curPos = 0;
+            this.nextOffset = startByte + this.curBuf.length;
+            fillPrefetch();
+        }
+
+        private void fillPrefetch() {
+            while (!closed.get() && queue.size() < MAX_PREFETCH && nextOffset <= endByte) {
+                final long s = nextOffset;
+                final long e = Math.min(endByte, s + CHUNK_SIZE - 1L);
+                nextOffset = e + 1L;
+                queue.addLast(RANGE_WORKERS.submit(() -> fetchRangeChunk(s, e)));
+            }
+        }
+
+        private byte[] fetchRangeChunk(long start, long end) throws IOException {
+            long expectedLong = end - start + 1L;
+            if (expectedLong <= 0L || expectedLong > CHUNK_SIZE) {
+                throw new IOException("invalid range chunk span: " + expectedLong);
+            }
+            int expectedLen = (int) expectedLong;
+            IOException lastErr = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (closed.get()) throw new IOException("closed");
+                Request.Builder rb = new Request.Builder().url(url);
+                boolean hasUa = false;
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+                    rb.header(e.getKey(), e.getValue());
+                }
+                if (!hasUa) rb.header("User-Agent", HttpClients.TVBOX_UA);
+                rb.header("Range", "bytes=" + start + "-" + end);
+                Call call = HttpClients.media().newCall(rb.build());
+                activeCalls.add(call);
+                if (closed.get()) {
+                    call.cancel();
+                    activeCalls.remove(call);
+                    throw new IOException("closed");
+                }
+                try (okhttp3.Response resp = call.execute()) {
+                    // B01: Strictly require HTTP 206 + exact Content-Range interval + stable total + exact bounded body!
+                    if (resp.code() != 206 || resp.body() == null) {
+                        lastErr = new IOException("range chunk rejected non-206 HTTP " + resp.code());
+                        continue;
+                    }
+                    long[] cr = parseContentRangeStrict(resp.header("Content-Range"));
+                    if (cr == null || cr[0] != start || cr[1] != end || cr[2] != expectedTotalSize) {
+                        lastErr = new IOException("unexpected Content-Range '" + resp.header("Content-Range")
+                                + "' for bytes=" + start + "-" + end + "/" + expectedTotalSize);
+                        continue;
+                    }
+                    return readBoundedExactChunk(resp.body(), expectedLen);
+                } catch (IOException ex) {
+                    lastErr = ex;
+                } finally {
+                    activeCalls.remove(call);
+                }
+            }
+            throw lastErr != null ? lastErr : new IOException("range chunk failed");
+        }
+
+        private boolean ensureBuffer() throws IOException {
+            while (curPos >= curBuf.length) {
+                if (closed.get()) return false;
+                Future<byte[]> next = queue.pollFirst();
+                if (next == null) return false;
+                fillPrefetch();
+                try {
+                    curBuf = next.get();
+                    curPos = 0;
+                } catch (Throwable t) {
+                    close();
+                    if (closed.get() && t instanceof java.util.concurrent.CancellationException) return false;
+                    throw new IOException("NetDisk range chunk failed: " + t.getMessage(), t);
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (!ensureBuffer()) return -1;
+            return curBuf[curPos++] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) return 0;
+            if (!ensureBuffer()) return -1;
+            int avail = curBuf.length - curPos;
+            int take = Math.min(avail, len);
+            System.arraycopy(curBuf, curPos, b, off, take);
+            curPos += take;
+            return take;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                for (Call c : activeCalls) {
+                    try {
+                        c.cancel();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                activeCalls.clear();
+                while (!queue.isEmpty()) {
+                    Future<byte[]> f = queue.pollFirst();
+                    if (f != null) f.cancel(true);
+                }
+            }
+        }
+    }
+
+    private Response tryServeNetDiskMultiThread(MediaEntry entry, String clientRange) {
+        long[] parsedRange = parseByteRangeHeader(clientRange);
+        if (parsedRange == null) return null;
+        long reqStart = parsedRange[0];
+        long reqEndOpt = parsedRange[1];
+        // Skip tiny probes (e.g. bytes=0-1)
+        if (reqEndOpt >= 0L && (reqEndOpt - reqStart) < 512L) return null;
+
+        long firstChunkEnd = (reqEndOpt >= 0L)
+                ? Math.min(reqEndOpt, reqStart + 512L * 1024L - 1L)
+                : (reqStart + 512L * 1024L - 1L);
+
+        Request.Builder rb = new Request.Builder().url(entry.url);
+        boolean hasUa = false;
+        for (Map.Entry<String, String> e : entry.headers.entrySet()) {
+            if ("user-agent".equalsIgnoreCase(e.getKey())) hasUa = true;
+            rb.header(e.getKey(), e.getValue());
+        }
+        if (!hasUa) rb.header("User-Agent", HttpClients.TVBOX_UA);
+        rb.header("Range", "bytes=" + reqStart + "-" + firstChunkEnd);
+
+        try (okhttp3.Response first = HttpClients.media().newCall(rb.build()).execute()) {
+            if (first.code() != 206 || first.body() == null) return null;
+            String ct = first.header("Content-Type", "application/octet-stream");
+            if (ct != null && ct.toLowerCase(Locale.ROOT).contains("mpegurl")) return null;
+            long[] probeCr = parseContentRangeStrict(first.header("Content-Range"));
+            if (probeCr == null) return null;
+            long totalSize = probeCr[2];
+            if (totalSize < 2L * 1024L * 1024L || reqStart >= totalSize) return null;
+            long expectedFirstEnd = Math.min(firstChunkEnd, totalSize - 1L);
+            if (probeCr[0] != reqStart || probeCr[1] != expectedFirstEnd) return null;
+            long expectedFirstLenLong = expectedFirstEnd - reqStart + 1L;
+            if (expectedFirstLenLong <= 0L || expectedFirstLenLong > 512L * 1024L) return null;
+
+            byte[] firstBytes = readBoundedExactChunk(first.body(), (int) expectedFirstLenLong);
+            String finalUrl = first.request().url().toString();
+            long effectiveEnd = (reqEndOpt >= 0L)
+                    ? Math.min(reqEndOpt, totalSize - 1L)
+                    : (totalSize - 1L);
+            long contentLen = effectiveEnd - reqStart + 1L;
+            MultiThreadRangeInputStream mtStream = new MultiThreadRangeInputStream(
+                    finalUrl, entry.headers, firstBytes, reqStart, effectiveEnd, totalSize);
+            boolean hasClientRange = clientRange != null && !clientRange.trim().isEmpty();
+            Response.Status st = hasClientRange ? Response.Status.PARTIAL_CONTENT : Response.Status.OK;
+            Response r = newFixedLengthResponse(st, ct, mtStream, contentLen);
+            if (hasClientRange) {
+                r.addHeader("Content-Range", "bytes " + reqStart + "-" + effectiveEnd + "/" + totalSize);
+            }
+            r.addHeader("Accept-Ranges", "bytes");
+            r.addHeader("Access-Control-Allow-Origin", "*");
+            return r;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private Response serveMedia(String uri, Map<String, String> reqHeaders) throws Exception {
@@ -316,6 +664,11 @@ public final class LocalProxyServer extends NanoHTTPD {
         if (entry == null) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "unknown token");
         }
+        String range = reqHeaders.get("range");
+        if (isNetDiskAcceleratableUrl(entry.url)) {
+            Response mtResp = tryServeNetDiskMultiThread(entry, range);
+            if (mtResp != null) return mtResp;
+        }
         Request.Builder rb = new Request.Builder().url(entry.url);
         boolean hasUa = false;
         for (Map.Entry<String, String> e : entry.headers.entrySet()) {
@@ -323,7 +676,6 @@ public final class LocalProxyServer extends NanoHTTPD {
             rb.header(e.getKey(), e.getValue());
         }
         if (!hasUa) rb.header("User-Agent", HttpClients.TVBOX_UA);
-        String range = reqHeaders.get("range");
         if (range != null && !range.isEmpty()) rb.header("Range", range);
 
         okhttp3.Response up = HttpClients.media().newCall(rb.build()).execute();

@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use core_model::{
-    AppError, Category, PlayableStream, SiteConfig, SubtitleTrack, VodDetail, VodSummary,
+    AppError, Category, DanmakuSource, PlayableStream, SiteConfig, SubtitleTrack, VodDetail,
+    VodSummary,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,15 +142,11 @@ pub fn clear_pending_jar_qr() {
     }
     #[cfg(all(target_os = "ios", ios_embedded_jvm))]
     {
-        // Never eagerly boot Zero VM or block the UI main thread on CALL_MUTEX
-        if crate::ios_jvm::is_initialized() {
-            let _ = std::thread::Builder::new()
-                .name("dragonfly-ios-qr-clear".to_string())
-                .spawn(|| {
-                    let _ =
-                        crate::ios_jvm::call_handle_json(r#"{"id":"clear_qr","cmd":"clear_qr"}"#);
-                });
-        }
+        // Never eagerly boot Zero VM or spawn unbounded blocking helper threads (H01)
+        crate::ios_jvm::enqueue_best_effort(
+            r#"{"id":"clear_qr","cmd":"clear_qr"}"#.to_string(),
+            Duration::from_secs(5),
+        );
     }
 }
 
@@ -162,15 +159,9 @@ pub fn sync_jar_cloud_credentials() {
     }
     #[cfg(all(target_os = "ios", ios_embedded_jvm))]
     {
-        // Only push into an already-running Zero VM (init_jvm() pushes initial config lazily on first JAR call)
-        if crate::ios_jvm::is_initialized() {
-            let json_str = payload.to_string();
-            let _ = std::thread::Builder::new()
-                .name("dragonfly-ios-cloud-sync".to_string())
-                .spawn(move || {
-                    let _ = crate::ios_jvm::call_handle_json(&json_str);
-                });
-        }
+        // Coalesce repeated cloud credential updates into the bounded iOS JVM worker without
+        // spawning unbounded helper threads (H01).
+        crate::ios_jvm::enqueue_coalesced_configure(payload.to_string());
     }
     #[cfg(any(target_os = "android", all(target_os = "ios", not(ios_embedded_jvm))))]
     {
@@ -299,27 +290,12 @@ async fn call_java_host(mut req: Value, timeout: Duration) -> Result<Value, AppE
 
     #[cfg(target_os = "ios")]
     let resp_str = {
-        let payload = req.to_string();
-        match tokio::time::timeout(
-            timeout,
-            tokio::task::spawn_blocking(move || crate::ios_jvm::call_handle_json(&payload)),
-        )
-        .await
-        {
-            Ok(Ok(res)) => res?,
-            Ok(Err(e)) => {
-                return Err(AppError::Spider {
-                    site_key: "jar".to_string(),
-                    message: format!("iOS Zero VM worker join error: {e}"),
-                });
-            }
-            Err(_) => {
-                return Err(AppError::Spider {
-                    site_key: "jar".to_string(),
-                    message: format!("iOS JAR 爬虫请求超时（{}s）", timeout.as_secs()),
-                });
-            }
-        }
+        let effective_timeout = if crate::ios_jvm::is_initialized() {
+            timeout
+        } else {
+            timeout.max(Duration::from_secs(90))
+        };
+        crate::ios_jvm::call_handle_json_async(req.to_string(), effective_timeout).await?
     };
 
     #[cfg(target_os = "android")]
@@ -371,10 +347,15 @@ impl JarSpider {
                 message: "缺少 spider JAR 地址".to_string(),
             });
         }
+        let min_timeout = if cfg!(target_os = "ios") {
+            Duration::from_secs(45)
+        } else {
+            Duration::from_secs(30)
+        };
         Ok(Self {
             site,
             jar_url: trimmed,
-            timeout: timeout.max(Duration::from_secs(30)),
+            timeout: timeout.max(min_timeout),
         })
     }
 
@@ -402,13 +383,16 @@ impl SpiderEngine for JarSpider {
     async fn home(&self) -> Result<(Vec<Category>, Vec<VodSummary>), AppError> {
         let mut req = self.base_req("home");
         req.insert("filter".to_string(), Value::Bool(true));
-        // Allow extra time on first cold archive load (download + guard decrypt + on-demand dex2jar)
-        let data = call_java_host(
-            Value::Object(req),
-            self.timeout.max(Duration::from_secs(60)),
-        )
-        .await
-        .map_err(|e| remap_site_err(&self.site.key, e))?;
+        // Allow extra time on first cold archive load (download + guard decrypt + on-demand dex2jar;
+        // iOS Zero VM + Unicorn TCI pure-interpreter cold boot needs generous headroom).
+        let min_home_timeout = if cfg!(target_os = "ios") {
+            Duration::from_secs(90)
+        } else {
+            Duration::from_secs(60)
+        };
+        let data = call_java_host(Value::Object(req), self.timeout.max(min_home_timeout))
+            .await
+            .map_err(|e| remap_site_err(&self.site.key, e))?;
         let raw = data
             .get("raw")
             .and_then(Value::as_str)
@@ -620,12 +604,70 @@ pub fn parse_jar_player_response(
         }
     }
 
+    let mut danmaku = Vec::new();
+    for dkey in ["danmaku", "danmu", "dm"] {
+        if let Some(dv) = v.get(dkey) {
+            extract_danmaku_from_value(dv, proxy_base, &mut danmaku);
+        }
+    }
+
     Ok(PlayableStream {
         url: resolved_url,
         headers,
         subtitles,
+        danmaku,
         is_live: false,
     })
+}
+
+fn extract_danmaku_from_value(v: &Value, proxy_base: &str, out: &mut Vec<DanmakuSource>) {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("proxy://")
+            {
+                let clean = normalize_jar_proxy_url(trimmed, proxy_base);
+                if (clean.starts_with("http://") || clean.starts_with("https://"))
+                    && !out.iter().any(|d| d.url == clean)
+                {
+                    out.push(DanmakuSource {
+                        name: format!("弹幕源 {}", out.len() + 1),
+                        url: clean,
+                    });
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(u) = obj.get("url").and_then(Value::as_str).map(str::trim) {
+                if u.starts_with("http://")
+                    || u.starts_with("https://")
+                    || u.starts_with("proxy://")
+                {
+                    let clean = normalize_jar_proxy_url(u, proxy_base);
+                    if (clean.starts_with("http://") || clean.starts_with("https://"))
+                        && !out.iter().any(|d| d.url == clean)
+                    {
+                        let name = obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("弹幕源 {}", out.len() + 1));
+                        out.push(DanmakuSource { name, url: clean });
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                extract_danmaku_from_value(item, proxy_base, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_best_play_url(url_val: Option<&Value>) -> Option<String> {

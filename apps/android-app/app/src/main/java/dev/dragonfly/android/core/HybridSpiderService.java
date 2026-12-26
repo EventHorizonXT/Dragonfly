@@ -36,17 +36,83 @@ public final class HybridSpiderService {
     private static final String TAG = "HybridSpiderService";
     private static final HybridSpiderService INSTANCE = new HybridSpiderService();
 
-    private final ExecutorService ioPool = Executors.newFixedThreadPool(6);
+    private static final long DETAIL_CACHE_TTL_MS = 90_000L;
+    private static final long PLAY_CACHE_TTL_MS = 45_000L;
+
+    private static final class TimedEntry<T> {
+        final T value;
+        final long expiresAt;
+
+        TimedEntry(T value, long ttlMs) {
+            this.value = value;
+            this.expiresAt = System.currentTimeMillis() + ttlMs;
+        }
+
+        boolean isValid() {
+            return System.currentTimeMillis() < expiresAt;
+        }
+    }
+
+    private final java.util.Map<String, TimedEntry<Models.VodDetailItem>> detailCache =
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, TimedEntry<Models.VodDetailItem>>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, TimedEntry<Models.VodDetailItem>> eldest) {
+                    return size() > 24;
+                }
+            });
+    private final java.util.Map<String, TimedEntry<Models.PlayResolved>> playCache =
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, TimedEntry<Models.PlayResolved>>(48, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, TimedEntry<Models.PlayResolved>> eldest) {
+                    return size() > 32;
+                }
+            });
+
+    private final ExecutorService ioPool = Executors.newFixedThreadPool(8);
     private final ExecutorService searchPool = Executors.newFixedThreadPool(8);
+    private final ExecutorService prefetchPool = Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.atomic.AtomicLong searchSeq = new java.util.concurrent.atomic.AtomicLong(0);
     private final java.util.concurrent.atomic.AtomicLong detailSearchSeq = new java.util.concurrent.atomic.AtomicLong(0);
+    private final java.util.concurrent.atomic.AtomicLong repoGeneration = new java.util.concurrent.atomic.AtomicLong(1);
+    private final java.util.concurrent.atomic.AtomicLong liveLoadSeq = new java.util.concurrent.atomic.AtomicLong(0);
+    /** H15: Atomic `(activeRepo, repoGeneration)` snapshot preventing split-brain JAR/cache key pairing. */
+    private static final class RepoSnapshot {
+        final Models.ActiveRepo repo;
+        final long generation;
+
+        RepoSnapshot(Models.ActiveRepo repo, long generation) {
+            this.repo = repo;
+            this.generation = generation;
+        }
+    }
+
+    private RepoSnapshot snapshotRepo() {
+        synchronized (liveCacheLock) {
+            return new RepoSnapshot(activeRepo, repoGeneration.get());
+        }
+    }
+
+    /** H16: Immutable generation-tagged snapshot keeping live groups & active source index coherent. */
+    private static final class LiveCacheSnapshot {
+        final long repoGen;
+        final List<Models.LiveGroupItem> groups;
+        final int activeSourceIndex;
+
+        LiveCacheSnapshot(long repoGen, List<Models.LiveGroupItem> groups, int activeSourceIndex) {
+            this.repoGen = repoGen;
+            this.groups = groups != null ? Collections.unmodifiableList(new ArrayList<>(groups)) : Collections.emptyList();
+            this.activeSourceIndex = activeSourceIndex;
+        }
+    }
+
+    private final Object liveCacheLock = new Object();
 
     private volatile Models.ActiveRepo activeRepo;
+    private volatile String activeRepoFingerprint = "";
     private volatile List<Models.RepoRecordItem> savedRepos = new ArrayList<>();
     private volatile String persistedHomeSiteKey = "";
-    private volatile List<Models.LiveGroupItem> cachedLiveGroups = new ArrayList<>();
-    private volatile int activeLiveSourceIndex = 0;
+    private volatile LiveCacheSnapshot liveCacheSnapshot = new LiveCacheSnapshot(1L, Collections.emptyList(), 0);
 
     private HybridSpiderService() {
     }
@@ -68,11 +134,13 @@ public final class HybridSpiderService {
     }
 
     public List<Models.LiveGroupItem> getCachedLiveGroups() {
-        return cachedLiveGroups;
+        LiveCacheSnapshot snap = liveCacheSnapshot;
+        return snap.repoGen == repoGeneration.get() ? snap.groups : Collections.emptyList();
     }
 
     public int getActiveLiveSourceIndex() {
-        return activeLiveSourceIndex;
+        LiveCacheSnapshot snap = liveCacheSnapshot;
+        return snap.repoGen == repoGeneration.get() ? snap.activeSourceIndex : 0;
     }
 
     /**
@@ -216,6 +284,10 @@ public final class HybridSpiderService {
     }
 
     public void refreshStateSync(Context appCtx) throws Exception {
+        refreshStateSync(appCtx, false);
+    }
+
+    public void refreshStateSync(Context appCtx, boolean forceInvalidate) throws Exception {
         JSONObject env = CoreBridge.getStateSync();
         if (!env.optBoolean("ok", false)) {
             throw new IllegalStateException(env.optString("error", "获取状态失败"));
@@ -230,7 +302,20 @@ public final class HybridSpiderService {
                 }
             }
             savedRepos = list;
-            activeRepo = Models.ActiveRepo.fromJson(data.optJSONObject("active_repo"));
+            Models.ActiveRepo nextRepo = Models.ActiveRepo.fromJson(data.optJSONObject("active_repo"));
+            String nextFp = repoFingerprint(nextRepo);
+            synchronized (liveCacheLock) {
+                activeRepo = nextRepo;
+                if (forceInvalidate || !nextFp.equals(activeRepoFingerprint)) {
+                    activeRepoFingerprint = nextFp;
+                    // H15 + H16: Bump repository generation and atomically reset detail/play/live caches
+                    // on repo switch, content change, or explicit refresh!
+                    long nextGen = repoGeneration.incrementAndGet();
+                    detailCache.clear();
+                    playCache.clear();
+                    liveCacheSnapshot = new LiveCacheSnapshot(nextGen, Collections.emptyList(), 0);
+                }
+            }
             persistedHomeSiteKey = data.isNull("home_site_key") ? "" : data.optString("home_site_key", "");
         }
         if (activeRepo != null && !activeRepo.spiderJar.isEmpty()) {
@@ -369,16 +454,106 @@ public final class HybridSpiderService {
         return Models.parseSpiderVodList(wrap, site);
     }
 
+    /** H15: Delegates to {@link Models.ActiveRepo#computeFingerprint} for content-sensitive invalidation. */
+    static String repoFingerprint(Models.ActiveRepo repo) {
+        return Models.ActiveRepo.computeFingerprint(repo);
+    }
+
+    public long getRepoGeneration() {
+        return repoGeneration.get();
+    }
+
+    public void clearSpiderCaches() {
+        synchronized (liveCacheLock) {
+            long nextGen = repoGeneration.incrementAndGet();
+            detailCache.clear();
+            playCache.clear();
+            liveCacheSnapshot = new LiveCacheSnapshot(nextGen, Collections.emptyList(), 0);
+        }
+    }
+
+    /**
+     * Silently pre-resolves an upcoming episode (e.g. next episode on 玩偶哥哥 / Quark / UC)
+     * into {@link #playCache} so episode switching starts with near-0ms spider latency.
+     */
+    public void prefetchPlay(Context ctx, Models.SiteItem site, String flag, String epUrl) {
+        if (ctx == null || site == null || epUrl == null || epUrl.trim().isEmpty()) return;
+        final RepoSnapshot repoSnap = snapshotRepo();
+        final long reqRepoGen = repoSnap.generation;
+        final Models.ActiveRepo repo = repoSnap.repo;
+        final String key = playCacheKey(reqRepoGen, site, flag, epUrl);
+        TimedEntry<Models.PlayResolved> existing = playCache.get(key);
+        if (existing != null && existing.isValid()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        prefetchPool.execute(() -> {
+            try {
+                if (repoGeneration.get() != reqRepoGen) return;
+                Models.PlayResolved resolved = resolvePlayRawSync(appCtx, site, repo, flag, epUrl);
+                if (repoGeneration.get() != reqRepoGen) return;
+                if (resolved == null || resolved.url == null || resolved.url.trim().isEmpty()) return;
+                resolved.url = LocalProxyServer.normalizeProxyScheme(resolved.url);
+                for (Models.QualityVariant q : resolved.variants) {
+                    q.url = LocalProxyServer.normalizeProxyScheme(q.url);
+                }
+                for (Models.SubtitleItem sub : resolved.subtitles) {
+                    sub.url = LocalProxyServer.normalizeProxyScheme(sub.url);
+                }
+                for (Models.DanmakuItem dm : resolved.danmakuTracks) {
+                    dm.url = LocalProxyServer.normalizeProxyScheme(dm.url);
+                }
+                if (resolved.danmaku != null && !resolved.danmaku.isEmpty()) {
+                    resolved.danmaku = LocalProxyServer.normalizeProxyScheme(resolved.danmaku);
+                }
+                if (resolved.needSniff || resolved.jx) return;
+                String low = resolved.url.toLowerCase(java.util.Locale.ROOT);
+                if (low.contains("qr") && (low.endsWith(".png") || low.contains("qrcode"))) return;
+                if (repoGeneration.get() == reqRepoGen) {
+                    playCache.put(key, new TimedEntry<>(resolved, PLAY_CACHE_TTL_MS));
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private static String playCacheKey(long repoGen, Models.SiteItem site, String flag, String epUrl) {
+        return repoGen + "::" + (site != null ? site.key : "") + "::" + (flag != null ? flag : "") + "::" + epUrl;
+    }
+
+    private static String detailCacheKey(long repoGen, Models.SiteItem site, String vodId) {
+        return repoGen + "::" + (site != null ? site.key : "") + "::" + vodId;
+    }
+
     public void loadDetail(Context ctx, Models.SiteItem site, String vodId, ResultCallback<Models.VodDetailItem> cb) {
+        final RepoSnapshot repoSnap = snapshotRepo();
+        final long reqRepoGen = repoSnap.generation;
+        final Models.ActiveRepo repo = repoSnap.repo;
+        String cacheKey = detailCacheKey(reqRepoGen, site, vodId);
+        TimedEntry<Models.VodDetailItem> cached = detailCache.get(cacheKey);
+        if (cached != null && cached.isValid() && cached.value != null) {
+            main.post(() -> {
+                if (repoGeneration.get() == reqRepoGen) cb.onSuccess(cached.value);
+            });
+            return;
+        }
         Context appCtx = ctx.getApplicationContext();
-        Models.ActiveRepo repo = activeRepo;
         ioPool.execute(() -> {
             try {
+                if (repoGeneration.get() != reqRepoGen) return;
                 Models.VodDetailItem det = loadDetailSync(appCtx, site, repo, vodId);
+                if (repoGeneration.get() != reqRepoGen) return;
                 if (det == null) throw new IllegalStateException("未获取到影片详情");
-                main.post(() -> cb.onSuccess(det));
+                if (!det.playLines.isEmpty()) {
+                    detailCache.put(cacheKey, new TimedEntry<>(det, DETAIL_CACHE_TTL_MS));
+                }
+                main.post(() -> {
+                    if (repoGeneration.get() == reqRepoGen) cb.onSuccess(det);
+                });
             } catch (Throwable t) {
-                main.post(() -> cb.onError(t.getMessage() != null ? t.getMessage() : t.toString()));
+                main.post(() -> {
+                    if (repoGeneration.get() == reqRepoGen) {
+                        cb.onError(t.getMessage() != null ? t.getMessage() : t.toString());
+                    }
+                });
             }
         });
     }
@@ -414,7 +589,10 @@ public final class HybridSpiderService {
      */
     public WebViewSniffer.CancelHandle resolvePlay(Context ctx, Models.SiteItem site, String flag, String epUrl, ResultCallback<Models.PlayResolved> cb) {
         Context appCtx = ctx.getApplicationContext();
-        Models.ActiveRepo repo = activeRepo;
+        // H15: Capture activeRepo and repoGeneration atomically under liveCacheLock together!
+        final RepoSnapshot repoSnap = snapshotRepo();
+        final Models.ActiveRepo repo = repoSnap.repo;
+        final long reqRepoGen = repoSnap.generation;
         java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
         java.util.concurrent.atomic.AtomicReference<WebViewSniffer.CancelHandle> sniffRef =
                 new java.util.concurrent.atomic.AtomicReference<>(null);
@@ -424,14 +602,26 @@ public final class HybridSpiderService {
             if (h != null) h.cancel();
         };
 
+        final String cacheKey = playCacheKey(reqRepoGen, site, flag, epUrl);
+        TimedEntry<Models.PlayResolved> hit = playCache.get(cacheKey);
+        if (hit != null && hit.isValid() && hit.value != null) {
+            Models.PlayResolved cachedVal = hit.value;
+            main.post(() -> {
+                if (!cancelled.get() && repoGeneration.get() == reqRepoGen) cb.onSuccess(cachedVal);
+            });
+            return handle;
+        }
+
         ioPool.execute(() -> {
-            if (cancelled.get()) return;
+            if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
             try {
                 Models.PlayResolved resolved = resolvePlayRawSync(appCtx, site, repo, flag, epUrl);
-                if (cancelled.get()) return;
+                if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
                 if (resolved.url == null || resolved.url.trim().isEmpty()) {
                     main.post(() -> {
-                        if (!cancelled.get()) cb.onError("未能解析出播放地址，请尝试切换线路或换源");
+                        if (!cancelled.get() && repoGeneration.get() == reqRepoGen) {
+                            cb.onError("未能解析出播放地址，请尝试切换线路或换源");
+                        }
                     });
                     return;
                 }
@@ -442,11 +632,22 @@ public final class HybridSpiderService {
                 for (Models.SubtitleItem sub : resolved.subtitles) {
                     sub.url = LocalProxyServer.normalizeProxyScheme(sub.url);
                 }
+                for (Models.DanmakuItem dm : resolved.danmakuTracks) {
+                    dm.url = LocalProxyServer.normalizeProxyScheme(dm.url);
+                }
+                if (resolved.danmaku != null && !resolved.danmaku.isEmpty()) {
+                    resolved.danmaku = LocalProxyServer.normalizeProxyScheme(resolved.danmaku);
+                }
 
                 // Localhost JAR proxy (/proxy?...) or local media proxy (/media/...) is always directly playable!
                 if (WebViewSniffer.isLocalProxyUrl(resolved.url)) {
+                    if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
+                    String lowUrl = resolved.url.toLowerCase(java.util.Locale.ROOT);
+                    if (!lowUrl.contains("qrcode") && !lowUrl.contains("/qr/")) {
+                        playCache.put(cacheKey, new TimedEntry<>(resolved, PLAY_CACHE_TTL_MS));
+                    }
                     main.post(() -> {
-                        if (!cancelled.get()) cb.onSuccess(resolved);
+                        if (!cancelled.get() && repoGeneration.get() == reqRepoGen) cb.onSuccess(resolved);
                     });
                     return;
                 }
@@ -458,8 +659,13 @@ public final class HybridSpiderService {
                         || resolved.jx
                         || WebViewSniffer.isKnownWebPlayerPage(resolved.url);
                 if (!needsExternalParse) {
+                    if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
+                    String lowUrl = resolved.url.toLowerCase(java.util.Locale.ROOT);
+                    if (!lowUrl.contains("qrcode") && !lowUrl.contains("/qr/")) {
+                        playCache.put(cacheKey, new TimedEntry<>(resolved, PLAY_CACHE_TTL_MS));
+                    }
                     main.post(() -> {
-                        if (!cancelled.get()) cb.onSuccess(resolved);
+                        if (!cancelled.get() && repoGeneration.get() == reqRepoGen) cb.onSuccess(resolved);
                     });
                     return;
                 }
@@ -467,7 +673,7 @@ public final class HybridSpiderService {
                 // Try TVBox JSON parses (type == 1) first!
                 if (repo != null && !repo.parses.isEmpty()) {
                     Models.PlayResolved fromParse = tryJsonParses(repo.parses, resolved.url);
-                    if (cancelled.get()) return;
+                    if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
                     if (fromParse != null && !fromParse.url.isEmpty()) {
                         fromParse.url = LocalProxyServer.normalizeProxyScheme(fromParse.url);
                         for (Models.QualityVariant q : fromParse.variants) {
@@ -479,16 +685,27 @@ public final class HybridSpiderService {
                         if (fromParse.subtitles.isEmpty() && !resolved.subtitles.isEmpty()) {
                             fromParse.subtitles.addAll(resolved.subtitles);
                         }
-                        main.post(() -> {
-                            if (!cancelled.get()) cb.onSuccess(fromParse);
-                        });
+                        if (fromParse.danmakuTracks.isEmpty() && !resolved.danmakuTracks.isEmpty()) {
+                            fromParse.danmakuTracks.addAll(resolved.danmakuTracks);
+                        }
+                        if (fromParse.danmaku.isEmpty() && !resolved.danmaku.isEmpty()) {
+                            fromParse.danmaku = resolved.danmaku;
+                        }
+                        if (repoGeneration.get() == reqRepoGen) {
+                            playCache.put(cacheKey, new TimedEntry<>(fromParse, PLAY_CACHE_TTL_MS));
+                            main.post(() -> {
+                                if (!cancelled.get() && repoGeneration.get() == reqRepoGen) {
+                                    cb.onSuccess(fromParse);
+                                }
+                            });
+                        }
                         return;
                     }
                 }
 
                 // Fall back to hidden WebViewSniffer!
                 if (needsExternalParse) {
-                    if (cancelled.get()) return;
+                    if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
                     String sniffTarget = resolved.url;
                     if (resolved.jx && repo != null) {
                         // Prefer first type=0 web parse if jx=1
@@ -504,20 +721,24 @@ public final class HybridSpiderService {
                         @Override
                         public void onFound(String streamUrl, HashMap<String, String> headers) {
                             sniffRef.set(null);
-                            if (cancelled.get()) return;
+                            if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
                             Models.PlayResolved out = new Models.PlayResolved();
                             out.url = streamUrl;
                             out.headers = headers;
                             if (!resolved.subtitles.isEmpty()) {
                                 out.subtitles.addAll(resolved.subtitles);
                             }
+                            if (!resolved.danmakuTracks.isEmpty()) {
+                                out.danmakuTracks.addAll(resolved.danmakuTracks);
+                            }
+                            out.danmaku = resolved.danmaku;
                             cb.onSuccess(out);
                         }
 
                         @Override
                         public void onFailed(String reason) {
                             sniffRef.set(null);
-                            if (cancelled.get()) return;
+                            if (cancelled.get() || repoGeneration.get() != reqRepoGen) return;
                             // Fall back to trying the original URL directly in ExoPlayer just in case
                             if (!resolved.url.isEmpty()) {
                                 cb.onSuccess(resolved);
@@ -527,7 +748,7 @@ public final class HybridSpiderService {
                         }
                     });
                     sniffRef.set(sh);
-                    if (cancelled.get()) {
+                    if (cancelled.get() || repoGeneration.get() != reqRepoGen) {
                         WebViewSniffer.CancelHandle h = sniffRef.getAndSet(null);
                         if (h != null) h.cancel();
                     }
@@ -535,12 +756,14 @@ public final class HybridSpiderService {
                 }
 
                 main.post(() -> {
-                    if (!cancelled.get()) cb.onSuccess(resolved);
+                    if (!cancelled.get() && repoGeneration.get() == reqRepoGen) cb.onSuccess(resolved);
                 });
             } catch (Throwable t) {
-                if (!cancelled.get()) {
+                if (!cancelled.get() && repoGeneration.get() == reqRepoGen) {
                     main.post(() -> {
-                        if (!cancelled.get()) cb.onError(t.getMessage() != null ? t.getMessage() : t.toString());
+                        if (!cancelled.get() && repoGeneration.get() == reqRepoGen) {
+                            cb.onError(t.getMessage() != null ? t.getMessage() : t.toString());
+                        }
                     });
                 }
             }
@@ -737,47 +960,224 @@ public final class HybridSpiderService {
     /**
      * Loads Live IPTV sources with automatic cascade failover across backup sources in the repo
      * (plus standalone user-configured Live URLs stored in SQLite KV `custom_live_url`).
+     * H16: Returns a cancellable handle and binds delivery & cache updates to a monotonic generation
+     * so rapid source switches or Activity teardown can never deliver out-of-order callbacks.
      */
-    public void loadLiveCascade(int startIndex, ResultCallback<List<Models.LiveGroupItem>> cb) {
-        ioPool.execute(() -> {
-            List<Models.LiveSourceItem> sources = new ArrayList<>();
-            String customLiveUrl = CoreBridge.getKvSync("custom_live_url");
-            String customLiveName = CoreBridge.getKvSync("custom_live_name");
-            if (customLiveUrl != null && !customLiveUrl.trim().isEmpty()) {
-                Models.LiveSourceItem custom = new Models.LiveSourceItem();
-                custom.name = (customLiveName != null && !customLiveName.trim().isEmpty()) ? customLiveName.trim() : "自定义直播源";
-                custom.url = customLiveUrl.trim();
-                sources.add(custom);
+    public WebViewSniffer.CancelHandle loadLiveCascade(int startIndex, ResultCallback<Models.LiveCatalogPayload> cb) {
+        return loadLiveCascade(startIndex, null, cb);
+    }
+
+    public WebViewSniffer.CancelHandle loadLiveCascade(
+            int startIndex,
+            String preferredRepoSourceUrl,
+            ResultCallback<Models.LiveCatalogPayload> cb) {
+        final long mySeq = liveLoadSeq.incrementAndGet();
+        final java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>> activeFuture =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        // R7-02: One shared budget of EXACTLY 3 total snapshot attempts (initial + up to 2 retries
+        // across any combination of worker-thread and main-thread repository generation changes).
+        final Models.LiveAttemptBudget attemptBudget = new Models.LiveAttemptBudget(3);
+        submitLiveCascadeAttempt(mySeq, cancelled, activeFuture, startIndex, preferredRepoSourceUrl, cb, attemptBudget);
+        return () -> {
+            cancelled.set(true);
+            synchronized (liveCacheLock) {
+                liveLoadSeq.compareAndSet(mySeq, mySeq + 1L);
             }
-            if (activeRepo != null) {
-                sources.addAll(activeRepo.lives);
+            java.util.concurrent.Future<?> f = activeFuture.getAndSet(null);
+            if (f != null) {
+                f.cancel(true);
             }
-            if (sources.isEmpty()) {
-                main.post(() -> cb.onError("当前未配置直播源，可在「配置」里单独添加直播地址"));
-                return;
-            }
-            String lastErr = "直播源加载失败";
-            for (int i = Math.max(0, startIndex); i < sources.size(); i++) {
-                Models.LiveSourceItem src = sources.get(i);
-                try {
-                    JSONObject env = CoreBridge.loadLiveSync(src.url);
-                    if (env.optBoolean("ok", false)) {
-                        List<Models.LiveGroupItem> groups = Models.parseRustLiveGroups(env.optJSONArray("data"));
-                        if (!groups.isEmpty()) {
-                            cachedLiveGroups = groups;
-                            activeLiveSourceIndex = i;
-                            main.post(() -> cb.onSuccess(groups));
+        };
+    }
+
+    /**
+     * H16 + R7-02 + R4-01: Runs a coherent snapshot-bound live cascade load using one shared attempt
+     * budget (`attemptBudget`, max 3 total snapshot attempts). Cancelled or superseded (`liveLoadSeq != mySeq`)
+     * requests exit silently; if the active repository generation changes while THIS request is still
+     * current and uncancelled, automatic loads retry within the shared budget and explicit repository
+     * selections deliver an explicit expiry error so the activity spinner never hangs!
+     */
+    private void submitLiveCascadeAttempt(
+            final long mySeq,
+            final java.util.concurrent.atomic.AtomicBoolean cancelled,
+            final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>> activeFuture,
+            final int startIndex,
+            final String preferredRepoSourceUrl,
+            final ResultCallback<Models.LiveCatalogPayload> cb,
+            final Models.LiveAttemptBudget attemptBudget) {
+        if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+        final boolean isExplicitRepoSelection =
+                preferredRepoSourceUrl != null && !preferredRepoSourceUrl.trim().isEmpty();
+        java.util.concurrent.Future<?> future = ioPool.submit(() -> {
+            while (true) {
+                if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                if (!attemptBudget.tryConsumeAttempt()) {
+                    deliverLiveErrorIfCurrent(mySeq, cancelled, cb, "仓库正在更新，请稍后重试加载直播源");
+                    return;
+                }
+                final RepoSnapshot repoSnap = snapshotRepo();
+                final long reqRepoGen = repoSnap.generation;
+                final Models.ActiveRepo initialRepoSnap = repoSnap.repo;
+
+                List<Models.LiveSourceItem> sources = new ArrayList<>();
+                // R4-01 + H16: Read the single unified CustomLiveSource record via FIFO KV executor
+                // so saves/clears from BOTH Settings and Live drawer are strictly visible in order!
+                Models.CustomLiveSource customSrc = CoreBridge.loadCustomLiveSourceSync();
+                if (customSrc != null && customSrc.hasUrl()) {
+                    Models.LiveSourceItem custom = new Models.LiveSourceItem();
+                    custom.name = customSrc.displayName();
+                    custom.url = customSrc.url;
+                    custom.isCustom = true;
+                    sources.add(custom);
+                }
+                if (initialRepoSnap != null) {
+                    sources.addAll(initialRepoSnap.lives);
+                }
+                if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                if (repoGeneration.get() != reqRepoGen) {
+                    if (isExplicitRepoSelection) {
+                        deliverLiveErrorIfCurrent(mySeq, cancelled, cb, "所选仓库直播源已变更，请重新打开列表选择");
+                        return;
+                    }
+                    continue;
+                }
+                if (sources.isEmpty()) {
+                    boolean cleared = false;
+                    synchronized (liveCacheLock) {
+                        if (!cancelled.get() && liveLoadSeq.get() == mySeq && repoGeneration.get() == reqRepoGen) {
+                            liveCacheSnapshot = new LiveCacheSnapshot(reqRepoGen, Collections.emptyList(), 0);
+                            cleared = true;
+                        }
+                    }
+                    if (!cleared) {
+                        if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                        if (isExplicitRepoSelection) {
+                            deliverLiveErrorIfCurrent(mySeq, cancelled, cb, "所选仓库直播源已变更，请重新打开列表选择");
                             return;
                         }
-                    } else {
-                        lastErr = env.optString("error", lastErr);
+                        continue;
                     }
-                } catch (Throwable t) {
-                    lastErr = t.getMessage() != null ? t.getMessage() : lastErr;
+                    main.post(() -> {
+                        if (cancelled.get() || liveLoadSeq.get() != mySeq || cb == null) return;
+                        if (repoGeneration.get() != reqRepoGen) {
+                            if (isExplicitRepoSelection) {
+                                cb.onError("所选仓库直播源已变更，请重新打开列表选择");
+                            } else if (attemptBudget.remaining() > 0) {
+                                submitLiveCascadeAttempt(mySeq, cancelled, activeFuture, startIndex, null, cb, attemptBudget);
+                            } else {
+                                cb.onError("仓库正在更新，请稍后重试加载直播源");
+                            }
+                            return;
+                        }
+                        cb.onError("当前未配置直播源，可在「配置」里单独添加直播地址");
+                    });
+                    return;
                 }
+                int resolvedStart = Models.CustomLiveSource.resolveSourceStartIndex(
+                        sources, preferredRepoSourceUrl, startIndex);
+                if (resolvedStart == Models.CustomLiveSource.SOURCE_NOT_FOUND) {
+                    deliverLiveErrorIfCurrent(mySeq, cancelled, cb, "所选仓库直播源已变更，请重新打开列表选择");
+                    return;
+                }
+                String lastErr = "直播源加载失败";
+                boolean repoChangedMidFetch = false;
+                for (int i = Math.max(0, resolvedStart); i < sources.size(); i++) {
+                    if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                    if (repoGeneration.get() != reqRepoGen) {
+                        repoChangedMidFetch = true;
+                        break;
+                    }
+                    Models.LiveSourceItem src = sources.get(i);
+                    try {
+                        JSONObject env = CoreBridge.loadLiveSync(src.url);
+                        if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                        if (repoGeneration.get() != reqRepoGen) {
+                            repoChangedMidFetch = true;
+                            break;
+                        }
+                        if (env.optBoolean("ok", false)) {
+                            List<Models.LiveGroupItem> groups = Models.parseRustLiveGroups(env.optJSONArray("data"));
+                            if (!groups.isEmpty()) {
+                                boolean published = false;
+                                synchronized (liveCacheLock) {
+                                    if (!cancelled.get() && liveLoadSeq.get() == mySeq && repoGeneration.get() == reqRepoGen) {
+                                        liveCacheSnapshot = new LiveCacheSnapshot(reqRepoGen, groups, i);
+                                        published = true;
+                                    }
+                                }
+                                if (!published) {
+                                    if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                                    repoChangedMidFetch = true;
+                                    break;
+                                }
+                                final Models.LiveCatalogPayload payload =
+                                        new Models.LiveCatalogPayload(groups, src.url, src.isCustom);
+                                main.post(() -> {
+                                    if (cancelled.get() || liveLoadSeq.get() != mySeq || cb == null) return;
+                                    if (repoGeneration.get() != reqRepoGen) {
+                                        if (isExplicitRepoSelection) {
+                                            cb.onError("所选仓库直播源已变更，请重新打开列表选择");
+                                        } else if (attemptBudget.remaining() > 0) {
+                                            submitLiveCascadeAttempt(mySeq, cancelled, activeFuture, startIndex, null, cb, attemptBudget);
+                                        } else {
+                                            cb.onError("仓库正在更新，请稍后重试加载直播源");
+                                        }
+                                        return;
+                                    }
+                                    cb.onSuccess(payload);
+                                });
+                                return;
+                            }
+                        } else {
+                            lastErr = env.optString("error", lastErr);
+                        }
+                    } catch (Throwable t) {
+                        lastErr = t.getMessage() != null ? t.getMessage() : lastErr;
+                    }
+                }
+                if (repoChangedMidFetch || repoGeneration.get() != reqRepoGen) {
+                    if (cancelled.get() || liveLoadSeq.get() != mySeq) return;
+                    if (isExplicitRepoSelection) {
+                        deliverLiveErrorIfCurrent(mySeq, cancelled, cb, "所选仓库直播源已变更，请重新打开列表选择");
+                        return;
+                    }
+                    continue;
+                }
+                final String err = lastErr;
+                main.post(() -> {
+                    if (cancelled.get() || liveLoadSeq.get() != mySeq || cb == null) return;
+                    if (repoGeneration.get() != reqRepoGen) {
+                        if (isExplicitRepoSelection) {
+                            cb.onError("所选仓库直播源已变更，请重新打开列表选择");
+                        } else if (attemptBudget.remaining() > 0) {
+                            submitLiveCascadeAttempt(mySeq, cancelled, activeFuture, startIndex, null, cb, attemptBudget);
+                        } else {
+                            cb.onError("仓库正在更新，请稍后重试加载直播源");
+                        }
+                        return;
+                    }
+                    cb.onError(err);
+                });
+                return;
             }
-            String err = lastErr;
-            main.post(() -> cb.onError(err));
+        });
+        activeFuture.set(future);
+        if (cancelled.get()) {
+            future.cancel(true);
+        }
+    }
+
+    private void deliverLiveErrorIfCurrent(
+            final long mySeq,
+            final java.util.concurrent.atomic.AtomicBoolean cancelled,
+            final ResultCallback<Models.LiveCatalogPayload> cb,
+            final String message) {
+        main.post(() -> {
+            if (!cancelled.get() && liveLoadSeq.get() == mySeq && cb != null) {
+                cb.onError(message);
+            }
         });
     }
 }

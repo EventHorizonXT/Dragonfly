@@ -782,6 +782,7 @@ dependencies = [
  "core-player",
  "core-spider",
  "core-storage",
+ "core-update",
  "reqwest",
  "serde",
  "serde_json",
@@ -840,7 +841,10 @@ dependencies = [
  "core-model",
  "core-storage",
  "encoding_rs",
+ "flate2",
  "libloading",
+ "quick-xml",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -886,6 +890,22 @@ dependencies = [
  "rand 0.8.8",
  "reqwest",
  "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "core-update"
+version = "26.12.25"
+dependencies = [
+ "chrono",
+ "core-model",
+ "core-storage",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -3437,6 +3457,7 @@ dependencies = [
  "core-player",
  "core-spider",
  "core-storage",
+ "core-update",
  "env_logger",
  "nsh-base",
  "nsh-core",
@@ -3446,6 +3467,7 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-testing",
  "qrcode",
+ "serde_json",
  "tokio",
  "tracing",
 ]

@@ -104,7 +104,7 @@ pub fn mobile_dock(store: AppStore, is_ipad_top_tabs: Signal<bool>) -> impl Into
                                         store.refresh_library();
                                         store.refresh_logs();
                                     }
-                                    store.mobile_landscape.set(false);
+                                    store.set_mobile_landscape(false);
                                     store.navigate_root(click_route.clone());
                                 })
                                 .child(dynamic(move || {
@@ -211,7 +211,7 @@ pub fn mobile_dock(store: AppStore, is_ipad_top_tabs: Signal<bool>) -> impl Into
                                     store.refresh_library();
                                     store.refresh_logs();
                                 }
-                                store.mobile_landscape.set(false);
+                                store.set_mobile_landscape(false);
                                 store.navigate_root(click_route.clone());
                             })
                             .child(

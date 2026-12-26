@@ -598,11 +598,24 @@ impl PlayerBackend for MpvPlayerBackend {
             *subs = stream.subtitles.clone();
         }
 
-        ctx.set_property("pause", "no")?;
+        // R5-02 + R6-01: Issue `loadfile` BEFORE unpausing so a synchronously rejected load never
+        // unpauses a previously paused stream; once `loadfile` commits replacement in libmpv, a
+        // non-fatal unpause error keeps the replaced stream Paused instead of misreporting failure.
         ctx.command(&["loadfile", &effective_url, "replace"])?;
+        let final_state = match ctx.set_property("pause", "no") {
+            Ok(()) => PlayerState::Playing,
+            Err(err) => {
+                tracing::warn!(
+                    target: "core_player",
+                    error = %err,
+                    "loadfile succeeded but unpause failed; keeping replaced stream paused"
+                );
+                PlayerState::Paused
+            }
+        };
 
         self.last_position_ms = start_pos_ms;
-        self.set_state(PlayerState::Playing);
+        self.set_state(final_state);
         debug!(
             target: "core_player",
             is_live = stream.is_live,

@@ -10,13 +10,16 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
+import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 
 /**
- * Shared OkHttpClient configured for TVBox/FongMi reliability:
+ * Shared OkHttpClient configured for TVBox/FongMi reliability & high-throughput netdisk playback:
+ * - High-concurrency Dispatcher (`maxRequestsPerHost = 24`) & 24-socket ConnectionPool for
+ *   multi-threaded Quark / UC / Aliyun / 115 Range chunk acceleration and parallel spider calls
  * - Follows HTTP/HTTPS and cross-protocol redirects (HTTPS -> HTTP common on Chinese CDNs)
  * - Relaxed TLS trust for self-signed / expired third-party video CDN certificates
- * - Reasonable connect/read timeouts
  */
 public final class HttpClients {
     public static final String TVBOX_UA = "okhttp/3.15";
@@ -33,7 +36,7 @@ public final class HttpClients {
         if (sClient == null) {
             synchronized (HttpClients.class) {
                 if (sClient == null) {
-                    sClient = buildClient(12, 20);
+                    sClient = buildClient(10, 20, 16);
                 }
             }
         }
@@ -44,7 +47,7 @@ public final class HttpClients {
         if (sMediaClient == null) {
             synchronized (HttpClients.class) {
                 if (sMediaClient == null) {
-                    sMediaClient = buildClient(12, 30);
+                    sMediaClient = buildClient(10, 25, 24);
                 }
             }
         }
@@ -52,11 +55,18 @@ public final class HttpClients {
     }
 
     @SuppressLint({"CustomX509TrustManager", "TrustAllX509TrustManager"})
-    private static OkHttpClient buildClient(long connectSec, long readSec) {
+    private static OkHttpClient buildClient(long connectSec, long readSec, int maxPerHost) {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(128);
+        dispatcher.setMaxRequestsPerHost(maxPerHost);
+
         OkHttpClient.Builder b = new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(new ConnectionPool(maxPerHost, 5, TimeUnit.MINUTES))
                 .connectTimeout(connectSec, TimeUnit.SECONDS)
                 .readTimeout(readSec, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .followRedirects(true)
                 .followSslRedirects(true);
         try {

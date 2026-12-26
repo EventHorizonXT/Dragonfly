@@ -945,3 +945,281 @@ test("Apple TV continuity: native video host NEVER remounts across Fullscreen, M
   expect(mobile.shows("id:native-video-host-gen-2")).toBe(true);
   expect(mobile.shows("id:native-video-host-gen-3")).toBe(false);
 });
+
+test("In-App Update Engine: Desktop 3-route selector, modal download fallback & SHA-256 verification, Mobile iOS IPA modal, and TV flat update modal", async () => {
+  // 1. Desktop Settings: 3 parallel routes with gh-proxy.com selected by default
+  const desktop = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+  await desktop.press("id:nav-settings");
+  await desktop.waitFor("id:settings-update-card");
+  await desktop.waitFor("gh-proxy.com 加速（默认）");
+  await desktop.waitFor("ghproxy.net 加速");
+  await desktop.waitFor("GitHub 官方直连");
+
+  expect(desktop.accessibility("id:update-route-gh-proxy-com")?.selected).toBe(true);
+  expect(desktop.accessibility("id:update-route-gh-proxy-net")?.selected).toBe(false);
+  expect(desktop.accessibility("id:update-route-github-direct")?.selected).toBe(false);
+
+  // Switch between all 3 routes in Settings and verify immediate selection update
+  await desktop.press("id:update-route-gh-proxy-net");
+  await desktop.waitUntil(
+    () => desktop.accessibility("id:update-route-gh-proxy-net")?.selected === true,
+  );
+  expect(desktop.accessibility("id:update-route-gh-proxy-com")?.selected).toBe(false);
+
+  await desktop.press("id:update-route-github-direct");
+  await desktop.waitUntil(
+    () => desktop.accessibility("id:update-route-github-direct")?.selected === true,
+  );
+  expect(desktop.accessibility("id:update-route-gh-proxy-net")?.selected).toBe(false);
+
+  await desktop.press("id:update-route-gh-proxy-com");
+  await desktop.waitUntil(
+    () => desktop.accessibility("id:update-route-gh-proxy-com")?.selected === true,
+  );
+
+  // Click 检查更新 -> checks INLINE inside Settings (Apple HIG: NO redundant modal popup!)
+  await desktop.press("id:settings-check-update-btn");
+  await desktop.waitFor("id:update-inline-panel");
+  await desktop.waitFor("id:update-release-notes");
+  await desktop.waitFor("id:update-download-btn");
+  expect(desktop.shows("id:update-modal-card")).toBe(false);
+
+  // Download inline with default gh-proxy.com -> falls back to ghproxy.net and completes with verified SHA-256
+  await desktop.press("id:update-download-btn");
+  await desktop.waitFor("id:update-verified-badge");
+  await desktop.waitFor("id:update-open-installer-btn");
+  await desktop.waitFor("id:update-reveal-btn");
+  const inlineTexts = desktop.texts().join(" ");
+  expect(inlineTexts).toContain("gh-proxy.com");
+  expect(inlineTexts).toContain("ghproxy.net");
+  expect(inlineTexts).toContain("打开安装包");
+  expect(inlineTexts).toContain("在访达中显示");
+
+  // Trigger open installer & reveal buttons inline
+  await desktop.press("id:update-open-installer-btn");
+  await desktop.press("id:update-reveal-btn");
+
+  // Explicit 「弹窗详情」 still opens the modal cleanly and syncs route switches
+  await desktop.press("id:settings-open-update-modal-btn");
+  await desktop.waitFor("id:update-modal-card");
+  await desktop.waitFor("id:update-modal-route-gh-proxy-com");
+  await desktop.waitFor("id:update-modal-route-gh-proxy-net");
+  await desktop.waitFor("id:update-modal-route-github-direct");
+  await desktop.press("id:update-modal-route-github-direct");
+  await desktop.waitUntil(
+    () => desktop.accessibility("id:update-modal-route-github-direct")?.selected === true,
+  );
+  await desktop.keyboard.press("Escape");
+  await desktop.waitUntil(() => !desktop.shows("id:update-modal-card"));
+
+  // 2. Mobile iOS Settings: update card, 3 parallel routes, and INLINE iOS IPA sideload hint (no popup!)
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+  });
+  await mobile.waitFor("id:mobile-root");
+  await mobile.press("id:mobile-tab-mine");
+  await mobile.waitFor("id:mobile-update-card");
+  await mobile.scroll("id:mobile-update-card", 320);
+  expect(mobile.accessibility("id:mobile-update-route-gh-proxy-com")?.selected).toBe(true);
+  await mobile.press("id:mobile-update-route-github-direct");
+  await mobile.waitUntil(
+    () => mobile.accessibility("id:mobile-update-route-github-direct")?.selected === true,
+  );
+  await mobile.press("id:mobile-check-update-btn");
+  await mobile.waitFor("id:update-inline-panel");
+  await mobile.waitFor("id:update-ios-sideload-hint");
+  await mobile.waitFor("id:update-download-ipa-btn");
+  expect(mobile.shows("id:update-modal-card")).toBe(false);
+  expect(mobile.texts().join(" ")).toContain(".ipa");
+  await mobile.press("id:update-download-ipa-btn");
+
+  // 3. TV Leanback Settings & flat Update Modal
+  await desktop.press("id:btn-toggle-dev-layout");
+  await desktop.waitFor("id:btn-layout-tv");
+  await desktop.press("id:btn-layout-tv");
+  await desktop.waitFor("id:tv-root");
+  await desktop.waitFor("id:tv-settings-update");
+  await desktop.waitFor("id:tv-settings-update-route");
+  await desktop.waitFor("id:tv-settings-live-autoplay");
+  await desktop.waitFor("id:tv-update-route-gh-proxy-com");
+  await desktop.waitFor("id:tv-update-route-gh-proxy-net");
+  await desktop.waitFor("id:tv-update-route-github-direct");
+  await desktop.press("id:tv-settings-update");
+  await desktop.waitFor("id:tv-update-modal");
+  await desktop.waitFor("id:tv-update-modal-route-gh-proxy-com");
+  // Reopening TV update modal with a completed download must preserve install actions without clobbering
+  await desktop.waitFor("打开安装包");
+  await desktop.waitFor("在访达中显示");
+  await desktop.keyboard.press("Escape");
+  await desktop.waitUntil(() => !desktop.shows("id:tv-update-modal"));
+});
+
+test("HIG Polish: Live auto-play toggle (standby vs auto-play) & iOS orientation-lock landscape rotation + 180° flip", async () => {
+  // 1. Desktop: disable live auto-play in Settings -> entering Live shows standby Play CTA
+  //    Verify bottom Play button (L03), highlighted standby line click (H06), and TV Back teardown + re-entry (H08/M04)
+  const desktop = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+  await desktop.press("id:btn-empty-load-demo");
+  await desktop.waitFor("三体");
+  await desktop.press("id:nav-settings");
+  await desktop.waitFor("id:toggle-live-auto-play");
+  await desktop.press("id:toggle-live-auto-play");
+  await desktop.waitFor("已关闭：进入直播页需手动点击播放");
+
+  // 1a. Standby -> clicking bottom Play starts live playback cleanly
+  await desktop.press("id:nav-live");
+  await desktop.waitFor("id:desktop-live-autoplay-toggle");
+  await desktop.waitFor("id:desktop-live-manual-play");
+  await desktop.press("id:desktop-live-bottom-play");
+  await desktop.waitUntil(() => !desktop.shows("id:desktop-live-manual-play"));
+
+  // 1b. Leave Live & re-enter in standby -> strictly require highlighted line 0 (H06) to start playback!
+  await desktop.press("id:nav-discover");
+  await desktop.waitFor("三体");
+  await desktop.press("id:nav-live");
+  await desktop.waitFor("id:desktop-live-manual-play");
+  await desktop.waitFor("id:desktop-live-line-0");
+  await desktop.press("id:desktop-live-line-0");
+  await desktop.waitUntil(() => !desktop.shows("id:desktop-live-manual-play"));
+
+  // 1b-2. H08: Rapid enter -> immediate exit -> re-enter Live keeps channel catalog intact in standby!
+  await desktop.press("id:nav-discover");
+  await desktop.waitFor("三体");
+  await desktop.press("id:nav-live");
+  await desktop.press("id:nav-discover");
+  await desktop.waitFor("三体");
+  await desktop.press("id:nav-live");
+  await desktop.waitFor("id:desktop-live-manual-play");
+  await desktop.waitFor("id:desktop-live-line-0");
+
+  // 1c. H08 + M04: Switch to TV mode while live_auto_play is OFF -> TV Live enters standby ->
+  //     Space starts playback -> Escape (Back) tears down live -> re-entering TV Live stays in standby!
+  await desktop.press("id:nav-settings");
+  await desktop.waitFor("id:btn-toggle-dev-layout");
+  await desktop.press("id:btn-toggle-dev-layout");
+  await desktop.waitFor("id:btn-layout-tv");
+  await desktop.press("id:btn-layout-tv");
+  await desktop.waitFor("id:tv-root");
+  await desktop.waitFor("id:tv-settings-back");
+  await desktop.press("id:tv-settings-back");
+  await desktop.waitFor("id:tv-tile-live");
+  await desktop.press("id:tv-tile-live");
+  await desktop.waitFor("id:tv-live-standby-cta");
+  await desktop.keyboard.press("Space");
+  await desktop.waitUntil(() => !desktop.shows("id:tv-live-standby-cta"));
+  await desktop.keyboard.press("Escape");
+  await desktop.waitFor("id:tv-tile-live");
+  await desktop.press("id:tv-tile-live");
+  await desktop.waitFor("id:tv-live-standby-cta");
+
+  // 2. Mobile iOS: Live auto-play OFF standby + hardware orientation-lock landscape guard & 180° flip on Live and VOD
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+  });
+  await mobile.press("id:mobile-btn-load-demo");
+  await mobile.waitFor("三体");
+  await mobile.press("id:mobile-tab-mine");
+  await mobile.waitFor("id:mobile-toggle-live-auto-play");
+  await mobile.press("id:mobile-toggle-live-auto-play");
+  await mobile.waitFor("已关闭：进入直播页需手动点击播放");
+
+  await mobile.press("id:mobile-tab-live");
+  await mobile.waitFor("id:mobile-live-autoplay-toggle");
+  await mobile.waitFor("id:mobile-live-manual-play");
+
+  // M04 + H10 + H11: Enter hardware landscape EVEN WHILE IN STANDBY -> deterministic LandscapeLeft (1)
+  // AND standby Play CTA remains available in landscape -> flip 180° (1 -> 2 -> 1) -> exit restores Portrait!
+  expect(mobile.shows("id:ios-landscape-orientation-guard-1")).toBe(false);
+  await mobile.press("id:mobile-live-landscape");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-1");
+  await mobile.waitFor("id:mobile-live-landscape-manual-play");
+  await mobile.press("id:mobile-live-landscape-manual-play");
+  await mobile.waitUntil(() => !mobile.shows("id:mobile-live-landscape-manual-play"));
+  await mobile.waitFor("id:mobile-live-flip-orientation");
+  await mobile.press("id:mobile-live-flip-orientation");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-2");
+  await mobile.press("id:mobile-live-flip-orientation");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-1");
+  await mobile.press("id:mobile-live-exit-ls");
+  await mobile.waitFor("id:ios-portrait-restore-guard");
+  await mobile.waitUntil(
+    () =>
+      !mobile.shows("id:ios-landscape-orientation-guard-1") &&
+      !mobile.shows("id:ios-landscape-orientation-guard-2"),
+  );
+
+  // Mobile VOD: always-visible portrait landscape button enters deterministic LandscapeLeft (1) ->
+  // flip 180° (1 -> 2) -> exit explicitly mounts Portrait restore guard;
+  // also verify H10: keyboard shortcut navigating away from landscape resets orientation + mounts Portrait guard!
+  await mobile.press("id:mobile-tab-search");
+  await mobile.type("id:mobile-input-search", "三体");
+  await mobile.press("id:mobile-btn-search");
+  await mobile.waitFor("id:mobile-search-card-cms_json_hd-1002");
+  await mobile.press("id:mobile-search-card-cms_json_hd-1002");
+  await mobile.waitFor("id:mobile-detail-title");
+  await mobile.press("id:mobile-episode-0");
+  await mobile.waitFor("id:mobile-player-portrait");
+  await mobile.waitFor("id:mobile-portrait-btn-landscape");
+  await mobile.press("id:mobile-portrait-btn-landscape");
+  await mobile.waitFor("id:mobile-player-landscape");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-1");
+  await mobile.waitFor("id:mobile-ls-flip-orientation");
+  await mobile.press("id:mobile-ls-flip-orientation");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-2");
+  await mobile.press("id:mobile-btn-exit-landscape");
+  await mobile.waitFor("id:mobile-player-portrait");
+  await mobile.waitFor("id:ios-portrait-restore-guard");
+  await mobile.waitUntil(
+    () =>
+      !mobile.shows("id:ios-landscape-orientation-guard-1") &&
+      !mobile.shows("id:ios-landscape-orientation-guard-2"),
+  );
+
+  // Re-enter landscape and leave directly via keyboard shortcut (Meta+K -> Search) -> H10 must reset landscape!
+  await mobile.press("id:mobile-portrait-btn-landscape");
+  await mobile.waitFor("id:ios-landscape-orientation-guard-1");
+  await mobile.keyboard.press("Meta+k");
+  await mobile.waitFor("id:mobile-input-search");
+  await mobile.waitFor("id:ios-portrait-restore-guard");
+  await mobile.waitUntil(
+    () =>
+      !mobile.shows("id:ios-landscape-orientation-guard-1") &&
+      !mobile.shows("id:ios-landscape-orientation-guard-2"),
+  );
+
+  // 3. L03 + H08: Brand-new cold instance (unwarmed catalog, zero prior plays):
+  //    disable live_auto_play -> load demo repo (kicking off async initial catalog fetch) ->
+  //    immediately enter Live & exit back to Discover before waiting -> re-enter Live ->
+  //    channel catalog resolves intact in standby (manual Play CTA + highlighted line 0)!
+  const coldDesktop = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+  await coldDesktop.press("id:nav-settings");
+  await coldDesktop.waitFor("id:toggle-live-auto-play");
+  await coldDesktop.press("id:toggle-live-auto-play");
+  await coldDesktop.waitFor("已关闭：进入直播页需手动点击播放");
+  await coldDesktop.press("id:nav-discover");
+  await coldDesktop.press("id:btn-empty-load-demo");
+  // Immediately enter Live & exit back to Discover while initial catalog fetch is still cold/in-flight!
+  await coldDesktop.press("id:nav-live");
+  await coldDesktop.press("id:nav-discover");
+  await coldDesktop.waitFor("三体");
+  // Re-enter Live -> catalog MUST be intact in standby (NOT stranded empty and NOT auto-playing!)
+  await coldDesktop.press("id:nav-live");
+  await coldDesktop.waitFor("CCTV-1 综合");
+  await coldDesktop.waitFor("id:desktop-live-manual-play");
+  await coldDesktop.waitFor("id:desktop-live-line-0");
+});

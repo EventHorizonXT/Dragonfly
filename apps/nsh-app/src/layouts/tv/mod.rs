@@ -17,6 +17,7 @@ pub mod search;
 pub mod settings;
 pub mod site_picker;
 pub mod top_rail;
+pub mod update_modal;
 
 use std::time::Duration;
 
@@ -114,6 +115,7 @@ pub fn tv_shell(store: AppStore) -> impl IntoElement {
         .child(push_modal::tv_push_modal(store, focus))
         .child(menu_overlay::tv_menu_overlay(store, focus))
         .child(repo_modal::tv_repo_modal(store, focus))
+        .child(update_modal::tv_update_modal(store, focus))
 }
 
 fn bind_tv_keys(store: AppStore, focus: TvFocus) {
@@ -169,6 +171,7 @@ fn bind_tv_keys(store: AppStore, focus: TvFocus) {
         store.tv_push_modal_open.set(false);
         store.tv_menu_open.set(false);
         store.repo_modal_open.set(false);
+        store.update_modal_open.set(false);
         store.navigate_root(Route::Discover);
         focus.sync_route_focus(store, &Route::Discover);
     });

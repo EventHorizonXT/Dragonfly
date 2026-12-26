@@ -426,6 +426,15 @@ impl EpgCache {
             guard.days.retain(|date, _| keep.contains(date.as_str()));
         }
     }
+
+    /// H07: Atomically evicts ALL cached schedule dates AND channel display-name aliases
+    /// so a previous live source's aliases can never hijack a reused channel ID in a new source.
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.days.clear();
+            guard.aliases.clear();
+        }
+    }
 }
 
 fn lookup_channel_in_day(

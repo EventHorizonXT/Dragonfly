@@ -12,7 +12,11 @@ use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
     episode_range_label, friendly_line_name, media_art_frame, safe_url_summary,
 };
-use crate::components::{native_video_surface, player_overlay};
+use crate::components::{
+    danmaku_panel_section, danmaku_stage_overlay, native_video_surface,
+    online_subtitle_search_section, player_overlay, styled_subtitle_overlay,
+    subtitle_style_controls,
+};
 use crate::design::{
     GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, is_store_dark,
     segmented_control_full_width,
@@ -201,12 +205,26 @@ pub fn persistent_desktop_vod_host(
                 )
                 // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE
                 .child(native_video_surface(store))
-                // Real-time external subtitle overlay (SRT / VTT / ASS) — clears wrapped HUD cleanly!
+                // Real-time Danmaku overlay (scrolling / top / bottom lanes)
+                .child(dynamic(move || {
+                    if store.route.get() != Route::Player {
+                        return None;
+                    }
+                    let layout = layout_memo.get();
+                    let top_pad = if store.player_fullscreen.get() {
+                        58.0
+                    } else {
+                        14.0
+                    };
+                    danmaku_stage_overlay(store, layout.stage_w, layout.stage_h, top_pad)
+                }))
+                // Real-time external subtitle overlay honoring full SubtitleStyleConfig
                 .child(dynamic(move || {
                     if store.route.get() != Route::Player {
                         return None;
                     }
                     let line = store.active_subtitle_line()?;
+                    let style = store.subtitle_style.get();
                     let is_fullscreen = store.player_fullscreen.get();
                     let stage_w = layout_memo.get().stage_w;
                     let wrapped_hud = stage_w < 780.0;
@@ -227,29 +245,15 @@ pub fn persistent_desktop_vod_host(
                         26.0
                     };
                     let side_pad = if is_fullscreen { 44.0 } else { 36.0 };
-                    Some(
-                        view()
-                            .test_id("desktop-subtitle-overlay")
-                            .absolute()
-                            .left(px(side_pad))
-                            .right(px(side_pad))
-                            .bottom(px(bottom_pad))
-                            .items_center()
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                view()
-                                    .px(px(14.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgba(0x080b12b8))
-                                    .child(
-                                        text(line)
-                                            .text_base()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf8fafc)),
-                                    ),
-                            ),
-                    )
+                    let base_size = if is_fullscreen { 18.0 } else { 15.5 };
+                    Some(styled_subtitle_overlay(
+                        "desktop-subtitle-overlay",
+                        line,
+                        style,
+                        base_size,
+                        side_pad,
+                        bottom_pad,
+                    ))
                 }))
                 // Stage click hitbox (placed behind HUD so HUD button clicks never hide HUD)
                 .child(when(
@@ -746,7 +750,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
         let detail = store.current_detail.get();
         let active_flag = store.selected_play_flag.get();
         let active_ep = store.active_episode_index.get();
-        let active_tab = store.desktop_inspector_tab.get().min(2);
+        let active_tab = store.desktop_inspector_tab.get().min(3);
         let sub_count = store.player_subtitles.with(Vec::len);
 
         let tab_opts = vec![
@@ -758,7 +762,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
             (
                 "1".to_string(),
                 if sub_count > 0 {
-                    format!("字幕 ({sub_count})")
+                    format!("字幕({sub_count})")
                 } else {
                     "字幕".to_string()
                 },
@@ -766,6 +770,11 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
             ),
             (
                 "2".to_string(),
+                "弹幕".to_string(),
+                "inspector-tab-danmaku".to_string(),
+            ),
+            (
+                "3".to_string(),
                 "解码".to_string(),
                 "inspector-tab-decoder".to_string(),
             ),
@@ -830,107 +839,128 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                     .child(
                         scroll().flex_1().min_h(px(0.0)).child(
                             view()
-                                .rounded(px(Radius::CONTROL))
-                                .bg(move || theme().muted.opacity(0.75))
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .overflow_hidden()
+                                .gap(px(10.0))
                                 .child(
-                                    button()
-                                        .test_id("inspector-sub-off")
-                                        .h(px(40.0))
-                                        .px_3()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .bg(move || {
-                                            if active_sub.is_none() {
-                                                theme().accent
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .on_press(move || store.select_subtitle_track(None))
+                                    view()
+                                        .rounded(px(Radius::CONTROL))
+                                        .bg(move || theme().muted.opacity(0.75))
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .overflow_hidden()
                                         .child(
-                                            text("关闭字幕")
-                                                .text_xs()
-                                                .font_weight(if active_sub.is_none() {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(move || {
+                                            button()
+                                                .test_id("inspector-sub-off")
+                                                .h(px(40.0))
+                                                .px_3()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .bg(move || {
                                                     if active_sub.is_none() {
-                                                        theme().accent_foreground
+                                                        theme().accent
                                                     } else {
-                                                        theme().foreground
+                                                        AdaptiveColor::TRANSPARENT
                                                     }
-                                                }),
-                                        )
-                                        .child(active_sub.is_none().then(|| {
-                                            app_icon(
-                                                AppIcon::Shared(TvIcon::Check),
-                                                14.0,
-                                                IconColors::primary(is_dark),
-                                            )
-                                        })),
-                                )
-                                .children(subs.into_iter().enumerate().map(move |(idx, sub)| {
-                                    let selected = active_sub == Some(idx);
-                                    button()
-                                        .test_id(&format!("inspector-sub-{idx}"))
-                                        .h(px(40.0))
-                                        .px_3()
-                                        .border_t_1()
-                                        .border_color(move || theme().border.opacity(0.55))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .bg(move || {
-                                            if selected {
-                                                theme().accent
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .on_press(move || store.select_subtitle_track(Some(idx)))
-                                        .child(
-                                            text(sub.name)
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .text_xs()
-                                                .font_weight(if selected {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
                                                 })
-                                                .number_of_lines(1)
-                                                .text_color(move || {
-                                                    if selected {
-                                                        theme().accent_foreground
-                                                    } else {
-                                                        theme().foreground
-                                                    }
-                                                }),
+                                                .cursor_pointer()
+                                                .on_press(move || store.select_subtitle_track(None))
+                                                .child(
+                                                    text("关闭字幕")
+                                                        .text_xs()
+                                                        .font_weight(if active_sub.is_none() {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(move || {
+                                                            if active_sub.is_none() {
+                                                                theme().accent_foreground
+                                                            } else {
+                                                                theme().foreground
+                                                            }
+                                                        }),
+                                                )
+                                                .child(active_sub.is_none().then(|| {
+                                                    app_icon(
+                                                        AppIcon::Shared(TvIcon::Check),
+                                                        14.0,
+                                                        IconColors::primary(is_dark),
+                                                    )
+                                                })),
                                         )
-                                        .child(selected.then(|| {
-                                            app_icon(
-                                                AppIcon::Shared(TvIcon::Check),
-                                                14.0,
-                                                IconColors::primary(is_dark),
-                                            )
-                                        }))
-                                })),
+                                        .children(subs.into_iter().enumerate().map(
+                                            move |(idx, sub)| {
+                                                let selected = active_sub == Some(idx);
+                                                button()
+                                                    .test_id(&format!("inspector-sub-{idx}"))
+                                                    .h(px(40.0))
+                                                    .px_3()
+                                                    .border_t_1()
+                                                    .border_color(move || {
+                                                        theme().border.opacity(0.55)
+                                                    })
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .bg(move || {
+                                                        if selected {
+                                                            theme().accent
+                                                        } else {
+                                                            AdaptiveColor::TRANSPARENT
+                                                        }
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        store.select_subtitle_track(Some(idx))
+                                                    })
+                                                    .child(
+                                                        text(sub.name)
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .text_xs()
+                                                            .font_weight(if selected {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .number_of_lines(1)
+                                                            .text_color(move || {
+                                                                if selected {
+                                                                    theme().accent_foreground
+                                                                } else {
+                                                                    theme().foreground
+                                                                }
+                                                            }),
+                                                    )
+                                                    .child(selected.then(|| {
+                                                        app_icon(
+                                                            AppIcon::Shared(TvIcon::Check),
+                                                            14.0,
+                                                            IconColors::primary(is_dark),
+                                                        )
+                                                    }))
+                                            },
+                                        )),
+                                )
+                                .child(subtitle_style_controls(store))
+                                .child(online_subtitle_search_section(store, "desktop")),
                         ),
                     )
                     .into_element()
             }
             2 => {
-                // Tab 2: Engine, Decoder & Stream Diagnostics
+                // Tab 2: Danmaku Controls & Track Selector
+                scroll()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(danmaku_panel_section(store, "desktop", is_dark))
+                    .into_element()
+            }
+            3 => {
+                // Tab 3: Engine, Decoder, Auto-PiP & Stream Diagnostics
                 let compat = store.player_compat_remux.get();
+                let auto_pip = store.auto_pip_enabled.get();
                 scroll()
                     .flex_1()
                     .min_h(px(0.0))
@@ -1068,6 +1098,44 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                         .text_xs()
                                         .number_of_lines(2)
                                         .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .test_id("inspector-auto-pip")
+                                    .h(px(36.0))
+                                    .px_3()
+                                    .rounded(px(Radius::CONTROL))
+                                    .bg(move || {
+                                        if auto_pip {
+                                            theme().accent
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_press(move || store.set_auto_pip_enabled(!auto_pip))
+                                    .child(
+                                        text("自动画中画偏好")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(if auto_pip { "已开启" } else { "已关闭" })
+                                            .text_xs()
+                                            .text_color(move || {
+                                                if auto_pip {
+                                                    theme().accent_foreground
+                                                } else {
+                                                    theme().muted_foreground
+                                                }
+                                            }),
                                     ),
                             ),
                     )
@@ -1302,7 +1370,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
             )
             .child(segmented_control_full_width(
                 tab_opts,
-                move || store.desktop_inspector_tab.get().min(2).to_string(),
+                move || store.desktop_inspector_tab.get().min(3).to_string(),
                 move |val| {
                     if let Ok(idx) = val.parse::<u8>() {
                         store.desktop_inspector_tab.set(idx);

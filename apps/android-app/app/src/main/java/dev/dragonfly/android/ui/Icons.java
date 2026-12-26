@@ -52,7 +52,9 @@ public final class Icons {
         UNLOCK,
         PIP,
         VOLUME_ON,
-        VOLUME_OFF
+        VOLUME_OFF,
+        DANMAKU,
+        DANMAKU_OFF
     }
 
     private Icons() {
@@ -365,6 +367,21 @@ public final class Icons {
                     c.drawPath(p, strokePaint);
                     c.drawLine(16.5f, 9.5f, 21f, 14.5f, strokePaint);
                     c.drawLine(21f, 9.5f, 16.5f, 14.5f, strokePaint);
+                    break;
+
+                case DANMAKU:
+                    c.drawRoundRect(new RectF(2.5f, 4.5f, 21.5f, 19.5f), 2.5f, 2.5f, strokePaint);
+                    c.drawLine(6f, 9.2f, 13.5f, 9.2f, strokePaint);
+                    c.drawCircle(16.8f, 9.2f, 1.1f, fillPaint);
+                    c.drawLine(8.5f, 12.6f, 18f, 12.6f, strokePaint);
+                    c.drawLine(6f, 15.8f, 12f, 15.8f, strokePaint);
+                    break;
+
+                case DANMAKU_OFF:
+                    c.drawRoundRect(new RectF(2.5f, 4.5f, 21.5f, 19.5f), 2.5f, 2.5f, strokePaint);
+                    c.drawLine(6f, 10f, 11.5f, 10f, strokePaint);
+                    c.drawLine(12.5f, 14.5f, 18f, 14.5f, strokePaint);
+                    c.drawLine(4.5f, 4.5f, 19.5f, 19.5f, strokePaint);
                     break;
             }
             c.restore();

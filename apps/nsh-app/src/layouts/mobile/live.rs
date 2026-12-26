@@ -14,7 +14,7 @@ use crate::components::media_art::{
     epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
     safe_url_summary,
 };
-use crate::components::native_video_surface;
+use crate::components::native_video_surface_live;
 use crate::design::{
     GlassConfig, GlassKind, Radius, StatusBadgeKind, apply_liquid_glass, hit_slop_touch,
     is_store_dark, status_badge,
@@ -122,8 +122,8 @@ pub fn mobile_live_view(store: AppStore) -> impl IntoElement {
                 .rounded(move || px(stage_rect.get().radius))
                 .overflow_hidden()
                 .bg(rgb(0x050507))
-                // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE
-                .child(native_video_surface(store))
+                // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE (live-scoped so standby never leaks VOD)
+                .child(native_video_surface_live(store))
                 // Portrait / iPad stage overlay
                 .child(when(
                     move || !store.mobile_landscape.get(),
@@ -211,6 +211,56 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                         .gap(px(8.0))
                         .child(
                             button()
+                                .test_id("mobile-live-autoplay-toggle")
+                                .accessibility_label(move || {
+                                    Some(SharedString::from(if store.live_auto_play.get() {
+                                        "进入直播自动播放：已开启"
+                                    } else {
+                                        "进入直播自动播放：已关闭"
+                                    }))
+                                })
+                                .hit_slop(hit_slop_touch())
+                                .h(px(36.0))
+                                .px_3()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .rounded(px(Radius::PILL))
+                                .bg(move || {
+                                    if store.live_auto_play.get() {
+                                        rgba(0x10b98133).to_hsla()
+                                    } else {
+                                        rgba(0xffffff22).to_hsla()
+                                    }
+                                })
+                                .border_1()
+                                .border_color(move || {
+                                    if store.live_auto_play.get() {
+                                        rgba(0x34d39966).to_hsla()
+                                    } else {
+                                        rgba(0xffffff26).to_hsla()
+                                    }
+                                })
+                                .on_press(move || {
+                                    store.set_live_auto_play(!store.live_auto_play.get_untracked())
+                                })
+                                .child(
+                                    text(move || {
+                                        if store.live_auto_play.get() {
+                                            "自动播:开"
+                                        } else {
+                                            "自动播:关"
+                                        }
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1)
+                                    .text_color(white()),
+                                ),
+                        )
+                        .child(
+                            button()
                                 .test_id("mobile-live-probe")
                                 .accessibility_label("测速")
                                 .hit_slop(hit_slop_touch())
@@ -255,7 +305,7 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                                 .rounded(px(Radius::PILL))
                                 .bg(move || theme().primary)
                                 .active(|s| s.scale(0.95).opacity(0.88))
-                                .on_press(move || store.mobile_landscape.set(true))
+                                .on_press(move || store.set_mobile_landscape(true))
                                 .child(app_icon(
                                     AppIcon::Shared(TvIcon::Maximize),
                                     14.0,
@@ -276,19 +326,54 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                 ),
         )
         .child(when(
-            move || !matches!(store.player_state.get(), core_player::PlayerState::Playing),
             move || {
-                view().items_center().child(
-                    text(move || {
-                        store
-                            .active_live_channel
-                            .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                            .unwrap_or_else(|| "请选择直播频道".to_string())
-                    })
-                    .text_size(px(22.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(white()),
-                )
+                !store.player_is_live.get()
+                    || !matches!(store.player_state.get(), core_player::PlayerState::Playing)
+            },
+            move || {
+                dynamic(move || {
+                    let is_live_active = store.player_is_live.get();
+                    let ch_name = store
+                        .active_live_channel
+                        .with(|c| c.as_ref().map(|ch| ch.name.clone()));
+                    let show_standby_play = !is_live_active && ch_name.is_some();
+                    view()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(
+                                ch_name
+                                    .clone()
+                                    .unwrap_or_else(|| "请选择直播频道".to_string()),
+                            )
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(white()),
+                        )
+                        .child(show_standby_play.then(|| {
+                            button()
+                                .test_id("mobile-live-manual-play")
+                                .accessibility_label("播放当前频道")
+                                .hit_slop(hit_slop_touch())
+                                .h(px(44.0))
+                                .px(px(20.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .rounded(px(Radius::PILL))
+                                .bg(rgb(0x4a9eff))
+                                .on_press(move || store.play_active_live_channel())
+                                .child(app_icon(AppIcon::Shared(TvIcon::Play), 14.0, "#06111E"))
+                                .child(
+                                    text("点击开始播放")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x06111e)),
+                                )
+                        }))
+                        .into_element()
+                })
             },
         ))
         .child(
@@ -900,36 +985,81 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                             .items_center()
                             .pointer_events(PointerEvents::BoxNone)
                             .child(
-                                button()
-                                    .test_id("mobile-live-exit-ls")
-                                    .h(px(40.0))
-                                    .px_3()
-                                    .flex_shrink_0()
+                                view()
                                     .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .overflow_hidden()
-                                    .rounded(px(Radius::PILL))
-                                    .bg(rgba(0x09090ba8))
-                                    .border_1()
-                                    .border_color(rgba(0xffffff26))
-                                    .on_press(move || {
-                                        store.mobile_live_drawer_open.set(false);
-                                        store.mobile_landscape.set(false);
-                                    })
-                                    .child(app_icon(AppIcon::ExitFullscreen, 16.0, "#FFFFFF"))
+                                    .gap(px(8.0))
                                     .child(
-                                        text("退出横屏")
-                                            .text_xs()
-                                            .number_of_lines(1)
-                                            .text_color(white()),
+                                        button()
+                                            .test_id("mobile-live-exit-ls")
+                                            .hit_slop(hit_slop_touch())
+                                            .h(px(44.0))
+                                            .px_3()
+                                            .flex_shrink_0()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .overflow_hidden()
+                                            .rounded(px(Radius::PILL))
+                                            .bg(rgba(0x09090ba8))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff26))
+                                            .on_press(move || {
+                                                store.mobile_live_drawer_open.set(false);
+                                                store.set_mobile_landscape(false);
+                                            })
+                                            .child(app_icon(
+                                                AppIcon::ExitFullscreen,
+                                                16.0,
+                                                "#FFFFFF",
+                                            ))
+                                            .child(
+                                                text("退出横屏")
+                                                    .text_xs()
+                                                    .number_of_lines(1)
+                                                    .text_color(white()),
+                                            ),
+                                    )
+                                    .child(
+                                        button()
+                                            .test_id("mobile-live-flip-orientation")
+                                            .accessibility_label("翻转横屏方向")
+                                            .hit_slop(hit_slop_touch())
+                                            .h(px(44.0))
+                                            .px_3()
+                                            .flex_shrink_0()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(5.0))
+                                            .overflow_hidden()
+                                            .rounded(px(Radius::PILL))
+                                            .bg(rgba(0x09090ba8))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff26))
+                                            .on_press(move || {
+                                                store.flip_mobile_landscape_side();
+                                                flash_hud();
+                                            })
+                                            .child(app_icon(
+                                                AppIcon::Shared(TvIcon::Refresh),
+                                                15.0,
+                                                "#FFFFFF",
+                                            ))
+                                            .child(
+                                                text("翻转")
+                                                    .text_xs()
+                                                    .number_of_lines(1)
+                                                    .text_color(white()),
+                                            ),
                                     ),
                             )
                             .child(
                                 button()
                                     .test_id("mobile-btn-live-drawer")
-                                    .h(px(40.0))
+                                    .hit_slop(hit_slop_touch())
+                                    .h(px(44.0))
                                     .px_4()
                                     .flex_shrink_0()
                                     .flex_row()
@@ -962,17 +1092,53 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                 )
                         },
                         move || {
-                            view().items_center().gap_2().child(
-                                text(move || {
-                                    store
-                                        .active_live_channel
-                                        .with(|c| c.as_ref().map(|ch| ch.name.clone()))
-                                        .unwrap_or_default()
-                                })
-                                .text_size(px(28.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(white()),
-                            )
+                            view()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    text(move || {
+                                        store
+                                            .active_live_channel
+                                            .with(|c| c.as_ref().map(|ch| ch.name.clone()))
+                                            .unwrap_or_default()
+                                    })
+                                    .text_size(px(28.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(white()),
+                                )
+                                // M04: Keep labeled Play CTA in Mobile Live landscape standby!
+                                .child(when(
+                                    move || {
+                                        !store.player_is_live.get()
+                                            && store.active_live_channel.with(Option::is_some)
+                                    },
+                                    move || {
+                                        button()
+                                            .test_id("mobile-live-landscape-manual-play")
+                                            .accessibility_label("播放当前频道")
+                                            .hit_slop(hit_slop_touch())
+                                            .h(px(44.0))
+                                            .px(px(20.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .rounded(px(Radius::PILL))
+                                            .bg(rgb(0x4a9eff))
+                                            .on_press(move || store.play_active_live_channel())
+                                            .child(app_icon(
+                                                AppIcon::Shared(TvIcon::Play),
+                                                14.0,
+                                                "#06111E",
+                                            ))
+                                            .child(
+                                                text("点击开始播放")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x06111e)),
+                                            )
+                                    },
+                                ))
                         },
                     ))
                     .child(when(

@@ -11,6 +11,14 @@ public class Window {
     }
 
     private final LayoutParams attrs = new LayoutParams();
+    private View decorView;
+
+    public View getDecorView() {
+        if (decorView == null) {
+            decorView = new android.widget.FrameLayout(dev.dragonfly.javahost.HostRuntimeState.getApplication());
+        }
+        return decorView;
+    }
 
     public void setBackgroundDrawable(Drawable d) {}
     public void setBackgroundDrawableResource(int resId) {}

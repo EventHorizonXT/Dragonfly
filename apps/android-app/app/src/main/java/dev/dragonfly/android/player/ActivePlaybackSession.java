@@ -65,8 +65,12 @@ public final class ActivePlaybackSession {
     private int decoderMode = ExoPlayerHolder.DECODER_AUTO;
     private ArrayList<Models.QualityVariant> variants = new ArrayList<>();
     private ArrayList<Models.SubtitleItem> subtitles = new ArrayList<>();
+    private ArrayList<Models.DanmakuItem> danmakuTracks = new ArrayList<>();
+    private int activeDanmakuIdx = 0;
+    private String activeDanmakuUrl = "";
     private int activeExternalSubIdx = EXT_SUB_AUTO;
     private boolean userDisabledSubtitles = false;
+    private long subtitleOffsetMs = 0L;
     private boolean prepared = false;
 
     private int handoffDirection = HANDOFF_NONE;
@@ -195,6 +199,7 @@ public final class ActivePlaybackSession {
         this.subtitles = subtitles != null ? new ArrayList<>(subtitles) : new ArrayList<>();
         this.activeExternalSubIdx = activeExternalSubIdx;
         this.userDisabledSubtitles = userDisabledSubtitles;
+        this.subtitleOffsetMs = 0L;
         this.prepared = newPlayer != null && newPlayer.getPlaybackState() == Player.STATE_READY;
         this.handoffDirection = HANDOFF_NONE;
         this.handoffFromOwner = "";
@@ -236,6 +241,33 @@ public final class ActivePlaybackSession {
         }
     }
 
+    public void syncDanmakuTracks(String owner, @Nullable List<Models.DanmakuItem> tracks) {
+        syncDanmakuTracks(owner, tracks, this.activeDanmakuIdx, this.activeDanmakuUrl);
+    }
+
+    public void syncDanmakuTracks(
+            String owner,
+            @Nullable List<Models.DanmakuItem> tracks,
+            int activeIdx,
+            @Nullable String activeUrl) {
+        if (!isOwnedBy(owner)) return;
+        this.danmakuTracks = tracks != null ? new ArrayList<>(tracks) : new ArrayList<>();
+        this.activeDanmakuIdx = activeIdx;
+        this.activeDanmakuUrl = activeUrl != null ? activeUrl : "";
+    }
+
+    public ArrayList<Models.DanmakuItem> getDanmakuTracksCopy() {
+        return new ArrayList<>(danmakuTracks);
+    }
+
+    public int getActiveDanmakuIdx() {
+        return activeDanmakuIdx;
+    }
+
+    public String getActiveDanmakuUrl() {
+        return activeDanmakuUrl;
+    }
+
     public void syncSubtitleState(
             String owner,
             @Nullable List<Models.SubtitleItem> subtitles,
@@ -247,6 +279,16 @@ public final class ActivePlaybackSession {
         }
         this.activeExternalSubIdx = activeExternalSubIdx;
         this.userDisabledSubtitles = userDisabledSubtitles;
+    }
+
+    public void syncSubtitleOffset(String owner, long offsetMs) {
+        if (isOwnedBy(owner)) {
+            this.subtitleOffsetMs = offsetMs;
+        }
+    }
+
+    public long getSubtitleOffsetMs() {
+        return subtitleOffsetMs;
     }
 
     /**
@@ -455,8 +497,12 @@ public final class ActivePlaybackSession {
         headers.clear();
         variants.clear();
         subtitles.clear();
+        danmakuTracks.clear();
+        activeDanmakuIdx = 0;
+        activeDanmakuUrl = "";
         activeExternalSubIdx = EXT_SUB_AUTO;
         userDisabledSubtitles = false;
+        subtitleOffsetMs = 0L;
         prepared = false;
     }
 

@@ -2,10 +2,13 @@
 //!
 //! When built with statically linked `libjvm.a` + static JDK native libs + `libffi.a` + `libunicorn.a`
 //! (automatically detected by `crates/core-spider/build.rs` via `cfg(ios_embedded_jvm)`), this module
-//! initializes a pure-interpreter OpenJDK Zero JVM right inside the Dragonfly iOS process (zero JIT,
-//! zero W^X, zero fork/exec) and invokes `dev.dragonfly.javahost.DragonflyJavaHostBridge.handleJson`.
+//! initializes a pure-interpreter OpenJDK Zero JVM on a **dedicated persistent 8 MB-stack OS worker
+//! thread** (zero JIT, zero W^X, zero fork/exec, zero ephemeral Tokio thread-reaping crashes) and
+//! invokes `dev.dragonfly.javahost.DragonflyJavaHostBridge.handleJson`.
 
 #![cfg(target_os = "ios")]
+
+use std::time::Duration;
 
 use core_model::AppError;
 
@@ -15,10 +18,18 @@ mod native {
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::path::PathBuf;
     use std::ptr;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::time::Instant;
 
     const JNI_VERSION_1_8: c_int = 0x0001_0008;
     const JNI_OK: c_int = 0;
+    /// Dedicated OS thread stack for OpenJDK Zero VM (which splits stack between C++ frames and
+    /// ZeroStack) + dex2jar ASM frame computation + Unicorn TCI bytecode interpreter.
+    const IOS_JVM_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    /// Bounded queue depth so slow boots or stuck JNI calls fail fast instead of growing without bound (H01).
+    const IOS_JVM_QUEUE_CAPACITY: usize = 32;
+    const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(15);
 
     #[repr(C)]
     struct JavaVMOption {
@@ -34,9 +45,6 @@ mod native {
         ignore_unrecognized: u8,
     }
 
-    // Minimal JNI function table slots we need (`AttachCurrentThread`, `FindClass`,
-    // `GetStaticMethodID`, `CallStaticObjectMethod`, `NewStringUTF`, `GetStringUTFChars`,
-    // `ReleaseStringUTFChars`, `ExceptionCheck`, `ExceptionClear`, `DeleteLocalRef`).
     type JavaVM = *const *const *const c_void;
     type JNIEnv = *const *const *const c_void;
     type JObject = *mut c_void;
@@ -59,17 +67,57 @@ mod native {
     include!(concat!(env!("OUT_DIR"), "/ios_jni_anchors.rs"));
 
     struct VmState {
-        vm: JavaVM,
+        _vm: JavaVM,
         bridge_cls: JClass,
         handle_mid: JMethodID,
     }
 
-    // Safety: JVM pointer and global class ref + method ID are process-wide and thread-safe.
-    unsafe impl Send for VmState {}
-    unsafe impl Sync for VmState {}
+    enum ReplySender {
+        Sync {
+            tx: mpsc::SyncSender<Result<String, AppError>>,
+            canceled: Arc<AtomicBool>,
+        },
+        Async(tokio::sync::oneshot::Sender<Result<String, AppError>>),
+        FireAndForget,
+    }
 
-    static JVM_STATE: OnceLock<Result<VmState, String>> = OnceLock::new();
-    static CALL_MUTEX: Mutex<()> = Mutex::new(());
+    impl ReplySender {
+        fn is_canceled(&self) -> bool {
+            match self {
+                ReplySender::Sync { canceled, .. } => canceled.load(Ordering::Acquire),
+                ReplySender::Async(tx) => tx.is_closed(),
+                ReplySender::FireAndForget => false,
+            }
+        }
+
+        fn send(self, val: Result<String, AppError>) {
+            match self {
+                ReplySender::Sync { tx, .. } => {
+                    let _ = tx.try_send(val);
+                }
+                ReplySender::Async(tx) => {
+                    let _ = tx.send(val);
+                }
+                ReplySender::FireAndForget => {}
+            }
+        }
+    }
+
+    enum WorkerOp {
+        Call(String),
+        CoalescedConfigure,
+    }
+
+    struct WorkerRequest {
+        op: WorkerOp,
+        deadline: Instant,
+        reply: ReplySender,
+    }
+
+    static JVM_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    static WORKER_TX: OnceLock<Result<mpsc::SyncSender<WorkerRequest>, String>> = OnceLock::new();
+    static PENDING_CONFIGURE_JSON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    static CONFIGURE_QUEUED: AtomicBool = AtomicBool::new(false);
 
     pub fn runtime_bundle_dir() -> Option<PathBuf> {
         if let Ok(explicit) = std::env::var("DRAGONFLY_IOS_RUNTIME_DIR") {
@@ -97,7 +145,7 @@ mod native {
 
     /// Returns `true` only after `JNI_CreateJavaVM` has been lazily initialized.
     pub fn is_initialized() -> bool {
-        JVM_STATE.get().is_some()
+        JVM_INITIALIZED.load(Ordering::Acquire)
     }
 
     fn compute_safe_ios_heap_mb() -> usize {
@@ -111,10 +159,18 @@ mod native {
         target.clamp(256, 768)
     }
 
-    fn ensure_jvm() -> Result<&'static VmState, AppError> {
-        let res = JVM_STATE.get_or_init(|| init_jvm());
+    fn ensure_worker() -> Result<&'static mpsc::SyncSender<WorkerRequest>, AppError> {
+        let res = WORKER_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<WorkerRequest>(IOS_JVM_QUEUE_CAPACITY);
+            std::thread::Builder::new()
+                .name("dragonfly-ios-jvm".to_string())
+                .stack_size(IOS_JVM_WORKER_STACK_BYTES)
+                .spawn(move || worker_loop(rx))
+                .map_err(|e| format!("无法启动 iOS Zero VM 专用线程: {e}"))?;
+            Ok(tx)
+        });
         match res {
-            Ok(state) => Ok(state),
+            Ok(tx) => Ok(tx),
             Err(msg) => Err(AppError::Spider {
                 site_key: "jar".to_string(),
                 message: msg.clone(),
@@ -122,7 +178,68 @@ mod native {
         }
     }
 
-    fn init_jvm() -> Result<VmState, String> {
+    fn take_pending_configure() -> Option<String> {
+        let slot = PENDING_CONFIGURE_JSON.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
+    fn worker_loop(rx: mpsc::Receiver<WorkerRequest>) {
+        // Lazily initialize JVM inside this single permanent 8 MB-stack thread on first request.
+        let mut vm_ctx: Option<Result<(VmState, JNIEnv), String>> = None;
+        while let Ok(req) = rx.recv() {
+            // H01: Drop expired or caller-abandoned work BEFORE booting or entering JNI!
+            if Instant::now() >= req.deadline || req.reply.is_canceled() {
+                if matches!(req.op, WorkerOp::CoalescedConfigure) {
+                    CONFIGURE_QUEUED.store(false, Ordering::Release);
+                }
+                continue;
+            }
+            let state_res = vm_ctx.get_or_insert_with(|| {
+                let res = init_jvm();
+                if res.is_ok() {
+                    JVM_INITIALIZED.store(true, Ordering::Release);
+                }
+                res
+            });
+            // Re-check deadline/cancellation right after a potentially slow JVM cold boot!
+            if Instant::now() >= req.deadline || req.reply.is_canceled() {
+                if matches!(req.op, WorkerOp::CoalescedConfigure) {
+                    CONFIGURE_QUEUED.store(false, Ordering::Release);
+                }
+                continue;
+            }
+            // Drain any coalesced cloud-credential configuration update first so subsequent
+            // spider requests always observe the freshest credentials.
+            if let Ok((state, env)) = state_res {
+                if let Some(cfg_json) = take_pending_configure() {
+                    CONFIGURE_QUEUED.store(false, Ordering::Release);
+                    let _ = unsafe { invoke_on_env(*env, state, &cfg_json) };
+                }
+            }
+            let payload = match req.op {
+                WorkerOp::Call(p) => p,
+                WorkerOp::CoalescedConfigure => {
+                    CONFIGURE_QUEUED.store(false, Ordering::Release);
+                    req.reply.send(Ok(r#"{"ok":true}"#.to_string()));
+                    continue;
+                }
+            };
+            if Instant::now() >= req.deadline || req.reply.is_canceled() {
+                continue;
+            }
+            let out = match state_res {
+                Ok((state, env)) => unsafe { invoke_on_env(*env, state, &payload) },
+                Err(err_msg) => Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: err_msg.clone(),
+                }),
+            };
+            req.reply.send(out);
+        }
+    }
+
+    fn init_jvm() -> Result<(VmState, JNIEnv), String> {
         let rt_dir = runtime_bundle_dir().ok_or_else(|| {
             "iOS bundle 缺少 nsh/runtime/dragonfly-javahost.jar 或 jre/lib/modules".to_string()
         })?;
@@ -130,6 +247,7 @@ mod native {
         let jar_path = rt_dir.join("dragonfly-javahost.jar");
         let heap_mb = compute_safe_ios_heap_mb();
         let tmp_dir = std::env::temp_dir();
+        let _ = std::fs::create_dir_all(&tmp_dir);
 
         // Set JAVA_HOME before JNI_CreateJavaVM so OpenJDK Mobile's os::init_system_properties_values()
         // resolves `<jre_home>/lib/modules` before Arguments::parse() applies `-Djava.home`.
@@ -149,6 +267,7 @@ mod native {
             "--enable-native-access=ALL-UNNAMED".to_string(),
             format!("-Xmx{heap_mb}m"),
             "-Xms64m".to_string(),
+            "-Xss2m".to_string(),
             "-XX:+UnlockDiagnosticVMOptions".to_string(),
             "-XX:-BytecodeVerificationLocal".to_string(),
             "-XX:-BytecodeVerificationRemote".to_string(),
@@ -196,15 +315,10 @@ mod native {
 
         let env = env_raw as JNIEnv;
         unsafe {
-            // JNINativeInterface slot indices (verified directly from OpenJDK Mobile jni.h):
-            // 6 = FindClass, 16 = ExceptionDescribe, 17 = ExceptionClear,
-            // 21 = NewGlobalRef, 23 = DeleteLocalRef, 113 = GetStaticMethodID
+            // Verified OpenJDK Mobile jni.h JNINativeInterface slot indices:
+            // 6 = FindClass, 21 = NewGlobalRef, 23 = DeleteLocalRef, 113 = GetStaticMethodID
             let find_class: unsafe extern "C" fn(JNIEnv, *const c_char) -> JClass =
                 std::mem::transmute(*(*env).add(6));
-            let exception_describe: unsafe extern "C" fn(JNIEnv) =
-                std::mem::transmute(*(*env).add(16));
-            let exception_clear: unsafe extern "C" fn(JNIEnv) =
-                std::mem::transmute(*(*env).add(17));
             let new_global_ref: unsafe extern "C" fn(JNIEnv, JObject) -> JObject =
                 std::mem::transmute(*(*env).add(21));
             let delete_local_ref: unsafe extern "C" fn(JNIEnv, JObject) =
@@ -219,9 +333,10 @@ mod native {
             let cls_name = CString::new("dev/dragonfly/javahost/DragonflyJavaHostBridge").unwrap();
             let local_cls = find_class(env, cls_name.as_ptr());
             if local_cls.is_null() {
-                exception_describe(env);
-                exception_clear(env);
-                return Err("FindClass(DragonflyJavaHostBridge) returned null".to_string());
+                let detail = take_exception_message(env);
+                return Err(format!(
+                    "FindClass(DragonflyJavaHostBridge) failed: {detail}"
+                ));
             }
             let global_cls = new_global_ref(env, local_cls);
             delete_local_ref(env, local_cls);
@@ -230,13 +345,12 @@ mod native {
             let m_sig = CString::new("(Ljava/lang/String;)Ljava/lang/String;").unwrap();
             let mid = get_static_method_id(env, global_cls, m_name.as_ptr(), m_sig.as_ptr());
             if mid.is_null() {
-                exception_describe(env);
-                exception_clear(env);
-                return Err("GetStaticMethodID(handleJson) returned null".to_string());
+                let detail = take_exception_message(env);
+                return Err(format!("GetStaticMethodID(handleJson) failed: {detail}"));
             }
 
             let state = VmState {
-                vm,
+                _vm: vm,
                 bridge_cls: global_cls,
                 handle_mid: mid,
             };
@@ -245,7 +359,124 @@ mod native {
             let cfg_json = crate::jar::build_configure_payload_json();
             let _ = invoke_on_env(env, &state, &cfg_json);
 
-            Ok(state)
+            Ok((state, env))
+        }
+    }
+
+    unsafe fn jstring_to_rust(env: JNIEnv, jstr: JString) -> String {
+        if jstr.is_null() {
+            return String::new();
+        }
+        let get_string_length: unsafe extern "C" fn(JNIEnv, JString) -> c_int =
+            std::mem::transmute(*(*env).add(164));
+        let get_string_chars: unsafe extern "C" fn(JNIEnv, JString, *mut u8) -> *const u16 =
+            std::mem::transmute(*(*env).add(165));
+        let release_string_chars: unsafe extern "C" fn(JNIEnv, JString, *const u16) =
+            std::mem::transmute(*(*env).add(166));
+
+        let len = get_string_length(env, jstr).max(0) as usize;
+        let chars_ptr = get_string_chars(env, jstr, ptr::null_mut());
+        if chars_ptr.is_null() || len == 0 {
+            if !chars_ptr.is_null() {
+                release_string_chars(env, jstr, chars_ptr);
+            }
+            return String::new();
+        }
+        let slice = std::slice::from_raw_parts(chars_ptr, len);
+        let out = String::from_utf16_lossy(slice);
+        release_string_chars(env, jstr, chars_ptr);
+        out
+    }
+
+    /// Extracts the pending Java exception's `toString()` (and root `getCause()`) and clears it,
+    /// so iOS logs and UI toasts always display the exact Java exception instead of a generic error.
+    unsafe fn take_exception_message(env: JNIEnv) -> String {
+        // Verified OpenJDK Mobile jni.h slots:
+        // 15 = ExceptionOccurred, 16 = ExceptionDescribe, 17 = ExceptionClear,
+        // 23 = DeleteLocalRef, 31 = GetObjectClass, 33 = GetMethodID, 36 = CallObjectMethodA
+        let exception_occurred: unsafe extern "C" fn(JNIEnv) -> JObject =
+            std::mem::transmute(*(*env).add(15));
+        let exception_describe: unsafe extern "C" fn(JNIEnv) = std::mem::transmute(*(*env).add(16));
+        let exception_clear: unsafe extern "C" fn(JNIEnv) = std::mem::transmute(*(*env).add(17));
+        let delete_local_ref: unsafe extern "C" fn(JNIEnv, JObject) =
+            std::mem::transmute(*(*env).add(23));
+        let get_object_class: unsafe extern "C" fn(JNIEnv, JObject) -> JClass =
+            std::mem::transmute(*(*env).add(31));
+        let get_method_id: unsafe extern "C" fn(
+            JNIEnv,
+            JClass,
+            *const c_char,
+            *const c_char,
+        ) -> JMethodID = std::mem::transmute(*(*env).add(33));
+        let call_obj_a: unsafe extern "C" fn(JNIEnv, JObject, JMethodID, *const u64) -> JObject =
+            std::mem::transmute(*(*env).add(36));
+
+        let exc = exception_occurred(env);
+        if exc.is_null() {
+            return "unknown Java exception".to_string();
+        }
+        exception_describe(env);
+        exception_clear(env);
+
+        let obj_to_string = |obj: JObject| -> String {
+            if obj.is_null() {
+                return String::new();
+            }
+            let cls = get_object_class(env, obj);
+            if cls.is_null() {
+                exception_clear(env);
+                return String::new();
+            }
+            let name = CString::new("toString").unwrap();
+            let sig = CString::new("()Ljava/lang/String;").unwrap();
+            let mid = get_method_id(env, cls, name.as_ptr(), sig.as_ptr());
+            let mut text = String::new();
+            if !mid.is_null() {
+                let s = call_obj_a(env, obj, mid, ptr::null());
+                if !s.is_null() {
+                    text = jstring_to_rust(env, s);
+                    delete_local_ref(env, s);
+                } else {
+                    exception_clear(env);
+                }
+            } else {
+                exception_clear(env);
+            }
+            delete_local_ref(env, cls);
+            text
+        };
+
+        let mut msg = obj_to_string(exc);
+        // Append root cause when present
+        let exc_cls = get_object_class(env, exc);
+        if !exc_cls.is_null() {
+            let cname = CString::new("getCause").unwrap();
+            let csig = CString::new("()Ljava/lang/Throwable;").unwrap();
+            let cmid = get_method_id(env, exc_cls, cname.as_ptr(), csig.as_ptr());
+            if !cmid.is_null() {
+                let cause = call_obj_a(env, exc, cmid, ptr::null());
+                if !cause.is_null() {
+                    let cause_str = obj_to_string(cause);
+                    if !cause_str.is_empty() && !msg.contains(&cause_str) {
+                        msg.push_str(" (cause: ");
+                        msg.push_str(&cause_str);
+                        msg.push(')');
+                    }
+                    delete_local_ref(env, cause);
+                } else {
+                    exception_clear(env);
+                }
+            } else {
+                exception_clear(env);
+            }
+            delete_local_ref(env, exc_cls);
+        }
+        delete_local_ref(env, exc);
+
+        if msg.is_empty() {
+            "iOS Zero VM uncaught Java exception".to_string()
+        } else {
+            msg
         }
     }
 
@@ -255,13 +486,9 @@ mod native {
         req_json: &str,
     ) -> Result<String, AppError> {
         // Verified OpenJDK Mobile jni.h slot indices:
-        // 16 = ExceptionDescribe, 17 = ExceptionClear, 23 = DeleteLocalRef,
-        // 116 = CallStaticObjectMethodA,
-        // 163 = NewString (UTF-16), 164 = GetStringLength, 165 = GetStringChars,
-        // 166 = ReleaseStringChars, 228 = ExceptionCheck
+        // 23 = DeleteLocalRef, 116 = CallStaticObjectMethodA,
+        // 163 = NewString (UTF-16), 228 = ExceptionCheck
         // Using UTF-16 avoids Modified-UTF-8 corruption on 4-byte emojis (e.g. "👽玩偶哥哥").
-        let exception_describe: unsafe extern "C" fn(JNIEnv) = std::mem::transmute(*(*env).add(16));
-        let exception_clear: unsafe extern "C" fn(JNIEnv) = std::mem::transmute(*(*env).add(17));
         let delete_local_ref: unsafe extern "C" fn(JNIEnv, JObject) =
             std::mem::transmute(*(*env).add(23));
         let call_static_obj_a: unsafe extern "C" fn(
@@ -272,23 +499,16 @@ mod native {
         ) -> JObject = std::mem::transmute(*(*env).add(116));
         let new_string: unsafe extern "C" fn(JNIEnv, *const u16, c_int) -> JString =
             std::mem::transmute(*(*env).add(163));
-        let get_string_length: unsafe extern "C" fn(JNIEnv, JString) -> c_int =
-            std::mem::transmute(*(*env).add(164));
-        let get_string_chars: unsafe extern "C" fn(JNIEnv, JString, *mut u8) -> *const u16 =
-            std::mem::transmute(*(*env).add(165));
-        let release_string_chars: unsafe extern "C" fn(JNIEnv, JString, *const u16) =
-            std::mem::transmute(*(*env).add(166));
         let exception_check: unsafe extern "C" fn(JNIEnv) -> u8 =
             std::mem::transmute(*(*env).add(228));
 
         let utf16: Vec<u16> = req_json.encode_utf16().collect();
         let j_req = new_string(env, utf16.as_ptr(), utf16.len() as c_int);
         if j_req.is_null() {
-            exception_describe(env);
-            exception_clear(env);
+            let detail = take_exception_message(env);
             return Err(AppError::Spider {
                 site_key: "jar".to_string(),
-                message: "JNI NewString failed (out of memory)".to_string(),
+                message: format!("JNI NewString failed: {detail}"),
             });
         }
 
@@ -297,61 +517,159 @@ mod native {
         delete_local_ref(env, j_req);
 
         if exception_check(env) != 0 || j_resp.is_null() {
-            exception_describe(env);
-            exception_clear(env);
+            let detail = take_exception_message(env);
             return Err(AppError::Spider {
                 site_key: "jar".to_string(),
-                message: "iOS Zero VM handleJson threw uncaught exception".to_string(),
+                message: format!("iOS Zero VM 异常: {detail}"),
             });
         }
 
-        let len = get_string_length(env, j_resp).max(0) as usize;
-        let chars_ptr = get_string_chars(env, j_resp, ptr::null_mut());
-        let out = if chars_ptr.is_null() || len == 0 {
-            if !chars_ptr.is_null() {
-                release_string_chars(env, j_resp, chars_ptr);
-            }
-            String::new()
-        } else {
-            let slice = std::slice::from_raw_parts(chars_ptr, len);
-            let s = String::from_utf16_lossy(slice);
-            release_string_chars(env, j_resp, chars_ptr);
-            s
-        };
+        let out = jstring_to_rust(env, j_resp);
         delete_local_ref(env, j_resp);
         Ok(out)
     }
 
     pub fn call_handle_json(req_json: &str) -> Result<String, AppError> {
-        let state = ensure_jvm()?;
-        let _guard = CALL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            // JNIInvokeInterface slot 4 = AttachCurrentThreadAsDaemon (slot 7), AttachCurrentThread = slot 4, GetEnv = slot 6
-            let get_env: unsafe extern "C" fn(JavaVM, *mut *mut c_void, c_int) -> c_int =
-                std::mem::transmute(*(*state.vm).add(6));
-            let attach_daemon: unsafe extern "C" fn(
-                JavaVM,
-                *mut *mut c_void,
-                *mut c_void,
-            ) -> c_int = std::mem::transmute(*(*state.vm).add(7));
+        call_handle_json_timeout(req_json, DEFAULT_SYNC_TIMEOUT)
+    }
 
-            let mut env_raw: *mut c_void = ptr::null_mut();
-            if get_env(state.vm, &mut env_raw, JNI_VERSION_1_8) != JNI_OK || env_raw.is_null() {
-                let rc = attach_daemon(state.vm, &mut env_raw, ptr::null_mut());
-                if rc != JNI_OK || env_raw.is_null() {
-                    return Err(AppError::Spider {
-                        site_key: "jar".to_string(),
-                        message: format!("JNI AttachCurrentThreadAsDaemon failed: {rc}"),
-                    });
-                }
+    pub fn call_handle_json_timeout(
+        req_json: &str,
+        timeout: Duration,
+    ) -> Result<String, AppError> {
+        let tx = ensure_worker()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let canceled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        match tx.try_send(WorkerRequest {
+            op: WorkerOp::Call(req_json.to_string()),
+            deadline,
+            reply: ReplySender::Sync {
+                tx: reply_tx,
+                canceled: Arc::clone(&canceled),
+            },
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                return Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: "iOS Zero VM 队列已满，请稍后重试".to_string(),
+                });
             }
-            invoke_on_env(env_raw as JNIEnv, state, req_json)
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                return Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: "iOS Zero VM 专用线程已退出".to_string(),
+                });
+            }
+        }
+        match reply_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                canceled.store(true, Ordering::Release);
+                Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: format!("iOS JAR 同步请求超时（{}s）", timeout.as_secs()),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AppError::Spider {
+                site_key: "jar".to_string(),
+                message: "iOS Zero VM 未返回结果".to_string(),
+            }),
+        }
+    }
+
+    /// Coalesces repeated `configure` updates into a single queued slot without spawning helper
+    /// threads or blocking callers (H01).
+    pub fn enqueue_coalesced_configure(payload_json: String) {
+        if !is_initialized() {
+            return;
+        }
+        let slot = PENDING_CONFIGURE_JSON.get_or_init(|| Mutex::new(None));
+        {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(payload_json);
+        }
+        if CONFIGURE_QUEUED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Ok(tx) = ensure_worker() {
+                if tx
+                    .try_send(WorkerRequest {
+                        op: WorkerOp::CoalescedConfigure,
+                        deadline: Instant::now() + Duration::from_secs(30),
+                        reply: ReplySender::FireAndForget,
+                    })
+                    .is_err()
+                {
+                    CONFIGURE_QUEUED.store(false, Ordering::Release);
+                }
+            } else {
+                CONFIGURE_QUEUED.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Best-effort bounded non-blocking enqueue for fire-and-forget maintenance calls (`clear_qr`).
+    pub fn enqueue_best_effort(payload_json: String, timeout: Duration) {
+        if !is_initialized() {
+            return;
+        }
+        if let Ok(tx) = ensure_worker() {
+            let _ = tx.try_send(WorkerRequest {
+                op: WorkerOp::Call(payload_json),
+                deadline: Instant::now() + timeout,
+                reply: ReplySender::FireAndForget,
+            });
+        }
+    }
+
+    pub async fn call_handle_json_async(
+        req_json: String,
+        timeout: Duration,
+    ) -> Result<String, AppError> {
+        let tx = ensure_worker()?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let deadline = Instant::now() + timeout;
+        match tx.try_send(WorkerRequest {
+            op: WorkerOp::Call(req_json),
+            deadline,
+            reply: ReplySender::Async(reply_tx),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                return Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: "iOS Zero VM 队列已满，请稍后重试".to_string(),
+                });
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                return Err(AppError::Spider {
+                    site_key: "jar".to_string(),
+                    message: "iOS Zero VM 专用线程已退出".to_string(),
+                });
+            }
+        }
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(AppError::Spider {
+                site_key: "jar".to_string(),
+                message: "iOS Zero VM 未返回结果".to_string(),
+            }),
+            Err(_) => Err(AppError::Spider {
+                site_key: "jar".to_string(),
+                message: format!("iOS JAR 爬虫请求超时（{}s）", timeout.as_secs()),
+            }),
         }
     }
 }
 
 #[cfg(ios_embedded_jvm)]
-pub use native::{call_handle_json, is_available, is_initialized};
+pub use native::{
+    call_handle_json, call_handle_json_async, call_handle_json_timeout, enqueue_best_effort,
+    enqueue_coalesced_configure, is_available, is_initialized,
+};
 
 #[cfg(not(ios_embedded_jvm))]
 pub fn is_available() -> bool {
@@ -365,6 +683,17 @@ pub fn is_initialized() -> bool {
 
 #[cfg(not(ios_embedded_jvm))]
 pub fn call_handle_json(_req_json: &str) -> Result<String, AppError> {
+    Err(AppError::Spider {
+        site_key: "jar".to_string(),
+        message: "此 iOS 构建未链接嵌入式 OpenJDK Zero VM 静态库".to_string(),
+    })
+}
+
+#[cfg(not(ios_embedded_jvm))]
+pub async fn call_handle_json_async(
+    _req_json: String,
+    _timeout: Duration,
+) -> Result<String, AppError> {
     Err(AppError::Spider {
         site_key: "jar".to_string(),
         message: "此 iOS 构建未链接嵌入式 OpenJDK Zero VM 静态库".to_string(),

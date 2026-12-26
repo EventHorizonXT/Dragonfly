@@ -16,6 +16,7 @@ core-model = { workspace = true }
 core-player = { workspace = true }
 core-spider = { workspace = true }
 core-storage = { workspace = true }
+core-update = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

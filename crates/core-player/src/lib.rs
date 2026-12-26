@@ -3,6 +3,7 @@
 //! intro/outro skip, seamless source-switch resume, and exponential backoff reconnect.
 
 pub mod controller;
+pub mod danmaku;
 pub mod mpv;
 pub mod proxy;
 pub mod subtitles;
@@ -14,11 +15,16 @@ pub use controller::{
     PlaybackSession, PlayerController, ProgressAction, ReconnectOutcome, MAX_RECONNECT_ATTEMPTS,
     PROGRESS_SAVE_INTERVAL,
 };
+pub use danmaku::{
+    active_danmaku_window, decode_danmaku_bytes, fetch_danmaku, parse_danmaku_bytes,
+    parse_danmaku_text, DanmakuComment, DanmakuMode,
+};
 pub use mpv::{DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend};
 pub use proxy::{maybe_strip_fake_image_ts_prefix, rewrite_m3u8, LocalMediaProxy};
 pub use subtitles::{
-    active_subtitle_at, decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues,
-    SubtitleCue,
+    active_subtitle_at, active_subtitle_at_with_offset, clean_subtitle_search_query,
+    decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues, resolve_online_subtitle_url,
+    search_online_subtitles, SubtitleCue,
 };
 
 /// Normalized playback lifecycle state shared across all platform backends.
@@ -66,6 +72,7 @@ mod tests {
             url: url.to_string(),
             headers: HashMap::new(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live,
         }
     }

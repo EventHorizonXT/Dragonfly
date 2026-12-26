@@ -7,9 +7,12 @@ use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
+use crate::components::update_modal::{
+    update_inline_panel, update_route_description, update_route_selector,
+};
 use crate::design::{
     ButtonVariant, GlassConfig, Radius, app_button, is_store_dark, segmented_control,
-    segmented_control_enabled, toggle_switch,
+    segmented_control_enabled, signal_success, toggle_switch,
 };
 use crate::layouts::desktop::desktop_content_width;
 use crate::state::AppStore;
@@ -58,6 +61,7 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                 let right_col = view()
                     .w(px(col_w))
                     .gap(px(20.0))
+                    .child(app_update_card(store))
                     .child(cloud_drive_card(store))
                     .child(webdav_card(store))
                     .child(logs_card(store));
@@ -84,6 +88,158 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                     .into_element()
             })),
     )
+}
+
+fn app_update_card(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let is_dark = is_store_dark(store);
+        let current_ver = store.current_version_display();
+        let selected_route = store.update_prefs.with(|p| p.download_route);
+        let checking = store.update_checking.get();
+        let check_result = store.update_check_result.get();
+        let is_downloading = store.is_update_download_active();
+        let has_update = check_result.as_ref().is_some_and(|r| r.has_update);
+        let latest_tag = check_result
+            .as_ref()
+            .filter(|r| r.has_update)
+            .map(|r| r.latest_tag.clone());
+
+        settings_card()
+            .test_id("settings-update-card")
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(app_icon(
+                                AppIcon::Download,
+                                18.0,
+                                IconColors::primary(is_dark),
+                            ))
+                            .child(
+                                text("应用更新")
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(move || theme().card_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                view()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || theme().muted)
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        text(current_ver)
+                                            .test_id("settings-current-version")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(latest_tag.map(|tag| {
+                                view()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(AdaptiveColor::new(rgba(0x10b98122), rgba(0x10b9812b)))
+                                    .child(
+                                        text(format!("有新版本 {tag}"))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .tabular_nums()
+                                            .text_color(signal_success()),
+                                    )
+                            })),
+                    ),
+            )
+            .child(toggle_switch(
+                "toggle-update-auto-check",
+                move || store.update_prefs.with(|p| p.auto_check),
+                "自动检查更新",
+                "启动时静默检测新版本（6 小时冷却，不打断播放）。",
+                move |enabled| store.set_update_auto_check(enabled),
+            ))
+            .child(view().h(px(1.0)).bg(move || theme().border.opacity(0.6)))
+            .child(
+                view()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .gap(px(2.0))
+                            .child(
+                                text("安装包下载线路")
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().card_foreground),
+                            )
+                            .child(
+                                text(format!(
+                                    "当前：{} — {}",
+                                    selected_route.display_name(),
+                                    update_route_description(selected_route)
+                                ))
+                                .test_id("settings-active-route-summary")
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(update_route_selector(store, "update-route", is_downloading)),
+            )
+            .child(update_inline_panel(store))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(app_button(
+                        "settings-check-update-btn",
+                        ButtonVariant::Primary,
+                        if checking {
+                            "正在检查..."
+                        } else {
+                            "检查更新"
+                        },
+                        move || {
+                            if !store.update_checking.get_untracked() {
+                                store.check_for_updates(true);
+                            }
+                        },
+                    ))
+                    .child((has_update || is_downloading).then(|| {
+                        app_button(
+                            "settings-open-update-modal-btn",
+                            ButtonVariant::Secondary,
+                            if is_downloading {
+                                "弹窗查看进度"
+                            } else {
+                                "弹窗详情"
+                            },
+                            move || store.open_update_modal(),
+                        )
+                    })),
+            )
+    })
 }
 
 fn appearance_card(store: AppStore) -> impl IntoElement {
@@ -218,6 +374,14 @@ fn status_and_push_card(store: AppStore) -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                     ),
             )
+            .child(view().h(px(1.0)).bg(move || theme().border.opacity(0.6)))
+            .child(toggle_switch(
+                "toggle-live-auto-play",
+                move || store.live_auto_play.get(),
+                "进入直播页自动播放",
+                "关闭后点进直播页保持待播状态，手动点击频道或播放键再开始播放。",
+                move |enabled| store.set_live_auto_play(enabled),
+            ))
             .child(
                 view()
                     .flex_row()

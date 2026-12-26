@@ -1,12 +1,19 @@
 package dev.dragonfly.android.ui;
 
+import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
+import android.app.RemoteAction;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -15,6 +22,7 @@ import android.text.TextUtils;
 import android.util.Rational;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -33,11 +41,13 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
@@ -45,11 +55,14 @@ import androidx.media3.ui.PlayerView;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import dev.dragonfly.android.BuildConfig;
 import dev.dragonfly.android.core.CoreBridge;
 import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.core.WebViewSniffer;
 import dev.dragonfly.android.player.ExoPlayerHolder;
 
 /**
@@ -63,13 +76,53 @@ import dev.dragonfly.android.player.ExoPlayerHolder;
  */
 @OptIn(markerClass = UnstableApi.class)
 public class LiveActivity extends AppCompatActivity {
+    private static final String ACTION_LIVE_PIP_CONTROL = "dev.dragonfly.android.LIVE_PIP_CONTROL";
+    private static final String EXTRA_LIVE_PIP_CMD = "cmd";
+    private static final int LIVE_PIP_CMD_TOGGLE = 1;
+    private static final int LIVE_PIP_CMD_PREV = 2;
+    private static final int LIVE_PIP_CMD_NEXT = 3;
+    // H16: Only the latest active LiveActivity instance may prepare a player or deliver live source loads.
+    private static final AtomicReference<LiveActivity> ACTIVE_LIVE_INSTANCE = new AtomicReference<>(null);
+    private final AtomicBoolean liveActivityActive = new AtomicBoolean(true);
+    private long liveLoadSeq = 0L;
+    private WebViewSniffer.CancelHandle activeLiveLoadCancel;
+
     private FrameLayout rootContainer;
     private ExoPlayer player;
     private PlayerView playerView;
     private ProgressBar loadingSpinner;
+    private boolean autoPipEnabled = true;
+    private boolean liveAutoPlay = true;
+    private boolean hasStartedPlayback = false;
+    private boolean reverseLandscape = false;
+    private LinearLayout standbyPlayOverlay;
+    private TextView standbyTitleTv;
+    private ImageView flipRotBtn;
+    private boolean wasInPipMode = false;
+    private int liveVideoW = 16;
+    private int liveVideoH = 9;
+    private boolean pipReceiverRegistered = false;
+    private final BroadcastReceiver livePipReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !ACTION_LIVE_PIP_CONTROL.equals(intent.getAction())) return;
+            int cmd = intent.getIntExtra(EXTRA_LIVE_PIP_CMD, 0);
+            if (cmd == LIVE_PIP_CMD_TOGGLE && player != null) {
+                if (player.isPlaying()) player.pause();
+                else player.play();
+                syncHudPlayState();
+                updateLivePipParams();
+            } else if (cmd == LIVE_PIP_CMD_PREV) {
+                stepChannel(-1);
+            } else if (cmd == LIVE_PIP_CMD_NEXT) {
+                stepChannel(1);
+            }
+        }
+    };
 
     // Floating playback HUD (Mobile/Tablet touch controls)
-    private LinearLayout liveHud;
+    private FrameLayout liveHud;
+    private ImageView sidePipBtn;
     private TextView hudChannelTitle;
     private TextView hudChannelMeta;
     private Button hudPlayPauseBtn;
@@ -89,6 +142,10 @@ public class LiveActivity extends AppCompatActivity {
     private TextView digitOverlay;
 
     private List<Models.LiveGroupItem> groups = new ArrayList<>();
+    private long displayedCatalogGen = 0L;
+    private boolean displayedSourceIsCustom = false;
+    private boolean catalogLoading = false;
+    private boolean playerBuffering = false;
     private int playingGroupIdx = 0;
     private int playingChannelIdx = 0;
     private int browsingGroupIdx = 0;
@@ -104,10 +161,18 @@ public class LiveActivity extends AppCompatActivity {
     private boolean pausedByLifecycle = false;
     private boolean livePrepared = false;
     private final Runnable showLiveSpinnerTask = () -> {
-        if (!isFinishing() && loadingSpinner != null) {
-            loadingSpinner.setVisibility(View.VISIBLE);
+        if (!isFinishing() && player != null) {
+            playerBuffering = true;
+            syncLoadingSpinnerVisibility();
         }
     };
+
+    /** R8-02: Keeps catalog fetch loading strictly decoupled from ExoPlayer stream buffering. */
+    private void syncLoadingSpinnerVisibility() {
+        if (loadingSpinner != null) {
+            loadingSpinner.setVisibility((catalogLoading || playerBuffering) ? View.VISIBLE : View.GONE);
+        }
+    }
     private boolean inForeground = false;
     private View sideSheetReturnFocusView;
 
@@ -128,6 +193,8 @@ public class LiveActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ACTIVE_LIVE_INSTANCE.set(this);
+        liveActivityActive.set(true);
         Theme.setupEdgeToEdge(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (BuildConfig.IS_TV) {
@@ -138,6 +205,14 @@ public class LiveActivity extends AppCompatActivity {
         }
         hideSystemBars();
         liveDecoderMode = ExoPlayerHolder.loadPreferredDecoder(this);
+        autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
+        liveAutoPlay = ExoPlayerHolder.loadLiveAutoPlay(this);
+        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.registerReceiver(
+                    this, livePipReceiver, new IntentFilter(ACTION_LIVE_PIP_CONTROL),
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
+            pipReceiverRegistered = true;
+        }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -165,6 +240,9 @@ public class LiveActivity extends AppCompatActivity {
         });
 
         buildUi();
+        if (!BuildConfig.IS_TV) {
+            setHudVisible(true);
+        }
         loadLiveSources(0);
     }
 
@@ -182,6 +260,9 @@ public class LiveActivity extends AppCompatActivity {
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (flipRotBtn != null) {
+            flipRotBtn.setVisibility(isLandscape ? View.VISIBLE : View.GONE);
+        }
         if (drawerPanel != null) {
             ViewGroup.LayoutParams lp = drawerPanel.getLayoutParams();
             if (lp != null) {
@@ -217,33 +298,117 @@ public class LiveActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         inForeground = true;
+        autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
         hideSystemBars();
         if (pausedByLifecycle && player != null) {
             pausedByLifecycle = false;
             player.play();
         }
         syncHudPlayState();
+        updateLivePipParams();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (wasInPipMode && (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode())) {
+            wasInPipMode = false;
+            releasePlayer();
+            if (!isFinishing()) finish();
+        }
     }
 
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && player != null && player.isPlaying()) {
+        // API 31+ uses setAutoEnterEnabled(true) for seamless gesture morph; API 26-30 falls back here
+        if (!BuildConfig.IS_TV
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                && autoPipEnabled
+                && player != null
+                && player.isPlaying()) {
             enterLivePip();
         }
     }
 
+    private boolean isPipSupported() {
+        return !BuildConfig.IS_TV
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private Rational computeLivePipAspectRatio() {
+        int w = liveVideoW > 0 ? liveVideoW : 16;
+        int h = liveVideoH > 0 ? liveVideoH : 9;
+        float ratio = (float) w / (float) h;
+        if (ratio < 0.42f) return new Rational(100, 239);
+        if (ratio > 2.39f) return new Rational(239, 100);
+        return new Rational(w, h);
+    }
+
+    private PictureInPictureParams buildLivePipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null;
+        PictureInPictureParams.Builder b = new PictureInPictureParams.Builder()
+                .setAspectRatio(computeLivePipAspectRatio());
+
+        List<RemoteAction> actions = new ArrayList<>();
+        boolean playing = player != null && player.isPlaying();
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+
+        Intent prevIt = new Intent(ACTION_LIVE_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_LIVE_PIP_CMD, LIVE_PIP_CMD_PREV);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                "上一台", "切换上一个频道",
+                PendingIntent.getBroadcast(this, 201, prevIt, piFlags)));
+
+        Intent toggleIt = new Intent(ACTION_LIVE_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_LIVE_PIP_CMD, LIVE_PIP_CMD_TOGGLE);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play),
+                playing ? "暂停" : "播放", playing ? "暂停直播" : "继续直播",
+                PendingIntent.getBroadcast(this, 202, toggleIt, piFlags)));
+
+        Intent nextIt = new Intent(ACTION_LIVE_PIP_CONTROL).setPackage(getPackageName())
+                .putExtra(EXTRA_LIVE_PIP_CMD, LIVE_PIP_CMD_NEXT);
+        actions.add(new RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_next),
+                "下一台", "切换下一个频道",
+                PendingIntent.getBroadcast(this, 203, nextIt, piFlags)));
+        b.setActions(actions);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            boolean canAuto = autoPipEnabled && playing && !isFinishing();
+            b.setAutoEnterEnabled(canAuto);
+            b.setSeamlessResizeEnabled(true);
+            if (playerView != null && playerView.getWidth() > 0 && playerView.getHeight() > 0) {
+                Rect rect = new Rect();
+                playerView.getGlobalVisibleRect(rect);
+                if (!rect.isEmpty()) b.setSourceRectHint(rect);
+            }
+        }
+        return b.build();
+    }
+
+    private void updateLivePipParams() {
+        if (!isPipSupported() || isFinishing()) return;
+        try {
+            PictureInPictureParams params = buildLivePipParams();
+            if (params != null) setPictureInPictureParams(params);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void enterLivePip() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        if (!isPipSupported()) return;
         try {
             dismissSideSheet(false);
             setDrawerVisible(false);
             setHudVisible(false);
-            PictureInPictureParams params = new PictureInPictureParams.Builder()
-                    .setAspectRatio(new Rational(16, 9))
-                    .build();
-            enterPictureInPictureMode(params);
+            PictureInPictureParams params = buildLivePipParams();
+            if (params != null) enterPictureInPictureMode(params);
         } catch (Throwable ignored) {
         }
     }
@@ -251,11 +416,15 @@ public class LiveActivity extends AppCompatActivity {
     @Override
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        wasInPipMode = isInPictureInPictureMode;
         if (isInPictureInPictureMode) {
             dismissSideSheet(false);
             setDrawerVisible(false);
             setHudVisible(false);
             if (infoBanner != null) infoBanner.setVisibility(View.GONE);
+        } else {
+            syncHudPlayState();
+            updateLivePipParams();
         }
     }
 
@@ -279,6 +448,37 @@ public class LiveActivity extends AppCompatActivity {
 
         loadingSpinner = new ProgressBar(this);
         root.addView(loadingSpinner, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        // Standby Play Overlay (shown when entering Live with liveAutoPlay == false)
+        standbyPlayOverlay = new LinearLayout(this);
+        standbyPlayOverlay.setOrientation(LinearLayout.VERTICAL);
+        standbyPlayOverlay.setGravity(Gravity.CENTER);
+        standbyPlayOverlay.setPadding(Theme.dp(this, 24), Theme.dp(this, 20), Theme.dp(this, 24), Theme.dp(this, 20));
+        standbyPlayOverlay.setVisibility(View.GONE);
+
+        standbyTitleTv = Theme.makeTitle(this, "电视直播", 22f);
+        standbyTitleTv.setGravity(Gravity.CENTER);
+        standbyPlayOverlay.addView(standbyTitleTv);
+
+        Button standbyPlayBtn = Theme.makePrimaryButton(this, "点击开始播放");
+        standbyPlayBtn.setCompoundDrawablesWithIntrinsicBounds(
+                Icons.of(this, Icons.Name.PLAY, 16f, Theme.TEXT_ON_AMBER), null, null, null);
+        standbyPlayBtn.setCompoundDrawablePadding(Theme.dp(this, 6));
+        standbyPlayBtn.setOnClickListener(v -> playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx));
+        LinearLayout.LayoutParams spbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spbLp.topMargin = Theme.dp(this, 14);
+        standbyPlayOverlay.addView(standbyPlayBtn, spbLp);
+
+        TextView standbyHintTv = Theme.makeMuted(this, "已关闭进入直播自动播放 · 点击播放或打开频道列表选台", 12f);
+        standbyHintTv.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shLp.topMargin = Theme.dp(this, 8);
+        standbyPlayOverlay.addView(standbyHintTv, shLp);
+
+        root.addView(standbyPlayOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         // Bottom floating glass channel toast banner (inset-safe + maxWidth clamped)
@@ -398,9 +598,11 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void buildTouchHud(FrameLayout root) {
-        liveHud = new LinearLayout(this);
-        liveHud.setOrientation(LinearLayout.VERTICAL);
+        liveHud = new FrameLayout(this);
         liveHud.setVisibility(View.GONE);
+
+        LinearLayout hudCol = new LinearLayout(this);
+        hudCol.setOrientation(LinearLayout.VERTICAL);
 
         // Top floating pill row
         LinearLayout topBar = new LinearLayout(this);
@@ -444,30 +646,57 @@ public class LiveActivity extends AppCompatActivity {
         LinearLayout rightIcons = new LinearLayout(this);
         rightIcons.setOrientation(LinearLayout.HORIZONTAL);
         rightIcons.setGravity(Gravity.CENTER_VERTICAL);
-        rightIcons.setBackground(Theme.roundedRect(0x700C101A, 0x36FFFFFF, 0.75f, 22f, this));
-        rightIcons.setPadding(Theme.dp(this, 4), Theme.dp(this, 4), Theme.dp(this, 4), Theme.dp(this, 4));
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ImageView pipBtn = Theme.makeIconButton(this, Icons.Name.PIP, Theme.TEXT_PRIMARY, 0x00000000, "画中画");
-            pipBtn.setOnClickListener(v -> enterLivePip());
-            rightIcons.addView(pipBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
-        }
+        rightIcons.setBackground(Theme.roundedRect(0x700C101A, 0x36FFFFFF, 0.75f, 24f, this));
+        rightIcons.setPadding(Theme.dp(this, 2), Theme.dp(this, 2), Theme.dp(this, 2), Theme.dp(this, 2));
 
         ImageView rotBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_PRIMARY, 0x00000000, "横竖屏切换");
         rotBtn.setOnClickListener(v -> {
             isLandscape = !isLandscape;
+            reverseLandscape = false;
+            // H11: Request deterministic LANDSCAPE side on entry so 180° flip ALWAYS turns opposite.
             setRequestedOrientation(isLandscape
-                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                     : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            if (flipRotBtn != null) {
+                flipRotBtn.setVisibility(isLandscape ? View.VISIBLE : View.GONE);
+            }
             scheduleHideHud();
         });
-        rightIcons.addView(rotBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
+        // M05: Minimum 48dp touch bounds for Android accessibility guidelines
+        rightIcons.addView(rotBtn, new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48)));
+
+        flipRotBtn = Theme.makeIconButton(this, Icons.Name.REFRESH, Theme.TEXT_PRIMARY, 0x00000000, "翻转横屏方向");
+        flipRotBtn.setVisibility(isLandscape ? View.VISIBLE : View.GONE);
+        flipRotBtn.setOnClickListener(v -> {
+            // H11: Resolve both natural-portrait (90<->270) and natural-landscape (0<->180) axes
+            // and only announce success after confirming an exact 180-degree change from TWO real display reads!
+            final int prevRot = getCurrentDisplayRotation();
+            boolean currentlyRev = (prevRot != -1)
+                    ? isReverseLandscapeRotation(prevRot)
+                    : reverseLandscape;
+            reverseLandscape = !currentlyRev;
+            setRequestedOrientation(reverseLandscape
+                    ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            handler.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                int newRot = getCurrentDisplayRotation();
+                if (prevRot != -1 && newRot != -1 && Math.abs(newRot - prevRot) == 2) {
+                    reverseLandscape = isReverseLandscapeRotation(newRot);
+                    Toast.makeText(LiveActivity.this, "已翻转横屏方向", Toast.LENGTH_SHORT).show();
+                }
+            }, 260L);
+            scheduleHideHud();
+        });
+        LinearLayout.LayoutParams frLp = new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48));
+        frLp.leftMargin = Theme.dp(this, 2);
+        rightIcons.addView(flipRotBtn, frLp);
         topBar.addView(rightIcons);
 
-        liveHud.addView(topBar, new LinearLayout.LayoutParams(
+        hudCol.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        liveHud.addView(new View(this), new LinearLayout.LayoutParams(
+        hudCol.addView(new View(this), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // Bottom floating glass capsule dock (channels, prev/play/next, line switch, settings)
@@ -498,9 +727,14 @@ public class LiveActivity extends AppCompatActivity {
         prevBtn.setOnClickListener(v -> { stepChannel(-1); scheduleHideHud(); });
         addHudBtn(actions, prevBtn);
 
-        hudPlayPauseBtn = Theme.makeChipButton(this, "暂停", false);
+        // H09: Initialize HUD play/pause button to "播放" in standby and dispatch standby clicks to playChannel!
+        hudPlayPauseBtn = Theme.makeChipButton(this, "播放", false);
         hudPlayPauseBtn.setOnClickListener(v -> {
-            if (player != null) {
+            if (player == null) {
+                if (!groups.isEmpty()) {
+                    playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx);
+                }
+            } else {
                 if (player.isPlaying()) player.pause();
                 else player.play();
                 syncHudPlayState();
@@ -529,8 +763,31 @@ public class LiveActivity extends AppCompatActivity {
         hsv.addView(actions);
         botHost.addView(hsv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
-        liveHud.addView(botHost, new LinearLayout.LayoutParams(
+        hudCol.addView(botHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        liveHud.addView(hudCol, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Right vertical-center PiP button (symmetric with VOD PlayerActivity!)
+        if (isPipSupported()) {
+            sidePipBtn = Theme.makeIconButton(this, Icons.Name.PIP, Theme.TEXT_PRIMARY, 0x990C101A, "画中画");
+            sidePipBtn.setOnClickListener(v -> enterLivePip());
+            FrameLayout.LayoutParams pipLp = new FrameLayout.LayoutParams(
+                    Theme.dp(this, 44), Theme.dp(this, 44), Gravity.END | Gravity.CENTER_VERTICAL);
+            final int baseRight = Theme.dp(this, 20);
+            pipLp.rightMargin = baseRight;
+            liveHud.addView(sidePipBtn, pipLp);
+            ViewCompat.setOnApplyWindowInsetsListener(sidePipBtn, (v, insets) -> {
+                Insets cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.systemBars());
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+                if (lp != null && lp.rightMargin != baseRight + cut.right) {
+                    lp.rightMargin = baseRight + cut.right;
+                    v.setLayoutParams(lp);
+                }
+                return insets;
+            });
+        }
 
         root.addView(liveHud, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -590,35 +847,151 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void syncHudPlayState() {
-        if (hudPlayPauseBtn != null && player != null) {
-            hudPlayPauseBtn.setText(player.isPlaying() ? "暂停" : "播放");
+        if (hudPlayPauseBtn != null) {
+            hudPlayPauseBtn.setText(player != null && player.isPlaying() ? "暂停" : "播放");
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private int getCurrentDisplayRotation() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getDisplay() != null) {
+                return getDisplay().getRotation();
+            }
+            WindowManager wm = getWindowManager();
+            if (wm != null && wm.getDefaultDisplay() != null) {
+                return wm.getDefaultDisplay().getRotation();
+            }
+        } catch (Throwable ignored) {
+        }
+        // H11: Explicit unavailable marker — never synthesize display angles from requested state!
+        return -1;
+    }
+
+    private boolean isNaturalLandscapeDevice(int rotation) {
+        int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
+        boolean upright = (rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180);
+        return upright ? (w > h) : (h > w);
+    }
+
+    private boolean isReverseLandscapeRotation(int rotation) {
+        if (rotation == -1) return reverseLandscape;
+        if (isNaturalLandscapeDevice(rotation)) {
+            return rotation == Surface.ROTATION_180;
+        }
+        return rotation == Surface.ROTATION_270;
+    }
+
+    private boolean isLiveInstanceUsable() {
+        return !isFinishing()
+                && !isDestroyed()
+                && liveActivityActive.get()
+                && ACTIVE_LIVE_INSTANCE.get() == this;
+    }
+
+    private long allocateLiveSourceLoadIntent() {
+        if (activeLiveLoadCancel != null) {
+            activeLiveLoadCancel.cancel();
+            activeLiveLoadCancel = null;
+        }
+        catalogLoading = false;
+        syncLoadingSpinnerVisibility();
+        return ++liveLoadSeq;
+    }
+
     private void loadLiveSources(int startIndex) {
-        loadingSpinner.setVisibility(View.VISIBLE);
+        if (!isLiveInstanceUsable()) return;
+        loadLiveSourcesByUrlWithSeq(null, startIndex, allocateLiveSourceLoadIntent());
+    }
+
+    private void loadLiveSourcesWithSeq(int startIndex, final long reqSeq) {
+        loadLiveSourcesByUrlWithSeq(null, startIndex, reqSeq);
+    }
+
+    private void loadLiveSourcesByUrlWithSeq(final String preferredRepoSourceUrl, int startIndex, final long reqSeq) {
+        if (!isLiveInstanceUsable() || reqSeq != liveLoadSeq) return;
+        catalogLoading = true;
+        syncLoadingSpinnerVisibility();
         showInfo("正在加载直播频道...");
-        HybridSpiderService.get().loadLiveCascade(startIndex, new HybridSpiderService.ResultCallback<List<Models.LiveGroupItem>>() {
+        activeLiveLoadCancel = HybridSpiderService.get().loadLiveCascade(
+                startIndex, preferredRepoSourceUrl, new HybridSpiderService.ResultCallback<Models.LiveCatalogPayload>() {
             @Override
-            public void onSuccess(List<Models.LiveGroupItem> data) {
-                if (isFinishing()) return;
-                groups = data;
+            public void onSuccess(Models.LiveCatalogPayload payload) {
+                if (!isLiveInstanceUsable() || reqSeq != liveLoadSeq) return;
+                activeLiveLoadCancel = null;
+                catalogLoading = false;
+                groups = payload != null ? payload.groups : new ArrayList<>();
+                displayedCatalogGen++;
+                displayedSourceIsCustom = payload != null && payload.isCustomSource;
                 playingGroupIdx = 0;
                 playingChannelIdx = 0;
                 browsingGroupIdx = 0;
                 activeLineIdx = 0;
                 renderGroupsAndChannels();
-                playChannel(0, 0, 0);
+                if (liveAutoPlay || hasStartedPlayback) {
+                    syncLoadingSpinnerVisibility();
+                    playChannel(0, 0, 0);
+                } else {
+                    // R4-01: Clear any retired stream URL & player when entering standby on a new source!
+                    releasePlayer();
+                    activeStreamUrl = "";
+                    syncLoadingSpinnerVisibility();
+                    Models.LiveChannelItem first = currentChannel();
+                    if (standbyTitleTv != null) {
+                        standbyTitleTv.setText(first != null ? first.name : "电视直播");
+                    }
+                    if (standbyPlayOverlay != null) {
+                        standbyPlayOverlay.setVisibility(View.VISIBLE);
+                    }
+                    syncHudChannelInfo();
+                    syncHudPlayState();
+                    showInfo("已加载直播列表 · 请点击播放或选择频道");
+                    if (BuildConfig.IS_TV) {
+                        setDrawerVisible(true);
+                    } else {
+                        setHudVisible(true);
+                    }
+                }
             }
 
             @Override
             public void onError(String message) {
-                if (isFinishing()) return;
-                loadingSpinner.setVisibility(View.GONE);
+                if (!isLiveInstanceUsable() || reqSeq != liveLoadSeq) return;
+                activeLiveLoadCancel = null;
+                catalogLoading = false;
+                syncLoadingSpinnerVisibility();
+                // R4-01: When all sources have been cleared/removed, explicitly retire old groups & playback!
+                if (message != null && message.contains("未配置直播源")) {
+                    clearRetiredLivePlaybackAndCatalog();
+                }
                 showInfo(message);
                 setDrawerVisible(true);
             }
         });
+    }
+
+    /** R4-01: Explicitly stops playback and clears live groups when the user clears the last available source. */
+    private void clearRetiredLivePlaybackAndCatalog() {
+        releasePlayer();
+        hasStartedPlayback = false;
+        activeStreamUrl = "";
+        displayedCatalogGen++;
+        displayedSourceIsCustom = false;
+        groups = new ArrayList<>();
+        playingGroupIdx = 0;
+        playingChannelIdx = 0;
+        browsingGroupIdx = 0;
+        activeLineIdx = 0;
+        renderGroupsAndChannels();
+        if (standbyTitleTv != null) {
+            standbyTitleTv.setText("未配置直播源");
+        }
+        if (standbyPlayOverlay != null) {
+            standbyPlayOverlay.setVisibility(View.GONE);
+        }
+        syncHudChannelInfo();
+        syncHudPlayState();
     }
 
     private void updateGroupHighlightsInPlace() {
@@ -695,12 +1068,17 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void playChannelWithDecoder(int gIdx, int cIdx, int lineIdx, int decoderMode, boolean triedFfmpeg) {
+        if (!isLiveInstanceUsable()) return;
         if (gIdx < 0 || gIdx >= groups.size()) return;
         Models.LiveGroupItem g = groups.get(gIdx);
         if (cIdx < 0 || cIdx >= g.channels.size()) return;
         Models.LiveChannelItem ch = g.channels.get(cIdx);
         if (ch.urls.isEmpty()) return;
 
+        hasStartedPlayback = true;
+        if (standbyPlayOverlay != null) {
+            standbyPlayOverlay.setVisibility(View.GONE);
+        }
         playingGroupIdx = gIdx;
         playingChannelIdx = cIdx;
         browsingGroupIdx = gIdx;
@@ -710,43 +1088,62 @@ public class LiveActivity extends AppCompatActivity {
 
         String modeTag = decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER ? " · FFmpeg软解" : "";
         showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size() + modeTag);
-        livePrepared = false;
-        handler.removeCallbacks(showLiveSpinnerTask);
-        loadingSpinner.setVisibility(View.VISIBLE);
-
         releasePlayer();
-        player = ExoPlayerHolder.create(this, ch.headers, decoderMode);
-        playerView.setPlayer(player);
-        player.addListener(new Player.Listener() {
+        livePrepared = false;
+        playerBuffering = true;
+        syncLoadingSpinnerVisibility();
+
+        final ExoPlayer boundPlayer = ExoPlayerHolder.create(this, ch.headers, decoderMode);
+        player = boundPlayer;
+        playerView.setPlayer(boundPlayer);
+        boundPlayer.addListener(new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int state) {
+                if (player != boundPlayer || !isLiveInstanceUsable()) return;
                 if (state == Player.STATE_READY) {
                     livePrepared = true;
                     handler.removeCallbacks(showLiveSpinnerTask);
-                    loadingSpinner.setVisibility(View.GONE);
+                    playerBuffering = false;
+                    syncLoadingSpinnerVisibility();
                 } else if (state == Player.STATE_BUFFERING) {
                     if (livePrepared) {
                         handler.removeCallbacks(showLiveSpinnerTask);
                         handler.postDelayed(showLiveSpinnerTask, 380L);
                     } else {
-                        loadingSpinner.setVisibility(View.VISIBLE);
+                        playerBuffering = true;
+                        syncLoadingSpinnerVisibility();
                     }
                 } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
                     handler.removeCallbacks(showLiveSpinnerTask);
-                    loadingSpinner.setVisibility(View.GONE);
+                    playerBuffering = false;
+                    syncLoadingSpinnerVisibility();
                 }
                 syncHudPlayState();
             }
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
+                if (player != boundPlayer || !isLiveInstanceUsable()) return;
                 syncHudPlayState();
+                updateLivePipParams();
+            }
+
+            @Override
+            public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
+                if (player != boundPlayer || !isLiveInstanceUsable()) return;
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    liveVideoW = videoSize.width;
+                    liveVideoH = videoSize.height;
+                    updateLivePipParams();
+                }
             }
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                if (player != boundPlayer || !isLiveInstanceUsable()) return;
                 handler.removeCallbacks(showLiveSpinnerTask);
-                loadingSpinner.setVisibility(View.GONE);
+                playerBuffering = false;
+                syncLoadingSpinnerVisibility();
                 if (decoderMode == ExoPlayerHolder.DECODER_AUTO
                         && !triedFfmpeg
                         && ExoPlayerHolder.isDecoderError(error)) {
@@ -903,7 +1300,13 @@ public class LiveActivity extends AppCompatActivity {
                 liveDecoderMode = val;
                 ExoPlayerHolder.savePreferredDecoder(this, liveDecoderMode);
                 refreshSeg.run();
-                playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx);
+                syncHudChannelInfo();
+                // H09: Only restart playback on decoder switch when playback has already started!
+                if (hasStartedPlayback && player != null) {
+                    playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx);
+                } else {
+                    Toast.makeText(this, "已保存解码方式，点击播放后生效", Toast.LENGTH_SHORT).show();
+                }
             });
             segViews.add(tv);
             decTrack.addView(tv, new LinearLayout.LayoutParams(0, Theme.dp(this, 34), 1f));
@@ -913,12 +1316,68 @@ public class LiveActivity extends AppCompatActivity {
         dtLp.topMargin = Theme.dp(this, 6);
         body.addView(decTrack, dtLp);
 
-        // 2. External Player Row
+        // 1.5 Live Auto-Play Toggle (persisted across restarts)
+        Button liveAutoPlayBtn = Theme.makeChipButton(this,
+                liveAutoPlay ? "进入直播自动播放：已开启" : "进入直播自动播放：已关闭",
+                liveAutoPlay);
+        liveAutoPlayBtn.setOnClickListener(v -> {
+            liveAutoPlay = !liveAutoPlay;
+            ExoPlayerHolder.saveLiveAutoPlay(this, liveAutoPlay);
+            liveAutoPlayBtn.setText(liveAutoPlay ? "进入直播自动播放：已开启" : "进入直播自动播放：已关闭");
+            liveAutoPlayBtn.setBackground(Theme.focusableCardBg(this,
+                    liveAutoPlay ? 0x28F5B841 : 0x14FFFFFF, liveAutoPlay, 10f));
+            liveAutoPlayBtn.setTextColor(liveAutoPlay ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_PRIMARY);
+            Toast.makeText(
+                    this,
+                    liveAutoPlay ? "已开启：进入直播页自动播放" : "已关闭：进入直播页需手动点击播放",
+                    Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams lapLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lapLp.topMargin = Theme.dp(this, 10);
+        body.addView(liveAutoPlayBtn, lapLp);
+
+        // 2. Auto-PiP Toggle (Mobile Android 8.0+)
+        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            Button autoPipBtn = Theme.makeChipButton(this,
+                    autoPipEnabled ? "返回桌面自动画中画：已开启" : "返回桌面自动画中画：已关闭",
+                    autoPipEnabled);
+            autoPipBtn.setOnClickListener(v -> {
+                autoPipEnabled = !autoPipEnabled;
+                ExoPlayerHolder.saveAutoPipEnabled(this, autoPipEnabled);
+                autoPipBtn.setText(autoPipEnabled ? "返回桌面自动画中画：已开启" : "返回桌面自动画中画：已关闭");
+                autoPipBtn.setBackground(Theme.focusableCardBg(this,
+                        autoPipEnabled ? 0x28F5B841 : 0x14FFFFFF, autoPipEnabled, 10f));
+                autoPipBtn.setTextColor(autoPipEnabled ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_PRIMARY);
+                updateLivePipParams();
+            });
+            LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            apLp.topMargin = Theme.dp(this, 10);
+            body.addView(autoPipBtn, apLp);
+        }
+
+        // 3. External Player Row (R4-01: derive URL from current channel selection; disable if unavailable!)
+        Models.LiveChannelItem extPreviewCh = currentChannel();
+        final String extPreviewUrl = (hasStartedPlayback && !activeStreamUrl.isEmpty())
+                ? activeStreamUrl
+                : ((extPreviewCh != null && !extPreviewCh.urls.isEmpty())
+                ? extPreviewCh.urls.get(Math.max(0, Math.min(activeLineIdx, extPreviewCh.urls.size() - 1)))
+                : "");
         Button extBtn = Theme.makeChipButton(this, "外部播放器打开当前频道 (MX / VLC / Kodi)", false);
+        extBtn.setEnabled(!extPreviewUrl.isEmpty());
+        extBtn.setAlpha(extPreviewUrl.isEmpty() ? 0.45f : 1f);
         extBtn.setOnClickListener(v -> {
-            dismissSideSheet(false);
             Models.LiveChannelItem ch = currentChannel();
-            ExoPlayerHolder.openExternalPlayer(this, activeStreamUrl, ch != null ? ch.name : "直播");
+            String targetUrl = (hasStartedPlayback && !activeStreamUrl.isEmpty())
+                    ? activeStreamUrl
+                    : ((ch != null && !ch.urls.isEmpty())
+                    ? ch.urls.get(Math.max(0, Math.min(activeLineIdx, ch.urls.size() - 1)))
+                    : "");
+            if (targetUrl.isEmpty()) return;
+            dismissSideSheet(false);
+            ExoPlayerHolder.openExternalPlayer(this, targetUrl, ch != null ? ch.name : "直播");
         });
         LinearLayout.LayoutParams extLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         extLp.topMargin = Theme.dp(this, 10);
@@ -940,6 +1399,7 @@ public class LiveActivity extends AppCompatActivity {
             Theme.clipRounded(repoGroup, 12f);
             for (int i = 0; i < repo.lives.size(); i++) {
                 final int idx = i;
+                final String targetRepoUrl = repo.lives.get(i).url;
                 if (i > 0) {
                     View d = new View(this);
                     d.setBackgroundColor(0x14FFFFFF);
@@ -960,12 +1420,10 @@ public class LiveActivity extends AppCompatActivity {
                 Theme.attachPressFeedback(row, 0.985f);
                 row.setOnClickListener(v -> {
                     dismissSideSheet(true);
-                    CoreBridge.getKv("custom_live_url", (ok, env, err) -> {
-                        if (isFinishing()) return;
-                        String customUrl = (ok && env != null && !env.isNull("data")) ? env.optString("data", "") : "";
-                        int offset = !customUrl.trim().isEmpty() ? 1 : 0;
-                        loadLiveSources(idx + offset);
-                    });
+                    // H16 + R4-01: Resolve selected repository source by exact URL identity against
+                    // the coherent loader snapshot (never via racy numeric offset math!).
+                    final long reqSeq = allocateLiveSourceLoadIntent();
+                    loadLiveSourcesByUrlWithSeq(targetRepoUrl, idx, reqSeq);
                 });
                 repoGroup.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             }
@@ -982,14 +1440,10 @@ public class LiveActivity extends AppCompatActivity {
 
         EditText nameEt = Theme.makeInput(this, "直播源名称（选填）");
         EditText urlEt = Theme.makeInput(this, "http(s):// M3U 或 TXT 直播源地址");
-        CoreBridge.getKv("custom_live_name", (ok, env, err) -> {
-            if (ok && env != null && !env.isNull("data") && !isFinishing()) {
-                nameEt.setText(env.optString("data", ""));
-            }
-        });
-        CoreBridge.getKv("custom_live_url", (ok, env, err) -> {
-            if (ok && env != null && !env.isNull("data") && !isFinishing()) {
-                urlEt.setText(env.optString("data", ""));
+        CoreBridge.loadCustomLiveSourceAsync(src -> {
+            if (!isFinishing() && !isDestroyed() && src != null) {
+                nameEt.setText(src.name);
+                urlEt.setText(src.url);
             }
         });
         body.addView(nameEt);
@@ -1001,11 +1455,45 @@ public class LiveActivity extends AppCompatActivity {
         saveBtn.setOnClickListener(v -> {
             String newUrl = urlEt.getText().toString().trim();
             String newName = nameEt.getText().toString().trim();
+            // R4-01: Capture the exact displayed custom catalog generation at clear intent so a
+            // previously retained custom stream A is ALWAYS retired when clearing (even after an
+            // earlier failed save C diverged stored vs displayed URL), while preserving newer B!
+            final long clearTargetCatalogGen = (newUrl.isEmpty() && displayedSourceIsCustom)
+                    ? displayedCatalogGen
+                    : -1L;
             dismissSideSheet(true);
-            CoreBridge.setKv("custom_live_name", newName, (ok1, e1, er1) ->
-                    CoreBridge.setKv("custom_live_url", newUrl, (ok2, e2, er2) -> {
-                        if (!isFinishing()) loadLiveSources(0);
-                    }));
+            // H16 + R4-01 + R8-02: Allocate intent token immediately, mark catalog loading active
+            // while saving, and commit unified CustomLiveSource record in ONE FIFO transaction!
+            final long reqSeq = allocateLiveSourceLoadIntent();
+            catalogLoading = true;
+            syncLoadingSpinnerVisibility();
+            CoreBridge.saveCustomLiveSourceAsync(newName, newUrl, (ok, env, err) -> {
+                if (!isLiveInstanceUsable()) return;
+                if (!ok) {
+                    if (reqSeq == liveLoadSeq) {
+                        catalogLoading = false;
+                        syncLoadingSpinnerVisibility();
+                        Toast.makeText(LiveActivity.this,
+                                "保存自定义直播源失败：" + (err != null ? err : "写入异常"),
+                                Toast.LENGTH_SHORT).show();
+                        // R8-02: If saving failed after cancelling an uncompleted initial fetch,
+                        // recover by reloading the last committed source instead of stranding empty!
+                        if (groups.isEmpty()) {
+                            loadLiveSourcesWithSeq(0, reqSeq);
+                        }
+                    }
+                    return;
+                }
+                if (newUrl.isEmpty()
+                        && Models.LiveCatalogPayload.shouldRetireDisplayedCatalogOnCustomClear(
+                                displayedSourceIsCustom, displayedCatalogGen, clearTargetCatalogGen)) {
+                    // R4-01: Retire that exact displayed custom generation independently of whether
+                    // a superseding repo selection B incremented `liveLoadSeq` while saving!
+                    clearRetiredLivePlaybackAndCatalog();
+                }
+                if (reqSeq != liveLoadSeq) return;
+                loadLiveSourcesWithSeq(0, reqSeq);
+            });
         });
         LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sbLp.topMargin = Theme.dp(this, 10);
@@ -1152,6 +1640,13 @@ public class LiveActivity extends AppCompatActivity {
     }
 
     private void releasePlayer() {
+        handler.removeCallbacks(showLiveSpinnerTask);
+        livePrepared = false;
+        playerBuffering = false;
+        syncLoadingSpinnerVisibility();
+        if (playerView != null) {
+            playerView.setPlayer(null);
+        }
         if (player != null) {
             try {
                 player.release();
@@ -1163,6 +1658,20 @@ public class LiveActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        liveActivityActive.set(false);
+        ACTIVE_LIVE_INSTANCE.compareAndSet(this, null);
+        liveLoadSeq++;
+        if (activeLiveLoadCancel != null) {
+            activeLiveLoadCancel.cancel();
+            activeLiveLoadCancel = null;
+        }
+        if (pipReceiverRegistered) {
+            try {
+                unregisterReceiver(livePipReceiver);
+            } catch (Throwable ignored) {
+            }
+            pipReceiverRegistered = false;
+        }
         handler.removeCallbacksAndMessages(null);
         releasePlayer();
         super.onDestroy();

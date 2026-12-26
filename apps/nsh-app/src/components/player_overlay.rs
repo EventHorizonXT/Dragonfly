@@ -506,6 +506,69 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                         ),
                                     ),
                             )
+                            .child(
+                                button()
+                                    .test_id("btn-player-danmaku")
+                                    .accessibility_label("弹幕设置")
+                                    .tooltip(ui_tooltip("弹幕设置"))
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(inner_r))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || {
+                                        if store.danmaku_settings.with(|s| s.enabled)
+                                            && !store.player_danmaku_comments.with(Vec::is_empty)
+                                        {
+                                            theme().primary
+                                        } else {
+                                            theme().secondary
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || {
+                                        let open =
+                                            store.desktop_player_inspector_open.get_untracked();
+                                        let on_dm_tab =
+                                            store.desktop_inspector_tab.get_untracked() == 2;
+                                        if open && on_dm_tab {
+                                            store.desktop_player_inspector_open.set(false);
+                                        } else {
+                                            store.desktop_inspector_tab.set(2);
+                                            store.desktop_player_inspector_open.set(true);
+                                        }
+                                        store.flash_desktop_player_hud(true);
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if store.danmaku_settings.with(|s| s.enabled) {
+                                                "弹幕"
+                                            } else {
+                                                "弹幕·关"
+                                            }
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(
+                                            move || {
+                                                if store.danmaku_settings.with(|s| s.enabled)
+                                                    && !store
+                                                        .player_danmaku_comments
+                                                        .with(Vec::is_empty)
+                                                {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().secondary_foreground
+                                                }
+                                            },
+                                        ),
+                                    ),
+                            )
                             .child(store.is_demo_or_headless().then(|| {
                                 hud_icon_btn(
                                     "btn-player-ontop",

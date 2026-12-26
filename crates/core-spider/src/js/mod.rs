@@ -659,6 +659,7 @@ pub fn parse_js_play_response(site_key: &str, raw: &str) -> Result<PlayableStrea
             url: trimmed.to_string(),
             headers: HashMap::new(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         });
     }
@@ -690,12 +691,63 @@ pub fn parse_js_play_response(site_key: &str, raw: &str) -> Result<PlayableStrea
         }
     }
 
+    let mut danmaku = Vec::new();
+    for dkey in ["danmaku", "danmu", "dm"] {
+        if let Some(dv) = val.get(dkey) {
+            extract_danmaku_from_js_value(dv, &mut danmaku);
+        }
+    }
+
     Ok(PlayableStream {
         url: resolved_url,
         headers,
         subtitles,
+        danmaku,
         is_live: false,
     })
+}
+
+fn extract_danmaku_from_js_value(v: &serde_json::Value, out: &mut Vec<core_model::DanmakuSource>) {
+    // QuickJS spiders do not run a local `proxy://` HTTP host, so only concrete HTTP(S) danmaku
+    // URLs are accepted here (prevents raw `proxy://` from being misread as a local file path, M09).
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if (t.starts_with("http://") || t.starts_with("https://"))
+                && !out.iter().any(|d| d.url == t)
+            {
+                out.push(core_model::DanmakuSource {
+                    name: format!("弹幕源 {}", out.len() + 1),
+                    url: t.to_string(),
+                });
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(u) = obj.get("url").and_then(|x| x.as_str()).map(str::trim) {
+                if (u.starts_with("http://") || u.starts_with("https://"))
+                    && !out.iter().any(|d| d.url == u)
+                {
+                    let name = obj
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("弹幕源 {}", out.len() + 1));
+                    out.push(core_model::DanmakuSource {
+                        name,
+                        url: u.to_string(),
+                    });
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                extract_danmaku_from_js_value(item, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn extract_play_url_from_value(v: Option<&serde_json::Value>) -> Option<String> {

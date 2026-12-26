@@ -230,6 +230,127 @@ pub struct SubtitleTrack {
     pub format: Option<String>,
 }
 
+/// Danmaku (bullet-comment) source attached to a `PlayableStream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuSource {
+    pub name: String,
+    pub url: String,
+}
+
+/// Search hit returned by the in-app online subtitle searcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineSubtitleResult {
+    pub id: String,
+    pub title: String,
+    pub language: String,
+    pub format: String,
+    pub download_url: String,
+    pub source: String,
+    pub downloads: u64,
+    #[serde(default)]
+    pub needs_detail_resolve: bool,
+}
+
+/// Persistent subtitle visual styling & timing offset shared across platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleStyleConfig {
+    /// 0=Small, 1=Normal, 2=Large, 3=XL
+    #[serde(default = "default_sub_size")]
+    pub size_preset: u8,
+    /// 0=Sans-Serif, 1=Serif, 2=Monospace
+    #[serde(default)]
+    pub font_family: u8,
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    /// RGB hex (e.g. `0xF8FAFC`, `0xFFE066`, `0x7DD3FC`, `0x86EFAC`, `0xFBCFE8`)
+    #[serde(default = "default_sub_color")]
+    pub text_color_rgb: u32,
+    /// 0=DropShadow, 1=Outline, 2=None
+    #[serde(default)]
+    pub edge_style: u8,
+    /// 0=Transparent, 1=Translucent (default), 2=Dark
+    #[serde(default = "default_sub_bg")]
+    pub bg_opacity: u8,
+    /// 0=Low, 1=Standard, 2=High
+    #[serde(default = "default_sub_pos")]
+    pub bottom_position: u8,
+    /// Timing shift in milliseconds (positive = show later, negative = show earlier)
+    #[serde(default)]
+    pub offset_ms: i64,
+}
+
+fn default_sub_size() -> u8 {
+    1
+}
+fn default_true() -> bool {
+    true
+}
+fn default_sub_color() -> u32 {
+    0xF8FAFC
+}
+fn default_sub_bg() -> u8 {
+    1
+}
+fn default_sub_pos() -> u8 {
+    1
+}
+
+impl Default for SubtitleStyleConfig {
+    fn default() -> Self {
+        Self {
+            size_preset: 1,
+            font_family: 0,
+            bold: true,
+            text_color_rgb: 0xF8FAFC,
+            edge_style: 0,
+            bg_opacity: 1,
+            bottom_position: 1,
+            offset_ms: 0,
+        }
+    }
+}
+
+/// Persistent danmaku playback settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DanmakuSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Opacity in `[0.25, 1.0]`
+    #[serde(default = "default_dm_opacity")]
+    pub opacity: f32,
+    /// Font scale in `[0.75, 1.5]`
+    #[serde(default = "default_dm_scale")]
+    pub font_scale: f32,
+    /// Top display region fraction: 0.25, 0.50, or 0.75
+    #[serde(default = "default_dm_area")]
+    pub area_fraction: f32,
+    /// Scroll speed multiplier in `[0.7, 1.5]`
+    #[serde(default = "default_dm_scale")]
+    pub speed_scale: f32,
+}
+
+fn default_dm_opacity() -> f32 {
+    0.85
+}
+fn default_dm_scale() -> f32 {
+    1.0
+}
+fn default_dm_area() -> f32 {
+    0.5
+}
+
+impl Default for DanmakuSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            opacity: 0.85,
+            font_scale: 1.0,
+            area_fraction: 0.5,
+            speed_scale: 1.0,
+        }
+    }
+}
+
 /// Final resolved media stream ready for the player backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayableStream {
@@ -238,6 +359,8 @@ pub struct PlayableStream {
     pub headers: HashMap<String, String>,
     #[serde(default, alias = "subs")]
     pub subtitles: Vec<SubtitleTrack>,
+    #[serde(default)]
+    pub danmaku: Vec<DanmakuSource>,
     #[serde(default)]
     pub is_live: bool,
 }
@@ -363,6 +486,308 @@ pub struct SiteRule {
 /// `watch_history` and `favorites`.
 pub fn media_record_id(site_key: &str, vod_id: &str) -> String {
     format!("{site_key}::{vod_id}")
+}
+
+// =============================================================================
+// In-App Update Engine DTOs (`crates/core-update` & `crates/core-ffi`)
+// =============================================================================
+
+/// Selectable installer download & update check route ("安装包下载线路").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateDownloadRoute {
+    /// Default accelerated mirror: `gh-proxy.com` -> `ghproxy.net` -> `GitHub`.
+    #[default]
+    GhProxyCom,
+    /// Alternate accelerated mirror: `ghproxy.net` -> `gh-proxy.com` -> `GitHub`.
+    GhProxyNet,
+    /// Strict official GitHub direct connection (never contacts any third-party mirror).
+    GithubDirect,
+}
+
+impl UpdateDownloadRoute {
+    /// All selectable routes in UI presentation order.
+    pub const ALL: [Self; 3] = [Self::GhProxyCom, Self::GhProxyNet, Self::GithubDirect];
+
+    /// Canonical `snake_case` identifier persisted in KV storage and FFI payloads.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GhProxyCom => "gh_proxy_com",
+            Self::GhProxyNet => "gh_proxy_net",
+            Self::GithubDirect => "github_direct",
+        }
+    }
+
+    /// User-facing Chinese label for the settings selector.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::GhProxyCom => "gh-proxy.com 加速（默认）",
+            Self::GhProxyNet => "ghproxy.net 加速",
+            Self::GithubDirect => "GitHub 官方直连",
+        }
+    }
+
+    /// Short route name used in progress and fallback status messages.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::GhProxyCom => "gh-proxy.com",
+            Self::GhProxyNet => "ghproxy.net",
+            Self::GithubDirect => "GitHub",
+        }
+    }
+
+    /// Ordered route fallback sequence on failure / timeout / stall / verification error.
+    pub fn fallback_chain(self) -> &'static [Self] {
+        match self {
+            Self::GhProxyCom => &[Self::GhProxyCom, Self::GhProxyNet, Self::GithubDirect],
+            Self::GhProxyNet => &[Self::GhProxyNet, Self::GhProxyCom, Self::GithubDirect],
+            Self::GithubDirect => &[Self::GithubDirect],
+        }
+    }
+
+    /// Returns `true` when this route proxies traffic through a third-party mirror.
+    pub fn is_third_party_mirror(self) -> bool {
+        matches!(self, Self::GhProxyCom | Self::GhProxyNet)
+    }
+
+    /// Rewrites an official canonical GitHub URL (`https://github.com/...` or
+    /// `https://api.github.com/...`) according to this route.
+    pub fn rewrite_github_url(self, github_url: &str) -> String {
+        let trimmed = github_url.trim();
+        match self {
+            Self::GhProxyCom => {
+                if trimmed.starts_with("https://gh-proxy.com/") {
+                    trimmed.to_string()
+                } else {
+                    format!("https://gh-proxy.com/{trimmed}")
+                }
+            }
+            Self::GhProxyNet => {
+                if trimmed.starts_with("https://ghproxy.net/") {
+                    trimmed.to_string()
+                } else {
+                    format!("https://ghproxy.net/{trimmed}")
+                }
+            }
+            Self::GithubDirect => trimmed.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateDownloadRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for UpdateDownloadRoute {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gh_proxy_com" | "gh-proxy.com" | "ghproxy_com" => Ok(Self::GhProxyCom),
+            "gh_proxy_net" | "ghproxy.net" | "gh-proxy.net" => Ok(Self::GhProxyNet),
+            "github_direct" | "github" | "direct" => Ok(Self::GithubDirect),
+            other => Err(AppError::ConfigParse(format!(
+                "Unknown update download route '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Target platform / distribution artifact for Dragonfly in-app updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePlatform {
+    MacosArm64,
+    WindowsX64Setup,
+    WindowsX64Portable,
+    IosUniversal,
+    AndroidMobile,
+    AndroidTvUniversal,
+    HarmonyOs,
+    LinuxX64,
+}
+
+impl UpdatePlatform {
+    /// Canonical `snake_case` identifier used across FFI boundaries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "macos_arm64",
+            Self::WindowsX64Setup => "windows_x64_setup",
+            Self::WindowsX64Portable => "windows_x64_portable",
+            Self::IosUniversal => "ios_universal",
+            Self::AndroidMobile => "android_mobile",
+            Self::AndroidTvUniversal => "android_tv_universal",
+            Self::HarmonyOs => "harmony_os",
+            Self::LinuxX64 => "linux_x64",
+        }
+    }
+
+    /// Returns whether this platform supports direct in-app installer download & local handoff
+    /// when a matching release asset is present.
+    pub fn allows_direct_download(self) -> bool {
+        !matches!(self, Self::IosUniversal | Self::HarmonyOs)
+    }
+}
+
+impl std::fmt::Display for UpdatePlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for UpdatePlatform {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "macos_arm64" | "macos-arm64" => Ok(Self::MacosArm64),
+            "windows_x64_setup" | "windows-x64-setup" => Ok(Self::WindowsX64Setup),
+            "windows_x64_portable" | "windows-x64-portable" => Ok(Self::WindowsX64Portable),
+            "ios_universal" | "ios-universal" => Ok(Self::IosUniversal),
+            "android_mobile" | "android-mobile" => Ok(Self::AndroidMobile),
+            "android_tv_universal" | "android-tv-universal" => Ok(Self::AndroidTvUniversal),
+            "harmony_os" | "harmonyos" | "harmony-os" => Ok(Self::HarmonyOs),
+            "linux_x64" | "linux-x64" => Ok(Self::LinuxX64),
+            other => Err(AppError::ConfigParse(format!(
+                "Unknown update platform '{other}'"
+            ))),
+        }
+    }
+}
+
+fn default_update_auto_check() -> bool {
+    true
+}
+
+/// Persisted user preferences for in-app update checking and installer downloading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatePreferences {
+    pub download_route: UpdateDownloadRoute,
+    #[serde(default = "default_update_auto_check")]
+    pub auto_check: bool,
+    pub skipped_version: Option<String>,
+    pub last_checked_at: Option<i64>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            download_route: UpdateDownloadRoute::GhProxyCom,
+            auto_check: true,
+            skipped_version: None,
+            last_checked_at: None,
+        }
+    }
+}
+
+/// Single downloadable release installer artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateAsset {
+    pub name: String,
+    /// Always the canonical official GitHub release asset URL (`https://github.com/...`).
+    pub download_url: String,
+    /// Expected byte length from release metadata (0 if unknown before HTTP response).
+    pub size: u64,
+    /// Lowercase 64-char hex SHA-256 checksum parsed from `SHA256SUMS.txt`, if available.
+    pub sha256: Option<String>,
+}
+
+/// Result of checking GitHub Releases for a newer Dragonfly version.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub has_update: bool,
+    pub is_skipped: bool,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    /// Official GitHub Release HTML page (`https://github.com/EventHorizonXT/Dragonfly/releases/tag/<tag>`).
+    pub html_url: String,
+    /// Matched release asset for the requested platform, if published.
+    pub asset: Option<UpdateAsset>,
+    /// Convenience download URL rewritten for `selected_route` (useful for iOS/browser handoff).
+    pub routed_download_url: Option<String>,
+    /// Whether the app can download & hand off installation locally.
+    pub can_direct_download: bool,
+    /// The route requested by user preference or override.
+    pub selected_route: UpdateDownloadRoute,
+    /// The actual route that succeeded in fetching release metadata.
+    pub resolved_route: UpdateDownloadRoute,
+    /// Unix epoch seconds when this check completed.
+    pub checked_at: i64,
+}
+
+/// Categorized failure reason for a single route attempt during update check or download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateFailureKind {
+    /// Network / DNS / TLS / non-2xx HTTP status / HTML error page instead of binary.
+    HttpError,
+    /// Connect timeout or response header (TTFB) timeout.
+    Timeout,
+    /// Per-chunk idle stall, mid-stream read error, or premature EOF truncation.
+    Stalled,
+    /// Magic bytes mismatch, SHA-256 mismatch, or unverified third-party mirror.
+    VerificationFailed,
+    /// Download cancelled by the user.
+    Cancelled,
+    /// Local filesystem I/O or invalid path error.
+    IoError,
+}
+
+/// Diagnostic record of a single route attempt (for UI status messages & fallback audit).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteAttemptRecord {
+    pub route: UpdateDownloadRoute,
+    pub succeeded: bool,
+    pub failure_kind: Option<UpdateFailureKind>,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+/// Lifecycle phase of an in-app update download task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateDownloadState {
+    #[default]
+    Queued,
+    Downloading,
+    Verifying,
+    SwitchingRoute,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Live progress snapshot returned by `start_update_download` / `poll_update_download`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateDownloadProgress {
+    pub task_id: u64,
+    pub state: UpdateDownloadState,
+    pub selected_route: UpdateDownloadRoute,
+    pub active_route: UpdateDownloadRoute,
+    pub asset_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub saved_path: Option<String>,
+    /// SHA-256 hex computed locally over the downloaded file (present even if no expected manifest
+    /// digest was available to compare against).
+    pub computed_sha256: Option<String>,
+    /// SHA-256 hex ONLY populated when the file digest matched a trusted release manifest checksum.
+    pub verified_sha256: Option<String>,
+    pub cache_hit: bool,
+    pub status_message: String,
+    pub error: Option<String>,
+    pub attempts: Vec<RouteAttemptRecord>,
 }
 
 /// Global TVBox `hosts` DNS/domain override registry (e.g. `sub.ottiptv.cc=cmcc.vvvv.ee`).
@@ -525,5 +950,56 @@ mod tests {
             message: "timeout".into(),
         };
         assert_eq!(err.to_string(), "Spider execution error [demo]: timeout");
+    }
+
+    #[test]
+    fn update_route_defaults_chains_and_url_rewriting() {
+        assert_eq!(
+            UpdateDownloadRoute::default(),
+            UpdateDownloadRoute::GhProxyCom
+        );
+        assert_eq!(
+            UpdateDownloadRoute::GhProxyCom.fallback_chain(),
+            &[
+                UpdateDownloadRoute::GhProxyCom,
+                UpdateDownloadRoute::GhProxyNet,
+                UpdateDownloadRoute::GithubDirect,
+            ]
+        );
+        assert_eq!(
+            UpdateDownloadRoute::GhProxyNet.fallback_chain(),
+            &[
+                UpdateDownloadRoute::GhProxyNet,
+                UpdateDownloadRoute::GhProxyCom,
+                UpdateDownloadRoute::GithubDirect,
+            ]
+        );
+        assert_eq!(
+            UpdateDownloadRoute::GithubDirect.fallback_chain(),
+            &[UpdateDownloadRoute::GithubDirect]
+        );
+
+        let raw = "https://github.com/EventHorizonXT/Dragonfly/releases/download/v26.12.25_fix1/Dragonfly-26.12.25_fix1-macos-arm64.dmg";
+        assert_eq!(
+            UpdateDownloadRoute::GhProxyCom.rewrite_github_url(raw),
+            format!("https://gh-proxy.com/{raw}")
+        );
+        assert_eq!(
+            UpdateDownloadRoute::GhProxyNet.rewrite_github_url(raw),
+            format!("https://ghproxy.net/{raw}")
+        );
+        assert_eq!(
+            UpdateDownloadRoute::GithubDirect.rewrite_github_url(raw),
+            raw
+        );
+
+        let prefs: UpdatePreferences = serde_json::from_str("{}").expect("default prefs");
+        assert_eq!(prefs.download_route, UpdateDownloadRoute::GhProxyCom);
+        assert!(prefs.auto_check);
+        assert_eq!(prefs.skipped_version, None);
+        assert_eq!(prefs.last_checked_at, None);
+
+        let serialized = serde_json::to_string(&prefs).unwrap();
+        assert!(serialized.contains(r#""download_route":"gh_proxy_com""#));
     }
 }

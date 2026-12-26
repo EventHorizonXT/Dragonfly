@@ -621,12 +621,9 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             ),
                     )
                 }))
-                // 6. Responsive phone (2/3-col) & iPad (4-6-col) poster wall
+                // 6. Responsive phone (2/3-col) & iPad (4-6-col) poster wall (with loading skeleton & empty/retry fallback)
                 .child(dynamic(move || {
                     let items = store.poster_items.get();
-                    if items.is_empty() {
-                        return None;
-                    }
                     let u = (w - side_pad * 2.0).max(240.0);
                     let gap = if is_tablet { 16.0 } else { 12.0 };
                     let cols = if u < 280.0 {
@@ -642,6 +639,202 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                         store.mobile_grid_cols.get().clamp(2, 3)
                     };
                     let card_w = ((u - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+
+                    if items.is_empty() {
+                        if store.active_repo.with(Option::is_none) {
+                            return None;
+                        }
+                        let sites = store.sites.get();
+                        let active_key = store.active_site_key.get();
+                        let site_label = active_key
+                            .as_deref()
+                            .map(|k| friendly_site(&sites, k))
+                            .unwrap_or_else(|| "当前数据源".to_string());
+
+                        if store.loading.get() {
+                            let reduced = reduce_motion();
+                            let skel_count = (cols * 2).max(4);
+                            return Some(
+                                view()
+                                    .test_id("mobile-discover-loading")
+                                    .px(px(side_pad))
+                                    .gap(px(14.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().card)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .child(
+                                                text(format!("正在加载「{site_label}」片单..."))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
+                                                    .text_color(move || theme().muted_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(gap))
+                                            .children((0..skel_count).map(move |_| {
+                                                let skel = view()
+                                                    .w(px(card_w))
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        view()
+                                                            .w(px(card_w))
+                                                            .h(px((card_w * 1.48).round()))
+                                                            .rounded(px(Radius::CONTROL))
+                                                            .bg(move || theme().muted),
+                                                    )
+                                                    .child(
+                                                        view()
+                                                            .h(px(12.0))
+                                                            .w(px((card_w * 0.74).round()))
+                                                            .rounded(px(4.0))
+                                                            .bg(move || theme().muted),
+                                                    );
+                                                if reduced { skel } else { skel.animate_pulse() }
+                                            })),
+                                    ),
+                            );
+                        }
+
+                        let no_runnable_site = active_key.is_none();
+                        return Some(
+                            view()
+                                .test_id("mobile-discover-empty")
+                                .px(px(side_pad))
+                                .pt(px(12.0))
+                                .child(
+                                    view()
+                                        .p(px(20.0))
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .rounded(px(Radius::CARD))
+                                        .bg(move || theme().card)
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .child(
+                                            text(if no_runnable_site {
+                                                "当前订阅仓暂无可直接运行的点播数据源".to_string()
+                                            } else {
+                                                format!("「{site_label}」暂无可加载片单")
+                                            })
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                        )
+                                        .child(
+                                            text(if no_runnable_site {
+                                                "可前往直播频道观看，或在订阅管理中导入其他配置。"
+                                            } else {
+                                                "源站可能暂时超时或无推荐列表，可尝试重新加载或切换其他数据源。"
+                                            })
+                                            .text_xs()
+                                            .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(
+                                            view()
+                                                .pt(px(4.0))
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .justify_center()
+                                                .gap(px(10.0))
+                                                .child(if no_runnable_site {
+                                                    button()
+                                                        .test_id("mobile-discover-go-live")
+                                                        .hit_slop(hit_slop_touch())
+                                                        .h(px(44.0))
+                                                        .px_4()
+                                                        .rounded(px(Radius::CONTROL))
+                                                        .bg(move || theme().primary)
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_press(move || {
+                                                            store.navigate_root(Route::Live)
+                                                        })
+                                                        .child(
+                                                            text("前往电视直播")
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(move || {
+                                                                    theme().primary_foreground
+                                                                }),
+                                                        )
+                                                } else {
+                                                    button()
+                                                        .test_id("mobile-discover-retry")
+                                                        .hit_slop(hit_slop_touch())
+                                                        .h(px(44.0))
+                                                        .px_4()
+                                                        .rounded(px(Radius::CONTROL))
+                                                        .bg(move || theme().primary)
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_press(move || {
+                                                            store.refresh_active_site()
+                                                        })
+                                                        .child(
+                                                            text("重新加载")
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(move || {
+                                                                    theme().primary_foreground
+                                                                }),
+                                                        )
+                                                })
+                                                .child(
+                                                    button()
+                                                        .test_id("mobile-discover-switch-site")
+                                                        .hit_slop(hit_slop_touch())
+                                                        .h(px(44.0))
+                                                        .px_4()
+                                                        .rounded(px(Radius::CONTROL))
+                                                        .bg(move || theme().secondary)
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_press(move || {
+                                                            if no_runnable_site {
+                                                                store
+                                                                    .app_push_modal_open
+                                                                    .set(false);
+                                                                store.repo_modal_open.set(true);
+                                                            } else {
+                                                                store
+                                                                    .mobile_site_picker_open
+                                                                    .set(true);
+                                                            }
+                                                        })
+                                                        .child(
+                                                            text(if no_runnable_site {
+                                                                "管理订阅源"
+                                                            } else {
+                                                                "切换数据源"
+                                                            })
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || {
+                                                                theme().secondary_foreground
+                                                            }),
+                                                        ),
+                                                ),
+                                        ),
+                                ),
+                        );
+                    }
+
                     let reduce_tx = store.reduce_transparency.get();
                     let sites = store.sites.get();
 

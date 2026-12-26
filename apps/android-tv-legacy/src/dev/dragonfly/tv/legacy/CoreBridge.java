@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
  */
 public final class CoreBridge {
     private static final ExecutorService IO_POOL = Executors.newFixedThreadPool(3);
+    private static final ExecutorService UPDATE_PREFS_POOL = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean sLoaded = false;
     private static volatile String sLoadError = null;
@@ -59,13 +60,23 @@ public final class CoreBridge {
     private static native String nativeListFavorites(int limit, int offset);
     private static native String nativeToggleFavorite(String favJson);
     private static native String nativeLoadLive(String url);
+    private static native String nativeUpdateGetPrefs();
+    private static native String nativeUpdateSetPrefs(String prefsJson);
+    private static native String nativeUpdateCheck(String currentVersion, long buildCode, String platform, String routeOverride);
+    private static native String nativeUpdateStartDownload(String assetJson, String destDir, String routeOverride);
+    private static native String nativeUpdatePollDownload(long taskId);
+    private static native String nativeUpdateCancelDownload(long taskId);
 
     private interface NativeCall {
         String run();
     }
 
     private static void dispatch(final NativeCall call, final JsonCallback cb) {
-        IO_POOL.execute(new Runnable() {
+        dispatchOn(IO_POOL, call, cb);
+    }
+
+    private static void dispatchOn(ExecutorService executor, final NativeCall call, final JsonCallback cb) {
+        executor.execute(new Runnable() {
             @Override
             public void run() {
                 if (!sLoaded) {
@@ -255,6 +266,62 @@ public final class CoreBridge {
             @Override
             public String run() {
                 return nativeLoadLive(url);
+            }
+        }, cb);
+    }
+
+    public static void updateGetPrefs(JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdateGetPrefs();
+            }
+        }, cb);
+    }
+
+    public static void updateSetPrefs(final String prefsJson, JsonCallback cb) {
+        dispatchOn(UPDATE_PREFS_POOL, new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdateSetPrefs(prefsJson);
+            }
+        }, cb);
+    }
+
+    public static void updateCheck(final String currentVersion, final long buildCode,
+                                   final String platform, final String routeOverride, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdateCheck(currentVersion, buildCode, platform, routeOverride);
+            }
+        }, cb);
+    }
+
+    public static void updateStartDownload(final String assetJson, final String destDir,
+                                           final String routeOverride, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdateStartDownload(assetJson, destDir, routeOverride);
+            }
+        }, cb);
+    }
+
+    public static void updatePollDownload(final long taskId, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdatePollDownload(taskId);
+            }
+        }, cb);
+    }
+
+    public static void updateCancelDownload(final long taskId, JsonCallback cb) {
+        dispatch(new NativeCall() {
+            @Override
+            public String run() {
+                return nativeUpdateCancelDownload(taskId);
             }
         }, cb);
     }

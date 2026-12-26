@@ -23,7 +23,7 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::poster_context_menu_overlay;
-use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal};
+use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal, update_modal};
 use crate::design::{
     GlassConfig, GlassKind, Radius, apply_liquid_glass, cinema_backdrop_layer, inner_radius,
     is_store_dark,
@@ -262,6 +262,7 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         .child(repo_modal::repo_config_modal(store))
         .child(cloud_qr_login_modal(store))
         .child(jar_qr_auth_modal(store))
+        .child(update_modal(store))
         .child(library::confirm_clear_history_dialog(store))
         .child(library::confirm_delete_item_dialog(store))
 }
@@ -603,7 +604,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
             ..not_editing
         },
         move |_| {
-            if store.cloud_qr_modal.with(Option::is_some) {
+            if store.update_modal_open.get_untracked() {
+                store.close_update_modal();
+            } else if store.cloud_qr_modal.with(Option::is_some) {
                 store.close_cloud_qr_login();
             } else if store.pending_jar_qr.with(Option::is_some) {
                 store.dismiss_jar_qr();

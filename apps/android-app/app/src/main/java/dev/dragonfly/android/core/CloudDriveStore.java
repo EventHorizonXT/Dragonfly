@@ -239,6 +239,10 @@ public final class CloudDriveStore {
             obj.put("pan123_cookie", c.cookie123);
             obj.put("bili_cookie", c.biliCookie);
             obj.put("thread_limit", 32);
+            obj.put("vip_thread_limit", 32);
+            obj.put("quark_thread_limit", 32);
+            obj.put("uc_thread_limit", 32);
+            obj.put("chunk_size", 2048);
             obj.put("is_vip", true);
             obj.put("quark_is_vip", !c.quarkCookie.isEmpty());
             obj.put("uc_is_vip", !c.ucCookie.isEmpty());

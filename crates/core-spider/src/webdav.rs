@@ -473,6 +473,7 @@ impl SpiderEngine for WebDavSpider {
             url: target.to_string(),
             headers,
             subtitles,
+            danmaku: Vec::new(),
             is_live: false,
         })
     }

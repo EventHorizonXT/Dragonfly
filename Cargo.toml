@@ -7,6 +7,7 @@ members = [
     "crates/core-live",
     "crates/core-storage",
     "crates/core-player",
+    "crates/core-update",
     "crates/core-ffi",
     "apps/nsh-app",
 ]
@@ -25,6 +26,7 @@ core-spider = { path = "crates/core-spider" }
 core-live = { path = "crates/core-live" }
 core-storage = { path = "crates/core-storage" }
 core-player = { path = "crates/core-player" }
+core-update = { path = "crates/core-update" }
 
 # Third-party crates
 aes = "0.9"

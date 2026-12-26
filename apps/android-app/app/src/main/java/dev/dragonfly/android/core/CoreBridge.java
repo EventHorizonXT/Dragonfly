@@ -15,6 +15,8 @@ import java.util.concurrent.Executors;
  */
 public final class CoreBridge {
     private static final ExecutorService IO_POOL = Executors.newFixedThreadPool(4);
+    /** H16 + R4-01: Single-thread FIFO executor serializing KV writes & custom live source snapshots in strict intent order. */
+    private static final ExecutorService KV_SERIAL_EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile boolean sLoaded = false;
     private static volatile String sLoadError = null;
@@ -65,6 +67,12 @@ public final class CoreBridge {
     private static native String nativeToggleFavorite(String favJson);
     private static native String nativeLoadLive(String url);
     private static native String nativeSyncWebdav(String configJson, String deviceId);
+    private static native String nativeUpdateGetPrefs();
+    private static native String nativeUpdateSetPrefs(String prefsJson);
+    private static native String nativeUpdateCheck(String currentVersion, long buildCode, String platform, String routeOverride);
+    private static native String nativeUpdateStartDownload(String assetJson, String destDir, String routeOverride);
+    private static native String nativeUpdatePollDownload(long taskId);
+    private static native String nativeUpdateCancelDownload(long taskId);
 
     // Synchronous helpers for background worker threads
     public static JSONObject callSync(NativeCall call) throws Exception {
@@ -189,8 +197,36 @@ public final class CoreBridge {
         return callSync(() -> nativeToggleFavorite(favJson));
     }
 
+    public static JSONObject updateGetPrefsSync() throws Exception {
+        return callSync(CoreBridge::nativeUpdateGetPrefs);
+    }
+
+    public static JSONObject updateSetPrefsSync(String prefsJson) throws Exception {
+        return callSync(() -> nativeUpdateSetPrefs(prefsJson));
+    }
+
+    public static JSONObject updateCheckSync(String currentVersion, long buildCode, String platform, String routeOverride) throws Exception {
+        return callSync(() -> nativeUpdateCheck(currentVersion, buildCode, platform, routeOverride));
+    }
+
+    public static JSONObject updateStartDownloadSync(String assetJson, String destDir, String routeOverride) throws Exception {
+        return callSync(() -> nativeUpdateStartDownload(assetJson, destDir, routeOverride));
+    }
+
+    public static JSONObject updatePollDownloadSync(long taskId) throws Exception {
+        return callSync(() -> nativeUpdatePollDownload(taskId));
+    }
+
+    public static JSONObject updateCancelDownloadSync(long taskId) throws Exception {
+        return callSync(() -> nativeUpdateCancelDownload(taskId));
+    }
+
     private static void dispatch(NativeCall call, JsonCallback cb) {
-        IO_POOL.execute(() -> {
+        dispatchOn(IO_POOL, call, cb);
+    }
+
+    private static void dispatchOn(ExecutorService pool, NativeCall call, JsonCallback cb) {
+        pool.execute(() -> {
             if (!sLoaded) {
                 postResult(cb, false, null, "原生核心未加载: " + sLoadError);
                 return;
@@ -269,10 +305,91 @@ public final class CoreBridge {
     }
 
     public static void getKv(String key, JsonCallback cb) {
-        dispatch(() -> nativeGetKv(key), cb);
+        dispatchOn(KV_SERIAL_EXECUTOR, () -> nativeGetKv(key), cb);
     }
 
     public static void setKv(String key, String value, JsonCallback cb) {
-        dispatch(() -> nativeSetKv(key, value), cb);
+        dispatchOn(KV_SERIAL_EXECUTOR, () -> nativeSetKv(key, value), cb);
+    }
+
+    /** H16: Atomically commits multiple KV settings in a single Rust SQLite transaction in FIFO intent order. */
+    public static void setKvBatch(Map<String, String> entries, JsonCallback cb) {
+        if (entries == null || entries.isEmpty()) {
+            postResult(cb, true, new JSONObject(), null);
+            return;
+        }
+        final JSONObject payload = new JSONObject();
+        try {
+            for (Map.Entry<String, String> e : entries.entrySet()) {
+                if (e.getKey() != null) {
+                    payload.put(e.getKey(), e.getValue() != null ? e.getValue() : "");
+                }
+            }
+        } catch (Throwable t) {
+            postResult(cb, false, null, t.getMessage());
+            return;
+        }
+        final String json = payload.toString();
+        dispatchOn(KV_SERIAL_EXECUTOR, () -> nativeSetKvBatch(json), cb);
+    }
+
+    public interface CustomLiveCallback {
+        void onLoaded(Models.CustomLiveSource source);
+    }
+
+    /** R4-01 + H16: Reads the unified custom live source record in FIFO order after any queued saves. */
+    public static Models.CustomLiveSource loadCustomLiveSourceSync() {
+        try {
+            return KV_SERIAL_EXECUTOR.submit(() -> {
+                String jsonRaw = getKvSync("custom_live_json");
+                String legacyName = (jsonRaw == null || jsonRaw.trim().isEmpty()) ? getKvSync("custom_live_name") : null;
+                String legacyUrl = (jsonRaw == null || jsonRaw.trim().isEmpty()) ? getKvSync("custom_live_url") : null;
+                return Models.CustomLiveSource.fromKvValues(jsonRaw, legacyName, legacyUrl);
+            }).get();
+        } catch (Throwable ignored) {
+            return new Models.CustomLiveSource("", "");
+        }
+    }
+
+    /** R4-01 + H16: Asynchronously loads the unified custom live source record in FIFO order. */
+    public static void loadCustomLiveSourceAsync(CustomLiveCallback cb) {
+        if (cb == null) return;
+        KV_SERIAL_EXECUTOR.execute(() -> {
+            String jsonRaw = getKvSync("custom_live_json");
+            String legacyName = (jsonRaw == null || jsonRaw.trim().isEmpty()) ? getKvSync("custom_live_name") : null;
+            String legacyUrl = (jsonRaw == null || jsonRaw.trim().isEmpty()) ? getKvSync("custom_live_url") : null;
+            Models.CustomLiveSource src = Models.CustomLiveSource.fromKvValues(jsonRaw, legacyName, legacyUrl);
+            MAIN.post(() -> cb.onLoaded(src));
+        });
+    }
+
+    /** R4-01 + H16: Atomically saves or clears the unified custom live source record in FIFO intent order. */
+    public static void saveCustomLiveSourceAsync(String name, String url, JsonCallback cb) {
+        Models.CustomLiveSource record = new Models.CustomLiveSource(name, url);
+        setKvBatch(record.toKvBatchMap(), cb);
+    }
+
+    public static void updateGetPrefsAsync(JsonCallback cb) {
+        dispatch(CoreBridge::nativeUpdateGetPrefs, cb);
+    }
+
+    public static void updateSetPrefsAsync(String prefsJson, JsonCallback cb) {
+        dispatch(() -> nativeUpdateSetPrefs(prefsJson), cb);
+    }
+
+    public static void updateCheckAsync(String currentVersion, long buildCode, String platform, String routeOverride, JsonCallback cb) {
+        dispatch(() -> nativeUpdateCheck(currentVersion, buildCode, platform, routeOverride), cb);
+    }
+
+    public static void updateStartDownloadAsync(String assetJson, String destDir, String routeOverride, JsonCallback cb) {
+        dispatch(() -> nativeUpdateStartDownload(assetJson, destDir, routeOverride), cb);
+    }
+
+    public static void updatePollDownloadAsync(long taskId, JsonCallback cb) {
+        dispatch(() -> nativeUpdatePollDownload(taskId), cb);
+    }
+
+    public static void updateCancelDownloadAsync(long taskId, JsonCallback cb) {
+        dispatch(() -> nativeUpdateCancelDownload(taskId), cb);
     }
 }

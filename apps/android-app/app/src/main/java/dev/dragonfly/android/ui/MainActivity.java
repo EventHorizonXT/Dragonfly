@@ -1,10 +1,13 @@
 package dev.dragonfly.android.ui;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -40,6 +43,8 @@ import android.widget.Toast;
 import androidx.appcompat.app.AlertDialog;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
@@ -74,6 +79,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Call;
 
 import dev.dragonfly.android.BuildConfig;
+import dev.dragonfly.android.core.AppUpdater;
 import dev.dragonfly.android.core.CloudDriveStore;
 import dev.dragonfly.android.core.CloudQrLogin;
 import dev.dragonfly.android.core.CoreBridge;
@@ -81,6 +87,7 @@ import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.JarLoader;
 import dev.dragonfly.android.core.LocalProxyServer;
 import dev.dragonfly.android.core.Models;
+import dev.dragonfly.android.player.ExoPlayerHolder;
 
 /**
  * Dragonfly FongMi-Grade Android Main Activity (OLED Cinema Mobile + 10-foot Android TV):
@@ -111,7 +118,11 @@ public class MainActivity extends AppCompatActivity {
     private long homeReqSeq = 0L;
     private long searchReqSeq = 0L;
     private final List<String> cachedRecentSearches = new ArrayList<>();
+    private String cachedCustomLiveName = "";
     private String cachedCustomLiveUrl = "";
+    private EditText settingsCustomLiveEtRef;
+    private boolean settingsCustomLiveDirty = false;
+    private boolean suppressingCustomLiveWatcher = false;
 
     private final List<Models.VodItem> homeItems = new ArrayList<>();
     private final List<Models.VodItem> searchItems = new ArrayList<>();
@@ -143,13 +154,70 @@ public class MainActivity extends AppCompatActivity {
     private GridLayoutManager homeLayoutManager;
     private GridLayoutManager searchLayoutManager;
     private final ExecutorService qrExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService updatePrefsExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService lanBridgeExecutor = Executors.newSingleThreadExecutor();
     private final AtomicReference<Future<?>> activeQrFuture = new AtomicReference<>(null);
     private final AtomicReference<Call> activeQrCall = new AtomicReference<>(null);
     private final AtomicInteger qrSessionGen = new AtomicInteger(0);
+    private final AtomicInteger updateDialogGen = new AtomicInteger(0);
+    private final AtomicInteger updateCheckSeq = new AtomicInteger(0);
+    private final AtomicInteger updatePrefsSeq = new AtomicInteger(0);
+    private final AtomicInteger customLiveSeq = new AtomicInteger(0);
+    private final AtomicInteger lanBridgeSeq = new AtomicInteger(0);
     private final AtomicBoolean activityDestroyed = new AtomicBoolean(false);
     private final Object qrCommitLock = new Object();
     private AlertDialog activeQrDialog;
+    private AlertDialog activeUpdateDialog;
+    private AppUpdater.UpdateCheckInfo activeUpdateDialogInfo;
     private Runnable activeQrLayoutUpdater;
+    // R2-01 + R2-02: Single shared update download controller across Settings inline card & Details dialog
+    // (eliminates duplicate jobs, preserves Settings scroll/focus/inputs via in-place widget patching,
+    //  and enforces one single OS installer handoff decision).
+    private final AtomicInteger sharedUpdateGen = new AtomicInteger(0);
+    private Runnable sharedUpdatePollRunnable;
+    private volatile long sharedUpdateTaskId = 0L;
+    private volatile boolean sharedUpdateTaskTerminal = true;
+    private boolean sharedUpdateCancelling = false;
+    private boolean sharedUpdatePendingCancel = false;
+    private boolean sharedUpdateAutoInstalled = false;
+    private AppUpdater.UpdateProgressInfo sharedUpdateProgress;
+    private AppUpdater.UpdateCheckInfo sharedUpdateTargetInfo;
+    private Runnable activeDialogProgressObserver;
+    // Stable in-place view refs inside Settings update & LAN bridge cards (never rebuilds Settings ScrollView!)
+    private LinearLayout settingsUpdateCardHostRef;
+    private TextView settingsLanSubtitleRef;
+    private TextView settingsLanUrlTvRef;
+    private EditText settingsLanPinEtRef;
+    private Button settingsLanSavePinBtnRef;
+    private Button settingsLanToggleBtnRef;
+    private Button settingsLiveAutoPlayBtnRef;
+    private boolean settingsLanPinDirty = false;
+    private boolean suppressingLanPinWatcher = false;
+    private boolean initialLocalPrefsLoaded = false;
+    private RouteSelectorHolder inlineRouteSelectorRef;
+    private LinearLayout inlineProgCardRef;
+    private TextView inlineRouteBadgeRef;
+    private TextView inlineSpeedTvRef;
+    private ProgressBar inlineProgBarRef;
+    private TextView inlineMetricsTvRef;
+    private TextView inlineLogTvRef;
+    private Button inlineTaskActionBtnRef;
+    private Button inlineStartDownloadBtnRef;
+    private AppUpdater.UpdatePrefs cachedUpdatePrefs = AppUpdater.UpdatePrefs.defaults();
+    private AppUpdater.UpdateCheckInfo cachedUpdateCheck;
+    private String lastUpdateCheckError;
+    private boolean initialUpdatePrefsLoaded = false;
+    private boolean updateCheckInFlight = false;
+    private boolean autoUpdateCheckAttempted = false;
+    private boolean autoUpdateBannerDismissed = false;
+    private File pendingInstallApkFile;
+    private static final String STATE_PENDING_INSTALL_APK = "state_pending_install_apk";
+    private static final String UPDATE_PREFS_STORE = "dragonfly_update_runtime";
+    private static final String KEY_PENDING_INSTALL_APK = "dragonfly_update_pending_apk";
+    private ActivityResultLauncher<Intent> installPermissionLauncher;
+    private LinearLayout updateBannerRef;
+    private TextView updateBannerTextRef;
     private SwipeRefreshLayout homeSwipeRefresh;
     private LinearLayout categoryRow;
     private LinearLayout homeContinueSection;
@@ -191,6 +259,18 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installPermissionLauncher = registerForActivityResult(
+                new ActivityResultContracts.StartActivityForResult(),
+                result -> {
+                    File pending = loadValidatedPendingInstallApk(null);
+                    clearPendingInstallApk();
+                    if (pending == null || activityDestroyed.get()) return;
+                    if (!AppUpdater.needsUnknownSourcesPermission(this)) {
+                        launchApkInstaller(pending);
+                    } else {
+                        Toast.makeText(this, "尚未授予「安装未知应用」权限，请开启后重试安装", Toast.LENGTH_LONG).show();
+                    }
+                });
         Theme.setupEdgeToEdge(this);
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -199,16 +279,46 @@ public class MainActivity extends AppCompatActivity {
         setupBackNavigation();
         setupLanPushListener();
         bootstrapCore();
+        resumePendingApkInstallIfReady(savedInstanceState);
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingInstallApkFile != null) {
+            outState.putString(STATE_PENDING_INSTALL_APK, pendingInstallApkFile.getAbsolutePath());
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        // R4-01 + R8-01: Always sync unified custom live source AND live autoplay preference in place
+        // on return from LiveActivity (protecting unsaved Settings drafts without rebuilding the tab!).
+        refreshCustomLiveSourceAsync();
+        syncLiveAutoPlayBtnInPlace();
         if (activeTab == TAB_LIBRARY) {
             refreshLibraryListsInPlace();
         } else if (activeTab == TAB_HOME) {
             refreshHomeContinueWatching();
         }
+    }
+
+    private void refreshCustomLiveSourceAsync() {
+        final int reqSeq = customLiveSeq.incrementAndGet();
+        CoreBridge.loadCustomLiveSourceAsync(src -> {
+            if (activityDestroyed.get() || src == null || customLiveSeq.get() != reqSeq) return;
+            cachedCustomLiveName = src.name;
+            cachedCustomLiveUrl = src.url;
+            if (activeTab == TAB_CONFIG && settingsCustomLiveEtRef != null && !settingsCustomLiveDirty) {
+                String currentText = settingsCustomLiveEtRef.getText().toString();
+                if (!currentText.equals(src.url)) {
+                    suppressingCustomLiveWatcher = true;
+                    settingsCustomLiveEtRef.setText(src.url);
+                    suppressingCustomLiveWatcher = false;
+                }
+            }
+        });
     }
 
     @Override
@@ -403,6 +513,45 @@ public class MainActivity extends AppCompatActivity {
         topHairline.setBackgroundColor(Theme.BORDER_HAIRLINE);
         root.addView(topHairline, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
+        // Non-intrusive dismissible update banner (shown only when silent auto-check finds a non-skipped release)
+        updateBannerRef = new LinearLayout(this);
+        updateBannerRef.setOrientation(LinearLayout.HORIZONTAL);
+        updateBannerRef.setGravity(Gravity.CENTER_VERTICAL);
+        updateBannerRef.setBackgroundColor(0xFF132238);
+        int bPadH = Theme.dp(this, BuildConfig.IS_TV ? 24 : 14);
+        updateBannerRef.setPadding(bPadH, Theme.dp(this, 6), bPadH, Theme.dp(this, 6));
+        updateBannerRef.setVisibility(View.GONE);
+
+        updateBannerTextRef = Theme.makeTitle(this, "", 12.5f);
+        updateBannerTextRef.setTextColor(Theme.ACCENT_AMBER_SOFT);
+        updateBannerTextRef.setSingleLine(true);
+        updateBannerTextRef.setEllipsize(TextUtils.TruncateAt.END);
+        updateBannerRef.addView(updateBannerTextRef, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button bannerViewBtn = Theme.makeChipButton(this, "查看更新", true);
+        bannerViewBtn.setOnClickListener(v -> {
+            if (cachedUpdateCheck != null) {
+                showUpdateDialog(cachedUpdateCheck);
+            }
+        });
+        LinearLayout.LayoutParams bvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bvLp.leftMargin = Theme.dp(this, 8);
+        updateBannerRef.addView(bannerViewBtn, bvLp);
+
+        Button bannerDismissBtn = Theme.makeChipButton(this, "稍后", false);
+        bannerDismissBtn.setOnClickListener(v -> {
+            autoUpdateBannerDismissed = true;
+            refreshUpdateBanner();
+        });
+        LinearLayout.LayoutParams bdLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bdLp.leftMargin = Theme.dp(this, 6);
+        updateBannerRef.addView(bannerDismissBtn, bdLp);
+        root.addView(updateBannerRef, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         contentHost = new FrameLayout(this);
         root.addView(contentHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -540,31 +689,81 @@ public class MainActivity extends AppCompatActivity {
             public void onError(String message) {
                 statusPill.setText("初始化异常");
                 Toast.makeText(MainActivity.this, "初始化失败: " + message, Toast.LENGTH_LONG).show();
+                // R5-01: Still release initial update prefs gate so Settings Update Check cannot stay permanently disabled
+                loadLocalPrefsAsync();
             }
         });
     }
 
     private void loadLocalPrefsAsync() {
+        final int initCustomLiveSeq = customLiveSeq.get();
+        final int initBridgeSeq = lanBridgeSeq.get();
         new Thread(() -> {
             List<String> rec = loadRecentSearchesSync();
+            String liveName = "";
             String live = "";
             boolean bridgeOn = false;
             String bridgePin = "";
             try {
-                String raw = CoreBridge.getKvSync("custom_live_url");
-                if (raw != null) live = raw.trim();
+                // R4-01 + H16: Load from the single unified CustomLiveSource record shared with LiveActivity!
+                Models.CustomLiveSource customLive = CoreBridge.loadCustomLiveSourceSync();
+                if (customLive != null) {
+                    liveName = customLive.name;
+                    live = customLive.url;
+                }
                 String bEn = CoreBridge.getKvSync("lan_bridge_enabled");
                 bridgeOn = "1".equals(bEn) || "true".equalsIgnoreCase(bEn);
                 String bPin = CoreBridge.getKvSync("lan_bridge_pin");
                 if (bPin != null) bridgePin = bPin.trim();
             } catch (Throwable ignored) {
             }
-            LocalProxyServer.setLanBridgeConfig(bridgeOn, bridgePin);
+            final int initPrefSeq = updatePrefsSeq.get();
+            AppUpdater.UpdatePrefs loadedUpdatePrefs = AppUpdater.UpdatePrefs.defaults();
+            try {
+                JSONObject prefsEnv = CoreBridge.updateGetPrefsSync();
+                if (prefsEnv != null && prefsEnv.optBoolean("ok", false)) {
+                    loadedUpdatePrefs = AppUpdater.UpdatePrefs.fromJson(prefsEnv.optJSONObject("data"));
+                }
+            } catch (Throwable ignored) {
+            }
+            final String finalLiveName = liveName;
             final String finalLive = live;
+            final boolean finalBridgeOn = bridgeOn;
+            final String finalBridgePin = bridgePin;
+            final AppUpdater.UpdatePrefs finalUpdatePrefs = loadedUpdatePrefs;
             handler.post(() -> {
+                if (activityDestroyed.get()) return;
                 cachedRecentSearches.clear();
                 cachedRecentSearches.addAll(rec);
-                cachedCustomLiveUrl = finalLive;
+                if (customLiveSeq.get() == initCustomLiveSeq) {
+                    cachedCustomLiveName = finalLiveName;
+                    cachedCustomLiveUrl = finalLive;
+                    if (activeTab == TAB_CONFIG && settingsCustomLiveEtRef != null && !settingsCustomLiveDirty) {
+                        String currentText = settingsCustomLiveEtRef.getText().toString();
+                        if (!currentText.equals(finalLive)) {
+                            suppressingCustomLiveWatcher = true;
+                            settingsCustomLiveEtRef.setText(finalLive);
+                            suppressingCustomLiveWatcher = false;
+                        }
+                    }
+                }
+                if (lanBridgeSeq.get() == initBridgeSeq) {
+                    LocalProxyServer.setLanBridgeConfig(finalBridgeOn, finalBridgePin);
+                }
+                if (updatePrefsSeq.get() == initPrefSeq) {
+                    cachedUpdatePrefs = finalUpdatePrefs;
+                }
+                initialLocalPrefsLoaded = true;
+                initialUpdatePrefsLoaded = true;
+                if (activeTab == TAB_CONFIG) {
+                    syncLanBridgeCardInPlace();
+                    refreshUpdateCardInPlace();
+                }
+                if (!autoUpdateCheckAttempted
+                        && AppUpdater.shouldRunAutoCheck(cachedUpdatePrefs, System.currentTimeMillis() / 1000L)) {
+                    autoUpdateCheckAttempted = true;
+                    handler.postDelayed(this::runSilentAutoUpdateCheck, 2500L);
+                }
             });
         }).start();
     }
@@ -598,8 +797,104 @@ public class MainActivity extends AppCompatActivity {
 
     private void switchTab(int tab) {
         activeTab = tab;
+        if (tab != TAB_CONFIG) {
+            settingsCustomLiveEtRef = null;
+            settingsCustomLiveDirty = false;
+            settingsUpdateCardHostRef = null;
+            settingsLanSubtitleRef = null;
+            settingsLanUrlTvRef = null;
+            settingsLanPinEtRef = null;
+            settingsLanSavePinBtnRef = null;
+            settingsLanToggleBtnRef = null;
+            settingsLiveAutoPlayBtnRef = null;
+            settingsLanPinDirty = false;
+        }
         updateNavHighlight();
         renderActiveTab();
+        if (tab == TAB_CONFIG) {
+            refreshCustomLiveSourceAsync();
+        }
+    }
+
+    /** R8-01: Syncs the Settings Live Auto-Play toggle IN PLACE from SharedPreferences on resume
+     *  and click so changes made inside LiveActivity never show stale state or invert the saved value! */
+    private void syncLiveAutoPlayBtnInPlace() {
+        if (activityDestroyed.get() || activeTab != TAB_CONFIG || settingsLiveAutoPlayBtnRef == null) {
+            return;
+        }
+        boolean enabled = ExoPlayerHolder.loadLiveAutoPlay(this);
+        settingsLiveAutoPlayBtnRef.setText("进入直播页自动播放：" + (enabled ? "开启" : "关闭"));
+        Theme.styleChip(this, settingsLiveAutoPlayBtnRef, enabled);
+    }
+
+    /** R7-01: Gates LAN bridge controls until initial local prefs load, then patches subtitle, URL color,
+     *  toggle label, and untouched PIN field IN PLACE without tearing down Settings or wiping drafts! */
+    private void syncLanBridgeCardInPlace() {
+        if (activityDestroyed.get() || activeTab != TAB_CONFIG) return;
+        if (!initialLocalPrefsLoaded) {
+            if (settingsLanSubtitleRef != null) {
+                settingsLanSubtitleRef.setText("正在读取局域网桥接设置...");
+            }
+            if (settingsLanPinEtRef != null) {
+                settingsLanPinEtRef.setEnabled(false);
+            }
+            if (settingsLanSavePinBtnRef != null) {
+                settingsLanSavePinBtnRef.setEnabled(false);
+            }
+            if (settingsLanToggleBtnRef != null) {
+                settingsLanToggleBtnRef.setEnabled(false);
+                settingsLanToggleBtnRef.setText("读取中...");
+            }
+            return;
+        }
+        boolean bridgeOn = LocalProxyServer.isLanBridgeEnabled();
+        String savedPin = LocalProxyServer.getLanBridgePin();
+        if (settingsLanSubtitleRef != null) {
+            settingsLanSubtitleRef.setText(bridgeOn
+                    ? "推送与爬虫桥运行中 · 浏览器访问可推送配置/网盘 Cookie"
+                    : "浏览器访问可推送配置/搜片词/网盘 Cookie，也可按需开启局域网爬虫桥");
+        }
+        if (settingsLanUrlTvRef != null) {
+            settingsLanUrlTvRef.setTextColor(bridgeOn ? Theme.ACCENT_GREEN : Theme.ACCENT_CYAN);
+        }
+        if (settingsLanPinEtRef != null) {
+            settingsLanPinEtRef.setEnabled(true);
+            if (!settingsLanPinDirty) {
+                String currentText = settingsLanPinEtRef.getText().toString();
+                if (!currentText.equals(savedPin)) {
+                    suppressingLanPinWatcher = true;
+                    settingsLanPinEtRef.setText(savedPin);
+                    suppressingLanPinWatcher = false;
+                }
+            }
+        }
+        if (settingsLanSavePinBtnRef != null) {
+            settingsLanSavePinBtnRef.setEnabled(true);
+        }
+        if (settingsLanToggleBtnRef != null) {
+            settingsLanToggleBtnRef.setEnabled(true);
+            settingsLanToggleBtnRef.setText(bridgeOn ? "关闭桥接" : "开启桥接");
+            Theme.styleChip(this, settingsLanToggleBtnRef, !bridgeOn);
+            if (bridgeOn) {
+                settingsLanToggleBtnRef.setTextColor(Theme.ACCENT_RED);
+            }
+        }
+    }
+
+    /** R6-02: Swaps ONLY the Update card inside Settings in place so background/manual check
+     *  updates NEVER tear down the Settings ScrollView, discard unsaved text input drafts, or steal focus! */
+    private void refreshUpdateCardInPlace() {
+        if (activityDestroyed.get() || activeTab != TAB_CONFIG || settingsUpdateCardHostRef == null) {
+            return;
+        }
+        boolean focusWasInsideUpdateCard = settingsUpdateCardHostRef.findFocus() != null;
+        settingsUpdateCardHostRef.removeAllViews();
+        LinearLayout nextCard = buildUpdateConfigCard();
+        settingsUpdateCardHostRef.addView(nextCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (focusWasInsideUpdateCard) {
+            nextCard.requestFocus();
+        }
     }
 
     private void renderActiveTab() {
@@ -2035,14 +2330,56 @@ public class MainActivity extends AppCompatActivity {
         liveRow.setOrientation(LinearLayout.HORIZONTAL);
         liveRow.setGravity(Gravity.CENTER_VERTICAL);
         EditText liveEt = Theme.makeInput(this, "M3U / TXT 直播源地址");
-        if (!cachedCustomLiveUrl.isEmpty()) liveEt.setText(cachedCustomLiveUrl);
+        settingsCustomLiveEtRef = liveEt;
+        settingsCustomLiveDirty = false;
+        if (!cachedCustomLiveUrl.isEmpty()) {
+            suppressingCustomLiveWatcher = true;
+            liveEt.setText(cachedCustomLiveUrl);
+            suppressingCustomLiveWatcher = false;
+        }
+        liveEt.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (!suppressingCustomLiveWatcher) {
+                    settingsCustomLiveDirty = true;
+                }
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+            }
+        });
         Button saveLiveBtn = Theme.makeChipButton(this, "保存", true);
         saveLiveBtn.setOnClickListener(v -> {
-            String u = extractFirstUrl(liveEt.getText().toString().trim());
-            cachedCustomLiveUrl = u;
-            new Thread(() -> CoreBridge.setKvSync("custom_live_url", u)).start();
+            final String u = extractFirstUrl(liveEt.getText().toString().trim());
+            final String nextName = u.isEmpty() ? "" : (u.equals(cachedCustomLiveUrl) ? cachedCustomLiveName : "");
             hideKeyboard(liveEt);
-            Toast.makeText(this, u.isEmpty() ? "已恢复使用仓库内置直播源" : "已保存独立直播源", Toast.LENGTH_SHORT).show();
+            saveLiveBtn.setEnabled(false);
+            final int saveSeq = customLiveSeq.incrementAndGet();
+            // R4-01 + H16: Commit unified CustomLiveSource (custom_live_json + legacy keys) in ONE
+            // FIFO-serialized SQLite transaction, updating local state & toasting ONLY on success!
+            CoreBridge.saveCustomLiveSourceAsync(nextName, u, (ok, env, err) -> {
+                if (activityDestroyed.get()) return;
+                saveLiveBtn.setEnabled(true);
+                if (!ok) {
+                    Toast.makeText(MainActivity.this,
+                            "保存独立直播源失败：" + (err != null ? err : "写入异常"),
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (customLiveSeq.get() == saveSeq) {
+                    cachedCustomLiveName = nextName;
+                    cachedCustomLiveUrl = u;
+                    settingsCustomLiveDirty = false;
+                }
+                Toast.makeText(MainActivity.this,
+                        u.isEmpty() ? "已恢复使用仓库内置直播源" : "已保存独立直播源",
+                        Toast.LENGTH_SHORT).show();
+            });
         });
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         llp.rightMargin = Theme.dp(this, 8);
@@ -2058,13 +2395,17 @@ public class MainActivity extends AppCompatActivity {
         box.addView(liveCard, lcLp);
 
         // Section 4: Unified LAN Push & Android Spider Bridge (single address + Save PIN + Bridge toggle!)
+        // R7-01: Gate controls until initial local prefs load, then patch subtitle/toggle/untouched PIN in place!
         boolean bridgeOn = LocalProxyServer.isLanBridgeEnabled();
         String lanUrl = LocalProxyServer.getLanBaseUrl(this);
         LinearLayout lanCard = makeSectionCard(
                 "局域网互联（推送与爬虫桥）",
-                bridgeOn
+                !initialLocalPrefsLoaded
+                        ? "正在读取局域网桥接设置..."
+                        : (bridgeOn
                         ? "推送与爬虫桥运行中 · 浏览器访问可推送配置/网盘 Cookie"
-                        : "浏览器访问可推送配置/搜片词/网盘 Cookie，也可按需开启局域网爬虫桥");
+                        : "浏览器访问可推送配置/搜片词/网盘 Cookie，也可按需开启局域网爬虫桥"));
+        settingsLanSubtitleRef = lanCard.findViewWithTag("section_subtitle");
 
         LinearLayout lanRow = new LinearLayout(this);
         lanRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2076,6 +2417,7 @@ public class MainActivity extends AppCompatActivity {
         lanTv.setTypeface(Typeface.MONOSPACE);
         lanTv.setSingleLine(true);
         lanTv.setEllipsize(TextUtils.TruncateAt.END);
+        settingsLanUrlTvRef = lanTv;
         lanRow.addView(lanTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button copyLanBtn = Theme.makeChipButton(this, "复制地址", false);
@@ -2102,30 +2444,59 @@ public class MainActivity extends AppCompatActivity {
         bCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
         bCtrlRow.setGravity(Gravity.CENTER_VERTICAL);
         EditText pinEt = Theme.makeInput(this, "桥接 PIN 码（选填）");
-        pinEt.setText(LocalProxyServer.getLanBridgePin());
+        settingsLanPinEtRef = pinEt;
+        settingsLanPinDirty = false;
+        if (initialLocalPrefsLoaded) {
+            suppressingLanPinWatcher = true;
+            pinEt.setText(LocalProxyServer.getLanBridgePin());
+            suppressingLanPinWatcher = false;
+        }
+        pinEt.addTextChangedListener(new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (!suppressingLanPinWatcher) {
+                    settingsLanPinDirty = true;
+                }
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+            }
+        });
 
         Button savePinBtn = Theme.makeChipButton(this, "保存 PIN", false);
+        settingsLanSavePinBtnRef = savePinBtn;
         savePinBtn.setOnClickListener(v -> {
-            String pin = pinEt.getText().toString().trim();
+            if (!initialLocalPrefsLoaded) return;
+            lanBridgeSeq.incrementAndGet();
+            final String pin = pinEt.getText().toString().trim();
             LocalProxyServer.setLanBridgeConfig(LocalProxyServer.isLanBridgeEnabled(), pin);
+            settingsLanPinDirty = false;
             hideKeyboard(pinEt);
-            new Thread(() -> CoreBridge.setKvSync("lan_bridge_pin", pin)).start();
+            lanBridgeExecutor.execute(() -> CoreBridge.setKvSync("lan_bridge_pin", pin));
             Toast.makeText(this, pin.isEmpty() ? "已清除桥接 PIN 码" : "已保存桥接 PIN 码", Toast.LENGTH_SHORT).show();
         });
 
         Button toggleBridgeBtn = Theme.makeChipButton(this, bridgeOn ? "关闭桥接" : "开启桥接", !bridgeOn);
-        if (bridgeOn) toggleBridgeBtn.setTextColor(Theme.ACCENT_RED);
+        settingsLanToggleBtnRef = toggleBridgeBtn;
         toggleBridgeBtn.setOnClickListener(v -> {
-            boolean nextEnabled = !LocalProxyServer.isLanBridgeEnabled();
-            String pin = pinEt.getText().toString().trim();
+            if (!initialLocalPrefsLoaded) return;
+            lanBridgeSeq.incrementAndGet();
+            final boolean nextEnabled = !LocalProxyServer.isLanBridgeEnabled();
+            final String pin = pinEt.getText().toString().trim();
             LocalProxyServer.setLanBridgeConfig(nextEnabled, pin);
+            settingsLanPinDirty = false;
             hideKeyboard(pinEt);
-            new Thread(() -> {
+            lanBridgeExecutor.execute(() -> {
                 CoreBridge.setKvSync("lan_bridge_enabled", nextEnabled ? "1" : "0");
                 CoreBridge.setKvSync("lan_bridge_pin", pin);
-            }).start();
+            });
             Toast.makeText(this, nextEnabled ? "已开启局域网爬虫桥" : "已关闭局域网爬虫桥", Toast.LENGTH_SHORT).show();
-            renderActiveTab();
+            syncLanBridgeCardInPlace();
         });
 
         LinearLayout.LayoutParams pEtLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -2140,6 +2511,7 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bcrLp.topMargin = Theme.dp(this, 8);
         lanCard.addView(bCtrlRow, bcrLp);
+        syncLanBridgeCardInPlace();
 
         TextView verTv = Theme.makeMuted(this,
                 "Dragonfly " + BuildConfig.VERSION_NAME + " · Media3 ExoPlayer · TVBox JAR · Rust Core",
@@ -2153,6 +2525,46 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         icLp.topMargin = Theme.dp(this, 14);
         box.addView(lanCard, icLp);
+
+        // Section 4.5: Live Auto-Play Preference (persisted in SharedPreferences, synced in place on resume, R8-01!)
+        LinearLayout livePrefCard = makeSectionCard(
+                "直播与播放偏好",
+                "控制进入电视直播页面时的默认播放行为");
+        boolean initialLiveAutoPlay = ExoPlayerHolder.loadLiveAutoPlay(this);
+        Button liveAutoPlayBtn = Theme.makeChipButton(
+                this,
+                "进入直播页自动播放：" + (initialLiveAutoPlay ? "开启" : "关闭"),
+                initialLiveAutoPlay);
+        settingsLiveAutoPlayBtnRef = liveAutoPlayBtn;
+        liveAutoPlayBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        liveAutoPlayBtn.setOnClickListener(v -> {
+            boolean next = !ExoPlayerHolder.loadLiveAutoPlay(this);
+            ExoPlayerHolder.saveLiveAutoPlay(this, next);
+            syncLiveAutoPlayBtnInPlace();
+            Toast.makeText(
+                    this,
+                    next ? "已开启：进入直播页自动播放" : "已关闭：进入直播页需手动点击播放",
+                    Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams lapLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lapLp.topMargin = Theme.dp(this, 10);
+        livePrefCard.addView(liveAutoPlayBtn, lapLp);
+        LinearLayout.LayoutParams lpcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpcLp.topMargin = Theme.dp(this, 14);
+        box.addView(livePrefCard, lpcLp);
+
+        // Section 5: App Update (Version + 3 Parallel Download Routes + Auto-Check + Inline Check Result)
+        // R6-02: Hosted in a stable container so update checks patch ONLY this card without wiping Settings drafts!
+        settingsUpdateCardHostRef = new LinearLayout(this);
+        settingsUpdateCardHostRef.setOrientation(LinearLayout.VERTICAL);
+        settingsUpdateCardHostRef.addView(buildUpdateConfigCard(), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams ucLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ucLp.topMargin = Theme.dp(this, 14);
+        box.addView(settingsUpdateCardHostRef, ucLp);
 
         int colW = Theme.screenWidthDp(this) >= 720
                 ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 680))
@@ -2855,6 +3267,7 @@ public class MainActivity extends AppCompatActivity {
         card.setPadding(Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14), Theme.dp(this, 14));
         card.addView(Theme.makeTitle(this, title, 15.5f));
         TextView sub = Theme.makeMuted(this, subtitle, 12f);
+        sub.setTag("section_subtitle");
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.topMargin = Theme.dp(this, 3);
@@ -2867,6 +3280,1535 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.rightMargin = Theme.dp(this, 8);
         row.addView(child, lp);
+    }
+
+    // -------------------------------------------------------------------------
+    // In-App Update Engine UI (Settings Card + Silent Check + Update Dialog)
+    // -------------------------------------------------------------------------
+
+    private interface RouteSelectCallback {
+        void onRouteSelected(String route);
+    }
+
+    private static final class RouteSelectorHolder {
+        final LinearLayout container;
+        final List<Button> buttons;
+        final TextView descriptionView;
+        String selectedRoute;
+
+        RouteSelectorHolder(LinearLayout container, List<Button> buttons, TextView descriptionView, String initialRoute) {
+            this.container = container;
+            this.buttons = buttons;
+            this.descriptionView = descriptionView;
+            this.selectedRoute = AppUpdater.normalizeRoute(initialRoute);
+        }
+
+        void updateSelection(Context ctx, String route) {
+            selectedRoute = AppUpdater.normalizeRoute(route);
+            for (int i = 0; i < AppUpdater.ALL_ROUTES.length && i < buttons.size(); i++) {
+                String r = AppUpdater.ALL_ROUTES[i];
+                boolean active = r.equals(selectedRoute);
+                Button b = buttons.get(i);
+                b.setText((active ? "● " : "○ ") + AppUpdater.routeTitle(r));
+                Theme.styleChip(ctx, b, active);
+            }
+            descriptionView.setText(AppUpdater.routeDescription(selectedRoute));
+        }
+
+        void setEnabled(boolean enabled) {
+            for (Button b : buttons) {
+                b.setEnabled(enabled);
+                b.setFocusable(enabled);
+                b.setAlpha(enabled ? 1.0f : 0.48f);
+            }
+        }
+    }
+
+    private RouteSelectorHolder buildUpdateRouteSelector(String initialRoute, RouteSelectCallback onSelected) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+
+        TextView label = Theme.makeTitle(this, "安装包下载线路", 13.5f);
+        wrap.addView(label);
+
+        boolean horizontal = BuildConfig.IS_TV || Theme.screenWidthDp(this) >= 560;
+        LinearLayout optionsBox = new LinearLayout(this);
+        optionsBox.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+
+        String normInitial = AppUpdater.normalizeRoute(initialRoute);
+        List<Button> buttons = new ArrayList<>();
+        TextView descTv = Theme.makeMuted(this, AppUpdater.routeDescription(normInitial), 12f);
+        RouteSelectorHolder holder = new RouteSelectorHolder(wrap, buttons, descTv, normInitial);
+
+        for (int i = 0; i < AppUpdater.ALL_ROUTES.length; i++) {
+            final String route = AppUpdater.ALL_ROUTES[i];
+            boolean active = route.equals(normInitial);
+            Button btn = Theme.makeChipButton(this, (active ? "● " : "○ ") + AppUpdater.routeTitle(route), active);
+            if (!horizontal) {
+                btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            }
+            btn.setOnClickListener(v -> {
+                if (route.equals(holder.selectedRoute)) return;
+                holder.updateSelection(this, route);
+                if (onSelected != null) {
+                    onSelected.onRouteSelected(route);
+                }
+            });
+            LinearLayout.LayoutParams lp = horizontal
+                    ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (horizontal && i > 0) {
+                lp.leftMargin = Theme.dp(this, 8);
+            } else if (!horizontal && i > 0) {
+                lp.topMargin = Theme.dp(this, 6);
+            }
+            optionsBox.addView(btn, lp);
+            buttons.add(btn);
+        }
+
+        LinearLayout.LayoutParams optLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        optLp.topMargin = Theme.dp(this, 8);
+        wrap.addView(optionsBox, optLp);
+
+        descTv.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_HAIRLINE, 0.6f, 10f, this));
+        descTv.setPadding(Theme.dp(this, 10), Theme.dp(this, 7), Theme.dp(this, 10), Theme.dp(this, 7));
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = Theme.dp(this, 8);
+        wrap.addView(descTv, dLp);
+
+        return holder;
+    }
+
+    private LinearLayout buildUpdateConfigCard() {
+        String edition = BuildConfig.IS_TV ? "（TV 通用版）" : "（移动版）";
+        LinearLayout card = makeSectionCard(
+                "应用更新",
+                "支持三线路并行选择与自动回退，安装包全程校验 SHA-256 完整性");
+
+        // Version + optional "发现新版本" pill row
+        LinearLayout verRow = new LinearLayout(this);
+        verRow.setOrientation(LinearLayout.HORIZONTAL);
+        verRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView curVerTv = Theme.makeTitle(this, "当前版本：v" + BuildConfig.VERSION_NAME + edition, 13.5f);
+        curVerTv.setTextColor(Theme.TEXT_SECONDARY);
+        verRow.addView(curVerTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (cachedUpdateCheck != null && cachedUpdateCheck.hasUpdate) {
+            TextView newPill = new TextView(this);
+            newPill.setText("发现新版本 v" + cachedUpdateCheck.latestVersion);
+            newPill.setTextColor(Theme.ACCENT_AMBER);
+            newPill.setTextSize(11.5f);
+            newPill.setTypeface(Typeface.DEFAULT_BOLD);
+            newPill.setFocusable(true);
+            newPill.setClickable(true);
+            newPill.setBackground(Theme.focusableCardBg(this, Theme.BG_PILL_ACTIVE, true, 12f));
+            newPill.setPadding(Theme.dp(this, 10), Theme.dp(this, 4), Theme.dp(this, 10), Theme.dp(this, 4));
+            newPill.setOnClickListener(v -> showUpdateDialog(cachedUpdateCheck));
+            verRow.addView(newPill);
+        }
+        LinearLayout.LayoutParams vrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vrLp.topMargin = Theme.dp(this, 10);
+        card.addView(verRow, vrLp);
+
+        // 3 parallel selectable download routes (locked while initial prefs load or a download is active, R5-01)
+        RouteSelectorHolder routeSelector = buildUpdateRouteSelector(cachedUpdatePrefs.downloadRoute, route -> {
+            if (!initialUpdatePrefsLoaded) return;
+            invalidateInFlightUpdateCheck();
+            AppUpdater.UpdatePrefs next = cachedUpdatePrefs.withRoute(route);
+            cachedUpdatePrefs = next;
+            persistUpdatePrefsAsync(next, "已切换下载线路：" + AppUpdater.routeShortName(route));
+        });
+        inlineRouteSelectorRef = routeSelector;
+        if (!initialUpdatePrefsLoaded || !sharedUpdateTaskTerminal) {
+            routeSelector.setEnabled(false);
+        }
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.topMargin = Theme.dp(this, 12);
+        card.addView(routeSelector.container, rsLp);
+
+        // Auto-check toggle
+        Button autoCheckBtn = Theme.makeChipButton(
+                this,
+                "启动自动检查更新：" + (cachedUpdatePrefs.autoCheck ? "开启" : "关闭"),
+                cachedUpdatePrefs.autoCheck);
+        autoCheckBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        autoCheckBtn.setEnabled(initialUpdatePrefsLoaded);
+        autoCheckBtn.setOnClickListener(v -> {
+            if (!initialUpdatePrefsLoaded) return;
+            AppUpdater.UpdatePrefs next = cachedUpdatePrefs.withAutoCheck(!cachedUpdatePrefs.autoCheck);
+            cachedUpdatePrefs = next;
+            autoCheckBtn.setText("启动自动检查更新：" + (next.autoCheck ? "开启" : "关闭"));
+            Theme.styleChip(this, autoCheckBtn, next.autoCheck);
+            persistUpdatePrefsAsync(next, next.autoCheck ? "已开启启动自动检查更新" : "已关闭启动自动检查更新");
+        });
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        acLp.topMargin = Theme.dp(this, 10);
+        card.addView(autoCheckBtn, acLp);
+
+        // Inline HIG Software Update status / result panel (H05 mutually exclusive states, M01 inline download)
+        if (updateCheckInFlight) {
+            TextView checkingBox = Theme.makeMuted(
+                    this,
+                    "正在通过 " + AppUpdater.routeShortName(cachedUpdatePrefs.downloadRoute) + " 检查最新版本...",
+                    12.5f);
+            checkingBox.setTextColor(Theme.ACCENT_AMBER_SOFT);
+            checkingBox.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_HAIRLINE, 0.7f, 10f, this));
+            checkingBox.setPadding(Theme.dp(this, 12), Theme.dp(this, 9), Theme.dp(this, 12), Theme.dp(this, 9));
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cbLp.topMargin = Theme.dp(this, 10);
+            card.addView(checkingBox, cbLp);
+        } else if (lastUpdateCheckError != null && !lastUpdateCheckError.isEmpty()) {
+            TextView errBox = Theme.makeMuted(this, "检查更新失败：" + lastUpdateCheckError, 12.5f);
+            errBox.setTextColor(0xFFFCA5A5);
+            errBox.setBackground(Theme.roundedRect(0x24EF4444, 0x66EF4444, 0.7f, 10f, this));
+            errBox.setPadding(Theme.dp(this, 12), Theme.dp(this, 9), Theme.dp(this, 12), Theme.dp(this, 9));
+            LinearLayout.LayoutParams ebLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ebLp.topMargin = Theme.dp(this, 10);
+            card.addView(errBox, ebLp);
+        } else if (cachedUpdateCheck != null && !cachedUpdateCheck.hasUpdate) {
+            TextView upToDateBox = Theme.makeTitle(
+                    this,
+                    "✓ 当前已是最新版本 v" + cachedUpdateCheck.currentVersion
+                            + "（经由 " + AppUpdater.routeShortName(cachedUpdateCheck.resolvedRoute) + " 检查）",
+                    12.5f);
+            upToDateBox.setTextColor(0xFF38D9C0);
+            upToDateBox.setBackground(Theme.roundedRect(0x2010B981, 0x6610B981, 0.7f, 10f, this));
+            upToDateBox.setPadding(Theme.dp(this, 12), Theme.dp(this, 9), Theme.dp(this, 12), Theme.dp(this, 9));
+            LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ubLp.topMargin = Theme.dp(this, 10);
+            card.addView(upToDateBox, ubLp);
+        } else if (cachedUpdateCheck != null && cachedUpdateCheck.hasUpdate) {
+            LinearLayout inlineAvail = new LinearLayout(this);
+            inlineAvail.setOrientation(LinearLayout.VERTICAL);
+            inlineAvail.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_ACTIVE, 0.75f, 10f, this));
+            inlineAvail.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+
+            String pubDate = AppUpdater.formatPublishedDate(cachedUpdateCheck.publishedAt);
+            String hdr = "发现新版本：v" + cachedUpdateCheck.currentVersion + " → v" + cachedUpdateCheck.latestVersion
+                    + (!pubDate.isEmpty() ? "  ·  " + pubDate : "");
+            TextView availTitle = Theme.makeTitle(this, hdr, 13f);
+            availTitle.setTextColor(Theme.ACCENT_AMBER_SOFT);
+            Theme.applyTabularNums(availTitle);
+            inlineAvail.addView(availTitle);
+
+            if (cachedUpdateCheck.asset != null) {
+                String sz = cachedUpdateCheck.asset.size > 0L
+                        ? " (" + AppUpdater.formatBytes(cachedUpdateCheck.asset.size) + ")"
+                        : "";
+                TextView assetTv = Theme.makeMuted(
+                        this,
+                        cachedUpdateCheck.asset.name + sz + " · 检查线路："
+                                + AppUpdater.routeShortName(cachedUpdateCheck.resolvedRoute),
+                        11.5f);
+                LinearLayout.LayoutParams atLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                atLp.topMargin = Theme.dp(this, 4);
+                inlineAvail.addView(assetTv, atLp);
+            }
+
+            if (!cachedUpdateCheck.canDirectDownload
+                    || cachedUpdateCheck.asset == null
+                    || cachedUpdateCheck.asset.sha256 == null
+                    || cachedUpdateCheck.asset.sha256.trim().isEmpty()) {
+                TextView warnTv = Theme.makeMuted(
+                        this,
+                        "未检测到官方 SHA-256 校验清单，为保障安全请前往 GitHub 官方发布页下载核验。",
+                        11.5f);
+                warnTv.setTextColor(Theme.ACCENT_AMBER_SOFT);
+                LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                wLp.topMargin = Theme.dp(this, 4);
+                inlineAvail.addView(warnTv, wLp);
+            }
+
+            if (cachedUpdateCheck.releaseNotes != null && !cachedUpdateCheck.releaseNotes.trim().isEmpty()) {
+                TextView notesTv = Theme.makeMuted(this, cachedUpdateCheck.releaseNotes.trim(), 12f);
+                notesTv.setTextColor(Theme.TEXT_SECONDARY);
+                notesTv.setMaxLines(4);
+                notesTv.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams ntLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ntLp.topMargin = Theme.dp(this, 6);
+                inlineAvail.addView(notesTv, ntLp);
+            }
+
+            LinearLayout.LayoutParams iaLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            iaLp.topMargin = Theme.dp(this, 10);
+            card.addView(inlineAvail, iaLp);
+        }
+
+        // R2-01 + M01 + B02: Stable inline live download progress box patched IN PLACE on every
+        // 250ms poll (ZERO Settings ScrollView teardown, preserving scroll, D-pad focus & text inputs!).
+        LinearLayout progCard = new LinearLayout(this);
+        progCard.setOrientation(LinearLayout.VERTICAL);
+        progCard.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_ACTIVE, 0.7f, 10f, this));
+        progCard.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView routeBadge = Theme.makeTitle(this, "", 11.5f);
+        routeBadge.setTextColor(Theme.ACCENT_AMBER);
+        topRow.addView(routeBadge, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView spdTv = Theme.makeMuted(this, "", 11.5f);
+        spdTv.setTextColor(Theme.ACCENT_CYAN);
+        Theme.applyTabularNums(spdTv);
+        topRow.addView(spdTv);
+        progCard.addView(topRow);
+
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgressTintList(Theme.singleColor(Theme.ACCENT_AMBER));
+        bar.setProgressBackgroundTintList(Theme.singleColor(Theme.BG_SURFACE));
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 10));
+        pbLp.topMargin = Theme.dp(this, 6);
+        progCard.addView(bar, pbLp);
+
+        TextView mTv = Theme.makeTitle(this, "", 12f);
+        Theme.applyTabularNums(mTv);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = Theme.dp(this, 6);
+        progCard.addView(mTv, mLp);
+
+        TextView logTv = Theme.makeMuted(this, "", 11.5f);
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lLp.topMargin = Theme.dp(this, 4);
+        progCard.addView(logTv, lLp);
+
+        LinearLayout inlineTaskBtns = new LinearLayout(this);
+        inlineTaskBtns.setOrientation(LinearLayout.HORIZONTAL);
+        inlineTaskBtns.setGravity(Gravity.CENTER_VERTICAL);
+        Button inlineTaskBtn = Theme.makePrimaryButton(this, "取消下载");
+        inlineTaskBtns.addView(inlineTaskBtn);
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tbLp.topMargin = Theme.dp(this, 8);
+        progCard.addView(inlineTaskBtns, tbLp);
+
+        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pcLp.topMargin = Theme.dp(this, 10);
+        card.addView(progCard, pcLp);
+
+        inlineProgCardRef = progCard;
+        inlineRouteBadgeRef = routeBadge;
+        inlineSpeedTvRef = spdTv;
+        inlineProgBarRef = bar;
+        inlineMetricsTvRef = mTv;
+        inlineLogTvRef = logTv;
+        inlineTaskActionBtnRef = inlineTaskBtn;
+        inlineStartDownloadBtnRef = null;
+
+        // Primary Check Update CTA (+ inline Download / Details buttons ONLY when current check has an update & no error)
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        boolean hasError = lastUpdateCheckError != null && !lastUpdateCheckError.isEmpty();
+        String checkLabel = !initialUpdatePrefsLoaded
+                ? "正在读取更新设置..."
+                : (updateCheckInFlight ? "正在检查更新..." : (hasError ? "重试检查" : "检查更新"));
+        Button checkBtn = Theme.makePrimaryButton(this, checkLabel);
+        checkBtn.setEnabled(initialUpdatePrefsLoaded && !updateCheckInFlight);
+        checkBtn.setOnClickListener(v -> checkForUpdatesManually());
+        actionRow.addView(checkBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (!updateCheckInFlight && !hasError && cachedUpdateCheck != null && cachedUpdateCheck.hasUpdate) {
+            final AppUpdater.UpdateCheckInfo targetInfo = cachedUpdateCheck;
+            boolean canDirectVerified = targetInfo.canDirectDownload
+                    && targetInfo.asset != null
+                    && targetInfo.asset.sha256 != null
+                    && !targetInfo.asset.sha256.trim().isEmpty();
+            Button dlNowBtn = Theme.makeChipButton(
+                    this,
+                    canDirectVerified ? "立即下载更新" : "前往发布页",
+                    true);
+            dlNowBtn.setOnClickListener(v -> {
+                if (canDirectVerified) {
+                    startSharedUpdateDownload(targetInfo, cachedUpdatePrefs.downloadRoute);
+                } else {
+                    String url = !targetInfo.htmlUrl.isEmpty()
+                            ? targetInfo.htmlUrl
+                            : AppUpdater.buildBrowserUrlForRoute(targetInfo, cachedUpdatePrefs.downloadRoute);
+                    openUrlInBrowserOrCopy(url);
+                }
+            });
+            LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            dlLp.leftMargin = Theme.dp(this, 8);
+            actionRow.addView(dlNowBtn, dlLp);
+            inlineStartDownloadBtnRef = dlNowBtn;
+
+            Button detailBtn = Theme.makeChipButton(this, "查看详情", false);
+            detailBtn.setOnClickListener(v -> showUpdateDialog(targetInfo));
+            LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            detLp.leftMargin = Theme.dp(this, 8);
+            actionRow.addView(detailBtn, detLp);
+        }
+
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = Theme.dp(this, 10);
+        card.addView(actionRow, actLp);
+
+        syncInlineProgressViewsInPlace();
+        return card;
+    }
+
+    /** R2-01 + R5-04: Patches inline progress controls IN PLACE without tearing down the Settings ScrollView! */
+    private void syncInlineProgressViewsInPlace() {
+        if (inlineRouteSelectorRef != null) {
+            inlineRouteSelectorRef.setEnabled(initialUpdatePrefsLoaded && sharedUpdateTaskTerminal);
+        }
+        // R5-04: If a previously verified completed APK disappeared from cache, retire stale progress
+        // so both inline Settings and Details dialog consistently restore Download!
+        if (sharedUpdateTaskTerminal
+                && sharedUpdateProgress != null
+                && AppUpdater.STATE_COMPLETED.equals(sharedUpdateProgress.state)
+                && sharedUpdateProgress.isSha256Verified()
+                && !AppUpdater.isVerifiedApkFileReady(sharedUpdateProgress)) {
+            sharedUpdateProgress = null;
+            sharedUpdateTargetInfo = null;
+        }
+        if (inlineStartDownloadBtnRef != null) {
+            boolean alreadyVerifiedOnDisk = sharedUpdateTaskTerminal
+                    && AppUpdater.matchesCompletedProgressOnDisk(sharedUpdateTargetInfo, sharedUpdateProgress, cachedUpdateCheck);
+            inlineStartDownloadBtnRef.setVisibility(
+                    (sharedUpdateTaskTerminal && !alreadyVerifiedOnDisk) ? View.VISIBLE : View.GONE);
+        }
+        if (inlineProgCardRef == null) return;
+        AppUpdater.UpdateProgressInfo p = sharedUpdateProgress;
+        // R4-02: Privately preserve a verified completed task during recheck without displaying it while checking
+        if (p == null || (sharedUpdateTaskTerminal && updateCheckInFlight)) {
+            inlineProgCardRef.setVisibility(View.GONE);
+            return;
+        }
+        inlineProgCardRef.setVisibility(View.VISIBLE);
+        boolean matchesCurrentCheck = AppUpdater.matchesReleaseTask(sharedUpdateTargetInfo, cachedUpdateCheck);
+        String taskTagLabel = (sharedUpdateTargetInfo != null && !sharedUpdateTargetInfo.latestTag.isEmpty())
+                ? sharedUpdateTargetInfo.latestTag
+                : (sharedUpdateTargetInfo != null ? ("v" + sharedUpdateTargetInfo.latestVersion) : "");
+        if (inlineRouteBadgeRef != null) {
+            if (!matchesCurrentCheck && !taskTagLabel.isEmpty()) {
+                inlineRouteBadgeRef.setText("后台任务 " + taskTagLabel + " · " + AppUpdater.routeShortName(p.activeRoute));
+            } else {
+                inlineRouteBadgeRef.setText("当前线路：" + AppUpdater.routeShortName(p.activeRoute));
+            }
+        }
+        if (inlineSpeedTvRef != null) {
+            inlineSpeedTvRef.setText(AppUpdater.STATE_DOWNLOADING.equals(p.state)
+                    ? AppUpdater.formatSpeed(p.speedBytesPerSec) : "");
+        }
+        if (inlineProgBarRef != null) {
+            if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                inlineProgBarRef.setIndeterminate(false);
+                inlineProgBarRef.setProgress(100);
+            } else if (AppUpdater.STATE_DOWNLOADING.equals(p.state) && p.totalBytes > 0L) {
+                inlineProgBarRef.setIndeterminate(false);
+                inlineProgBarRef.setProgress(AppUpdater.computePercent(p.downloadedBytes, p.totalBytes));
+            } else {
+                inlineProgBarRef.setIndeterminate(!p.isTerminal());
+            }
+        }
+        if (inlineMetricsTvRef != null) {
+            String metricsText;
+            if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                long sz = p.totalBytes > 0L ? p.totalBytes : p.downloadedBytes;
+                metricsText = "100% · " + AppUpdater.formatBytes(sz);
+            } else if (AppUpdater.STATE_DOWNLOADING.equals(p.state) && p.totalBytes > 0L) {
+                metricsText = AppUpdater.computePercent(p.downloadedBytes, p.totalBytes) + "% · "
+                        + AppUpdater.formatBytes(p.downloadedBytes) + " / " + AppUpdater.formatBytes(p.totalBytes);
+            } else if (AppUpdater.STATE_DOWNLOADING.equals(p.state)) {
+                metricsText = "已下载 " + AppUpdater.formatBytes(p.downloadedBytes);
+            } else if (AppUpdater.STATE_VERIFYING.equals(p.state)) {
+                metricsText = "正在校验 SHA-256 完整性...";
+            } else if (AppUpdater.STATE_SWITCHING_ROUTE.equals(p.state)) {
+                metricsText = "线路切换中 · 即将回退下一线路...";
+            } else if (AppUpdater.STATE_FAILED.equals(p.state)) {
+                metricsText = "下载未完成";
+            } else if (AppUpdater.STATE_CANCELLED.equals(p.state)) {
+                metricsText = "下载已取消";
+            } else {
+                metricsText = "准备下载...";
+            }
+            inlineMetricsTvRef.setText(metricsText);
+        }
+        if (inlineLogTvRef != null) {
+            StringBuilder logSb = new StringBuilder();
+            int logColor = Theme.TEXT_SECONDARY;
+            if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                if (p.isSha256Verified()) {
+                    logSb.append(p.cacheHit
+                            ? "安装包已就绪（本地缓存 SHA-256 校验通过）"
+                            : "下载完成，SHA-256 校验通过");
+                    String sha = AppUpdater.shortSha256Preview(p.verifiedSha256);
+                    if (!sha.isEmpty()) logSb.append(" · ").append(sha);
+                    logColor = Theme.ACCENT_GREEN;
+                } else {
+                    logSb.append("未找到官方 SHA-256 校验清单（仅计算本地摘要");
+                    String csha = AppUpdater.shortSha256Preview(p.computedSha256);
+                    if (!csha.isEmpty()) logSb.append("：").append(csha);
+                    logSb.append("），已禁止自动安装，请前往官方发布页核验");
+                    logColor = Theme.ACCENT_AMBER_SOFT;
+                }
+            } else if (AppUpdater.STATE_FAILED.equals(p.state)) {
+                logSb.append(p.error != null && !p.error.isEmpty() ? p.error : p.statusMessage);
+                logColor = Theme.ACCENT_RED;
+            } else if (AppUpdater.STATE_CANCELLED.equals(p.state)) {
+                logSb.append(!p.statusMessage.isEmpty() ? p.statusMessage : "已取消下载");
+                logColor = Theme.TEXT_MUTED;
+            } else {
+                logSb.append(p.statusMessage);
+                logColor = Theme.ACCENT_AMBER_SOFT;
+            }
+            String fb = p.buildFallbackSummary();
+            if (!fb.isEmpty()) {
+                if (logSb.length() > 0) logSb.append("\n");
+                logSb.append("线路记录：").append(fb);
+            }
+            inlineLogTvRef.setText(logSb.toString());
+            inlineLogTvRef.setTextColor(logColor);
+        }
+        if (inlineTaskActionBtnRef != null) {
+            if (!p.isTerminal()) {
+                inlineTaskActionBtnRef.setVisibility(View.VISIBLE);
+                inlineTaskActionBtnRef.setText(sharedUpdateCancelling ? "正在取消..." : "取消下载");
+                inlineTaskActionBtnRef.setEnabled(!sharedUpdateCancelling);
+                inlineTaskActionBtnRef.setOnClickListener(v -> cancelSharedUpdateDownload());
+            } else if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                inlineTaskActionBtnRef.setVisibility(View.VISIBLE);
+                inlineTaskActionBtnRef.setEnabled(true);
+                if (AppUpdater.matchesCompletedProgressOnDisk(sharedUpdateTargetInfo, p, sharedUpdateTargetInfo)) {
+                    inlineTaskActionBtnRef.setText(matchesCurrentCheck || taskTagLabel.isEmpty()
+                            ? "立即安装"
+                            : ("立即安装 " + taskTagLabel));
+                    final File apk = new File(p.savedPath);
+                    inlineTaskActionBtnRef.setOnClickListener(v -> installDownloadedApk(apk));
+                } else {
+                    inlineTaskActionBtnRef.setText("前往官方发布页");
+                    final String releaseUrl = (sharedUpdateTargetInfo != null && !sharedUpdateTargetInfo.htmlUrl.isEmpty())
+                            ? sharedUpdateTargetInfo.htmlUrl
+                            : "https://github.com/EventHorizonXT/Dragonfly/releases";
+                    inlineTaskActionBtnRef.setOnClickListener(v -> openUrlInBrowserOrCopy(releaseUrl));
+                }
+            } else if (sharedUpdateTargetInfo != null && cachedUpdateCheck != null
+                    && cachedUpdateCheck.hasUpdate && lastUpdateCheckError == null
+                    && AppUpdater.matchesReleaseTask(sharedUpdateTargetInfo, cachedUpdateCheck)) {
+                // H05: Only expose inline Retry when the failed/cancelled task matches the current check target!
+                inlineTaskActionBtnRef.setVisibility(View.VISIBLE);
+                inlineTaskActionBtnRef.setEnabled(true);
+                inlineTaskActionBtnRef.setText("重试下载");
+                final AppUpdater.UpdateCheckInfo retryTarget = sharedUpdateTargetInfo;
+                inlineTaskActionBtnRef.setOnClickListener(v ->
+                        startSharedUpdateDownload(retryTarget, cachedUpdatePrefs.downloadRoute));
+            } else {
+                inlineTaskActionBtnRef.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void notifyUpdateDownloadObservers() {
+        syncInlineProgressViewsInPlace();
+        if (activeDialogProgressObserver != null) {
+            activeDialogProgressObserver.run();
+        }
+    }
+
+    private void clearScheduledSharedUpdatePoll() {
+        if (sharedUpdatePollRunnable != null) {
+            handler.removeCallbacks(sharedUpdatePollRunnable);
+            sharedUpdatePollRunnable = null;
+        }
+    }
+
+    private void stopSharedUpdatePolling(boolean cancelInFlightTask) {
+        sharedUpdateGen.incrementAndGet();
+        clearScheduledSharedUpdatePoll();
+        long tid = sharedUpdateTaskId;
+        boolean wasRunning = tid > 0L && !sharedUpdateTaskTerminal;
+        sharedUpdateTaskId = 0L;
+        sharedUpdateTaskTerminal = true;
+        sharedUpdateCancelling = false;
+        sharedUpdatePendingCancel = false;
+        if (cancelInFlightTask && wasRunning) {
+            CoreBridge.updateCancelDownloadAsync(tid, null);
+        }
+    }
+
+    private void scheduleSharedUpdatePoll(final int dlGen) {
+        clearScheduledSharedUpdatePoll();
+        final Runnable[] pollRef = new Runnable[1];
+        pollRef[0] = () -> {
+            if (activityDestroyed.get() || sharedUpdateGen.get() != dlGen
+                    || sharedUpdateTaskId <= 0L || sharedUpdateCancelling || sharedUpdateTaskTerminal) {
+                return;
+            }
+            final long tid = sharedUpdateTaskId;
+            updateExecutor.execute(() -> {
+                try {
+                    JSONObject env = CoreBridge.updatePollDownloadSync(tid);
+                    if (activityDestroyed.get() || sharedUpdateGen.get() != dlGen || sharedUpdateTaskId != tid) {
+                        return;
+                    }
+                    if (env != null && env.optBoolean("ok", false)) {
+                        AppUpdater.UpdateProgressInfo prog = AppUpdater.UpdateProgressInfo.fromJson(env.optJSONObject("data"));
+                        if (prog != null && prog.taskId == tid) {
+                            handler.post(() -> {
+                                if (activityDestroyed.get() || sharedUpdateGen.get() != dlGen
+                                        || sharedUpdateTaskId != tid || sharedUpdateCancelling) {
+                                    return;
+                                }
+                                applySharedUpdateProgress(prog, dlGen);
+                            });
+                            return;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (!activityDestroyed.get() && sharedUpdateGen.get() == dlGen
+                        && sharedUpdateTaskId == tid && !sharedUpdateTaskTerminal) {
+                    handler.post(() -> {
+                        if (!activityDestroyed.get() && sharedUpdateGen.get() == dlGen
+                                && sharedUpdateTaskId == tid && !sharedUpdateTaskTerminal && !sharedUpdateCancelling) {
+                            sharedUpdatePollRunnable = pollRef[0];
+                            handler.postDelayed(pollRef[0], 500L);
+                        }
+                    });
+                }
+            });
+        };
+        sharedUpdatePollRunnable = pollRef[0];
+        handler.postDelayed(pollRef[0], 250L);
+    }
+
+    /** R2-01 + R2-02: Single shared update download entrypoint used by both inline Settings & Details dialog. */
+    private void startSharedUpdateDownload(AppUpdater.UpdateCheckInfo info, String route) {
+        if (!sharedUpdateTaskTerminal) {
+            // R2-02: Already downloading — attach to the running task instead of spawning a duplicate!
+            notifyUpdateDownloadObservers();
+            return;
+        }
+        if (info == null || info.asset == null || !info.canDirectDownload
+                || info.asset.sha256 == null || info.asset.sha256.trim().isEmpty()) {
+            if (info != null && !info.htmlUrl.isEmpty()) {
+                openUrlInBrowserOrCopy(info.htmlUrl);
+            }
+            return;
+        }
+        stopSharedUpdatePolling(false);
+        final int dlGen = sharedUpdateGen.incrementAndGet();
+        sharedUpdateTargetInfo = info;
+        sharedUpdateTaskTerminal = false;
+        sharedUpdateCancelling = false;
+        sharedUpdatePendingCancel = false;
+        sharedUpdateAutoInstalled = false;
+        final String selectedRoute = AppUpdater.normalizeRoute(route);
+        sharedUpdateProgress = new AppUpdater.UpdateProgressInfo(
+                0L,
+                AppUpdater.STATE_QUEUED,
+                selectedRoute,
+                selectedRoute,
+                info.asset.name,
+                0L,
+                info.asset.size,
+                0L,
+                null,
+                null,
+                null,
+                false,
+                "正在启动下载任务（" + AppUpdater.routeShortName(selectedRoute) + "）...",
+                null,
+                null);
+        notifyUpdateDownloadObservers();
+
+        File destDir = AppUpdater.resolveUpdateDownloadDir(this);
+        CoreBridge.updateStartDownloadAsync(
+                info.asset.toJson().toString(),
+                destDir.getAbsolutePath(),
+                selectedRoute,
+                (ok, env, err) -> {
+                    if (activityDestroyed.get() || sharedUpdateGen.get() != dlGen) {
+                        if (ok && env != null) {
+                            JSONObject data = env.optJSONObject("data");
+                            long orphanId = data != null ? data.optLong("task_id", 0L) : 0L;
+                            if (orphanId > 0L) CoreBridge.updateCancelDownloadAsync(orphanId, null);
+                        }
+                        return;
+                    }
+                    if (!ok || env == null) {
+                        sharedUpdatePendingCancel = false;
+                        sharedUpdateCancelling = false;
+                        sharedUpdateTaskTerminal = true;
+                        sharedUpdateProgress = new AppUpdater.UpdateProgressInfo(
+                                0L, AppUpdater.STATE_FAILED, selectedRoute, selectedRoute, info.asset.name,
+                                0L, info.asset.size, 0L, null, null, null, false,
+                                "启动下载失败", (err != null ? err : "未知错误"), null);
+                        notifyUpdateDownloadObservers();
+                        return;
+                    }
+                    AppUpdater.UpdateProgressInfo prog = AppUpdater.UpdateProgressInfo.fromJson(env.optJSONObject("data"));
+                    if (prog == null) {
+                        sharedUpdatePendingCancel = false;
+                        sharedUpdateCancelling = false;
+                        sharedUpdateTaskTerminal = true;
+                        sharedUpdateProgress = new AppUpdater.UpdateProgressInfo(
+                                0L, AppUpdater.STATE_FAILED, selectedRoute, selectedRoute, info.asset.name,
+                                0L, info.asset.size, 0L, null, null, null, false,
+                                "下载任务状态异常", "下载任务返回为空", null);
+                        notifyUpdateDownloadObservers();
+                        return;
+                    }
+                    sharedUpdateTaskId = prog.taskId;
+                    if (sharedUpdatePendingCancel) {
+                        // R3-03: User tapped Cancel during startup before taskId arrived — apply it immediately!
+                        sharedUpdatePendingCancel = false;
+                        if (prog.isTerminal()) {
+                            sharedUpdateCancelling = false;
+                            applySharedUpdateProgress(prog, dlGen);
+                        } else {
+                            dispatchSharedCancelForTask(prog.taskId, dlGen);
+                        }
+                        return;
+                    }
+                    applySharedUpdateProgress(prog, dlGen);
+                });
+    }
+
+    private void applySharedUpdateProgress(AppUpdater.UpdateProgressInfo prog, int dlGen) {
+        sharedUpdateProgress = prog;
+        if (prog.isTerminal()) {
+            sharedUpdateTaskTerminal = true;
+            sharedUpdatePendingCancel = false;
+            clearScheduledSharedUpdatePoll();
+            // B02 + R2-02 + R3-01: Single activity-wide verified installer handoff gate.
+            // Only auto-prompt OS installer when the completed release matches the currently focused
+            // Settings check AND any open Details dialog (never hijack release B with A's installer!).
+            if (AppUpdater.matchesCompletedProgress(sharedUpdateTargetInfo, prog, sharedUpdateTargetInfo)
+                    && !sharedUpdateAutoInstalled
+                    && prog.savedPath != null) {
+                File saved = new File(prog.savedPath);
+                if (saved.isFile()) {
+                    sharedUpdateAutoInstalled = true;
+                    AppUpdater.UpdateCheckInfo dialogInfo = (activeUpdateDialog != null && activeUpdateDialog.isShowing())
+                            ? activeUpdateDialogInfo
+                            : null;
+                    if (AppUpdater.shouldAutoLaunchInstaller(sharedUpdateTargetInfo, prog, cachedUpdateCheck, dialogInfo)) {
+                        installDownloadedApk(saved);
+                    }
+                }
+            }
+        } else {
+            sharedUpdateTaskTerminal = false;
+            scheduleSharedUpdatePoll(dlGen);
+        }
+        // R2-01: Patch inline & dialog progress views IN PLACE (zero Settings ScrollView rebuild!)
+        notifyUpdateDownloadObservers();
+    }
+
+    private void cancelSharedUpdateDownload() {
+        if (sharedUpdateTaskTerminal || sharedUpdateCancelling) return;
+        clearScheduledSharedUpdatePoll();
+        sharedUpdateCancelling = true;
+        final long cancelId = sharedUpdateTaskId;
+        if (cancelId <= 0L) {
+            // R3-03: Startup RPC still in flight before taskId arrived — record pending cancel so it
+            // executes immediately when start callback returns instead of silently dropping the tap!
+            sharedUpdatePendingCancel = true;
+            if (sharedUpdateProgress != null) {
+                sharedUpdateProgress = new AppUpdater.UpdateProgressInfo(
+                        0L,
+                        sharedUpdateProgress.state,
+                        sharedUpdateProgress.selectedRoute,
+                        sharedUpdateProgress.activeRoute,
+                        sharedUpdateProgress.assetName,
+                        sharedUpdateProgress.downloadedBytes,
+                        sharedUpdateProgress.totalBytes,
+                        0L,
+                        null,
+                        null,
+                        null,
+                        false,
+                        "正在取消下载任务...",
+                        null,
+                        sharedUpdateProgress.attempts);
+            }
+            notifyUpdateDownloadObservers();
+            return;
+        }
+        final int dlGen = sharedUpdateGen.get();
+        notifyUpdateDownloadObservers();
+        dispatchSharedCancelForTask(cancelId, dlGen);
+    }
+
+    private void dispatchSharedCancelForTask(final long cancelId, final int dlGen) {
+        CoreBridge.updateCancelDownloadAsync(cancelId, (ok, env, err) -> {
+            if (activityDestroyed.get() || sharedUpdateGen.get() != dlGen || sharedUpdateTaskId != cancelId) {
+                return;
+            }
+            sharedUpdateCancelling = false;
+            sharedUpdatePendingCancel = false;
+            clearScheduledSharedUpdatePoll();
+            if (ok && env != null) {
+                AppUpdater.UpdateProgressInfo prog = AppUpdater.UpdateProgressInfo.fromJson(env.optJSONObject("data"));
+                if (prog != null && prog.taskId == cancelId) {
+                    // H03: If Rust returned Completed (commit won) or non-terminal (keep polling),
+                    // applySharedUpdateProgress handles BOTH cleanly without ever stranding on Verifying!
+                    applySharedUpdateProgress(prog, dlGen);
+                    return;
+                }
+            }
+            // Fallback: keep polling if task isn't confirmed terminal yet
+            if (!sharedUpdateTaskTerminal) {
+                scheduleSharedUpdatePoll(dlGen);
+                notifyUpdateDownloadObservers();
+            }
+        });
+    }
+
+    private void clearStaleTerminalUpdateTargetIfIdle(boolean checkInFlight) {
+        // H05 + R3-01 + R4-02: Drop Failed/Cancelled retry targets immediately, preserve a verified
+        // completed APK privately while rechecking, and reconcile after check resolves (A -> A keeps
+        // direct Install; A -> B or check error clears stale A).
+        if (sharedUpdateTaskTerminal) {
+            boolean keep = AppUpdater.shouldPreserveTerminalTaskAcrossCheck(
+                    sharedUpdateTargetInfo, sharedUpdateProgress, cachedUpdateCheck, checkInFlight);
+            if (!keep) {
+                sharedUpdateTargetInfo = null;
+                sharedUpdateProgress = null;
+            }
+        }
+    }
+
+    private void invalidateInFlightUpdateCheck() {
+        updateCheckSeq.incrementAndGet();
+        // H05: Route change invalidates any prior check result/error and stale terminal targets
+        // while preserving an independent active download!
+        cachedUpdateCheck = null;
+        lastUpdateCheckError = null;
+        updateCheckInFlight = false;
+        clearStaleTerminalUpdateTargetIfIdle(false);
+        refreshUpdateBanner();
+        if (activeTab == TAB_CONFIG && !activityDestroyed.get()) {
+            handler.post(this::refreshUpdateCardInPlace);
+        }
+    }
+
+    private void persistUpdatePrefsAsync(AppUpdater.UpdatePrefs prefs, String successToast) {
+        final int prefSeq = updatePrefsSeq.incrementAndGet();
+        final String payload = prefs.toJson().toString();
+        updatePrefsExecutor.execute(() -> {
+            boolean ok = false;
+            JSONObject env = null;
+            String err = null;
+            try {
+                env = CoreBridge.updateSetPrefsSync(payload);
+                ok = env != null && env.optBoolean("ok", false);
+                err = ok ? null : (env != null ? env.optString("error", "未知错误") : "返回为空");
+            } catch (Throwable t) {
+                err = t.getMessage() != null ? t.getMessage() : t.toString();
+            }
+            final boolean finalOk = ok;
+            final JSONObject finalEnv = env;
+            final String finalErr = err;
+            handler.post(() -> {
+                if (activityDestroyed.get() || updatePrefsSeq.get() != prefSeq) return;
+                if (finalOk && finalEnv != null) {
+                    JSONObject data = finalEnv.optJSONObject("data");
+                    if (data != null) {
+                        cachedUpdatePrefs = AppUpdater.UpdatePrefs.fromJson(data);
+                    }
+                    if (successToast != null && !successToast.isEmpty()) {
+                        Toast.makeText(this, successToast, Toast.LENGTH_SHORT).show();
+                    }
+                } else if (finalErr != null && !finalErr.isEmpty()) {
+                    Toast.makeText(this, "保存更新设置失败：" + finalErr, Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void refreshUpdateBanner() {
+        if (updateBannerRef == null || updateBannerTextRef == null) return;
+        boolean show = cachedUpdateCheck != null
+                && cachedUpdateCheck.hasUpdate
+                && !cachedUpdateCheck.isSkipped
+                && !autoUpdateBannerDismissed;
+        if (show) {
+            updateBannerTextRef.setText("发现新版本 v" + cachedUpdateCheck.latestVersion
+                    + "（当前 v" + cachedUpdateCheck.currentVersion + "）");
+            updateBannerRef.setVisibility(View.VISIBLE);
+        } else {
+            updateBannerRef.setVisibility(View.GONE);
+        }
+    }
+
+    private void runSilentAutoUpdateCheck() {
+        if (activityDestroyed.get() || isFinishing() || !initialUpdatePrefsLoaded || updateCheckInFlight) return;
+        if (!AppUpdater.shouldRunAutoCheck(cachedUpdatePrefs, System.currentTimeMillis() / 1000L)) return;
+        final int checkSeq = updateCheckSeq.incrementAndGet();
+        final String requestedRoute = cachedUpdatePrefs.downloadRoute;
+        updateCheckInFlight = true;
+        CoreBridge.updateCheckAsync(
+                BuildConfig.VERSION_NAME,
+                BuildConfig.VERSION_CODE,
+                AppUpdater.platformKey(BuildConfig.IS_TV),
+                requestedRoute,
+                (ok, env, err) -> {
+                    if (activityDestroyed.get() || isFinishing() || updateCheckSeq.get() != checkSeq) {
+                        return;
+                    }
+                    updateCheckInFlight = false;
+                    if (!requestedRoute.equals(cachedUpdatePrefs.downloadRoute)) {
+                        refreshUpdateCardInPlace();
+                        return;
+                    }
+                    // M02: Finalize ALL outcomes (including network errors and malformed payloads) so Settings
+                    // opened during a silent check never stay stuck in disabled "正在检查更新..." state!
+                    AppUpdater.UpdateCheckInfo info = (ok && env != null)
+                            ? AppUpdater.UpdateCheckInfo.fromJson(env.optJSONObject("data"))
+                            : null;
+                    if (info != null) {
+                        cachedUpdateCheck = info;
+                        lastUpdateCheckError = null;
+                        clearStaleTerminalUpdateTargetIfIdle(false);
+                        if (info.checkedAt > 0L) {
+                            cachedUpdatePrefs = cachedUpdatePrefs.withLastCheckedAt(info.checkedAt);
+                            // H04: Persist cooldown strictly AFTER accepting the check on the active route!
+                            persistUpdatePrefsAsync(cachedUpdatePrefs, null);
+                        }
+                        if (info.hasUpdate && !info.isSkipped) {
+                            autoUpdateBannerDismissed = false;
+                            refreshUpdateBanner();
+                        }
+                    }
+                    refreshUpdateCardInPlace();
+                });
+    }
+
+    private void checkForUpdatesManually() {
+        if (!initialUpdatePrefsLoaded || updateCheckInFlight || activityDestroyed.get() || isFinishing()) return;
+        final int checkSeq = updateCheckSeq.incrementAndGet();
+        final String requestedRoute = cachedUpdatePrefs.downloadRoute;
+        updateCheckInFlight = true;
+        // H05 + R4-02: Clear prior check result & Failed/Cancelled retry targets while privately
+        // preserving any verified completed APK until the recheck resolves (A -> A keeps Install!).
+        cachedUpdateCheck = null;
+        lastUpdateCheckError = null;
+        clearStaleTerminalUpdateTargetIfIdle(true);
+        refreshUpdateBanner();
+        refreshUpdateCardInPlace();
+        CoreBridge.updateCheckAsync(
+                BuildConfig.VERSION_NAME,
+                BuildConfig.VERSION_CODE,
+                AppUpdater.platformKey(BuildConfig.IS_TV),
+                requestedRoute,
+                (ok, env, err) -> {
+                    if (activityDestroyed.get() || isFinishing() || updateCheckSeq.get() != checkSeq) {
+                        return;
+                    }
+                    updateCheckInFlight = false;
+                    if (!requestedRoute.equals(cachedUpdatePrefs.downloadRoute)) {
+                        refreshUpdateCardInPlace();
+                        return;
+                    }
+                    if (!ok || env == null) {
+                        cachedUpdateCheck = null;
+                        lastUpdateCheckError = (err != null && !err.isEmpty()) ? err : "网络异常";
+                        clearStaleTerminalUpdateTargetIfIdle(false);
+                        refreshUpdateBanner();
+                        refreshUpdateCardInPlace();
+                        return;
+                    }
+                    AppUpdater.UpdateCheckInfo info = AppUpdater.UpdateCheckInfo.fromJson(env.optJSONObject("data"));
+                    if (info == null) {
+                        cachedUpdateCheck = null;
+                        lastUpdateCheckError = "检查更新返回数据异常";
+                        clearStaleTerminalUpdateTargetIfIdle(false);
+                        refreshUpdateBanner();
+                        refreshUpdateCardInPlace();
+                        return;
+                    }
+                    lastUpdateCheckError = null;
+                    cachedUpdateCheck = info;
+                    clearStaleTerminalUpdateTargetIfIdle(false);
+                    if (info.checkedAt > 0L) {
+                        cachedUpdatePrefs = cachedUpdatePrefs.withLastCheckedAt(info.checkedAt);
+                        // H04: Persist cooldown strictly AFTER accepting the check on the active route!
+                        persistUpdatePrefsAsync(cachedUpdatePrefs, null);
+                    }
+                    if (info.hasUpdate) {
+                        autoUpdateBannerDismissed = false;
+                        refreshUpdateBanner();
+                    }
+                    // Apple HIG + R6-02: patch ONLY the Settings update card in place!
+                    refreshUpdateCardInPlace();
+                });
+    }
+
+    private void showUpdateDialog(AppUpdater.UpdateCheckInfo info) {
+        if (info == null || activityDestroyed.get() || isFinishing()) return;
+        if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
+            try {
+                activeUpdateDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        final int dialogGen = updateDialogGen.incrementAndGet();
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(Theme.dp(this, 18), Theme.dp(this, 10), Theme.dp(this, 18), Theme.dp(this, 10));
+        scroll.addView(body, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Version transition header
+        TextView verHeader = Theme.makeTitle(this, "v" + info.currentVersion + "  →  v" + info.latestVersion, 17f);
+        verHeader.setTextColor(Theme.ACCENT_AMBER_SOFT);
+        Theme.applyTabularNums(verHeader);
+        body.addView(verHeader);
+
+        StringBuilder metaSb = new StringBuilder();
+        String pubDate = AppUpdater.formatPublishedDate(info.publishedAt);
+        if (!pubDate.isEmpty()) {
+            metaSb.append("发布时间：").append(pubDate).append("  ·  ");
+        }
+        metaSb.append("检查线路：").append(AppUpdater.routeShortName(info.resolvedRoute));
+        TextView metaTv = Theme.makeMuted(this, metaSb.toString(), 12f);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = Theme.dp(this, 4);
+        body.addView(metaTv, mLp);
+
+        // Asset metadata card
+        if (info.asset != null) {
+            LinearLayout assetBox = new LinearLayout(this);
+            assetBox.setOrientation(LinearLayout.VERTICAL);
+            assetBox.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_HAIRLINE, 0.6f, 10f, this));
+            assetBox.setPadding(Theme.dp(this, 10), Theme.dp(this, 8), Theme.dp(this, 10), Theme.dp(this, 8));
+
+            String sizePart = info.asset.size > 0L ? ("  (" + AppUpdater.formatBytes(info.asset.size) + ")") : "";
+            TextView assetNameTv = Theme.makeTitle(this, info.asset.name + sizePart, 12.5f);
+            assetNameTv.setTextColor(Theme.TEXT_PRIMARY);
+            Theme.applyTabularNums(assetNameTv);
+            assetBox.addView(assetNameTv);
+
+            String shaPreview = AppUpdater.shortSha256Preview(info.asset.sha256);
+            if (!shaPreview.isEmpty()) {
+                TextView shaTv = Theme.makeMuted(this, "SHA-256：" + shaPreview, 11.5f);
+                shaTv.setTypeface(Typeface.MONOSPACE);
+                LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                sLp.topMargin = Theme.dp(this, 3);
+                assetBox.addView(shaTv, sLp);
+            }
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = Theme.dp(this, 10);
+            body.addView(assetBox, aLp);
+        }
+
+        // Release notes (scrollable box)
+        TextView notesTitle = Theme.makeTitle(this, "更新说明", 13.5f);
+        LinearLayout.LayoutParams ntLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ntLp.topMargin = Theme.dp(this, 12);
+        body.addView(notesTitle, ntLp);
+
+        ScrollView notesScroll = new ScrollView(this);
+        notesScroll.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_HAIRLINE, 0.6f, 10f, this));
+        notesScroll.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+        TextView notesTv = new TextView(this);
+        String notesBody = info.releaseNotes != null && !info.releaseNotes.trim().isEmpty()
+                ? info.releaseNotes.trim()
+                : "暂无详细更新说明，可前往 Release 页面查看完整变更。";
+        notesTv.setText(notesBody);
+        notesTv.setTextColor(Theme.TEXT_SECONDARY);
+        notesTv.setTextSize(12.5f);
+        notesTv.setLineSpacing(Theme.dp(this, 2), 1.05f);
+        notesScroll.addView(notesTv);
+        LinearLayout.LayoutParams nsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, BuildConfig.IS_TV ? 110 : 128));
+        nsLp.topMargin = Theme.dp(this, 6);
+        body.addView(notesScroll, nsLp);
+
+        final boolean[] dialogRouteChanged = new boolean[]{false};
+        final Runnable[] renderProgressHolder = new Runnable[1];
+        final Button[] browserBtnRef = new Button[1];
+
+        // 3 parallel selectable download routes inside dialog (H05: switching invalidates stale dialog & Settings metadata!)
+        RouteSelectorHolder routeSelector = buildUpdateRouteSelector(cachedUpdatePrefs.downloadRoute, route -> {
+            invalidateInFlightUpdateCheck();
+            AppUpdater.UpdatePrefs next = cachedUpdatePrefs.withRoute(route);
+            cachedUpdatePrefs = next;
+            cachedUpdateCheck = null;
+            lastUpdateCheckError = null;
+            clearStaleTerminalUpdateTargetIfIdle(false);
+            persistUpdatePrefsAsync(next, null);
+            refreshUpdateBanner();
+            if (sharedUpdateTaskTerminal) {
+                dialogRouteChanged[0] = true;
+                if (browserBtnRef[0] != null) {
+                    browserBtnRef[0].setVisibility(View.GONE);
+                }
+                if (renderProgressHolder[0] != null) renderProgressHolder[0].run();
+            }
+            if (activeTab == TAB_CONFIG) {
+                refreshUpdateCardInPlace();
+            }
+        });
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.topMargin = Theme.dp(this, 12);
+        body.addView(routeSelector.container, rsLp);
+
+        // Live download progress container (observes the SINGLE shared task controller, R2-02!)
+        LinearLayout progressBox = new LinearLayout(this);
+        progressBox.setOrientation(LinearLayout.VERTICAL);
+        progressBox.setBackground(Theme.roundedRect(Theme.BG_ELEVATED, Theme.BORDER_ACTIVE, 0.7f, 12f, this));
+        progressBox.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 10));
+        progressBox.setVisibility(View.GONE);
+
+        LinearLayout progTopRow = new LinearLayout(this);
+        progTopRow.setOrientation(LinearLayout.HORIZONTAL);
+        progTopRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView activeRouteBadge = new TextView(this);
+        activeRouteBadge.setTextSize(11.5f);
+        activeRouteBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        activeRouteBadge.setTextColor(Theme.ACCENT_AMBER);
+        activeRouteBadge.setBackground(Theme.roundedRect(Theme.BG_PILL_ACTIVE, Theme.BORDER_ACTIVE, 0.6f, 10f, this));
+        activeRouteBadge.setPadding(Theme.dp(this, 8), Theme.dp(this, 2), Theme.dp(this, 8), Theme.dp(this, 2));
+        progTopRow.addView(activeRouteBadge);
+
+        View progSpacer = new View(this);
+        progTopRow.addView(progSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView speedTv = Theme.makeMuted(this, "--", 12f);
+        speedTv.setTextColor(Theme.ACCENT_CYAN);
+        Theme.applyTabularNums(speedTv);
+        progTopRow.addView(speedTv);
+        progressBox.addView(progTopRow);
+
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBar.setIndeterminate(true);
+        progressBar.setProgressTintList(Theme.singleColor(Theme.ACCENT_AMBER));
+        progressBar.setProgressBackgroundTintList(Theme.singleColor(Theme.BG_SURFACE));
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 12));
+        pbLp.topMargin = Theme.dp(this, 8);
+        progressBox.addView(progressBar, pbLp);
+
+        TextView metricsTv = Theme.makeTitle(this, "0% · 准备下载...", 12.5f);
+        Theme.applyTabularNums(metricsTv);
+        LinearLayout.LayoutParams mtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mtLp.topMargin = Theme.dp(this, 6);
+        progressBox.addView(metricsTv, mtLp);
+
+        TextView statusLogTv = Theme.makeMuted(this, "", 12f);
+        LinearLayout.LayoutParams slLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slLp.topMargin = Theme.dp(this, 4);
+        progressBox.addView(statusLogTv, slLp);
+
+        LinearLayout.LayoutParams pboxLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pboxLp.topMargin = Theme.dp(this, 12);
+        body.addView(progressBox, pboxLp);
+
+        final boolean canDirect = info.canDirectDownload
+                && info.asset != null
+                && info.asset.sha256 != null
+                && !info.asset.sha256.trim().isEmpty();
+
+        // Secondary inline action: Open in browser (B02: only shown when official SHA-256 is present;
+        // otherwise keep ONLY the official GitHub release-page action on the primary button)
+        String initialBrowserUrl = canDirect
+                ? AppUpdater.buildBrowserUrlForRoute(info, routeSelector.selectedRoute)
+                : "";
+        if (!initialBrowserUrl.isEmpty()) {
+            Button browserBtn = Theme.makeChipButton(this, "浏览器打开下载页", false);
+            browserBtn.setOnClickListener(v -> openUrlInBrowserOrCopy(
+                    AppUpdater.buildBrowserUrlForRoute(info, routeSelector.selectedRoute)));
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brLp.topMargin = Theme.dp(this, 10);
+            body.addView(browserBtn, brLp);
+            browserBtnRef[0] = browserBtn;
+        }
+        AlertDialog dialog = Theme.makeDarkAlert(this)
+                .setTitle("发现新版本 v" + info.latestVersion)
+                .setView(scroll)
+                .setPositiveButton(canDirect ? "立即下载更新" : "前往发布页", null)
+                .setNeutralButton("跳过此版本", null)
+                .setNegativeButton("关闭", null)
+                .create();
+        activeUpdateDialog = dialog;
+        activeUpdateDialogInfo = info;
+
+        dialog.setOnDismissListener(d -> {
+            if (activeUpdateDialog == dialog) {
+                activeUpdateDialog = null;
+                activeUpdateDialogInfo = null;
+            }
+            // R2-02: Detach dialog observer ONLY — never kill an active shared background download!
+            activeDialogProgressObserver = null;
+            syncInlineProgressViewsInPlace();
+        });
+
+        dialog.show();
+
+        final Button posBtn = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+        final Button neuBtn = dialog.getButton(DialogInterface.BUTTON_NEUTRAL);
+        final Button negBtn = dialog.getButton(DialogInterface.BUTTON_NEGATIVE);
+
+        renderProgressHolder[0] = () -> {
+            if (activityDestroyed.get() || updateDialogGen.get() != dialogGen) return;
+            AppUpdater.UpdateProgressInfo p = sharedUpdateProgress;
+            boolean taskMatchesDialog = AppUpdater.matchesReleaseTask(sharedUpdateTargetInfo, info);
+            routeSelector.setEnabled(sharedUpdateTaskTerminal);
+            if (neuBtn != null) neuBtn.setEnabled(sharedUpdateTaskTerminal && !dialogRouteChanged[0]);
+
+            if (dialogRouteChanged[0] && sharedUpdateTaskTerminal) {
+                progressBox.setVisibility(View.VISIBLE);
+                activeRouteBadge.setText("新线路：" + AppUpdater.routeShortName(routeSelector.selectedRoute));
+                speedTv.setText("");
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(0);
+                metricsTv.setText("线路已变更，旧版本检查结果已失效");
+                statusLogTv.setText("请按新线路重新检查更新，再执行下载。");
+                statusLogTv.setTextColor(Theme.ACCENT_AMBER_SOFT);
+                if (posBtn != null) {
+                    posBtn.setEnabled(true);
+                    posBtn.setText("按新线路重新检查");
+                }
+                return;
+            }
+
+            // R3-01 + R5-04: Never bind a prior terminal release A onto release B, AND if a cached
+            // verified APK vanished from disk, retire stale progress and restore Download cleanly!
+            boolean cachedApkVanished = p != null && p.isTerminal()
+                    && AppUpdater.STATE_COMPLETED.equals(p.state)
+                    && p.isSha256Verified()
+                    && !AppUpdater.isVerifiedApkFileReady(p);
+            if (cachedApkVanished) {
+                sharedUpdateProgress = null;
+                sharedUpdateTargetInfo = null;
+                p = null;
+            }
+            if (p == null || (!taskMatchesDialog && p.isTerminal())) {
+                progressBox.setVisibility(View.GONE);
+                if (posBtn != null) {
+                    posBtn.setEnabled(true);
+                    posBtn.setText(canDirect ? "立即下载更新" : "前往发布页");
+                }
+                return;
+            }
+
+            String otherTaskTag = (sharedUpdateTargetInfo != null && !sharedUpdateTargetInfo.latestTag.isEmpty())
+                    ? sharedUpdateTargetInfo.latestTag
+                    : (sharedUpdateTargetInfo != null ? ("v" + sharedUpdateTargetInfo.latestVersion) : "其他版本");
+
+            progressBox.setVisibility(View.VISIBLE);
+            activeRouteBadge.setText(taskMatchesDialog
+                    ? ("当前线路：" + AppUpdater.routeShortName(p.activeRoute))
+                    : ("独立后台任务 " + otherTaskTag + " · " + AppUpdater.routeShortName(p.activeRoute)));
+            speedTv.setText(AppUpdater.STATE_DOWNLOADING.equals(p.state) ? AppUpdater.formatSpeed(p.speedBytesPerSec) : "");
+
+            if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(100);
+                long sz = p.totalBytes > 0L ? p.totalBytes : p.downloadedBytes;
+                metricsTv.setText("100% · " + AppUpdater.formatBytes(sz));
+            } else if (AppUpdater.STATE_DOWNLOADING.equals(p.state) && p.totalBytes > 0L) {
+                int pct = AppUpdater.computePercent(p.downloadedBytes, p.totalBytes);
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(pct);
+                metricsTv.setText(pct + "% · " + AppUpdater.formatBytes(p.downloadedBytes)
+                        + " / " + AppUpdater.formatBytes(p.totalBytes));
+            } else if (AppUpdater.STATE_DOWNLOADING.equals(p.state)) {
+                progressBar.setIndeterminate(true);
+                metricsTv.setText("已下载 " + AppUpdater.formatBytes(p.downloadedBytes));
+            } else if (AppUpdater.STATE_VERIFYING.equals(p.state)) {
+                progressBar.setIndeterminate(true);
+                metricsTv.setText("正在校验 SHA-256 完整性...");
+            } else if (AppUpdater.STATE_SWITCHING_ROUTE.equals(p.state)) {
+                progressBar.setIndeterminate(true);
+                metricsTv.setText("线路切换中 · 即将回退下一线路...");
+            } else if (AppUpdater.STATE_FAILED.equals(p.state)) {
+                progressBar.setIndeterminate(false);
+                metricsTv.setText("下载未完成");
+            } else if (AppUpdater.STATE_CANCELLED.equals(p.state)) {
+                progressBar.setIndeterminate(false);
+                metricsTv.setText("下载已取消");
+            } else {
+                progressBar.setIndeterminate(true);
+                metricsTv.setText("准备下载...");
+            }
+
+            StringBuilder statusSb = new StringBuilder();
+            if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                if (p.isSha256Verified()) {
+                    statusSb.append(p.cacheHit
+                            ? "安装包已就绪（本地缓存 SHA-256 校验通过）"
+                            : "下载完成，SHA-256 校验通过");
+                    String sha = AppUpdater.shortSha256Preview(p.verifiedSha256);
+                    if (!sha.isEmpty()) {
+                        statusSb.append("\nSHA-256：").append(sha);
+                    }
+                    statusLogTv.setTextColor(Theme.ACCENT_GREEN);
+                } else {
+                    statusSb.append("下载完成，但官方未提供 SHA-256 校验清单，已禁止直接安装");
+                    String csha = AppUpdater.shortSha256Preview(p.computedSha256);
+                    if (!csha.isEmpty()) {
+                        statusSb.append("\n本地计算摘要（未核验）：").append(csha);
+                    }
+                    statusLogTv.setTextColor(Theme.ACCENT_AMBER_SOFT);
+                }
+            } else if (AppUpdater.STATE_FAILED.equals(p.state)) {
+                statusSb.append(p.error != null && !p.error.isEmpty() ? p.error : p.statusMessage);
+                statusLogTv.setTextColor(Theme.ACCENT_RED);
+            } else if (AppUpdater.STATE_CANCELLED.equals(p.state)) {
+                statusSb.append(!p.statusMessage.isEmpty() ? p.statusMessage : "已取消下载");
+                statusLogTv.setTextColor(Theme.TEXT_MUTED);
+            } else if (AppUpdater.STATE_SWITCHING_ROUTE.equals(p.state) || AppUpdater.STATE_VERIFYING.equals(p.state)) {
+                statusSb.append(p.statusMessage);
+                statusLogTv.setTextColor(Theme.ACCENT_AMBER_SOFT);
+            } else {
+                statusSb.append(p.statusMessage);
+                statusLogTv.setTextColor(Theme.TEXT_SECONDARY);
+            }
+
+            String fallbackSummary = p.buildFallbackSummary();
+            if (!fallbackSummary.isEmpty()) {
+                if (statusSb.length() > 0) statusSb.append("\n");
+                statusSb.append("线路记录：").append(fallbackSummary);
+            }
+            statusLogTv.setText(statusSb.toString());
+
+            if (posBtn != null) {
+                if (!p.isTerminal()) {
+                    posBtn.setEnabled(!sharedUpdateCancelling);
+                    posBtn.setText(sharedUpdateCancelling
+                            ? "正在取消..."
+                            : (taskMatchesDialog ? "取消下载" : ("取消 " + otherTaskTag + " 下载")));
+                } else if (AppUpdater.matchesCompletedProgressOnDisk(sharedUpdateTargetInfo, p, info)) {
+                    posBtn.setEnabled(true);
+                    posBtn.setText("立即安装");
+                    if (BuildConfig.IS_TV) posBtn.requestFocus();
+                } else if (AppUpdater.STATE_COMPLETED.equals(p.state)) {
+                    posBtn.setEnabled(true);
+                    posBtn.setText(p.isSha256Verified() ? (canDirect ? "立即下载更新" : "前往发布页") : "前往发布页");
+                } else {
+                    posBtn.setEnabled(true);
+                    posBtn.setText(canDirect ? "重试下载" : "前往发布页");
+                }
+            }
+        };
+
+        // Attach dialog to the SINGLE shared download controller (R2-02)
+        activeDialogProgressObserver = renderProgressHolder[0];
+        renderProgressHolder[0].run();
+
+        if (posBtn != null) {
+            posBtn.setOnClickListener(v -> {
+                if (dialogRouteChanged[0] && sharedUpdateTaskTerminal) {
+                    dialog.dismiss();
+                    checkForUpdatesManually();
+                    return;
+                }
+                if (!sharedUpdateTaskTerminal) {
+                    cancelSharedUpdateDownload();
+                    return;
+                }
+                // R3-01 + R5-04: ONLY install if the completed & verified APK strictly matches THIS dialog's
+                // release tag, asset & official SHA-256 AND physically exists on disk!
+                if (AppUpdater.matchesCompletedProgressOnDisk(sharedUpdateTargetInfo, sharedUpdateProgress, info)) {
+                    installDownloadedApk(new File(sharedUpdateProgress.savedPath));
+                    return;
+                }
+                if (sharedUpdateProgress != null
+                        && AppUpdater.STATE_COMPLETED.equals(sharedUpdateProgress.state)
+                        && sharedUpdateProgress.isSha256Verified()
+                        && !AppUpdater.isVerifiedApkFileReady(sharedUpdateProgress)) {
+                    sharedUpdateProgress = null;
+                    sharedUpdateTargetInfo = null;
+                    notifyUpdateDownloadObservers();
+                    Toast.makeText(this, "缓存安装包已失效，请重新下载", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (!canDirect) {
+                    String target = !info.htmlUrl.isEmpty()
+                            ? info.htmlUrl
+                            : "https://github.com/EventHorizonXT/Dragonfly/releases";
+                    openUrlInBrowserOrCopy(target);
+                    return;
+                }
+                startSharedUpdateDownload(info, routeSelector.selectedRoute);
+            });
+            posBtn.requestFocus();
+        }
+
+        if (neuBtn != null) {
+            neuBtn.setOnClickListener(v -> {
+                // H05: Reject Skip after route switch invalidated the dialog's captured release metadata!
+                if (!sharedUpdateTaskTerminal || dialogRouteChanged[0]) return;
+                String skipTag = !info.latestTag.isEmpty() ? info.latestTag : ("v" + info.latestVersion);
+                AppUpdater.UpdatePrefs next = cachedUpdatePrefs.withSkippedVersion(skipTag);
+                cachedUpdatePrefs = next;
+                autoUpdateBannerDismissed = true;
+                refreshUpdateBanner();
+                persistUpdatePrefsAsync(next, "已跳过版本 " + skipTag);
+                dialog.dismiss();
+            });
+        }
+
+        if (negBtn != null) {
+            negBtn.setOnClickListener(v -> dialog.dismiss());
+        }
+    }
+
+    private void savePendingInstallApk(File apkFile) {
+        pendingInstallApkFile = apkFile;
+        try {
+            getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_PENDING_INSTALL_APK, apkFile != null ? apkFile.getAbsolutePath() : null)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void clearPendingInstallApk() {
+        pendingInstallApkFile = null;
+        try {
+            getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_PENDING_INSTALL_APK)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private File loadValidatedPendingInstallApk(Bundle savedInstanceState) {
+        File candidate = pendingInstallApkFile;
+        if (candidate == null && savedInstanceState != null) {
+            String fromState = savedInstanceState.getString(STATE_PENDING_INSTALL_APK, null);
+            if (fromState != null && !fromState.trim().isEmpty()) {
+                candidate = new File(fromState.trim());
+            }
+        }
+        if (candidate == null) {
+            try {
+                String fromPrefs = getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
+                        .getString(KEY_PENDING_INSTALL_APK, null);
+                if (fromPrefs != null && !fromPrefs.trim().isEmpty()) {
+                    candidate = new File(fromPrefs.trim());
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (candidate == null) {
+            return null;
+        }
+        File updateDir = AppUpdater.resolveUpdateDownloadDir(this);
+        if (!AppUpdater.isSafePendingApkPath(updateDir, candidate)) {
+            clearPendingInstallApk();
+            return null;
+        }
+        return candidate;
+    }
+
+    private void resumePendingApkInstallIfReady(Bundle savedInstanceState) {
+        File pending = loadValidatedPendingInstallApk(savedInstanceState);
+        if (pending == null) return;
+        if (!AppUpdater.needsUnknownSourcesPermission(this)) {
+            clearPendingInstallApk();
+            handler.post(() -> {
+                if (!activityDestroyed.get() && !isFinishing()) {
+                    launchApkInstaller(pending);
+                }
+            });
+        } else if (savedInstanceState != null) {
+            // Activity was recreated while Settings was open; keep in-memory so installPermissionLauncher consumes it.
+            pendingInstallApkFile = pending;
+        } else {
+            // Cold restart with permission still denied: discard stale pending path.
+            clearPendingInstallApk();
+        }
+    }
+
+    private void installDownloadedApk(File apkFile) {
+        if (apkFile == null || !apkFile.isFile()) {
+            if (sharedUpdateTaskTerminal
+                    && sharedUpdateProgress != null
+                    && AppUpdater.STATE_COMPLETED.equals(sharedUpdateProgress.state)
+                    && !AppUpdater.isVerifiedApkFileReady(sharedUpdateProgress)) {
+                sharedUpdateProgress = null;
+                sharedUpdateTargetInfo = null;
+                notifyUpdateDownloadObservers();
+            }
+            Toast.makeText(this, "安装包文件不存在，请重新下载", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (AppUpdater.needsUnknownSourcesPermission(this)) {
+            savePendingInstallApk(apkFile);
+            Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续安装", Toast.LENGTH_LONG).show();
+            try {
+                installPermissionLauncher.launch(AppUpdater.buildUnknownSourcesSettingsIntent(this));
+            } catch (ActivityNotFoundException e) {
+                clearPendingInstallApk();
+                launchApkInstaller(apkFile);
+            }
+            return;
+        }
+        clearPendingInstallApk();
+        launchApkInstaller(apkFile);
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        try {
+            startActivity(AppUpdater.buildInstallApkIntent(this, apkFile));
+        } catch (Throwable t) {
+            Toast.makeText(this, "拉起系统安装器失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openUrlInBrowserOrCopy(String url) {
+        if (url == null || url.trim().isEmpty()) {
+            Toast.makeText(this, "暂无可用下载链接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable t) {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Dragonfly Update URL", url));
+                }
+            } catch (Throwable ignored) {
+            }
+            Toast.makeText(this, "未找到浏览器，已复制下载链接：" + url, Toast.LENGTH_LONG).show();
+        }
     }
 
     private static String extractFirstUrl(String raw) {
@@ -2904,7 +4846,8 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, switchToHome ? "配置导入成功，正在加载首页..." : "配置已刷新，正在同步最新插件...", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 try {
-                    HybridSpiderService.get().refreshStateSync(getApplicationContext());
+                    // H15: Always force-invalidate spider detail/play/live caches on explicit import or refresh!
+                    HybridSpiderService.get().refreshStateSync(getApplicationContext(), true);
                     if (forceJarRefresh) {
                         Models.ActiveRepo active = HybridSpiderService.get().getActiveRepo();
                         if (active != null && !active.spiderJar.isEmpty()) {
@@ -2957,7 +4900,8 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "已切换到「" + name + "」", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 try {
-                    HybridSpiderService.get().refreshStateSync(getApplicationContext());
+                    // H15: Always force-invalidate spider detail/play/live caches on explicit import or refresh!
+                    HybridSpiderService.get().refreshStateSync(getApplicationContext(), true);
                     handler.post(() -> {
                         switchTab(TAB_HOME);
                         onRepoStateUpdated(true);
@@ -3241,15 +5185,27 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         activityDestroyed.set(true);
         cancelActiveQrTask();
+        activeDialogProgressObserver = null;
+        stopSharedUpdatePolling(true);
         if (activeQrDialog != null && activeQrDialog.isShowing()) {
             try {
                 activeQrDialog.dismiss();
             } catch (Throwable ignored) {
             }
         }
+        if (activeUpdateDialog != null && activeUpdateDialog.isShowing()) {
+            try {
+                activeUpdateDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
         activeQrDialog = null;
+        activeUpdateDialog = null;
         activeQrLayoutUpdater = null;
         qrExecutor.shutdownNow();
+        updateExecutor.shutdownNow();
+        updatePrefsExecutor.shutdownNow();
+        lanBridgeExecutor.shutdown();
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

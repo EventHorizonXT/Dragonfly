@@ -6,7 +6,9 @@ pub mod icons;
 pub mod jar_qr_modal;
 pub mod media_art;
 pub mod player_overlay;
+pub mod player_panels;
 pub mod poster_card;
+pub mod update_modal;
 pub mod video_surface;
 
 pub use cloud_qr_modal::cloud_qr_login_modal;
@@ -21,5 +23,13 @@ pub use media_art::{
     site_type_label, site_type_short,
 };
 pub use player_overlay::player_overlay;
+pub use player_panels::{
+    danmaku_panel_section, danmaku_stage_overlay, online_subtitle_search_section,
+    styled_subtitle_overlay, subtitle_style_controls,
+};
 pub use poster_card::poster_card;
-pub use video_surface::native_video_surface;
+pub use update_modal::{
+    update_inline_panel, update_modal, update_route_description, update_route_selector,
+    update_route_test_id_suffix,
+};
+pub use video_surface::{native_video_surface, native_video_surface_live};

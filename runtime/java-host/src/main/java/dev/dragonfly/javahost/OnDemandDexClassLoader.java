@@ -51,7 +51,60 @@ import java.util.zip.ZipFile;
  *   any `ACC_NATIVE` methods on spider classes straight into `NativeGuardBridge` (`unidbg` + `Unicorn`)!
  */
 public final class OnDemandDexClassLoader extends ClassLoader implements Closeable {
-    private static final String CACHE_SCHEMA_VER = "v6";
+    private static final String CACHE_SCHEMA_VER = "v7";
+
+    /**
+     * Fixes `de.femtopedia.dex2jar:dex-translator:2.4.28`'s `IR2JConverter` bug where large
+     * `fill-array-data` / `filled-new-array` (>500B) emits `System.arraycopy(dest, 0, decodedSrc, 0, len)`
+     * with `src` and `dest` swapped — leaving obfuscated DEX string/lookup tables zeroed out.
+     */
+    public static void fixD2jArrayCopy(Object dest, int destPos, Object src, int srcPos, int length) {
+        System.arraycopy(src, srcPos, dest, destPos, length);
+    }
+
+    /**
+     * Android-compatible `Cipher.getInstance` bridge: normalizes `PKCS7Padding` -> `PKCS5Padding`
+     * (SunJCE's AES PKCS5Padding implements full 16-byte PKCS#7 padding) and falls back gracefully
+     * when unsigned fatJar cannot invoke `"BC"` as a JCE Cipher provider.
+     */
+    public static javax.crypto.Cipher getCipher(String transformation)
+            throws java.security.NoSuchAlgorithmException, javax.crypto.NoSuchPaddingException {
+        try {
+            return javax.crypto.Cipher.getInstance(transformation);
+        } catch (java.security.NoSuchAlgorithmException | javax.crypto.NoSuchPaddingException first) {
+            String normalized = normalizeCipherTransformation(transformation);
+            if (!normalized.equals(transformation)) {
+                return javax.crypto.Cipher.getInstance(normalized);
+            }
+            throw first;
+        }
+    }
+
+    public static javax.crypto.Cipher getCipher(String transformation, String provider)
+            throws java.security.NoSuchAlgorithmException, java.security.NoSuchProviderException, javax.crypto.NoSuchPaddingException {
+        try {
+            return javax.crypto.Cipher.getInstance(transformation, provider);
+        } catch (Throwable ignored) {
+            return getCipher(transformation);
+        }
+    }
+
+    public static javax.crypto.Cipher getCipher(String transformation, java.security.Provider provider)
+            throws java.security.NoSuchAlgorithmException, javax.crypto.NoSuchPaddingException {
+        try {
+            return javax.crypto.Cipher.getInstance(transformation, provider);
+        } catch (Throwable ignored) {
+            return getCipher(transformation);
+        }
+    }
+
+    static String normalizeCipherTransformation(String transformation) {
+        if (transformation == null) return "";
+        return transformation
+                .replace("PKCS7Padding", "PKCS5Padding")
+                .replace("pkcs7padding", "PKCS5Padding")
+                .replace("PKCS7PADDING", "PKCS5Padding");
+    }
 
     private static final class ElidedCtor {
         final String superInternal;
@@ -678,8 +731,9 @@ public final class OnDemandDexClassLoader extends ClassLoader implements Closeab
      * 2. Rewrites `ACC_NATIVE` methods into concrete Java shims dispatching to `NativeGuardBridge.invokeNative(...)`
      *    so Android `.so` guards (`FishGuard`, `ftyguard`, etc.) execute transparently via `unidbg` + `Unicorn`!
      */
-    private static final class GuardRewritingClassVisitor extends ClassVisitor {
+    static final class GuardRewritingClassVisitor extends ClassVisitor {
         private static final String BRIDGE = "dev/dragonfly/javahost/NativeGuardBridge";
+        private static final String LOADER_HELPER = "dev/dragonfly/javahost/OnDemandDexClassLoader";
         private final String archiveSha;
         private final Map<String, java.util.List<ElidedCtor>> elidedCtors;
         private String currentInternalClass = "";
@@ -714,8 +768,137 @@ public final class OnDemandDexClassLoader extends ClassLoader implements Closeab
             }
             MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
             return new MethodVisitor(Opcodes.ASM9, mv) {
+                // Tracks dex-translator 2.4.28's IR2JConverter buggy emission sequence:
+                //   stage 1: invokestatic *.$d2j$hex$*$decode_*
+                //   stage 2: push 0 (destPos)
+                //   stage 3: push length
+                //   -> invokestatic java/lang/System.arraycopy (with src/dest swapped!)
+                private int d2jHexCopyStage = 0;
+
+                private void advanceIfIntPush() {
+                    if (d2jHexCopyStage == 1) d2jHexCopyStage = 2;
+                    else if (d2jHexCopyStage == 2) d2jHexCopyStage = 3;
+                    else d2jHexCopyStage = 0;
+                }
+
+                @Override
+                public void visitInsn(int opcode) {
+                    if (opcode >= Opcodes.ICONST_M1 && opcode <= Opcodes.ICONST_5) {
+                        advanceIfIntPush();
+                    } else {
+                        d2jHexCopyStage = 0;
+                    }
+                    super.visitInsn(opcode);
+                }
+
+                @Override
+                public void visitIntInsn(int opcode, int operand) {
+                    if (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH) {
+                        advanceIfIntPush();
+                    } else {
+                        d2jHexCopyStage = 0;
+                    }
+                    super.visitIntInsn(opcode, operand);
+                }
+
+                @Override
+                public void visitLdcInsn(Object value) {
+                    if (value instanceof Integer) {
+                        advanceIfIntPush();
+                    } else {
+                        d2jHexCopyStage = 0;
+                    }
+                    super.visitLdcInsn(value);
+                }
+
+                @Override
+                public void visitVarInsn(int opcode, int varIndex) {
+                    d2jHexCopyStage = 0;
+                    super.visitVarInsn(opcode, varIndex);
+                }
+
+                @Override
+                public void visitTypeInsn(int opcode, String type) {
+                    d2jHexCopyStage = 0;
+                    super.visitTypeInsn(opcode, type);
+                }
+
+                @Override
+                public void visitFieldInsn(int opcode, String owner, String fName, String fDesc) {
+                    d2jHexCopyStage = 0;
+                    super.visitFieldInsn(opcode, owner, fName, fDesc);
+                }
+
+                @Override
+                public void visitJumpInsn(int opcode, org.objectweb.asm.Label label) {
+                    d2jHexCopyStage = 0;
+                    super.visitJumpInsn(opcode, label);
+                }
+
+                @Override
+                public void visitLabel(org.objectweb.asm.Label label) {
+                    d2jHexCopyStage = 0;
+                    super.visitLabel(label);
+                }
+
+                @Override
+                public void visitIincInsn(int varIndex, int increment) {
+                    d2jHexCopyStage = 0;
+                    super.visitIincInsn(varIndex, increment);
+                }
+
+                @Override
+                public void visitInvokeDynamicInsn(String n, String d, org.objectweb.asm.Handle h, Object... args) {
+                    d2jHexCopyStage = 0;
+                    super.visitInvokeDynamicInsn(n, d, h, args);
+                }
+
+                @Override
+                public void visitTableSwitchInsn(int min, int max, org.objectweb.asm.Label dflt, org.objectweb.asm.Label... labels) {
+                    d2jHexCopyStage = 0;
+                    super.visitTableSwitchInsn(min, max, dflt, labels);
+                }
+
+                @Override
+                public void visitLookupSwitchInsn(org.objectweb.asm.Label dflt, int[] keys, org.objectweb.asm.Label[] labels) {
+                    d2jHexCopyStage = 0;
+                    super.visitLookupSwitchInsn(dflt, keys, labels);
+                }
+
+                @Override
+                public void visitMultiANewArrayInsn(String desc, int numDimensions) {
+                    d2jHexCopyStage = 0;
+                    super.visitMultiANewArrayInsn(desc, numDimensions);
+                }
+
                 @Override
                 public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                    int stage = d2jHexCopyStage;
+                    d2jHexCopyStage = 0;
+                    if (opcode == Opcodes.INVOKESTATIC
+                            && mName != null
+                            && mName.startsWith("$d2j$hex$")
+                            && mName.contains("$decode_")) {
+                        d2jHexCopyStage = 1;
+                        super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface);
+                        return;
+                    }
+                    if (stage == 3
+                            && opcode == Opcodes.INVOKESTATIC
+                            && "java/lang/System".equals(owner)
+                            && "arraycopy".equals(mName)
+                            && "(Ljava/lang/Object;ILjava/lang/Object;II)V".equals(mDesc)) {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, LOADER_HELPER, "fixD2jArrayCopy", mDesc, false);
+                        return;
+                    }
+                    if (opcode == Opcodes.INVOKESTATIC && "javax/crypto/Cipher".equals(owner) && "getInstance".equals(mName)) {
+                        if ("(Ljava/lang/String;)Ljavax/crypto/Cipher;".equals(mDesc)
+                                || "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/Cipher;".equals(mDesc)
+                                || "(Ljava/lang/String;Ljava/security/Provider;)Ljavax/crypto/Cipher;".equals(mDesc)) {
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, LOADER_HELPER, "getCipher", mDesc, false);
+                            return;
+                        }
+                    }
                     if (opcode == Opcodes.INVOKESTATIC && "java/lang/System".equals(owner)
                             && ("load".equals(mName) || "loadLibrary".equals(mName))
                             && "(Ljava/lang/String;)V".equals(mDesc)) {

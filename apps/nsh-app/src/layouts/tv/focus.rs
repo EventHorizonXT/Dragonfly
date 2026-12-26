@@ -10,7 +10,7 @@
 //!   `ScrollAlignment::Nearest`) without tearing down list nodes on D-Pad navigation.
 //! - Android hardware `on_back_press` integration with Home double-Back exit guard.
 
-use core_model::{Episode, LiveChannel};
+use core_model::{Episode, LiveChannel, UpdateDownloadRoute, UpdateDownloadState};
 use nsh_core::prelude::*;
 
 use crate::router::Route;
@@ -80,6 +80,7 @@ pub enum TvZone {
     PushModal,
     RepoModal,
     MenuOverlay,
+    UpdateModal,
 }
 
 impl TvZone {
@@ -112,6 +113,7 @@ impl TvZone {
             Self::PushModal => "push_modal",
             Self::RepoModal => "repo_modal",
             Self::MenuOverlay => "menu_overlay",
+            Self::UpdateModal => "update_modal",
         }
     }
 }
@@ -161,6 +163,7 @@ pub struct TvFocus {
     pub push_modal_idx: Signal<usize>,
     pub repo_modal_idx: Signal<usize>,
     pub menu_idx: Signal<usize>,
+    pub update_modal_idx: Signal<usize>,
 
     prev_zone_before_modal: Signal<TvZone>,
 }
@@ -194,6 +197,7 @@ impl TvFocus {
             push_modal_idx: signal(0),
             repo_modal_idx: signal(0),
             menu_idx: signal(0),
+            update_modal_idx: signal(3),
             prev_zone_before_modal: signal(TvZone::HomeFuncTiles),
         }
     }
@@ -240,6 +244,7 @@ impl TvFocus {
             TvZone::PushModal => self.push_modal_idx.get(),
             TvZone::RepoModal => self.repo_modal_idx.get(),
             TvZone::MenuOverlay => self.menu_idx.get(),
+            TvZone::UpdateModal => self.update_modal_idx.get(),
         }
     }
 
@@ -272,6 +277,7 @@ impl TvFocus {
             TvZone::PushModal => self.push_modal_idx.get_untracked(),
             TvZone::RepoModal => self.repo_modal_idx.get_untracked(),
             TvZone::MenuOverlay => self.menu_idx.get_untracked(),
+            TvZone::UpdateModal => self.update_modal_idx.get_untracked(),
         }
     }
 
@@ -309,7 +315,11 @@ impl TvFocus {
         let cur = self.zone.get_untracked();
         if !matches!(
             cur,
-            TvZone::SitePicker | TvZone::PushModal | TvZone::RepoModal | TvZone::MenuOverlay
+            TvZone::SitePicker
+                | TvZone::PushModal
+                | TvZone::RepoModal
+                | TvZone::MenuOverlay
+                | TvZone::UpdateModal
         ) {
             self.prev_zone_before_modal.set(cur);
         }
@@ -374,12 +384,52 @@ impl TvFocus {
         self.restore_after_modal(store);
     }
 
+    pub fn open_update_modal(&self, store: AppStore) {
+        self.remember_before_modal();
+        self.update_modal_idx.set(3);
+        let has_download_task = store.update_download_progress.with(Option::is_some);
+        let has_error = store.update_error.with(Option::is_some);
+        let has_update = !has_error
+            && store
+                .update_check_result
+                .with(|r| r.as_ref().is_some_and(|x| x.has_update));
+        if has_download_task || has_update {
+            store.open_update_modal();
+            self.set_zone(store, TvZone::UpdateModal);
+        } else if !store.update_checking.get_untracked() {
+            // Apple HIG & H05: Retry failed check or check inline without opening stale details!
+            store.check_for_updates(true);
+        }
+    }
+
+    pub fn close_update_modal(&self, store: AppStore) {
+        store.close_update_modal();
+        self.restore_after_modal(store);
+    }
+
     // -------------------------------------------------------------------------
     // D-Pad Movement (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`)
     // -------------------------------------------------------------------------
 
     pub fn move_dir(&self, store: AppStore, dx: isize, dy: isize) {
         // 1. Focus-trapped modals always win
+        if store.update_modal_open.get_untracked() {
+            let cur = self.update_modal_idx.get_untracked().min(5);
+            let next = if dy < 0 {
+                if cur >= 3 { cur - 3 } else { cur }
+            } else if dy > 0 {
+                if cur < 3 { cur + 3 } else { cur }
+            } else if dx != 0 {
+                let row_start = if cur < 3 { 0 } else { 3 };
+                let col = step_clamped(cur - row_start, dx, 3);
+                row_start + col
+            } else {
+                cur
+            };
+            self.update_modal_idx.set(next);
+            store.tv_row_focus_index.set(next);
+            return;
+        }
         if store.tv_site_picker_open.get_untracked() {
             let total = store.sites.with(Vec::len) + 1;
             if dy != 0 && total > 0 {
@@ -820,9 +870,22 @@ impl TvFocus {
 
             // --- SETTINGS ---
             TvZone::SettingsList => {
-                const SETTINGS_TOTAL: usize = 5;
-                if dy != 0 {
-                    let next = step_clamped(self.settings_idx.get_untracked(), dy, SETTINGS_TOTAL);
+                const SETTINGS_TOTAL: usize = 8;
+                let cur = self.settings_idx.get_untracked();
+                if cur == 4 && dx != 0 {
+                    let cur_route = store.update_prefs.with(|p| p.download_route);
+                    let pos = UpdateDownloadRoute::ALL
+                        .iter()
+                        .position(|&r| r == cur_route)
+                        .unwrap_or(0);
+                    let next_pos = step_clamped(pos, dx, UpdateDownloadRoute::ALL.len());
+                    if next_pos != pos {
+                        store.set_update_download_route(UpdateDownloadRoute::ALL[next_pos]);
+                    }
+                } else if cur == 5 && dx != 0 {
+                    store.set_live_auto_play(dx > 0);
+                } else if dy != 0 {
+                    let next = step_clamped(cur, dy, SETTINGS_TOTAL);
                     self.settings_idx.set(next);
                     store.tv_row_focus_index.set(next);
                 }
@@ -850,6 +913,10 @@ impl TvFocus {
 
     pub fn activate(&self, store: AppStore) {
         // 1. Modals
+        if store.update_modal_open.get_untracked() {
+            self.activate_update_modal_item(store, self.update_modal_idx.get_untracked());
+            return;
+        }
         if store.tv_site_picker_open.get_untracked() {
             let idx = self.site_picker_idx.get_untracked();
             let sites = store.sites.get_untracked();
@@ -1086,8 +1153,7 @@ impl TvFocus {
                     .with(|c| c.as_ref().map(|ch| ch.urls.len()).unwrap_or(0));
                 let idx = self.live_epg_idx.get_untracked();
                 if idx < line_count {
-                    let cur = store.tv_live_line_index.get_untracked() as isize;
-                    store.step_live_line(idx as isize - cur);
+                    store.switch_live_line_to(idx);
                 } else {
                     store.probe_active_live_channel();
                 }
@@ -1141,6 +1207,7 @@ impl TvFocus {
             1 => {
                 // 直播
                 store.navigate(Route::Live);
+                store.ensure_live_session_started();
                 self.sync_route_focus(store, &Route::Live);
             }
             2 => {
@@ -1267,13 +1334,87 @@ impl TvFocus {
         }
     }
 
+    pub fn activate_update_modal_item(&self, store: AppStore, idx: usize) {
+        self.update_modal_idx.set(idx);
+        match idx {
+            0..=2 => {
+                if let Some(&route) = UpdateDownloadRoute::ALL.get(idx) {
+                    store.set_update_download_route(route);
+                }
+            }
+            3 => {
+                if store.is_update_download_active() {
+                    store.cancel_update_download();
+                } else if store.update_download_progress.with(|p| {
+                    p.as_ref().is_some_and(|x| {
+                        x.state == UpdateDownloadState::Completed && x.verified_sha256.is_some()
+                    })
+                }) {
+                    store.open_downloaded_update();
+                } else if store.update_download_progress.with(|p| {
+                    p.as_ref().is_some_and(|x| {
+                        x.state == UpdateDownloadState::Completed && x.verified_sha256.is_none()
+                    })
+                }) {
+                    store.open_update_release_page();
+                } else if store.update_error.with(Option::is_some) {
+                    if !store.update_checking.get_untracked() {
+                        store.check_for_updates(true);
+                    }
+                } else if store.update_check_result.with(|r| {
+                    r.as_ref()
+                        .is_some_and(|x| x.has_update && x.can_direct_download && x.asset.is_some())
+                }) {
+                    store.start_update_download();
+                } else if store
+                    .update_check_result
+                    .with(|r| r.as_ref().is_some_and(|x| x.has_update))
+                {
+                    store.open_update_release_page();
+                } else if !store.update_checking.get_untracked() {
+                    store.check_for_updates(true);
+                }
+            }
+            4 => {
+                if store.is_update_download_active() {
+                    self.close_update_modal(store);
+                } else if store.update_download_progress.with(|p| {
+                    p.as_ref()
+                        .is_some_and(|x| x.state == UpdateDownloadState::Completed)
+                }) {
+                    store.reveal_downloaded_update();
+                } else if store
+                    .update_check_result
+                    .with(|r| r.as_ref().is_some_and(|x| x.has_update))
+                {
+                    store.skip_latest_update_version();
+                    self.restore_after_modal(store);
+                } else {
+                    store.open_update_release_page();
+                }
+            }
+            _ => self.close_update_modal(store),
+        }
+    }
+
     pub fn activate_settings_item(&self, store: AppStore, idx: usize) {
         self.settings_idx.set(idx);
         match idx {
             0 => self.open_push_modal(store),
             1 => self.open_repo_modal(store),
             2 => store.load_demo_subscription(),
-            3 => store.export_logs(),
+            3 => self.open_update_modal(store),
+            4 => {
+                let cur = store.update_prefs.with(|p| p.download_route);
+                let pos = UpdateDownloadRoute::ALL
+                    .iter()
+                    .position(|&r| r == cur)
+                    .unwrap_or(0);
+                let next = UpdateDownloadRoute::ALL[(pos + 1) % UpdateDownloadRoute::ALL.len()];
+                store.set_update_download_route(next);
+            }
+            5 => store.set_live_auto_play(!store.live_auto_play.get_untracked()),
+            6 => store.export_logs(),
             _ => {
                 store.go_back();
                 let now = store.route.get_untracked();
@@ -1288,6 +1429,10 @@ impl TvFocus {
 
     /// Handles Back key press. Returns `true` if consumed internally, or `false` if OS may exit.
     pub fn handle_system_back(&self, store: AppStore) -> bool {
+        if store.update_modal_open.get_untracked() {
+            self.close_update_modal(store);
+            return true;
+        }
         if store.tv_site_picker_open.get_untracked() {
             self.close_site_picker(store);
             return true;

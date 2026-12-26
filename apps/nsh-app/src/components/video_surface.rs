@@ -40,6 +40,16 @@ fn effective_video_url(store: AppStore) -> String {
 /// Mounts the hardware-accelerated native `video()` surface bound to `store.player_stream_url`.
 /// Callers MUST place this inside a persistent container (never inside a layout-switching `dynamic`).
 pub fn native_video_surface(store: AppStore) -> impl IntoElement {
+    native_video_surface_scoped(store, false)
+}
+
+/// Live-scoped native `video()` surface that ONLY mounts when `store.player_is_live` is `true`,
+/// ensuring entering Live with `live_auto_play == false` never shows a stale VOD frame in standby.
+pub fn native_video_surface_live(store: AppStore) -> impl IntoElement {
+    native_video_surface_scoped(store, true)
+}
+
+fn native_video_surface_scoped(store: AppStore, require_live: bool) -> impl IntoElement {
     let mount_gen = store.next_video_host_mount_gen();
 
     let has_video = move || {
@@ -47,6 +57,9 @@ pub fn native_video_surface(store: AppStore) -> impl IntoElement {
             return false;
         }
         if store.player_backend_name.with(|b| b == "libmpv") {
+            return false;
+        }
+        if require_live && !store.player_is_live.get() {
             return false;
         }
         let url = effective_video_url(store);
@@ -100,4 +113,168 @@ pub fn native_video_surface(store: AppStore) -> impl IntoElement {
                     store.on_native_video_error(msg);
                 })
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use core_player::PlayerState;
+    use nsh_core::{EventKind, EventPayload, MountItem, NativeProps, NodeId, ViewKind, prelude::*};
+    use nsh_engine::{App as EngineApp, EngineConfig, Root};
+
+    use super::native_video_surface;
+    use crate::state::AppStore;
+
+    #[component]
+    fn NonHeadlessVideoHarness() -> impl IntoElement {
+        let store = AppStore::new();
+        store.is_headless_runtime.set(false);
+        store.player_backend_name.set("avplayer".to_string());
+        store.player_user_paused.set(false);
+        store.player_state.set(PlayerState::Playing);
+        store
+            .player_proxy_url
+            .set("http://127.0.0.1:19999/stream/s1/playlist.m3u8".to_string());
+
+        view()
+            .w(px(390.0))
+            .h(px(400.0))
+            .child(
+                view()
+                    .relative()
+                    .w(px(390.0))
+                    .h(px(219.0))
+                    .child(native_video_surface(store)),
+            )
+            .child(text("swap-stream").on_press(move || {
+                store
+                    .player_proxy_url
+                    .set("http://127.0.0.1:19999/stream/s2/playlist.m3u8".to_string());
+            }))
+            .child(text("pause-stream").on_press(move || {
+                store.player_user_paused.set(true);
+            }))
+    }
+
+    #[test]
+    fn non_headless_native_video_surface_mounts_with_frame_and_updates_in_place() {
+        let (engine, batches) = nsh_testing::start(EngineConfig::new(EngineApp::Rust(Root::of::<
+            NonHeadlessVideoHarness,
+        >())))
+        .expect("start nsh engine");
+
+        let drain_batches = |first_wait: Duration| -> Vec<MountItem> {
+            let mut items = Vec::new();
+            if let Ok(b) = batches.recv_timeout(first_wait) {
+                items.extend(b.items);
+            }
+            while let Ok(b) = batches.recv_timeout(Duration::from_millis(80)) {
+                items.extend(b.items);
+            }
+            items
+        };
+
+        let initial = drain_batches(Duration::from_secs(3));
+        let mut video_id: Option<NodeId> = None;
+        let mut swap_id: Option<NodeId> = None;
+        let mut pause_id: Option<NodeId> = None;
+        let mut video_frame: Option<(f32, f32)> = None;
+        let mut video_props = None;
+
+        for item in &initial {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Video,
+                } => video_id = Some(*id),
+                MountItem::Text { id, text, .. } if text.text == "swap-stream" => {
+                    swap_id = Some(*id);
+                }
+                MountItem::Text { id, text, .. } if text.text == "pause-stream" => {
+                    pause_id = Some(*id);
+                }
+                MountItem::Frame { id, frame } if Some(*id) == video_id => {
+                    video_frame = Some((frame.size.width.0, frame.size.height.0));
+                }
+                MountItem::NativeProps {
+                    id,
+                    props: NativeProps::Video(p),
+                } if Some(*id) == video_id => {
+                    video_props = Some(p.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let vid = video_id.expect("ViewKind::Video must be created when non-headless");
+        let (w, h) = video_frame.expect("Video view must receive a non-zero layout Frame");
+        assert!(
+            w >= 389.0 && h >= 218.0,
+            "expected 390x219 video stage frame, got {w}x{h}"
+        );
+        let props1 = video_props.expect("Video must receive initial VideoProps");
+        assert_eq!(
+            props1.source.as_deref(),
+            Some("http://127.0.0.1:19999/stream/s1/playlist.m3u8")
+        );
+        assert!(
+            !props1.paused,
+            "initial video must start unpaused when Playing & !player_user_paused"
+        );
+
+        // Swap stream URL in-place -> MUST update NativeProps on the SAME Video NodeId without Delete!
+        engine.control().dispatch_event(
+            swap_id.expect("swap button"),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        let after_swap = drain_batches(Duration::from_secs(2));
+        let mut deleted_video = false;
+        let mut recreated_video = false;
+        let mut props2 = None;
+        for item in &after_swap {
+            match item {
+                MountItem::Delete { id } if *id == vid => deleted_video = true,
+                MountItem::Create {
+                    kind: ViewKind::Video,
+                    ..
+                } => recreated_video = true,
+                MountItem::NativeProps {
+                    id,
+                    props: NativeProps::Video(p),
+                } if *id == vid => props2 = Some(p.clone()),
+                _ => {}
+            }
+        }
+        assert!(
+            !deleted_video && !recreated_video,
+            "swapping stream URL must NOT destroy/recreate ViewKind::Video"
+        );
+        let props2 = props2.expect("same Video node must receive updated VideoProps on URL swap");
+        assert_eq!(
+            props2.source.as_deref(),
+            Some("http://127.0.0.1:19999/stream/s2/playlist.m3u8")
+        );
+        assert!(!props2.paused);
+
+        // Pause -> MUST set paused = true on the SAME Video NodeId
+        engine.control().dispatch_event(
+            pause_id.expect("pause button"),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        let after_pause = drain_batches(Duration::from_secs(2));
+        let props3 = after_pause.iter().find_map(|item| match item {
+            MountItem::NativeProps {
+                id,
+                props: NativeProps::Video(p),
+            } if *id == vid => Some(p.clone()),
+            _ => None,
+        });
+        assert!(
+            props3.expect("VideoProps on pause").paused,
+            "toggling player_user_paused must pause native Video"
+        );
+    }
 }

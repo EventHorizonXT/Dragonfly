@@ -14,12 +14,13 @@ pub mod search;
 
 use nsh_base::{button, theme};
 use nsh_core::LiveRegion;
+use nsh_core::element::screen;
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::poster_context_menu_overlay;
-use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal};
+use crate::components::{cloud_qr_login_modal, jar_qr_auth_modal, update_modal};
 use crate::design::{
     ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass,
     cinema_backdrop_layer, hit_slop_touch, inner_radius,
@@ -34,6 +35,79 @@ pub fn is_ipad_top_tabs_layout(w: f32, h: f32) -> bool {
 }
 
 /// Renders the complete Mobile & iPad shell (iOS / iPadOS / Android / manual `"mobile"` override).
+/// Shell-independent iOS hardware orientation & status-bar controller (H10/H11):
+/// 1) In landscape fullscreen: forces true hardware `LandscapeLeft` / `LandscapeRight` even when
+///    iOS Portrait Orientation Lock is enabled, hiding the status bar.
+/// 2) On fullscreen exit (`mobile_portrait_restore_active == true`): explicitly requests
+///    `Orientation::Portrait` + visible status bar until portrait geometry is confirmed, even if
+///    the user exited via route navigation, shortcut, or layout override switch.
+pub fn ios_orientation_guard_overlay(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let is_ios = cfg!(target_os = "ios")
+            || matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios));
+        if !is_ios {
+            return None;
+        }
+        let is_media = matches!(store.route.get(), Route::Player | Route::Live);
+        let landscape = store.mobile_landscape.get();
+        let restore_active = store.mobile_portrait_restore_active.get();
+        if is_media && landscape {
+            let side = match store.mobile_landscape_side.get() {
+                2 => 2u8,
+                _ => 1u8,
+            };
+            let orientation = if side == 2 {
+                Orientation::LandscapeRight
+            } else {
+                Orientation::LandscapeLeft
+            };
+            return Some(
+                nsh_core::element::stack()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .overflow_hidden()
+                    .opacity(0.0)
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        screen()
+                            .test_id(&format!("ios-landscape-orientation-guard-{side}"))
+                            .header_visible(false)
+                            .content_background(false)
+                            .supported_orientations([orientation])
+                            .status_bar(StatusBarSetting::default().hidden(true).animated(true))
+                            .pointer_events(PointerEvents::None),
+                    ),
+            );
+        }
+        if restore_active {
+            return Some(
+                nsh_core::element::stack()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .overflow_hidden()
+                    .opacity(0.0)
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        screen()
+                            .test_id("ios-portrait-restore-guard")
+                            .header_visible(false)
+                            .content_background(false)
+                            .supported_orientations([Orientation::Portrait])
+                            .status_bar(StatusBarSetting::default().hidden(false).animated(true))
+                            .pointer_events(PointerEvents::None),
+                    ),
+            );
+        }
+        None
+    })
+}
+
 pub fn mobile_shell(store: AppStore) -> impl IntoElement {
     let is_ipad_top_tabs = signal(false);
 
@@ -89,7 +163,7 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
                     store.refresh_library();
                     store.refresh_logs();
                 }
-                store.mobile_landscape.set(false);
+                store.set_mobile_landscape(false);
                 store.navigate_root(rt_target.clone());
             }
         });
@@ -101,6 +175,10 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
             ..kb_opts
         },
         move |_| {
+            if store.update_modal_open.get_untracked() {
+                store.close_update_modal();
+                return;
+            }
             if store.cloud_qr_modal.with(Option::is_some) {
                 store.close_cloud_qr_login();
                 return;
@@ -138,6 +216,10 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
     );
 
     on_back_press(move || {
+        if store.update_modal_open.get_untracked() {
+            store.close_update_modal();
+            return true;
+        }
         if store.cloud_qr_modal.with(Option::is_some) {
             store.close_cloud_qr_login();
             return true;
@@ -191,7 +273,7 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
             return true;
         }
         if store.mobile_landscape.get_untracked() {
-            store.mobile_landscape.set(false);
+            store.set_mobile_landscape(false);
             return true;
         }
         let cur = store.route.get_untracked();
@@ -252,6 +334,7 @@ pub fn mobile_shell(store: AppStore) -> impl IntoElement {
         .child(repo_modal::mobile_repo_modal(store))
         .child(cloud_qr_login_modal(store))
         .child(jar_qr_auth_modal(store))
+        .child(update_modal(store))
         .child(mobile_confirm_clear_dialog(store))
         .child(mobile_confirm_delete_item_dialog(store))
 }
@@ -265,6 +348,7 @@ pub fn is_mobile_dock_visible(store: AppStore) -> bool {
     !is_landscape_media
         && !kb_open
         && !store.repo_modal_open.get()
+        && !store.update_modal_open.get()
         && !store.mobile_site_picker_open.get()
         && !matches!(route, Route::Player | Route::Detail { .. })
 }

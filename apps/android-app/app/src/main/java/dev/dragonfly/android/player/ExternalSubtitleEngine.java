@@ -7,6 +7,7 @@ import android.os.Looper;
 
 import androidx.annotation.Nullable;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -34,6 +35,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import dev.dragonfly.android.core.HttpClients;
 import dev.dragonfly.android.core.LocalProxyServer;
@@ -123,30 +127,39 @@ public final class ExternalSubtitleEngine {
          * semantics so adjacent cues sharing an exact timestamp boundary never double-flash.
          */
         public String activeTextAt(long posMs) {
+            return activeTextAt(posMs, 0L);
+        }
+
+        /**
+         * Returns active subtitle line(s) at {@code posMs} shifted by {@code offsetMs}
+         * ({@code offsetMs > 0} delays display; {@code offsetMs < 0} shows subtitles earlier).
+         */
+        public String activeTextAt(long posMs, long offsetMs) {
             int n = cues.size();
-            if (n == 0 || posMs < 0L) return "";
+            long queryMs = posMs - offsetMs;
+            if (n == 0 || queryMs < 0L) return "";
             int lo = 0;
             int hi = n - 1;
             int idx = -1;
             while (lo <= hi) {
                 int mid = (lo + hi) >>> 1;
-                if (cues.get(mid).startMs <= posMs) {
+                if (cues.get(mid).startMs <= queryMs) {
                     idx = mid;
                     lo = mid + 1;
                 } else {
                     hi = mid - 1;
                 }
             }
-            if (idx < 0 || prefixMaxEndMs[idx] <= posMs) {
+            if (idx < 0 || prefixMaxEndMs[idx] <= queryMs) {
                 return "";
             }
             List<String> matched = null;
             for (int i = idx; i >= 0; i--) {
-                if (prefixMaxEndMs[i] <= posMs) {
+                if (prefixMaxEndMs[i] <= queryMs) {
                     break;
                 }
                 Cue c = cues.get(i);
-                if (posMs >= c.startMs && posMs < c.endMs && !c.text.isEmpty()) {
+                if (queryMs >= c.startMs && queryMs < c.endMs && !c.text.isEmpty()) {
                     if (matched == null) matched = new ArrayList<>(3);
                     matched.add(c.text);
                     if (matched.size() >= 3) break;
@@ -273,7 +286,10 @@ public final class ExternalSubtitleEngine {
                 }
             }
         }
-        out.put("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : HttpClients.TVBOX_UA);
+        String defaultUa = (subtitleUrl != null && subtitleUrl.toLowerCase(Locale.ROOT).contains("opensubtitles.org"))
+                ? "VLSub 0.11.1"
+                : HttpClients.TVBOX_UA;
+        out.put("User-Agent", (userAgent != null && !userAgent.isEmpty()) ? userAgent : defaultUa);
         return out;
     }
 
@@ -406,7 +422,7 @@ public final class ExternalSubtitleEngine {
                     bytes = readLocalBytes(appCtx, url, cancelled);
                 }
                 if (cancelled.get()) return;
-                String decoded = decodeBytes(bytes);
+                String decoded = decodeBytesChecked(bytes);
                 CueTrack track = parse(decoded);
                 if (track.isEmpty()) {
                     // Never poison the cache with empty / HTML error pages
@@ -532,11 +548,32 @@ public final class ExternalSubtitleEngine {
         return out.toByteArray();
     }
 
+    public static final class PayloadTooLargeException extends IOException {
+        public PayloadTooLargeException(String message) {
+            super(message);
+        }
+    }
+
     /**
-     * Decodes raw subtitle bytes supporting UTF-8 (with/without BOM), UTF-16LE/BE BOM,
+     * Transparently unpacks GZIP (`.gz`) or ZIP (`.zip`, choosing the best Chinese/ASS/SRT/VTT entry)
+     * and decodes raw subtitle bytes supporting UTF-8 (with/without BOM), UTF-16LE/BE BOM,
      * and Chinese GB18030 / GBK legacy encodings cleanly without mojibake.
      */
-    public static String decodeBytes(byte[] bytes) {
+    public static String decodeBytes(byte[] rawBytes) {
+        try {
+            return decodeBytesChecked(rawBytes);
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+    }
+
+    /** H13: Strict bounded archive decompression & text decode propagating cap+1 overflow cleanly. */
+    public static String decodeBytesChecked(byte[] rawBytes) throws IOException {
+        if (rawBytes == null || rawBytes.length == 0) return "";
+        if (rawBytes.length > MAX_SUBTITLE_BYTES) {
+            throw new PayloadTooLargeException("字幕文件过大（超过 8MB）");
+        }
+        byte[] bytes = unpackArchiveIfNeeded(rawBytes);
         if (bytes == null || bytes.length == 0) return "";
         if (bytes.length >= 3
                 && (bytes[0] & 0xFF) == 0xEF
@@ -570,6 +607,75 @@ public final class ExternalSubtitleEngine {
             }
         }
         return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] unpackArchiveIfNeeded(byte[] raw) throws IOException {
+        if (raw.length >= 2 && (raw[0] & 0xFF) == 0x1F && (raw[1] & 0xFF) == 0x8B) {
+            try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(raw))) {
+                byte[] out = readBoundedNoCancel(gis);
+                if (out.length > 0) return out;
+            } catch (PayloadTooLargeException overflow) {
+                throw overflow;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (raw.length >= 4
+                && raw[0] == 'P' && raw[1] == 'K'
+                && (raw[2] & 0xFF) == 0x03 && (raw[3] & 0xFF) == 0x04) {
+            try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(raw))) {
+                ZipEntry entry;
+                int bestScore = 0;
+                byte[] bestBytes = null;
+                int entriesSeen = 0;
+                while ((entry = zis.getNextEntry()) != null && entriesSeen++ < 128) {
+                    if (entry.isDirectory()) continue;
+                    int score = scoreZipEntryName(entry.getName());
+                    if (score > bestScore) {
+                        byte[] candidate = readBoundedNoCancel(zis);
+                        if (candidate.length > 0) {
+                            bestScore = score;
+                            bestBytes = candidate;
+                        }
+                    }
+                }
+                if (bestBytes != null) return bestBytes;
+            } catch (PayloadTooLargeException overflow) {
+                throw overflow;
+            } catch (Throwable ignored) {
+            }
+        }
+        return raw;
+    }
+
+    private static byte[] readBoundedNoCancel(InputStream is) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(16 * 1024);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            total += n;
+            // H13: Explicitly reject cap+1 overflow instead of truncating archives into partial cues!
+            if (total > MAX_SUBTITLE_BYTES) {
+                throw new PayloadTooLargeException("解压后字幕体积超过 8MB 安全上限");
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static int scoreZipEntryName(String name) {
+        if (name == null) return 0;
+        String low = name.toLowerCase(Locale.ROOT);
+        if (low.startsWith("__macosx/") || low.endsWith("/")) return 0;
+        int base;
+        if (low.endsWith(".ass") || low.endsWith(".ssa")) base = 40;
+        else if (low.endsWith(".srt")) base = 35;
+        else if (low.endsWith(".vtt")) base = 30;
+        else return 0;
+        if (low.contains("chs") || low.contains("简体") || low.contains("简中") || low.contains("zh-cn")) base += 30;
+        else if (low.contains("双语") || low.contains("中英") || low.contains("zh") || low.contains("chi")) base += 22;
+        else if (low.contains("cht") || low.contains("繁") || low.contains("zh-tw")) base += 15;
+        return base;
     }
 
     /** Parses SRT, WebVTT, or ASS/SSA subtitle text into a sorted, queryable {@link CueTrack}. */

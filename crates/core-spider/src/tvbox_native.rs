@@ -868,6 +868,7 @@ impl SpiderEngine for AppYsV2Spider {
                     url: raw_ep.to_string(),
                     headers: self.site.headers.clone(),
                     subtitles: Vec::new(),
+                    danmaku: Vec::new(),
                     is_live: false,
                 });
             }
@@ -876,6 +877,7 @@ impl SpiderEngine for AppYsV2Spider {
             url: trimmed.to_string(),
             headers: self.site.headers.clone(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -1210,6 +1212,7 @@ impl SpiderEngine for AppGetSpider {
                     url: raw_ep.to_string(),
                     headers: self.site.headers.clone(),
                     subtitles: Vec::new(),
+                    danmaku: Vec::new(),
                     is_live: false,
                 });
             }
@@ -1218,6 +1221,7 @@ impl SpiderEngine for AppGetSpider {
             url: trimmed.to_string(),
             headers: self.site.headers.clone(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -1741,6 +1745,7 @@ impl SpiderEngine for XbpqSpider {
                 url: trimmed.to_string(),
                 headers: rule.headers,
                 subtitles: Vec::new(),
+                danmaku: Vec::new(),
                 is_live: false,
             });
         }
@@ -1764,6 +1769,7 @@ impl SpiderEngine for XbpqSpider {
                                     url: resolved,
                                     headers: rule.headers,
                                     subtitles: Vec::new(),
+                                    danmaku: Vec::new(),
                                     is_live: false,
                                 });
                             }
@@ -1777,6 +1783,7 @@ impl SpiderEngine for XbpqSpider {
                             url: sniffed,
                             headers: hdrs,
                             subtitles: Vec::new(),
+                            danmaku: Vec::new(),
                             is_live: false,
                         });
                     }
@@ -1787,6 +1794,7 @@ impl SpiderEngine for XbpqSpider {
             url: trimmed.to_string(),
             headers: rule.headers,
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -2163,6 +2171,7 @@ impl SpiderEngine for XyqHikerSpider {
                 url: trimmed.to_string(),
                 headers: self.site.headers.clone(),
                 subtitles: Vec::new(),
+                danmaku: Vec::new(),
                 is_live: false,
             });
         }
@@ -2179,6 +2188,7 @@ impl SpiderEngine for XyqHikerSpider {
                             url: sniffed,
                             headers: hdrs,
                             subtitles: Vec::new(),
+                            danmaku: Vec::new(),
                             is_live: false,
                         });
                     }
@@ -2189,6 +2199,7 @@ impl SpiderEngine for XyqHikerSpider {
             url: trimmed.to_string(),
             headers: self.site.headers.clone(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -2439,10 +2450,19 @@ impl SpiderEngine for BiliSpider {
                         .into(),
                 });
             }
+            let danmaku = if !cid.is_empty() {
+                vec![core_model::DanmakuSource {
+                    name: "B站弹幕".to_string(),
+                    url: format!("https://comment.bilibili.com/{cid}.xml"),
+                }]
+            } else {
+                Vec::new()
+            };
             return Ok(PlayableStream {
                 url: stream_url,
                 headers: hdrs,
                 subtitles: Vec::new(),
+                danmaku,
                 is_live: false,
             });
         }
@@ -2450,6 +2470,7 @@ impl SpiderEngine for BiliSpider {
             url: url.trim().to_string(),
             headers: self.bili_headers(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -2891,6 +2912,7 @@ impl SpiderEngine for AlistSpider {
                         url: raw_url,
                         headers: HashMap::new(),
                         subtitles: Vec::new(),
+                        danmaku: Vec::new(),
                         is_live: false,
                     });
                 }
@@ -2900,6 +2922,7 @@ impl SpiderEngine for AlistSpider {
             url: trimmed.to_string(),
             headers: HashMap::new(),
             subtitles: Vec::new(),
+            danmaku: Vec::new(),
             is_live: false,
         })
     }
@@ -3000,10 +3023,22 @@ async fn resolve_play_via_parses_forced(
                     }
                 }
             }
+            let mut danmaku = Vec::new();
+            for dkey in ["danmaku", "danmu", "dm"] {
+                if let Some(s) = val.get(dkey).and_then(|v| v.as_str()).map(str::trim) {
+                    if s.starts_with("http://") || s.starts_with("https://") {
+                        danmaku.push(core_model::DanmakuSource {
+                            name: "解析弹幕".to_string(),
+                            url: s.to_string(),
+                        });
+                    }
+                }
+            }
             return Some(PlayableStream {
                 url: stream_url,
                 headers,
                 subtitles: Vec::new(),
+                danmaku,
                 is_live: false,
             });
         }

@@ -12,7 +12,7 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{TvIcon, tv_icon};
 use crate::components::media_art::format_epg_time_range;
-use crate::components::native_video_surface;
+use crate::components::native_video_surface_live;
 use crate::state::AppStore;
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
@@ -24,7 +24,7 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
         .flex_1()
         .bg(rgb(0x04060a))
         .justify_between()
-        .child(native_video_surface(store))
+        .child(native_video_surface_live(store))
         // Top Status Row: LIVE pill + live clock & numeric digit zap HUD
         .child(
             view()
@@ -145,6 +145,30 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .tabular_nums()
                         .text_color(rgb(0x94a3b8)),
                     )
+                    // M04: Clear TV standby instruction + clickable Play CTA when live_auto_play is off
+                    .child(when(
+                        move || {
+                            !store.player_is_live.get()
+                                && store.active_live_channel.with(Option::is_some)
+                        },
+                        move || {
+                            view()
+                                .test_id("tv-live-standby-cta")
+                                .mt(px(8.0))
+                                .px(px(22.0))
+                                .py(px(11.0))
+                                .rounded(px(12.0))
+                                .bg(rgb(0x4a9eff))
+                                .cursor_pointer()
+                                .on_press(move || store.play_active_live_channel())
+                                .child(
+                                    text("按 空格/播放键 立即起播 · 按 OK 打开频道列表")
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x06111e)),
+                                )
+                        },
+                    ))
             },
         ))
         // Timed FongMi Bottom Info Card (auto-hides after 4s or when drawer is open)
@@ -642,8 +666,7 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     }
                                 })
                                 .on_press(move || {
-                                    let cur = store.tv_live_line_index.get_untracked() as isize;
-                                    store.step_live_line(idx as isize - cur);
+                                    store.switch_live_line_to(idx);
                                 })
                                 .child(
                                     text(format!("高清线路 {}", idx + 1))

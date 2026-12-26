@@ -51,9 +51,17 @@ char *omnibox_proxy_image(const char *url);
 
 char *omnibox_get_kv(const char *key);
 char *omnibox_set_kv(const char *key, const char *value);
+char *omnibox_set_kv_batch(const char *entries_json);
 char *omnibox_set_remote_jar_bridge(const char *url, const char *pin);
 char *omnibox_sync_webdav(const char *config_json, const char *device_id);
 char *omnibox_export_logs(uint32_t limit);
+
+char *omnibox_update_get_prefs(void);
+char *omnibox_update_set_prefs(const char *prefs_json);
+char *omnibox_update_check(const char *current_version, uint64_t build_code, const char *platform, const char *route_override);
+char *omnibox_update_start_download(const char *asset_json, const char *dest_dir, const char *route_override);
+char *omnibox_update_poll_download(uint64_t task_id);
+char *omnibox_update_cancel_download(uint64_t task_id);
 
 #ifdef __cplusplus
 }
