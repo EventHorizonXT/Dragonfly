@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "26.12.25"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 authors = ["Dragonfly Contributors"]
 
 [workspace.dependencies]
