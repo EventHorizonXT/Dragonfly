@@ -15,10 +15,11 @@ use crate::design::Motion;
 use crate::state::AppStore;
 
 use super::focus::{
-    EPISODE_RANGE_SIZE, TvFocus, TvZone, active_play_flag, episode_at_active_source,
+    EPISODE_RANGE_SIZE, TvFocus, TvZone, active_play_flag, compute_grid_cols,
     episode_range_count, tv_focus_ref, visible_detail_episodes,
 };
 use super::poster::cinema_poster_art_svg;
+use super::tv_safe_insets;
 
 fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -35,25 +36,127 @@ fn strip_html_tags(input: &str) -> String {
 }
 
 pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    let (pad_x, pad_y) = tv_safe_insets(store);
     scroll().flex_1().child(
         view()
             .test_id("tv-detail-scroll")
-            .px(px(36.0))
-            .pt(px(28.0))
-            .pb(px(56.0))
+            .px(px(pad_x))
+            .pt(px(pad_y))
+            .pb(px(pad_y.max(56.0)))
             .gap(px(24.0))
             .child(dynamic(move || {
                 let Some(detail) = store.current_detail.get() else {
+                    // HIG-09: Distinguish loading / error / empty with D-Pad focusable Retry & Back
+                    let err = store.detail_load_error.get();
+                    let is_loading = store.loading.get() && err.is_none();
+                    let retry_focused = move || focus.is(TvZone::DetailError, 0);
+                    let back_focused = move || focus.is(TvZone::DetailError, 1);
+                    let r_retry = tv_focus_ref(retry_focused);
+                    let r_back = tv_focus_ref(back_focused);
+
+                    let heading = if is_loading {
+                        "正在加载影片详情...".to_string()
+                    } else if let Some(ref msg) = err {
+                        format!("详情加载失败：{}", AppStore::humanize_error_message(msg))
+                    } else {
+                        "暂未获取到该影片详情".to_string()
+                    };
+
                     return view()
-                        .p_8()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(tv_icon(TvIcon::Refresh, 22.0, "#4A9EFF"))
+                        .test_id("tv-detail-fallback")
+                        .p(px(32.0))
+                        .rounded(px(18.0))
+                        .bg(rgb(0x131722))
+                        .border_1()
+                        .border_color(if err.is_some() {
+                            rgb(0x7f1d1d)
+                        } else {
+                            rgb(0x232b3e)
+                        })
+                        .gap(px(18.0))
                         .child(
-                            text("正在加载影片详情...")
-                                .text_size(px(18.0))
-                                .text_color(rgb(0x94a3b8)),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(tv_icon(
+                                    TvIcon::Refresh,
+                                    24.0,
+                                    if err.is_some() { "#FCA5A5" } else { "#4A9EFF" },
+                                ))
+                                .child(
+                                    text(heading)
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if err.is_some() {
+                                            rgb(0xfca5a5)
+                                        } else {
+                                            rgb(0xe2e8f0)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(14.0))
+                                .child(
+                                    view()
+                                        .test_id("tv-detail-retry")
+                                        .element_ref(&r_retry)
+                                        .px(px(22.0))
+                                        .py(px(12.0))
+                                        .rounded(px(12.0))
+                                        .cursor_pointer()
+                                        .bg(rgb(0x4a9eff))
+                                        .border_2()
+                                        .border_color(move || {
+                                            if retry_focused() {
+                                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                            } else {
+                                                AdaptiveColor::TRANSPARENT
+                                            }
+                                        })
+                                        .on_press(move || {
+                                            if let crate::router::Route::Detail {
+                                                site_key,
+                                                vod_id,
+                                            } = store.route.get_untracked()
+                                            {
+                                                store.open_detail(site_key, vod_id);
+                                            }
+                                        })
+                                        .child(
+                                            text(if is_loading { "重新加载" } else { "重试加载" })
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0x06111e)),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .test_id("tv-detail-error-back")
+                                        .element_ref(&r_back)
+                                        .px(px(22.0))
+                                        .py(px(12.0))
+                                        .rounded(px(12.0))
+                                        .cursor_pointer()
+                                        .bg(rgb(0x1b2234))
+                                        .border_2()
+                                        .border_color(move || {
+                                            if back_focused() {
+                                                AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                            } else {
+                                                AdaptiveColor::rgb(0x2a354d, 0x2a354d)
+                                            }
+                                        })
+                                        .on_press(move || focus.back(store))
+                                        .child(
+                                            text("返回上页")
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xf1f5f9)),
+                                        ),
+                                ),
                         )
                         .into_element();
                 };
@@ -98,7 +201,8 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                 let act3_ref = tv_focus_ref(move || focus.is(TvZone::DetailActions, 3));
 
                 let ease = Motion::EASE_OUT_STRONG;
-                let dur = Motion::DUR_FAST;
+                let dur = Motion::dur(Motion::DUR_FAST);
+                let reduced = reduce_motion();
 
                 let sources_list = detail.play_sources.clone();
 
@@ -143,17 +247,19 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .transition_transform()
                                     .duration(dur)
                                     .ease_bezier(ease.0, ease.1, ease.2, ease.3)
-                                    .scale(
-                                        move || if preview_focused() { 1.03_f32 } else { 1.0_f32 },
-                                    )
+                                    .scale(move || {
+                                        if preview_focused() && !reduced {
+                                            1.03_f32
+                                        } else {
+                                            1.0_f32
+                                        }
+                                    })
                                     .on_press(move || {
-                                        let resume_idx = store.active_episode_index.get_untracked();
-                                        if let Some((flag, ep)) =
-                                            episode_at_active_source(store, resume_idx)
-                                                .or_else(|| episode_at_active_source(store, 0))
+                                        // HIG-05 + R10-HIG-12: Resolve clamped (flag, actual_idx, ep) together!
+                                        if let Some((flag, actual_idx, ep)) =
+                                            super::focus::resolve_tv_detail_primary_episode(store)
                                         {
-                                            store.play_episode(flag, resume_idx, ep);
-                                            focus.set_zone(store, TvZone::PlayerStage);
+                                            store.play_episode(flag, actual_idx, ep);
                                         }
                                     })
                                     .child(
@@ -281,25 +387,16 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                     .border_color(rgb(0x2a354d))
                                                     .child(
                                                         text(
-                                                            store
-                                                                .sites
-                                                                .with(|list| {
-                                                                    list.iter()
-                                                                        .find(|s| {
-                                                                            s.key
-                                                                                == detail
-                                                                                    .summary
-                                                                                    .site_key
-                                                                        })
-                                                                        .map(|s| s.name.clone())
-                                                                })
-                                                                .unwrap_or_else(|| {
-                                                                    detail.summary.site_key.clone()
-                                                                }),
+                                                            store.sites.with(|list| {
+                                                                crate::components::media_art::friendly_site(
+                                                                    list,
+                                                                    &detail.summary.site_key,
+                                                                )
+                                                            }),
                                                         )
-                                                        .text_xs()
+                                                        .text_size(px(14.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0x94a3b8)),
+                                                        .text_color(rgb(0x98a4bc)),
                                                     ),
                                             ),
                                     )
@@ -374,16 +471,10 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                 "#0B0E14",
                                                 "全屏播放",
                                                 move || {
-                                                    let resume_idx =
-                                                        store.active_episode_index.get_untracked();
-                                                    if let Some((flag, ep)) =
-                                                        episode_at_active_source(store, resume_idx)
-                                                            .or_else(|| {
-                                                                episode_at_active_source(store, 0)
-                                                            })
+                                                    if let Some((flag, actual_idx, ep)) =
+                                                        super::focus::resolve_tv_detail_primary_episode(store)
                                                     {
-                                                        store.play_episode(flag, resume_idx, ep);
-                                                        focus.set_zone(store, TvZone::PlayerStage);
+                                                        store.play_episode(flag, actual_idx, ep);
                                                     }
                                                 },
                                             ))
@@ -652,8 +743,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             })
                                             .on_press(move || {
                                                 focus.detail_src_idx.set(i);
-                                                store.selected_play_flag.set(flag_press.clone());
-                                                store.tv_episode_range_idx.set(0);
+                                                store.select_detail_play_flag(flag_press.clone());
                                                 focus.detail_range_idx.set(0);
                                                 focus.detail_ep_idx.set(0);
                                             })
@@ -744,7 +834,7 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                         })
                                         .on_press(move || {
                                             focus.detail_range_idx.set(r_idx);
-                                            store.tv_episode_range_idx.set(r_idx);
+                                            store.select_detail_episode_range(r_idx);
                                             focus.detail_ep_idx.set(0);
                                         })
                                         .child(
@@ -790,6 +880,13 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .flex_row()
                                     .flex_wrap()
                                     .gap(px(16.0))
+                                    // HIG-12: Measure live column count for exact D-Pad Up/Down stepping
+                                    .on_layout(move |bounds: &Bounds<Points>| {
+                                        let cols = compute_grid_cols(bounds.size.width.0, 186.0, 16.0);
+                                        if store.tv_grid_cols_episodes.get_untracked() != cols {
+                                            store.tv_grid_cols_episodes.set(cols);
+                                        }
+                                    })
                                     .children(episodes.into_iter().enumerate().map(
                                         move |(vis_i, (real_idx, ep))| {
                                             let is_focused =
@@ -839,7 +936,6 @@ pub fn tv_detail_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         real_idx,
                                                         ep.clone(),
                                                     );
-                                                    focus.set_zone(store, TvZone::PlayerStage);
                                                 })
                                                 .child(
                                                     text(ep_name)

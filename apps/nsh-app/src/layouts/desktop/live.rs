@@ -22,8 +22,12 @@ use crate::design::{
 use crate::layouts::desktop::desktop_content_width;
 use crate::state::{AppStore, LIVE_FAVORITES_GROUP};
 
-fn live_overlay_sidebar(store: AppStore) -> bool {
+pub(crate) fn live_overlay_sidebar(store: AppStore) -> bool {
     store.player_fullscreen.get() || store.desktop_window_width.get() < 960.0
+}
+
+pub(crate) fn live_overlay_sidebar_untracked(store: AppStore) -> bool {
+    store.player_fullscreen.get_untracked() || store.desktop_window_width.get_untracked() < 960.0
 }
 
 fn live_stage_height(store: AppStore) -> f32 {
@@ -503,20 +507,27 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                                 })),
                         ),
                 )
+                // HIG-60: Separate standby / paused overlay from transient buffering so short buffers
+                // never flash the centered standby card.
                 .child(when(
                     move || {
+                        let is_live_active = store.player_is_live.get();
+                        let st = store.player_state.get();
                         store.is_headless_runtime.get()
-                            || !store.player_is_live.get()
-                            || !matches!(store.player_state.get(), PlayerState::Playing)
+                            || !is_live_active
+                            || matches!(st, PlayerState::Paused | PlayerState::Error(_) | PlayerState::Idle)
                             || store.active_live_channel.with(Option::is_none)
                     },
                     move || {
                         dynamic(move || {
                             let is_live_active = store.player_is_live.get();
+                            let st = store.player_state.get();
                             let ch_name = store
                                 .active_live_channel
                                 .with(|c| c.as_ref().map(|ch| ch.name.clone()));
                             let show_standby_cta = !is_live_active && ch_name.is_some();
+                            let show_resume_cta =
+                                is_live_active && matches!(st, PlayerState::Paused) && ch_name.is_some();
                             view()
                                 .items_center()
                                 .gap(px(12.0))
@@ -564,8 +575,63 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                                                 .text_color(rgba(0xffffffa8)),
                                         )
                                 }))
-                                .into_element()
+                                .child(show_resume_cta.then(|| {
+                                    button()
+                                        .test_id("desktop-live-resume-play")
+                                        .accessibility_label("继续播放当前频道")
+                                        .h(px(40.0))
+                                        .px(px(18.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.0))
+                                        .rounded(px(Radius::PILL))
+                                        .bg(rgb(0x4a9eff))
+                                        .cursor_pointer()
+                                        .on_press(move || store.toggle_play_pause())
+                                        .child(app_icon(
+                                            AppIcon::Shared(TvIcon::Play),
+                                            14.0,
+                                            "#06111E",
+                                        ))
+                                        .child(
+                                            text("已暂停 · 点击继续")
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x06111e)),
+                                        )
+                                }))
                         })
+                    },
+                ))
+                // HIG-60 & R2-HIG-12: Non-blocking subtle pill shown ONLY after sustained buffering (>=380ms)
+                // AND while the active live stream is currently in PlayerState::Buffering.
+                .child(when(
+                    move || {
+                        store.player_is_live.get()
+                            && store.player_buffering_visible.get()
+                            && matches!(
+                                store.player_state.get(),
+                                core_player::PlayerState::Buffering
+                            )
+                            && !store.player_stream_url.with(String::is_empty)
+                            && !store.is_headless_runtime.get()
+                    },
+                    move || {
+                        view()
+                            .test_id("desktop-live-buffering-pill")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(Radius::PILL))
+                            .bg(rgba(0x0c111de6))
+                            .border_1()
+                            .border_color(rgba(0xffffff26))
+                            .child(
+                                text("正在缓冲直播流...")
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(white()),
+                            )
                     },
                 ))
                 .child(

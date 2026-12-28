@@ -46,14 +46,14 @@ pub fn mobile_dock(store: AppStore, is_ipad_top_tabs: Signal<bool>) -> impl Into
                 ];
 
                 if top_ipad {
-                    // iPadOS 26 Regular-Width Top Floating Liquid Glass Capsule (horizontal icon + label!)
+                    // iPadOS 26 Regular-Width Top Floating Liquid Glass Capsule (44pt primary tabs — HIG-18!)
                     let capsule = view()
-                        .h(px(46.0))
+                        .h(px(52.0))
                         .p(px(4.0))
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .rounded(px(23.0))
+                        .rounded(px(26.0))
                         .pointer_events(PointerEvents::Auto)
                         .children(tabs.into_iter().map(move |(tid, icon, label, target)| {
                             let nav_key = target.nav_key();
@@ -74,9 +74,9 @@ pub fn mobile_dock(store: AppStore, is_ipad_top_tabs: Signal<bool>) -> impl Into
                                 .test_id(tid)
                                 .accessibility_label(label)
                                 .selected(is_active())
-                                .h(px(38.0))
+                                .h(px(44.0))
                                 .px(px(16.0))
-                                .rounded(px(19.0))
+                                .rounded(px(22.0))
                                 .flex_row()
                                 .items_center()
                                 .justify_center()

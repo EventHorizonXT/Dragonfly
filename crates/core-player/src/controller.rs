@@ -70,6 +70,7 @@ pub struct PlayerController<B: PlayerBackend> {
     reconnect_attempts: u32,
     outro_triggered: bool,
     last_saved_at: Option<Instant>,
+    last_flush_outcome: Option<Result<WatchHistory, (WatchHistory, String)>>,
     save_interval: Duration,
     reconnect_base_delay: Duration,
 }
@@ -89,9 +90,19 @@ impl<B: PlayerBackend> PlayerController<B> {
             reconnect_attempts: 0,
             outro_triggered: false,
             last_saved_at: None,
+            last_flush_outcome: None,
             save_interval: PROGRESS_SAVE_INTERVAL,
             reconnect_base_delay: Duration::from_secs(1),
         }
+    }
+
+    /// R8-HIG-03: Consumes the most recent storage flush outcome produced by `load_vod`,
+    /// `switch_source`, `pause*`, `seek*`, or `on_progress_tick` so callers can keep versioned
+    /// unsaved-history state strictly synchronized with SQLite.
+    pub fn take_last_flush_outcome(
+        &mut self,
+    ) -> Option<Result<WatchHistory, (WatchHistory, String)>> {
+        self.last_flush_outcome.take()
     }
 
     /// Overrides the progress save throttle interval (primarily for deterministic tests).
@@ -128,6 +139,35 @@ impl<B: PlayerBackend> PlayerController<B> {
 
     pub fn position_ms(&self) -> u64 {
         self.position_ms
+    }
+
+    /// R10-HIG-06: Pulls live playback position & duration from native backends (e.g. `libmpv`
+    /// `time-pos` / `duration`) into the controller cache before pause, source switch, or renewal.
+    pub fn sync_live_clock(&mut self) -> (u64, u64) {
+        if let Some(pos) = self.backend.live_position_ms() {
+            self.position_ms = pos;
+        }
+        if let Some(dur) = self.backend.live_duration_ms() {
+            if dur > 0 {
+                self.duration_ms = dur;
+            }
+        }
+        (self.position_ms, self.duration_ms)
+    }
+
+    /// R10-HIG-06: Polls live backend clock (`libmpv`) and triggers throttled watch-history flush
+    /// when a VOD session is actively playing.
+    pub async fn poll_live_backend_clock(&mut self) -> (u64, u64, PlayerState, bool) {
+        self.last_flush_outcome = None;
+        let (pos, dur) = self.sync_live_clock();
+        let st = self.backend.state();
+        let mut flushed = false;
+        if self.session.is_some() && matches!(st, PlayerState::Playing) {
+            if let Ok((saved, _)) = self.on_progress_tick(pos, dur).await {
+                flushed = saved;
+            }
+        }
+        (pos, dur, st, flushed)
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -168,6 +208,7 @@ impl<B: PlayerBackend> PlayerController<B> {
             effective_start = effective_start.min(duration_ms.saturating_sub(1_000));
         }
 
+        self.last_flush_outcome = None;
         self.backend.load(&stream, effective_start)?;
         self.session = Some(session);
         self.current_stream = Some(stream);
@@ -208,11 +249,12 @@ impl<B: PlayerBackend> PlayerController<B> {
         new_episode_name: String,
         new_stream: PlayableStream,
     ) -> Result<u64, AppError> {
-        let resume_pos = self.position_ms;
+        let (resume_pos, _) = self.sync_live_clock();
         let was_paused = matches!(self.backend.state(), PlayerState::Paused);
         let prev_rate = self.rate;
         let prev_stream = self.current_stream.clone();
 
+        self.last_flush_outcome = None;
         if let Err(err) = self.backend.load(&new_stream, resume_pos) {
             if let Some(old) = prev_stream {
                 let _ = self.backend.load(&old, resume_pos);
@@ -261,6 +303,8 @@ impl<B: PlayerBackend> PlayerController<B> {
 
     /// Pauses active playback and flushes VOD progress to storage when exiting a player view.
     pub async fn pause_and_flush(&mut self) -> Result<(), AppError> {
+        self.last_flush_outcome = None;
+        let _ = self.sync_live_clock();
         if matches!(
             self.backend.state(),
             PlayerState::Playing | PlayerState::Buffering
@@ -276,9 +320,25 @@ impl<B: PlayerBackend> PlayerController<B> {
     }
 
     pub async fn pause(&mut self) -> Result<(), AppError> {
+        let _ = self.sync_live_clock();
         self.backend.pause()?;
         self.flush_progress_to_storage().await?;
         Ok(())
+    }
+
+    /// R9-HIG-04 + R10-HIG-06/08: Syncs live backend clock, pauses backend playback, and flushes
+    /// progress to storage ONLY when the backend pause succeeded — returning backend error and
+    /// storage persistence error separately so failed pauses never falsely report saved/paused!
+    pub async fn pause_split(&mut self) -> (Result<(), AppError>, Result<(), AppError>) {
+        self.last_flush_outcome = None;
+        let _ = self.sync_live_clock();
+        let backend_res = self.backend.pause();
+        let flush_res = if backend_res.is_ok() {
+            self.flush_progress_to_storage().await
+        } else {
+            Ok(())
+        };
+        (backend_res, flush_res)
     }
 
     pub async fn toggle_play_pause(&mut self) -> Result<PlayerState, AppError> {
@@ -303,6 +363,27 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.position_ms = clamped;
         self.flush_progress_to_storage().await?;
         Ok(())
+    }
+
+    /// R9-HIG-04: Seeks backend playback and flushes progress to storage, returning seek result
+    /// and storage persistence result separately.
+    pub async fn seek_split(&mut self, pos_ms: u64) -> (Result<u64, AppError>, Result<(), AppError>) {
+        self.last_flush_outcome = None;
+        let clamped = if self.duration_ms > 0 {
+            pos_ms.min(self.duration_ms)
+        } else {
+            pos_ms
+        };
+        let backend_res = self.backend.seek(clamped).map(|()| {
+            self.position_ms = clamped;
+            clamped
+        });
+        let flush_res = if backend_res.is_ok() {
+            self.flush_progress_to_storage().await
+        } else {
+            Ok(())
+        };
+        (backend_res, flush_res)
     }
 
     pub async fn seek_relative(&mut self, delta_ms: i64) -> Result<u64, AppError> {
@@ -354,6 +435,7 @@ impl<B: PlayerBackend> PlayerController<B> {
         position_ms: u64,
         duration_ms: u64,
     ) -> Result<(bool, ProgressAction), AppError> {
+        self.last_flush_outcome = None;
         self.position_ms = position_ms;
         if duration_ms > 0 {
             self.duration_ms = duration_ms;
@@ -388,13 +470,11 @@ impl<B: PlayerBackend> PlayerController<B> {
         Ok((persisted, action))
     }
 
-    /// Immediately writes the current VOD playback progress to SQLite.
-    pub async fn flush_progress_to_storage(&mut self) -> Result<(), AppError> {
-        let (Some(storage), Some(session)) = (&self.storage, &self.session) else {
-            return Ok(());
-        };
-
-        let record = WatchHistory {
+    /// Builds a `WatchHistory` snapshot for the currently active VOD session without mutating storage,
+    /// so UI callers can preserve & retry the exact unsaved position if a flush fails (R6-HIG-08).
+    pub fn snapshot_watch_history(&self) -> Option<WatchHistory> {
+        let session = self.session.as_ref()?;
+        Some(WatchHistory {
             id: media_record_id(&session.site_key, &session.vod_id),
             site_key: session.site_key.clone(),
             vod_id: session.vod_id.clone(),
@@ -408,11 +488,29 @@ impl<B: PlayerBackend> PlayerController<B> {
             intro_skip_ms: session.intro_skip_ms as i64,
             outro_skip_ms: session.outro_skip_ms as i64,
             updated_at: Utc::now().timestamp(),
+        })
+    }
+
+    /// Immediately writes the current VOD playback progress to SQLite and records the outcome
+    /// in `last_flush_outcome` for versioned unsaved-history reconciliation (R8-HIG-03 + R9-HIG-04).
+    pub async fn flush_progress_to_storage(&mut self) -> Result<(), AppError> {
+        let (Some(storage), Some(record)) = (&self.storage, self.snapshot_watch_history()) else {
+            self.last_flush_outcome = None;
+            return Ok(());
         };
 
-        storage.upsert_history(record).await?;
-        self.last_saved_at = Some(Instant::now());
-        Ok(())
+        match storage.upsert_history(record.clone()).await {
+            Ok(()) => {
+                self.last_saved_at = Some(Instant::now());
+                self.last_flush_outcome = Some(Ok(record));
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_flush_outcome = Some(Err((record, msg)));
+                Err(err)
+            }
+        }
     }
 
     /// Handles a stream disconnect with exponential backoff (`base * 2^(attempt-1)`),

@@ -1,19 +1,27 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import router from '@ohos.router';
 import {
+  Episode,
   OmniBoxBridge,
+  PlaySource,
   RepoConfig,
   SiteConfig,
+  SubRepoEntry,
   UpdateCheckResult,
   UpdateDownloadRoute,
   UpdatePreferences,
   VodDetail,
   VodSummary,
   WatchHistory,
+  formatDurationMs,
+  humanizeHarmonyError,
+  isSameEpisodeName,
+  matchEpisodeIndexForSource,
 } from '../bridge/OmniBoxBridge';
 import { NocturneColors, NocturneRadius, NocturneSpacing } from '../theme/NocturneTokens';
 
-type MobileTab = 'discover' | 'search' | 'live' | 'mine';
+// HIG-07: Hide unfinished Live tab until native HarmonyOS IPTV playback is wired
+type MobileTab = 'discover' | 'search' | 'mine';
 
 interface UpdateRouteOption {
   route: UpdateDownloadRoute;
@@ -21,10 +29,25 @@ interface UpdateRouteOption {
   fallbackHint: string;
 }
 
-const FALLBACK_VERSION_NAME: string = '26.12.25';
-const FALLBACK_VERSION_CODE: number = 2612253;
+interface DetailResumeContext {
+  playFlag: string;
+  episodeIndex: number;
+  episodeName: string;
+  positionMs: number;
+  durationMs: number;
+}
+
+interface ResumeEpisodeTarget {
+  flag: string;
+  index: number;
+  exactMatch: boolean;
+}
+
+const FALLBACK_VERSION_NAME: string = '26.12.28';
+const FALLBACK_VERSION_CODE: number = 2612281;
 const HARMONY_UPDATE_PLATFORM: string = 'harmony_os';
 const AUTO_CHECK_INTERVAL_SEC: number = 6 * 60 * 60;
+const TOAST_AUTO_HIDE_MS: number = 2600;
 
 const UPDATE_ROUTE_OPTIONS: UpdateRouteOption[] = [
   {
@@ -53,16 +76,56 @@ struct Index {
   @State activeRepo: RepoConfig | null = null;
   @State sites: SiteConfig[] = [];
   @State activeSiteKey: string = '';
+  @State pendingSiteKey: string = '';
+  @State failedSiteKey: string = '';
   @State posters: VodSummary[] = [];
+  @State failedPosterUrls: string[] = [];
+  @State gridColumnsTemplate: string = '1fr 1fr';
+  @State coreRestoring: boolean = true;
+  @State coreStateStatus: 'loading' | 'ready' | 'error' = 'loading';
+  @State coreInitError: string = '';
+  @State discoverLoading: boolean = false;
+  @State discoverError: string = '';
+
+  // HIG-08: Multi-repo sub-repo picker state
+  @State pendingSubRepos: SubRepoEntry[] = [];
+  @State repoImportLoading: boolean = false;
+  @State repoImportError: string = '';
+  @State lastFailedRepoUrl: string = '';
+  @State lastFailedRepoName: string = '';
+
+  // Search state (HIG-29 / HIG-50)
   @State searchKeyword: string = '';
   @State searchResults: VodSummary[] = [];
+  @State searchLoading: boolean = false;
+  @State searchDone: boolean = false;
+  @State searchError: string = '';
+  @State searchSummaryText: string = '';
+
+  // Watch history state (HIG-30 / HIG-31 / HIG-88)
   @State historyItems: WatchHistory[] = [];
+  @State historyLoading: boolean = false;
+  @State historyError: string = '';
+  @State historyLimit: number = 50;
+  @State historyHasMore: boolean = false;
+
+  // Detail & resume state (HIG-45 / HIG-48 / HIG-50 / HIG-51)
   @State selectedDetail: VodDetail | null = null;
   @State selectedPlayFlag: string = '';
+  @State detailLoading: boolean = false;
+  @State detailError: string = '';
+  @State detailResumeContext: DetailResumeContext | null = null;
+  @State lastDetailSiteKey: string = '';
+  @State lastDetailVodId: string = '';
+
+  // WebDAV state
   @State webdavEndpoint: string = '';
   @State webdavUsername: string = '';
   @State webdavPassword: string = '';
   @State webdavRemotePath: string = 'omnibox/sync_snapshot.json';
+  @State webdavError: string = '';
+
+  // Update state
   @State currentVersionName: string = FALLBACK_VERSION_NAME;
   @State currentVersionCode: number = FALLBACK_VERSION_CODE;
   @State updatePrefs: UpdatePreferences = {
@@ -81,9 +144,30 @@ struct Index {
   private updatePrefsSaveChain: Promise<void> = Promise.resolve();
   private lastPersistedUpdatePrefs: UpdatePreferences | null = null;
 
+  // Monotonic async guards (HIG-50) & timers/scrollers (HIG-45 / HIG-49)
+  private siteReqSeq: number = 0;
+  private searchReqSeq: number = 0;
+  private detailReqSeq: number = 0;
+  private playLaunchSeq: number = 0;
+  private historyReqSeq: number = 0;
+  private toastTimer: number = -1;
+  private toastNonce: number = 0;
+  private scrollRestoreTimer: number = -1;
+  private discoverScroller: Scroller = new Scroller();
+  private searchScroller: Scroller = new Scroller();
+  private mineScroller: Scroller = new Scroller();
+  private detailOriginTab: MobileTab = 'discover';
+  private savedScrollOffsetY: number = 0;
+
   async aboutToAppear(): Promise<void> {
     this.disposed = false;
     this.loadBundleVersion();
+    const initErr = AppStorage.get<string>('coreInitError') ?? '';
+    this.coreInitError = initErr;
+    await this.restoreCoreState();
+    if (this.disposed) {
+      return;
+    }
     await this.refreshHistory();
     if (this.disposed) {
       return;
@@ -95,6 +179,64 @@ struct Index {
     this.disposed = true;
     this.updateCheckSeq += 1;
     this.updatePrefsSeq += 1;
+    this.siteReqSeq += 1;
+    this.searchReqSeq += 1;
+    this.detailReqSeq += 1;
+    this.playLaunchSeq += 1;
+    this.historyReqSeq += 1;
+    if (this.toastTimer !== -1) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
+    if (this.scrollRestoreTimer !== -1) {
+      clearTimeout(this.scrollRestoreTimer);
+      this.scrollRestoreTimer = -1;
+    }
+  }
+
+  // HIG-45: Intercept system Back to close Detail overlay and restore source tab + scroll offset
+  onBackPress(): boolean {
+    if (this.selectedDetail !== null) {
+      this.closeDetail();
+      return true;
+    }
+    return false;
+  }
+
+  private getActiveScroller(): Scroller {
+    if (this.activeTab === 'search') {
+      return this.searchScroller;
+    }
+    if (this.activeTab === 'mine') {
+      return this.mineScroller;
+    }
+    return this.discoverScroller;
+  }
+
+  private showToast(msg: string): void {
+    if (this.disposed) {
+      return;
+    }
+    const nonce = ++this.toastNonce;
+    this.statusMessage = msg;
+    if (this.toastTimer !== -1) {
+      clearTimeout(this.toastTimer);
+    }
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = -1;
+      if (!this.disposed && nonce === this.toastNonce) {
+        this.statusMessage = '';
+      }
+    }, TOAST_AUTO_HIDE_MS);
+  }
+
+  private dismissToast(): void {
+    this.toastNonce += 1;
+    this.statusMessage = '';
+    if (this.toastTimer !== -1) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
   }
 
   private loadBundleVersion(): void {
@@ -112,6 +254,59 @@ struct Index {
       this.currentVersionName = FALLBACK_VERSION_NAME;
       this.currentVersionCode = FALLBACK_VERSION_CODE;
     }
+  }
+
+  // HIG-56: Restore active subscription, site list, and last active home site on startup
+  private async restoreCoreState(): Promise<void> {
+    this.coreRestoring = true;
+    this.coreStateStatus = 'loading';
+    this.discoverError = '';
+    try {
+      const state = await OmniBoxBridge.getState();
+      if (this.disposed) {
+        return;
+      }
+      this.coreInitError = '';
+      this.coreStateStatus = 'ready';
+      this.activeRepo = state.active_repo;
+      this.sites = state.active_repo?.sites ?? [];
+      if (this.sites.length > 0) {
+        const preferred = state.home_site_key && this.sites.some((s) => s.key === state.home_site_key)
+          ? state.home_site_key
+          : this.sites[0].key;
+        this.coreRestoring = false;
+        await this.selectSite(preferred, false);
+        return;
+      }
+      this.activeSiteKey = '';
+      this.posters = [];
+    } catch (err) {
+      if (!this.disposed) {
+        this.coreStateStatus = 'error';
+        this.discoverError = humanizeHarmonyError(err, '读取本地订阅状态失败，请重试');
+      }
+    } finally {
+      if (!this.disposed) {
+        this.coreRestoring = false;
+      }
+    }
+  }
+
+  private async retryCoreInit(): Promise<void> {
+    const dataDir = AppStorage.get<string>('coreDataDir') ?? '';
+    if (dataDir.length > 0) {
+      try {
+        await OmniBoxBridge.initApp(dataDir);
+        AppStorage.setOrCreate<string>('coreInitError', '');
+        this.coreInitError = '';
+      } catch (err) {
+        this.coreInitError = humanizeHarmonyError(err, '本地核心启动失败，请重试');
+        return;
+      }
+    }
+    await this.restoreCoreState();
+    await this.refreshHistory();
+    await this.loadUpdatePreferencesAndAutoCheck();
   }
 
   private shouldRunAutoCheck(autoCheck: boolean, lastCheckedSec: number, nowSec: number): boolean {
@@ -191,7 +386,9 @@ struct Index {
           return;
         }
         this.updatePrefs = this.lastPersistedUpdatePrefs ?? prevPrefs;
-        this.statusMessage = `${errorPrefix}: ${String(err)}`;
+        const friendly = humanizeHarmonyError(err, errorPrefix);
+        this.updateError = friendly;
+        this.showToast(friendly);
       }
     };
     const chained = this.updatePrefsSaveChain.then(run, run);
@@ -223,7 +420,7 @@ struct Index {
       prevPrefs,
       seq,
       () => {
-        this.statusMessage = `已切换下载线路：${this.routeOptionTitle(route)}`;
+        this.showToast(`已切换下载线路：${this.routeOptionTitle(route)}`);
       },
       '保存下载线路失败'
     );
@@ -262,7 +459,7 @@ struct Index {
       // H05: Mutually exclusive checking/failed/result states — clear prior result before rechecking
       this.updateResult = null;
       this.updateError = '';
-      this.statusMessage = '正在检查新版本...';
+      this.showToast('正在检查新版本...');
     }
     try {
       const res = await OmniBoxBridge.updateCheck(
@@ -296,23 +493,26 @@ struct Index {
 
       if (!silent) {
         if (res.has_update) {
-          this.statusMessage = res.is_skipped
-            ? `发现已跳过版本 ${res.latest_tag}`
-            : `发现新版本 ${res.latest_tag}（经由 ${this.routeShortLabel(res.resolved_route)}）`;
+          this.showToast(
+            res.is_skipped
+              ? `发现已跳过版本 ${res.latest_tag}`
+              : `发现新版本 ${res.latest_tag}（经由 ${this.routeShortLabel(res.resolved_route)}）`
+          );
         } else {
-          this.statusMessage = `当前已是最新版本 v${res.current_version}`;
+          this.showToast(`当前已是最新版本 v${res.current_version}`);
         }
       } else if (res.has_update && !res.is_skipped) {
-        this.statusMessage = `发现新版本 ${res.latest_tag}，可前往「我的」查看`;
+        this.showToast(`发现新版本 ${res.latest_tag}，可前往「我的」查看`);
       }
     } catch (err) {
       if (this.disposed || seq !== this.updateCheckSeq) {
         return;
       }
       if (!silent) {
+        const friendly = humanizeHarmonyError(err, '检查更新失败，请检查网络或切换线路后重试');
         this.updateResult = null;
-        this.updateError = String(err);
-        this.statusMessage = `检查更新失败: ${String(err)}`;
+        this.updateError = friendly;
+        this.showToast(friendly);
       }
     } finally {
       if (!this.disposed && seq === this.updateCheckSeq) {
@@ -350,7 +550,7 @@ struct Index {
     }
     const targetUrl = this.resolveReleaseOpenUrl(result).trim();
     if (!targetUrl.startsWith('https://')) {
-      this.statusMessage = '发布页链接无效';
+      this.updateError = '发布页链接无效';
       return;
     }
     try {
@@ -363,7 +563,7 @@ struct Index {
       await context.startAbility(want);
     } catch (err) {
       if (!this.disposed) {
-        this.statusMessage = `打开系统浏览器失败: ${String(err)}`;
+        this.updateError = humanizeHarmonyError(err, '无法打开系统浏览器，请手动访问发布页');
       }
     }
   }
@@ -406,55 +606,153 @@ struct Index {
           };
           this.updateResult = nextRes;
         }
-        this.statusMessage = skippedTag !== null ? `已跳过版本 ${skippedTag}` : '已取消跳过此版本';
+        this.showToast(skippedTag !== null ? `已跳过版本 ${skippedTag}` : '已取消跳过此版本');
       },
       '更新跳过状态失败'
     );
   }
 
-  private async importRepo(): Promise<void> {
-    const trimmed = this.repoUrlInput.trim();
+  // HIG-08: Support multi-repo selection with retryable sub-repo import
+  private async importRepo(overrideUrl?: string, subRepoName?: string): Promise<void> {
+    const trimmed = (overrideUrl ?? this.repoUrlInput).trim();
     if (!trimmed) {
-      this.statusMessage = '请输入有效的订阅链接';
+      this.repoImportError = '请输入有效的订阅链接';
       return;
     }
+    this.repoImportLoading = true;
+    this.repoImportError = '';
+    this.lastFailedRepoUrl = trimmed;
+    this.lastFailedRepoName = subRepoName ?? '';
     try {
-      this.statusMessage = '正在拉取订阅配置...';
       const resp = await OmniBoxBridge.syncRepo(trimmed);
+      if (this.disposed) {
+        return;
+      }
       if (resp.kind === 'single_repo' && resp.repo) {
+        // HIG-50: Switching repositories atomically advances site/search/detail/launch generations
+        // AND clears stale activeSiteKey & posters BEFORE loading the new repo's first site!
+        this.siteReqSeq += 1;
+        this.searchReqSeq += 1;
+        this.detailReqSeq += 1;
+        this.playLaunchSeq += 1;
+        this.activeSiteKey = '';
+        this.pendingSiteKey = '';
+        this.failedSiteKey = '';
+        this.posters = [];
+        this.failedPosterUrls = [];
+        this.discoverError = '';
+        this.discoverLoading = false;
+        this.searchResults = [];
+        this.searchSummaryText = '';
+        this.searchDone = false;
+        this.searchLoading = false;
+        this.searchError = '';
+        this.selectedDetail = null;
+        this.detailLoading = false;
+        this.detailError = '';
+        this.detailResumeContext = null;
+        this.pendingSubRepos = [];
+        this.repoImportError = '';
+        this.coreStateStatus = 'ready';
         this.activeRepo = resp.repo;
         this.sites = resp.repo.sites;
-        this.statusMessage = `已导入「${resp.repo.name}」`;
+        this.showToast(`已导入「${resp.repo.name}」`);
         if (this.sites.length > 0) {
-          await this.selectSite(this.sites[0].key);
+          this.activeTab = 'discover';
+          await this.selectSite(this.sites[0].key, true);
+        }
+      } else if (resp.kind === 'multi_repo') {
+        const list = resp.repos ?? [];
+        if (list.length === 0) {
+          this.pendingSubRepos = [];
+          this.repoImportError = '该多仓索引未包含可用子仓库，请检查配置地址';
+        } else {
+          this.pendingSubRepos = list;
+          this.repoImportError = '';
+          this.showToast(`已识别 ${list.length} 个子仓，请选择要启用的子仓`);
         }
       } else {
-        this.statusMessage = '已识别多仓订阅索引';
+        this.repoImportError = '配置内容未包含可用仓库信息，请检查链接后重试';
       }
     } catch (err) {
-      this.statusMessage = `导入失败: ${String(err)}`;
+      if (!this.disposed) {
+        this.repoImportError = humanizeHarmonyError(
+          err,
+          subRepoName ? `导入子仓「${subRepoName}」失败，请重试` : '导入订阅失败，请检查链接或网络后重试'
+        );
+      }
+    } finally {
+      if (!this.disposed) {
+        this.repoImportLoading = false;
+      }
     }
   }
 
-  private async selectSite(siteKey: string): Promise<void> {
-    this.activeSiteKey = siteKey;
+  // HIG-50: Sequence- and repo-ID-isolated site switching — never desync activeSiteKey & posters on failure or repo switch
+  private async selectSite(siteKey: string, persistChoice: boolean = true): Promise<void> {
+    const seq = ++this.siteReqSeq;
+    const expectedRepoId = this.activeRepo?.id ?? '';
+    this.pendingSiteKey = siteKey;
+    this.failedSiteKey = '';
+    this.discoverLoading = true;
+    this.discoverError = '';
     try {
       const home = await OmniBoxBridge.getHome(siteKey);
+      if (this.disposed || seq !== this.siteReqSeq || (this.activeRepo?.id ?? '') !== expectedRepoId) {
+        return;
+      }
+      this.activeSiteKey = siteKey;
+      this.pendingSiteKey = '';
+      this.failedSiteKey = '';
       this.posters = home.items;
+      this.failedPosterUrls = [];
+      this.discoverError = '';
+      if (persistChoice && this.activeRepo !== null) {
+        void OmniBoxBridge.setHomeSite(this.activeRepo.id, siteKey).catch(() => {});
+      }
     } catch (err) {
-      this.statusMessage = `加载站点失败: ${String(err)}`;
+      if (this.disposed || seq !== this.siteReqSeq || (this.activeRepo?.id ?? '') !== expectedRepoId) {
+        return;
+      }
+      this.pendingSiteKey = '';
+      this.failedSiteKey = siteKey;
+      const targetName = this.sites.find((s) => s.key === siteKey)?.name ?? '所选站点';
+      this.discoverError = `加载「${targetName}」失败：${humanizeHarmonyError(err, '请稍后重试或切换其他站点')}`;
+    } finally {
+      if (!this.disposed && seq === this.siteReqSeq && (this.activeRepo?.id ?? '') === expectedRepoId) {
+        this.discoverLoading = false;
+      }
     }
+  }
+
+  // HIG-29 + HIG-50: Monotonic search stream isolation + clean cancel/clear
+  private clearSearch(): void {
+    this.searchReqSeq += 1;
+    this.searchKeyword = '';
+    this.searchResults = [];
+    this.searchLoading = false;
+    this.searchDone = false;
+    this.searchError = '';
+    this.searchSummaryText = '';
   }
 
   private async runSearch(): Promise<void> {
     const kw = this.searchKeyword.trim();
     if (!kw) {
+      this.searchError = '请输入影片名称或演员关键词';
       return;
     }
+    const seq = ++this.searchReqSeq;
     this.searchResults = [];
-    this.statusMessage = `正在搜索「${kw}」...`;
+    this.searchLoading = true;
+    this.searchDone = false;
+    this.searchError = '';
+    this.searchSummaryText = `正在多站点搜索「${kw}」...`;
     try {
       const summary = await OmniBoxBridge.searchStream(kw, 1, (evJson: string) => {
+        if (this.disposed || seq !== this.searchReqSeq) {
+          return;
+        }
         try {
           const ev = JSON.parse(evJson) as { type?: string; items?: VodSummary[] };
           if (ev.items && ev.items.length > 0) {
@@ -464,67 +762,215 @@ struct Index {
           // Ignore malformed incremental event frame
         }
       });
-      this.statusMessage = `搜索完成：命中 ${summary.total_items} 条（${summary.succeeded_sites}/${summary.total_sites}）`;
+      if (this.disposed || seq !== this.searchReqSeq) {
+        return;
+      }
+      this.searchDone = true;
+      this.searchSummaryText = `找到 ${summary.total_items} 条结果（已响应 ${summary.succeeded_sites}/${summary.total_sites} 个站点）`;
     } catch (err) {
-      this.statusMessage = `搜索失败: ${String(err)}`;
+      if (this.disposed || seq !== this.searchReqSeq) {
+        return;
+      }
+      this.searchDone = true;
+      this.searchSummaryText = '';
+      this.searchError = humanizeHarmonyError(err, '搜索失败，请检查网络或切换配置后重试');
+    } finally {
+      if (!this.disposed && seq === this.searchReqSeq) {
+        this.searchLoading = false;
+      }
     }
   }
 
-  private async openDetail(siteKey: string, vodId: string): Promise<void> {
+  // HIG-45 + HIG-48 + HIG-50: Isolated detail fetch capturing origin scroll + optional resume context
+  private async openDetail(siteKey: string, vodId: string, resumeCtx?: DetailResumeContext): Promise<void> {
+    if (this.selectedDetail === null) {
+      this.detailOriginTab = this.activeTab;
+      const offset = this.getActiveScroller().currentOffset();
+      this.savedScrollOffsetY = offset ? offset.yOffset : 0;
+    }
+    const seq = ++this.detailReqSeq;
+    this.detailLoading = true;
+    this.detailError = '';
+    this.lastDetailSiteKey = siteKey;
+    this.lastDetailVodId = vodId;
+    this.detailResumeContext = resumeCtx ?? null;
     try {
       const detail = await OmniBoxBridge.getDetail(siteKey, vodId);
+      if (this.disposed || seq !== this.detailReqSeq) {
+        return;
+      }
       this.selectedDetail = detail;
-      this.selectedPlayFlag = detail.play_sources[0]?.flag ?? '';
+      const preferredFlag = resumeCtx?.playFlag ?? '';
+      const hasPreferred = preferredFlag.length > 0
+        && detail.play_sources.some((s) => s.flag === preferredFlag);
+      this.selectedPlayFlag = hasPreferred ? preferredFlag : (detail.play_sources[0]?.flag ?? '');
+      this.detailError = '';
     } catch (err) {
-      this.statusMessage = `加载详情失败: ${String(err)}`;
+      if (this.disposed || seq !== this.detailReqSeq) {
+        return;
+      }
+      this.detailError = humanizeHarmonyError(err, '加载影片详情失败，请重试或换源');
+    } finally {
+      if (!this.disposed && seq === this.detailReqSeq) {
+        this.detailLoading = false;
+      }
     }
   }
 
-  private async launchPlayer(episodeIndex: number): Promise<void> {
+  private closeDetail(): void {
+    this.detailReqSeq += 1;
+    // R2-HIG-11: Cancel any in-flight resolvePlay so returning from Detail never jumps late into PlayerPage!
+    this.playLaunchSeq += 1;
+    this.selectedDetail = null;
+    this.detailLoading = false;
+    this.detailError = '';
+    this.detailResumeContext = null;
+    this.activeTab = this.detailOriginTab;
+    const targetY = this.savedScrollOffsetY;
+    if (this.scrollRestoreTimer !== -1) {
+      clearTimeout(this.scrollRestoreTimer);
+    }
+    this.scrollRestoreTimer = setTimeout(() => {
+      this.scrollRestoreTimer = -1;
+      if (!this.disposed && this.selectedDetail === null) {
+        this.getActiveScroller().scrollTo({ xOffset: 0, yOffset: targetY });
+      }
+    }, 30);
+  }
+
+  private resolveResumeEpisodeIndex(
+    detail: VodDetail,
+    ctx: DetailResumeContext
+  ): ResumeEpisodeTarget | null {
+    const exactSource = detail.play_sources.find((s) => s.flag === ctx.playFlag);
+    const fallbackSrc = exactSource ?? detail.play_sources[0];
+    if (!fallbackSrc || fallbackSrc.episodes.length === 0) {
+      return null;
+    }
+    // HIG-48: When historical episodeName is empty (no stable episode identity), NEVER blindly trust raw index!
+    if (ctx.episodeName.trim().length === 0) {
+      return { flag: fallbackSrc.flag, index: 0, exactMatch: false };
+    }
+    // HIG-48: Run full-list strict unique (season, episode) matching ONLY.
+    // NEVER fall back to raw `ctx.episodeIndex` when `matchEpisodeIndexForSource` returns -1
+    // (including ambiguous duplicate identical titles like ["第2集", "第2集"] whose URLs may have
+    // been reordered) — require manual selection from 00:00 whenever identity is unconfirmed!
+    if (exactSource && exactSource.episodes.length > 0) {
+      const matchedInSameSource = matchEpisodeIndexForSource(exactSource, ctx.episodeName, -1);
+      if (matchedInSameSource >= 0) {
+        return { flag: exactSource.flag, index: matchedInSameSource, exactMatch: true };
+      }
+      return { flag: exactSource.flag, index: 0, exactMatch: false };
+    }
+    const matched = matchEpisodeIndexForSource(fallbackSrc, ctx.episodeName, -1);
+    if (matched >= 0) {
+      return { flag: fallbackSrc.flag, index: matched, exactMatch: true };
+    }
+    return { flag: fallbackSrc.flag, index: 0, exactMatch: false };
+  }
+
+  private getResolvedResumeTarget(): ResumeEpisodeTarget | null {
+    if (!this.selectedDetail || !this.detailResumeContext) {
+      return null;
+    }
+    return this.resolveResumeEpisodeIndex(this.selectedDetail, this.detailResumeContext);
+  }
+
+  private isResumeExactMatch(): boolean {
+    const target = this.getResolvedResumeTarget();
+    return target !== null && target.exactMatch;
+  }
+
+  private isEpisodeResumeHighlighted(idx: number): boolean {
+    const target = this.getResolvedResumeTarget();
+    return target !== null && target.exactMatch && target.flag === this.selectedPlayFlag && target.index === idx;
+  }
+
+  private async launchPlayer(episodeIndex: number, resumeMs: number = 0, overrideFlag?: string): Promise<void> {
     const detail = this.selectedDetail;
     if (!detail) {
       return;
     }
-    const source = detail.play_sources.find((s) => s.flag === this.selectedPlayFlag)
+    const flagToUse = overrideFlag ?? this.selectedPlayFlag;
+    const source = detail.play_sources.find((s) => s.flag === flagToUse)
       ?? detail.play_sources[0];
     const episode = source?.episodes[episodeIndex];
     if (!source || !episode) {
+      this.detailError = '该线路下未找到对应剧集';
       return;
     }
+    // R2-HIG-11: Bind launch generation & detail token so closing Detail / switching repo / re-clicking cancels stale resolve
+    const launchSeq = ++this.playLaunchSeq;
+    const ownerDetailSeq = this.detailReqSeq;
+    const targetSiteKey = detail.summary.site_key;
+    const targetVodId = detail.summary.vod_id;
+    this.detailError = '';
     try {
-      const stream = await OmniBoxBridge.resolvePlay(detail.summary.site_key, source.flag, episode.url);
+      const stream = await OmniBoxBridge.resolvePlay(targetSiteKey, source.flag, episode.url);
+      if (
+        this.disposed ||
+        launchSeq !== this.playLaunchSeq ||
+        ownerDetailSeq !== this.detailReqSeq ||
+        this.selectedDetail === null ||
+        this.selectedDetail.summary.site_key !== targetSiteKey ||
+        this.selectedDetail.summary.vod_id !== targetVodId
+      ) {
+        return;
+      }
       await router.pushUrl({
         url: 'pages/PlayerPage',
         params: {
-          siteKey: detail.summary.site_key,
-          vodId: detail.summary.vod_id,
+          siteKey: targetSiteKey,
+          vodId: targetVodId,
           title: detail.summary.title,
           playFlag: source.flag,
           episodeIndex,
           episodeName: episode.name,
           streamUrl: stream.url,
+          resumeMs: Math.max(0, Math.floor(resumeMs)),
           headersJson: JSON.stringify(stream.headers),
           playSourcesJson: JSON.stringify(detail.play_sources),
         },
       });
     } catch (err) {
-      this.statusMessage = `解析播放地址失败: ${String(err)}`;
+      if (!this.disposed && launchSeq === this.playLaunchSeq && ownerDetailSeq === this.detailReqSeq) {
+        this.detailError = humanizeHarmonyError(err, '解析播放地址失败，请重试或切换其他线路');
+      }
     }
   }
 
-  private async refreshHistory(): Promise<void> {
+  // HIG-30 + HIG-31: Preserve cached history on error, surface Retry, and support Load More pagination
+  private async refreshHistory(limit?: number): Promise<void> {
+    const seq = ++this.historyReqSeq;
+    const targetLimit = limit ?? this.historyLimit;
+    this.historyLoading = true;
+    this.historyError = '';
     try {
-      this.historyItems = await OmniBoxBridge.listHistory(50, 0);
-    } catch {
-      // Core may not be initialized in previewer
+      const rows = await OmniBoxBridge.listHistory(targetLimit + 1, 0);
+      if (this.disposed || seq !== this.historyReqSeq) {
+        return;
+      }
+      this.historyHasMore = rows.length > targetLimit;
+      this.historyItems = rows.slice(0, targetLimit);
+      this.historyError = '';
+    } catch (err) {
+      if (this.disposed || seq !== this.historyReqSeq) {
+        return;
+      }
+      this.historyError = humanizeHarmonyError(err, '读取观看历史失败，请点击重试');
+    } finally {
+      if (!this.disposed && seq === this.historyReqSeq) {
+        this.historyLoading = false;
+      }
     }
   }
 
   private async syncWebDav(): Promise<void> {
     if (!this.webdavEndpoint.trim()) {
-      this.statusMessage = '请先填写 WebDAV 地址';
+      this.webdavError = '请先填写 WebDAV 地址';
       return;
     }
+    this.webdavError = '';
     try {
       const cfg = JSON.stringify({
         endpoint_url: this.webdavEndpoint.trim(),
@@ -533,11 +979,27 @@ struct Index {
         remote_path: this.webdavRemotePath.trim(),
       });
       const report = await OmniBoxBridge.syncWebDav(cfg, 'omnibox-harmony');
-      this.statusMessage = `同步完成：历史 ${report.merged_history} · 收藏 ${report.merged_favorites}`;
+      if (this.disposed) {
+        return;
+      }
+      this.showToast(`同步完成：历史 ${report.merged_history} · 收藏 ${report.merged_favorites}`);
       await this.refreshHistory();
     } catch (err) {
-      this.statusMessage = `WebDAV 同步失败: ${String(err)}`;
+      if (!this.disposed) {
+        this.webdavError = humanizeHarmonyError(err, 'WebDAV 同步失败，请检查地址与账号凭据');
+      }
     }
+  }
+
+  private markPosterFailed(url: string): void {
+    if (url.length > 0 && !this.failedPosterUrls.includes(url)) {
+      this.failedPosterUrls = [...this.failedPosterUrls, url];
+    }
+  }
+
+  private siteDisplayName(siteKey: string): string {
+    const found = this.sites.find((s) => s.key === siteKey);
+    return found && found.name.trim().length > 0 ? found.name : '站点来源';
   }
 
   build() {
@@ -549,26 +1011,40 @@ struct Index {
           this.DiscoverView()
         } else if (this.activeTab === 'search') {
           this.SearchView()
-        } else if (this.activeTab === 'live') {
-          this.LivePlaceholderView()
         } else {
           this.MineView()
         }
       }
       .width('100%')
       .height('100%')
-      .padding({ left: NocturneSpacing.lg, right: NocturneSpacing.lg, top: NocturneSpacing.lg, bottom: 88 })
+      .padding({ left: NocturneSpacing.lg, right: NocturneSpacing.lg, top: NocturneSpacing.lg, bottom: this.selectedDetail ? 20 : 88 })
       .backgroundColor(NocturneColors.background)
 
+      // HIG-49: Auto-dismissing transient toast anchored cleanly above FloatingDock (never blocks top Back button)
       if (this.statusMessage.length > 0) {
-        Text(this.statusMessage)
-          .fontSize(12)
-          .fontColor(NocturneColors.accentForeground)
-          .backgroundColor(NocturneColors.dockGlass)
-          .border({ width: 1, color: NocturneColors.rimBorder })
-          .borderRadius(NocturneRadius.card)
-          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-          .position({ x: '10%', y: 12 })
+        Row({ space: NocturneSpacing.sm }) {
+          Text(this.statusMessage)
+            .fontSize(12)
+            .fontColor(NocturneColors.accentForeground)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Button('×')
+            .fontSize(12)
+            .height(28)
+            .width(28)
+            .padding(0)
+            .backgroundColor(Color.Transparent)
+            .fontColor(NocturneColors.mutedForeground)
+            .accessibilityText('关闭提示')
+            .onClick(() => { this.dismissToast(); })
+        }
+        .width('90%')
+        .margin({ bottom: this.selectedDetail ? 20 : 78 })
+        .padding({ left: 14, right: 8, top: 8, bottom: 8 })
+        .backgroundColor(NocturneColors.dockGlass)
+        .border({ width: 1, color: NocturneColors.rimBorder })
+        .borderRadius(NocturneRadius.card)
       }
 
       if (!this.selectedDetail) {
@@ -582,7 +1058,7 @@ struct Index {
 
   @Builder
   DiscoverView() {
-    Scroll() {
+    Scroll(this.discoverScroller) {
       Column({ space: NocturneSpacing.lg }) {
         Row() {
           Text('发现')
@@ -590,9 +1066,13 @@ struct Index {
             .fontWeight(FontWeight.Bold)
             .fontColor(NocturneColors.foreground)
           Blank()
-          Text(this.activeRepo ? this.activeRepo.name : '未配置订阅')
+          Button(this.activeRepo ? this.activeRepo.name : '未配置订阅')
             .fontSize(12)
+            .height(36)
+            .backgroundColor(NocturneColors.secondary)
             .fontColor(NocturneColors.primary)
+            .borderRadius(NocturneRadius.pill)
+            .accessibilityText(this.activeRepo ? `当前订阅 ${this.activeRepo.name}，点击前往管理` : '未配置订阅，点击前往导入')
             .onClick(() => { this.activeTab = 'mine'; })
         }
         .width('100%')
@@ -600,27 +1080,68 @@ struct Index {
         if (this.sites.length > 0) {
           Scroll() {
             Row({ space: NocturneSpacing.sm }) {
-              ForEach(this.sites, (site: SiteConfig) => {
-                Button(site.name)
-                  .fontSize(12)
-                  .backgroundColor(site.key === this.activeSiteKey ? NocturneColors.primary : NocturneColors.secondary)
-                  .fontColor(site.key === this.activeSiteKey ? NocturneColors.primaryForeground : NocturneColors.foreground)
-                  .borderRadius(NocturneRadius.pill)
-                  .onClick(() => { this.selectSite(site.key); })
-              })
+              ForEach(
+                this.sites,
+                (site: SiteConfig) => {
+                  Button(site.key === this.pendingSiteKey ? `${site.name}…` : site.name)
+                    .fontSize(12)
+                    .height(38)
+                    .backgroundColor(site.key === this.activeSiteKey ? NocturneColors.primary : NocturneColors.secondary)
+                    .fontColor(site.key === this.activeSiteKey ? NocturneColors.primaryForeground : NocturneColors.foreground)
+                    .borderRadius(NocturneRadius.pill)
+                    .accessibilityText(`${site.name}${site.key === this.activeSiteKey ? '，已选中' : ''}`)
+                    .onClick(() => { this.selectSite(site.key, true); })
+                },
+                (site: SiteConfig) => site.key
+              )
             }
           }
           .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
         }
 
-        if (this.posters.length === 0) {
-          Column({ space: NocturneSpacing.md }) {
-            Text('欢迎使用 Dragonfly（蜻蜓）鸿蒙端')
-              .fontSize(20)
-              .fontWeight(FontWeight.Bold)
+        // Inline detail-loading error when launched from Discover
+        if (this.detailError.length > 0 && this.selectedDetail === null) {
+          this.InlineErrorBanner(
+            this.detailError,
+            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            () => { this.detailError = ''; }
+          )
+        }
+
+        // HIG-56: Distinct core init error / loading / unconfigured / site error / empty states
+        if (this.coreInitError.length > 0) {
+          this.InlineErrorBanner(
+            this.coreInitError,
+            () => { this.retryCoreInit(); },
+            () => { this.coreInitError = ''; }
+          )
+        }
+
+        if (this.discoverError.length > 0) {
+          this.InlineErrorBanner(
+            this.discoverError,
+            () => {
+              const targetKey = this.failedSiteKey || this.activeSiteKey;
+              if (targetKey.length > 0) {
+                this.selectSite(targetKey, true);
+              } else {
+                this.restoreCoreState();
+              }
+            },
+            () => { this.discoverError = ''; }
+          )
+        }
+
+        if (this.coreRestoring || (this.discoverLoading && this.posters.length === 0)) {
+          Column({ space: NocturneSpacing.sm }) {
+            Text(this.coreRestoring ? '正在恢复订阅配置...' : '正在加载站点片单...')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
               .fontColor(NocturneColors.foreground)
-            Text('前往「我的」导入 TVBox / CatVod 订阅源后即可浏览海报与点播。')
-              .fontSize(13)
+            Text('请稍候，正在拉取最新推荐片单。')
+              .fontSize(12)
               .fontColor(NocturneColors.mutedForeground)
           }
           .width('100%')
@@ -628,43 +1149,137 @@ struct Index {
           .backgroundColor(NocturneColors.card)
           .border({ width: 1, color: NocturneColors.border })
           .borderRadius(NocturneRadius.card)
-        } else {
-          Grid() {
-            ForEach(this.posters, (vod: VodSummary) => {
-              GridItem() {
-                Column({ space: NocturneSpacing.xs }) {
-                  Stack() {
-                    Text(vod.title.substring(0, 1))
-                      .fontSize(32)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(NocturneColors.accentForeground)
-                  }
-                  .width('100%')
-                  .height(176)
-                  .backgroundColor(NocturneColors.surfaceElevated)
-                  .borderRadius(NocturneRadius.control)
-
-                  Text(vod.title)
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(NocturneColors.foreground)
-                    .maxLines(1)
-                  Text(vod.remarks)
-                    .fontSize(11)
-                    .fontColor(NocturneColors.mutedForeground)
-                    .maxLines(1)
-                }
-                .padding(NocturneSpacing.sm)
-                .backgroundColor(NocturneColors.card)
-                .border({ width: 1, color: NocturneColors.border })
-                .borderRadius(NocturneRadius.card)
-                .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
-              }
-            })
+        } else if (this.coreStateStatus === 'error' || this.coreInitError.length > 0) {
+          // HIG-56: Mutually exclusive error recovery state — never mislead users to re-import on read failure!
+          Column({ space: NocturneSpacing.md }) {
+            Text('本地状态恢复失败')
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(NocturneColors.foreground)
+            Text('未能读取已保存的订阅配置，请点击重试恢复；不会丢失原有数据。')
+              .fontSize(12)
+              .fontColor(NocturneColors.mutedForeground)
+            Button('重试恢复')
+              .backgroundColor(NocturneColors.primary)
+              .fontColor(NocturneColors.primaryForeground)
+              .borderRadius(NocturneRadius.control)
+              .onClick(() => { this.retryCoreInit(); })
           }
-          .columnsTemplate('1fr 1fr')
+          .width('100%')
+          .padding(NocturneSpacing.xxl)
+          .backgroundColor(NocturneColors.card)
+          .border({ width: 1, color: NocturneColors.border })
+          .borderRadius(NocturneRadius.card)
+        } else if (this.coreStateStatus === 'ready' && this.activeRepo === null) {
+          Column({ space: NocturneSpacing.md }) {
+            Text('欢迎使用 Dragonfly（蜻蜓）鸿蒙端')
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(NocturneColors.foreground)
+            Text('尚未配置订阅仓库。前往「我的」导入 TVBox / CatVod 订阅源后即可浏览海报与点播。')
+              .fontSize(13)
+              .fontColor(NocturneColors.mutedForeground)
+            Button('前往导入订阅')
+              .backgroundColor(NocturneColors.primary)
+              .fontColor(NocturneColors.primaryForeground)
+              .borderRadius(NocturneRadius.control)
+              .onClick(() => { this.activeTab = 'mine'; })
+          }
+          .width('100%')
+          .padding(NocturneSpacing.xxl)
+          .backgroundColor(NocturneColors.card)
+          .border({ width: 1, color: NocturneColors.border })
+          .borderRadius(NocturneRadius.card)
+        } else if (this.posters.length === 0 && this.discoverError.length === 0) {
+          Column({ space: NocturneSpacing.md }) {
+            Text(this.sites.length === 0 ? '当前订阅未包含可用点播站点' : '当前站点暂无推荐片单')
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(NocturneColors.foreground)
+            Text(this.sites.length === 0 ? '可在「我的」中重新导入或切换其他订阅仓库。' : '请尝试切换上方其他站点或点击刷新重试。')
+              .fontSize(12)
+              .fontColor(NocturneColors.mutedForeground)
+            if (this.activeSiteKey.length > 0) {
+              Button('刷新片单')
+                .backgroundColor(NocturneColors.secondary)
+                .fontColor(NocturneColors.foreground)
+                .borderRadius(NocturneRadius.control)
+                .onClick(() => { this.selectSite(this.activeSiteKey, false); })
+            }
+          }
+          .width('100%')
+          .padding(NocturneSpacing.xxl)
+          .backgroundColor(NocturneColors.card)
+          .border({ width: 1, color: NocturneColors.border })
+          .borderRadius(NocturneRadius.card)
+        } else if (this.posters.length > 0) {
+          // HIG-85: Responsive 2/3/4 columns + real poster Image with graceful fallback + 2:3 ratio
+          Grid() {
+            ForEach(
+              this.posters,
+              (vod: VodSummary) => {
+                GridItem() {
+                  Column({ space: NocturneSpacing.xs }) {
+                    Stack() {
+                      Text(vod.title.length > 0 ? vod.title.substring(0, 1) : '影')
+                        .fontSize(28)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(NocturneColors.accentForeground)
+                      if (
+                        vod.poster &&
+                        vod.poster.trim().length > 0 &&
+                        !this.failedPosterUrls.includes(vod.poster)
+                      ) {
+                        Image(vod.poster)
+                          .width('100%')
+                          .height('100%')
+                          .objectFit(ImageFit.Cover)
+                          .borderRadius(NocturneRadius.control)
+                          .onError(() => { this.markPosterFailed(vod.poster); })
+                      }
+                    }
+                    .width('100%')
+                    .aspectRatio(0.667)
+                    .backgroundColor(NocturneColors.surfaceElevated)
+                    .borderRadius(NocturneRadius.control)
+                    .clip(true)
+
+                    Text(vod.title)
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(NocturneColors.foreground)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(vod.remarks)
+                      .fontSize(11)
+                      .fontColor(NocturneColors.mutedForeground)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .padding(NocturneSpacing.sm)
+                  .backgroundColor(NocturneColors.card)
+                  .border({ width: 1, color: NocturneColors.border })
+                  .borderRadius(NocturneRadius.card)
+                  .accessibilityText(`${vod.title}，${vod.remarks}`)
+                  .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
+                }
+              },
+              (vod: VodSummary) => `${vod.site_key}::${vod.vod_id}`
+            )
+          }
+          .columnsTemplate(this.gridColumnsTemplate)
           .columnsGap(NocturneSpacing.md)
           .rowsGap(NocturneSpacing.md)
+          .onAreaChange((_oldVal: Area, newVal: Area) => {
+            const w = Number(newVal.width);
+            if (Number.isFinite(w) && w > 0) {
+              const cols = w >= 840 ? 4 : (w >= 540 ? 3 : 2);
+              const tpl = Array<string>(cols).fill('1fr').join(' ');
+              if (this.gridColumnsTemplate !== tpl) {
+                this.gridColumnsTemplate = tpl;
+              }
+            }
+          })
         }
       }
       .width('100%')
@@ -681,13 +1296,24 @@ struct Index {
         .width('100%')
 
       Row({ space: NocturneSpacing.sm }) {
-        TextInput({ placeholder: '输入片名...', text: this.searchKeyword })
+        TextInput({ placeholder: '输入片名或演员...', text: this.searchKeyword })
           .layoutWeight(1)
+          .height(44)
           .backgroundColor(NocturneColors.muted)
           .fontColor(NocturneColors.foreground)
           .borderRadius(NocturneRadius.control)
           .onChange((val: string) => { this.searchKeyword = val; })
-        Button('搜索')
+        if (this.searchKeyword.length > 0 || this.searchResults.length > 0) {
+          Button('清除')
+            .height(44)
+            .backgroundColor(NocturneColors.secondary)
+            .fontColor(NocturneColors.foreground)
+            .borderRadius(NocturneRadius.control)
+            .onClick(() => { this.clearSearch(); })
+        }
+        Button(this.searchLoading ? '搜索中' : '搜索')
+          .height(44)
+          .enabled(!this.searchLoading)
           .backgroundColor(NocturneColors.primary)
           .fontColor(NocturneColors.primaryForeground)
           .borderRadius(NocturneRadius.control)
@@ -695,35 +1321,84 @@ struct Index {
       }
       .width('100%')
 
-      List({ space: NocturneSpacing.sm }) {
-        ForEach(this.searchResults, (vod: VodSummary) => {
-          ListItem() {
-            Row({ space: NocturneSpacing.md }) {
-              Text(vod.site_key)
-                .fontSize(11)
-                .fontColor(NocturneColors.primaryForeground)
-                .backgroundColor(NocturneColors.primary)
-                .borderRadius(NocturneRadius.badge)
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              Column({ space: 2 }) {
-                Text(vod.title)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(NocturneColors.foreground)
-                Text(vod.remarks)
-                  .fontSize(12)
-                  .fontColor(NocturneColors.mutedForeground)
+      if (this.searchSummaryText.length > 0) {
+        Text(this.searchSummaryText)
+          .fontSize(12)
+          .fontColor(NocturneColors.mutedForeground)
+          .width('100%')
+      }
+
+      if (this.searchError.length > 0) {
+        this.InlineErrorBanner(
+          this.searchError,
+          () => { this.runSearch(); },
+          () => { this.searchError = ''; }
+        )
+      }
+
+      if (this.detailError.length > 0 && this.selectedDetail === null) {
+        this.InlineErrorBanner(
+          this.detailError,
+          () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId); },
+          () => { this.detailError = ''; }
+        )
+      }
+
+      if (this.searchDone && !this.searchLoading && this.searchError.length === 0 && this.searchResults.length === 0) {
+        Column({ space: NocturneSpacing.sm }) {
+          Text('未找到相关影片')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(NocturneColors.foreground)
+          Text('可尝试更换关键词或检查已配置的站点来源。')
+            .fontSize(12)
+            .fontColor(NocturneColors.mutedForeground)
+        }
+        .width('100%')
+        .padding(NocturneSpacing.xl)
+        .backgroundColor(NocturneColors.card)
+        .border({ width: 1, color: NocturneColors.border })
+        .borderRadius(NocturneRadius.card)
+      }
+
+      List({ space: NocturneSpacing.sm, scroller: this.searchScroller }) {
+        ForEach(
+          this.searchResults,
+          (vod: VodSummary) => {
+            ListItem() {
+              Row({ space: NocturneSpacing.md }) {
+                Text(this.siteDisplayName(vod.site_key))
+                  .fontSize(11)
+                  .fontColor(NocturneColors.primaryForeground)
+                  .backgroundColor(NocturneColors.primary)
+                  .borderRadius(NocturneRadius.badge)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                Column({ space: 2 }) {
+                  Text(vod.title)
+                    .fontSize(15)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(NocturneColors.foreground)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(vod.remarks)
+                    .fontSize(12)
+                    .fontColor(NocturneColors.mutedForeground)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
               }
-              .layoutWeight(1)
+              .width('100%')
+              .padding(NocturneSpacing.md)
+              .backgroundColor(NocturneColors.card)
+              .border({ width: 1, color: NocturneColors.border })
+              .borderRadius(NocturneRadius.card)
+              .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
             }
-            .width('100%')
-            .padding(NocturneSpacing.md)
-            .backgroundColor(NocturneColors.card)
-            .border({ width: 1, color: NocturneColors.border })
-            .borderRadius(NocturneRadius.card)
-            .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
-          }
-        })
+          },
+          (vod: VodSummary, idx: number) => `${vod.site_key}::${vod.vod_id}::${idx}`
+        )
       }
       .layoutWeight(1)
     }
@@ -732,35 +1407,8 @@ struct Index {
   }
 
   @Builder
-  LivePlaceholderView() {
-    Column({ space: NocturneSpacing.md }) {
-      Text('电视直播')
-        .fontSize(26)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(NocturneColors.foreground)
-        .width('100%')
-      Column({ space: NocturneSpacing.sm }) {
-        Text('直播引擎由 Rust core-live 驱动')
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(NocturneColors.foreground)
-        Text('导入含 IPTV M3U/TXT 的订阅源后，点击频道即可通过 AVPlayer XComponent 播放。')
-          .fontSize(13)
-          .fontColor(NocturneColors.mutedForeground)
-      }
-      .width('100%')
-      .padding(NocturneSpacing.xl)
-      .backgroundColor(NocturneColors.card)
-      .border({ width: 1, color: NocturneColors.border })
-      .borderRadius(NocturneRadius.card)
-    }
-    .width('100%')
-    .height('100%')
-  }
-
-  @Builder
   MineView() {
-    Scroll() {
+    Scroll(this.mineScroller) {
       Column({ space: NocturneSpacing.lg }) {
         Text('我的')
           .fontSize(26)
@@ -768,23 +1416,109 @@ struct Index {
           .fontColor(NocturneColors.foreground)
           .width('100%')
 
-        // Repo Import Card
+        // Repo Import Card + HIG-08 Multi-Repo Sub-Repo Picker
         Column({ space: NocturneSpacing.sm }) {
           Text('订阅仓库配置')
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor(NocturneColors.foreground)
+          if (this.activeRepo !== null) {
+            Text(`当前生效：${this.activeRepo.name}（${this.sites.length} 个站点）`)
+              .fontSize(12)
+              .fontColor(NocturneColors.accentForeground)
+              .width('100%')
+          }
           TextInput({ placeholder: 'https://example.com/tvbox/config.json', text: this.repoUrlInput })
+            .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
             .onChange((val: string) => { this.repoUrlInput = val; })
-          Button('导入订阅')
+          Button(this.repoImportLoading ? '正在导入订阅...' : '导入订阅')
             .width('100%')
-            .backgroundColor(NocturneColors.primary)
-            .fontColor(NocturneColors.primaryForeground)
+            .height(44)
+            .enabled(!this.repoImportLoading)
+            .backgroundColor(this.repoImportLoading ? NocturneColors.secondary : NocturneColors.primary)
+            .fontColor(this.repoImportLoading ? NocturneColors.mutedForeground : NocturneColors.primaryForeground)
             .borderRadius(NocturneRadius.control)
             .onClick(() => { this.importRepo(); })
+
+          if (this.repoImportError.length > 0) {
+            this.InlineErrorBanner(
+              this.repoImportError,
+              () => {
+                if (this.lastFailedRepoUrl.length > 0) {
+                  this.importRepo(this.lastFailedRepoUrl, this.lastFailedRepoName || undefined);
+                } else {
+                  this.importRepo();
+                }
+              },
+              () => { this.repoImportError = ''; }
+            )
+          }
+
+          // HIG-08: Interactive multi-repo sub-repository picker
+          if (this.pendingSubRepos.length > 0) {
+            Column({ space: NocturneSpacing.sm }) {
+              Row() {
+                Text(`检测到多仓订阅（${this.pendingSubRepos.length} 个子仓），请选择启用`)
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(NocturneColors.accentForeground)
+                  .layoutWeight(1)
+                Button('收起')
+                  .fontSize(11)
+                  .height(32)
+                  .backgroundColor(NocturneColors.secondary)
+                  .fontColor(NocturneColors.foreground)
+                  .borderRadius(NocturneRadius.badge)
+                  .onClick(() => { this.pendingSubRepos = []; })
+              }
+              .width('100%')
+
+              ForEach(
+                this.pendingSubRepos,
+                (sub: SubRepoEntry) => {
+                  Row({ space: NocturneSpacing.sm }) {
+                    Column({ space: 2 }) {
+                      Text(sub.name || '未命名子仓')
+                        .fontSize(14)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor(NocturneColors.foreground)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(sub.url)
+                        .fontSize(11)
+                        .fontColor(NocturneColors.mutedForeground)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+                    Button('导入')
+                      .fontSize(12)
+                      .height(36)
+                      .enabled(!this.repoImportLoading)
+                      .backgroundColor(NocturneColors.primary)
+                      .fontColor(NocturneColors.primaryForeground)
+                      .borderRadius(NocturneRadius.control)
+                      .onClick(() => { this.importRepo(sub.url, sub.name); })
+                  }
+                  .width('100%')
+                  .padding(NocturneSpacing.sm)
+                  .backgroundColor(NocturneColors.muted)
+                  .border({ width: 1, color: NocturneColors.border })
+                  .borderRadius(NocturneRadius.control)
+                },
+                (sub: SubRepoEntry) => `${sub.name}::${sub.url}`
+              )
+            }
+            .width('100%')
+            .padding(NocturneSpacing.md)
+            .backgroundColor(NocturneColors.surfaceElevated)
+            .border({ width: 1, color: NocturneColors.primary })
+            .borderRadius(NocturneRadius.control)
+          }
         }
         .width('100%')
         .padding(NocturneSpacing.lg)
@@ -799,27 +1533,38 @@ struct Index {
             .fontWeight(FontWeight.Medium)
             .fontColor(NocturneColors.foreground)
           TextInput({ placeholder: 'https://dav.example.com/dav', text: this.webdavEndpoint })
+            .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
             .onChange((val: string) => { this.webdavEndpoint = val; })
           TextInput({ placeholder: '用户名', text: this.webdavUsername })
+            .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
             .onChange((val: string) => { this.webdavUsername = val; })
           TextInput({ placeholder: '密码 / 应用令牌', text: this.webdavPassword })
             .type(InputType.Password)
+            .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
             .onChange((val: string) => { this.webdavPassword = val; })
           Button('立即同步')
             .width('100%')
+            .height(44)
             .backgroundColor(NocturneColors.primary)
             .fontColor(NocturneColors.primaryForeground)
             .borderRadius(NocturneRadius.control)
             .onClick(() => { this.syncWebDav(); })
+          if (this.webdavError.length > 0) {
+            this.InlineErrorBanner(
+              this.webdavError,
+              () => { this.syncWebDav(); },
+              () => { this.webdavError = ''; }
+            )
+          }
         }
         .width('100%')
         .padding(NocturneSpacing.lg)
@@ -830,33 +1575,98 @@ struct Index {
         // App Update Card (Nocturne Cinema)
         this.AppUpdateCard()
 
-        // Watch History Card
+        // Watch History Card (HIG-30 + HIG-31 + HIG-48 + HIG-88)
+        if (this.detailError.length > 0 && this.selectedDetail === null) {
+          this.InlineErrorBanner(
+            this.detailError,
+            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            () => { this.detailError = ''; }
+          )
+        }
+
         Column({ space: NocturneSpacing.sm }) {
-          Text('观看历史')
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(NocturneColors.foreground)
-          ForEach(this.historyItems, (item: WatchHistory) => {
-            Row() {
-              Column({ space: 2 }) {
-                Text(item.title)
-                  .fontSize(14)
-                  .fontColor(NocturneColors.foreground)
-                Text(`${item.play_flag} · ${item.episode_name}`)
-                  .fontSize(11)
-                  .fontColor(NocturneColors.mutedForeground)
-              }
-              .layoutWeight(1)
-              Text(`${Math.floor(item.position_ms / 1000)}s`)
-                .fontSize(12)
-                .fontColor(NocturneColors.primary)
+          Row() {
+            Text('观看历史')
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(NocturneColors.foreground)
+            Blank()
+            if (this.historyLoading) {
+              Text('加载中...')
+                .fontSize(11)
+                .fontColor(NocturneColors.mutedForeground)
             }
-            .width('100%')
-            .padding(NocturneSpacing.sm)
-            .backgroundColor(NocturneColors.muted)
-            .borderRadius(NocturneRadius.badge)
-            .onClick(() => { this.openDetail(item.site_key, item.vod_id); })
-          })
+          }
+          .width('100%')
+
+          if (this.historyError.length > 0) {
+            this.InlineErrorBanner(
+              this.historyError,
+              () => { this.refreshHistory(); },
+              () => { this.historyError = ''; }
+            )
+          }
+
+          if (this.historyItems.length === 0 && !this.historyLoading && this.historyError.length === 0) {
+            Text('暂无观看历史')
+              .fontSize(13)
+              .fontColor(NocturneColors.mutedForeground)
+              .width('100%')
+          }
+
+          ForEach(
+            this.historyItems,
+            (item: WatchHistory) => {
+              Row() {
+                Column({ space: 2 }) {
+                  Text(item.title)
+                    .fontSize(14)
+                    .fontColor(NocturneColors.foreground)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(`${item.play_flag} · ${item.episode_name}`)
+                    .fontSize(11)
+                    .fontColor(NocturneColors.mutedForeground)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+                Text(formatDurationMs(item.position_ms, true))
+                  .fontSize(12)
+                  .fontColor(NocturneColors.primary)
+              }
+              .width('100%')
+              .padding(NocturneSpacing.sm)
+              .backgroundColor(NocturneColors.muted)
+              .borderRadius(NocturneRadius.badge)
+              .onClick(() => {
+                // HIG-48: Preserve play_flag, episode_index, and position_ms when resuming from history
+                this.openDetail(item.site_key, item.vod_id, {
+                  playFlag: item.play_flag,
+                  episodeIndex: item.episode_index,
+                  episodeName: item.episode_name,
+                  positionMs: item.position_ms,
+                  durationMs: item.duration_ms,
+                });
+              })
+            },
+            (item: WatchHistory) => `${item.id}::${item.updated_at}`
+          )
+
+          if (this.historyHasMore) {
+            Button(`加载更多历史（当前 ${this.historyItems.length} 条）`)
+              .width('100%')
+              .height(40)
+              .enabled(!this.historyLoading)
+              .backgroundColor(NocturneColors.secondary)
+              .fontColor(NocturneColors.foreground)
+              .borderRadius(NocturneRadius.control)
+              .onClick(() => {
+                this.historyLimit += 50;
+                this.refreshHistory(this.historyLimit);
+              })
+          }
         }
         .width('100%')
         .padding(NocturneSpacing.lg)
@@ -869,9 +1679,38 @@ struct Index {
   }
 
   @Builder
+  InlineErrorBanner(message: string, onRetry: () => void, onDismiss: () => void) {
+    Row({ space: NocturneSpacing.sm }) {
+      Text(message)
+        .fontSize(12)
+        .fontColor(NocturneColors.signalLive)
+        .layoutWeight(1)
+      Button('重试')
+        .fontSize(11)
+        .height(34)
+        .backgroundColor(NocturneColors.secondary)
+        .fontColor(NocturneColors.foreground)
+        .borderRadius(NocturneRadius.badge)
+        .onClick(onRetry)
+      Button('关闭')
+        .fontSize(11)
+        .height(34)
+        .backgroundColor(Color.Transparent)
+        .fontColor(NocturneColors.mutedForeground)
+        .borderRadius(NocturneRadius.badge)
+        .onClick(onDismiss)
+    }
+    .width('100%')
+    .padding(NocturneSpacing.sm)
+    .backgroundColor(NocturneColors.muted)
+    .border({ width: 1, color: NocturneColors.signalLive })
+    .borderRadius(NocturneRadius.control)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
   AppUpdateCard() {
     Column({ space: NocturneSpacing.md }) {
-      // Header: title + current version badge + status pill
       Row({ space: NocturneSpacing.sm }) {
         Text('应用更新')
           .fontSize(16)
@@ -907,7 +1746,7 @@ struct Index {
           Text('已是最新')
             .fontSize(11)
             .fontWeight(FontWeight.Medium)
-            .fontColor(NocturneColors.foreground)
+            .fontColor(NocturneColors.primaryForeground)
             .backgroundColor(NocturneColors.signalSuccess)
             .borderRadius(NocturneRadius.pill)
             .padding({ left: 10, right: 10, top: 4, bottom: 4 })
@@ -928,7 +1767,6 @@ struct Index {
         .fontColor(NocturneColors.mutedForeground)
         .width('100%')
 
-      // Download Route Selector: 3 parallel selectable options
       Column({ space: NocturneSpacing.sm }) {
         Text('安装包下载线路')
           .fontSize(13)
@@ -946,7 +1784,6 @@ struct Index {
       }
       .width('100%')
 
-      // Auto-check toggle
       Row({ space: NocturneSpacing.md }) {
         Column({ space: 2 }) {
           Text('启动时自动检查更新')
@@ -963,6 +1800,7 @@ struct Index {
         Toggle({ type: ToggleType.Switch, isOn: this.updatePrefs.auto_check })
           .selectedColor(NocturneColors.primary)
           .switchPointColor(NocturneColors.foreground)
+          .accessibilityText('启动时自动检查更新')
           .onChange((isOn: boolean) => {
             if (isOn !== this.updatePrefs.auto_check) {
               this.toggleAutoCheck(isOn);
@@ -976,9 +1814,9 @@ struct Index {
       .borderRadius(NocturneRadius.control)
       .alignItems(VerticalAlign.Center)
 
-      // Check Update button
       Button(this.updateChecking ? '正在检查更新...' : '检查更新')
         .width('100%')
+        .height(44)
         .enabled(!this.updateChecking)
         .backgroundColor(this.updateChecking ? NocturneColors.secondary : NocturneColors.primary)
         .fontColor(this.updateChecking ? NocturneColors.mutedForeground : NocturneColors.primaryForeground)
@@ -988,10 +1826,11 @@ struct Index {
         })
 
       if (this.updateError.length > 0) {
-        Text(this.updateError)
-          .fontSize(12)
-          .fontColor(NocturneColors.signalLive)
-          .width('100%')
+        this.InlineErrorBanner(
+          this.updateError,
+          () => { this.checkForUpdate(false); },
+          () => { this.updateError = ''; }
+        )
       }
 
       if (this.updatePrefs.last_checked_at !== null) {
@@ -1009,7 +1848,6 @@ struct Index {
         .width('100%')
       }
 
-      // Release details panel when a newer release is found
       if (this.updateResult !== null && this.updateResult.has_update) {
         Column({ space: NocturneSpacing.sm }) {
           Row({ space: NocturneSpacing.sm }) {
@@ -1057,6 +1895,7 @@ struct Index {
           Row({ space: NocturneSpacing.sm }) {
             Button('前往发布页下载')
               .layoutWeight(1)
+              .height(44)
               .backgroundColor(NocturneColors.primary)
               .fontColor(NocturneColors.primaryForeground)
               .borderRadius(NocturneRadius.control)
@@ -1065,6 +1904,7 @@ struct Index {
               })
 
             Button((this.updateResult?.is_skipped ?? false) ? '取消跳过' : '跳过此版本')
+              .height(44)
               .backgroundColor(NocturneColors.secondary)
               .fontColor(NocturneColors.foreground)
               .border({ width: 1, color: NocturneColors.border })
@@ -1155,6 +1995,8 @@ struct Index {
     })
     .borderRadius(NocturneRadius.control)
     .alignItems(VerticalAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText(`${option.title}，${this.updatePrefs.download_route === option.route ? '已选中' : '未选中'}`)
     .onClick(() => {
       this.selectDownloadRoute(option.route);
     })
@@ -1166,13 +2008,23 @@ struct Index {
       Column({ space: NocturneSpacing.lg }) {
         Row() {
           Button('← 返回')
+            .height(44)
             .backgroundColor(NocturneColors.secondary)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.control)
-            .onClick(() => { this.selectedDetail = null; })
+            .accessibilityText('返回上一页')
+            .onClick(() => { this.closeDetail(); })
           Blank()
         }
         .width('100%')
+
+        if (this.detailError.length > 0) {
+          this.InlineErrorBanner(
+            this.detailError,
+            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            () => { this.detailError = ''; }
+          )
+        }
 
         if (this.selectedDetail) {
           Column({ space: NocturneSpacing.sm }) {
@@ -1180,7 +2032,7 @@ struct Index {
               .fontSize(24)
               .fontWeight(FontWeight.Bold)
               .fontColor(NocturneColors.foreground)
-            Text(this.selectedDetail.content ?? '')
+            Text(this.selectedDetail.content ?? '暂无剧情简介')
               .fontSize(13)
               .fontColor(NocturneColors.mutedForeground)
           }
@@ -1190,30 +2042,104 @@ struct Index {
           .border({ width: 1, color: NocturneColors.border })
           .borderRadius(NocturneRadius.card)
 
-          Row({ space: NocturneSpacing.sm }) {
-            ForEach(this.selectedDetail.play_sources, (src) => {
-              Button(src.flag)
-                .fontSize(12)
-                .backgroundColor(src.flag === this.selectedPlayFlag ? NocturneColors.primary : NocturneColors.secondary)
-                .fontColor(src.flag === this.selectedPlayFlag ? NocturneColors.primaryForeground : NocturneColors.foreground)
-                .borderRadius(NocturneRadius.pill)
-                .onClick(() => { this.selectedPlayFlag = src.flag; })
-            })
+          // HIG-48: Explicit Continue Playing (only at saved position when episode matches) + Restart from Beginning
+          if (this.detailResumeContext !== null) {
+            Row({ space: NocturneSpacing.sm }) {
+              Button(
+                this.isResumeExactMatch()
+                  ? `继续播放 ${this.detailResumeContext.episodeName || '上次集数'}（${formatDurationMs(this.detailResumeContext.positionMs, true)}）`
+                  : '原剧集未匹配 · 从第 1 集播放'
+              )
+                .layoutWeight(1)
+                .height(44)
+                .backgroundColor(NocturneColors.primary)
+                .fontColor(NocturneColors.primaryForeground)
+                .borderRadius(NocturneRadius.control)
+                .onClick(() => {
+                  const detail = this.selectedDetail;
+                  const ctx = this.detailResumeContext;
+                  if (detail && ctx) {
+                    const target = this.resolveResumeEpisodeIndex(detail, ctx);
+                    if (target) {
+                      this.selectedPlayFlag = target.flag;
+                      this.launchPlayer(target.index, target.exactMatch ? ctx.positionMs : 0, target.flag);
+                    }
+                  }
+                })
+              if (this.isResumeExactMatch()) {
+                Button('从头播放')
+                  .height(44)
+                  .backgroundColor(NocturneColors.secondary)
+                  .fontColor(NocturneColors.foreground)
+                  .borderRadius(NocturneRadius.control)
+                  .onClick(() => {
+                    const detail = this.selectedDetail;
+                    const ctx = this.detailResumeContext;
+                    if (detail && ctx) {
+                      const target = this.resolveResumeEpisodeIndex(detail, ctx);
+                      if (target) {
+                        this.selectedPlayFlag = target.flag;
+                        this.launchPlayer(target.index, 0, target.flag);
+                      }
+                    }
+                  })
+              }
+            }
+            .width('100%')
           }
+
+          // HIG-51: Horizontal scrollable play source selector
+          Scroll() {
+            Row({ space: NocturneSpacing.sm }) {
+              ForEach(
+                this.selectedDetail.play_sources,
+                (src: PlaySource) => {
+                  Button(src.flag)
+                    .fontSize(12)
+                    .height(38)
+                    .backgroundColor(src.flag === this.selectedPlayFlag ? NocturneColors.primary : NocturneColors.secondary)
+                    .fontColor(src.flag === this.selectedPlayFlag ? NocturneColors.primaryForeground : NocturneColors.foreground)
+                    .borderRadius(NocturneRadius.pill)
+                    .accessibilityText(`线路 ${src.flag}${src.flag === this.selectedPlayFlag ? '，已选中' : ''}`)
+                    .onClick(() => { this.selectedPlayFlag = src.flag; })
+                },
+                (src: PlaySource) => src.flag
+              )
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
 
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(
               (this.selectedDetail.play_sources.find((s) => s.flag === this.selectedPlayFlag)
                 ?? this.selectedDetail.play_sources[0])?.episodes ?? [],
-              (ep, idx: number) => {
+              (ep: Episode, idx: number) => {
                 Button(ep.name)
                   .fontSize(13)
+                  .height(40)
                   .margin(4)
-                  .backgroundColor(NocturneColors.secondary)
-                  .fontColor(NocturneColors.foreground)
+                  .backgroundColor(
+                    this.isEpisodeResumeHighlighted(idx)
+                      ? NocturneColors.accent
+                      : NocturneColors.secondary
+                  )
+                  .fontColor(
+                    this.isEpisodeResumeHighlighted(idx)
+                      ? NocturneColors.accentForeground
+                      : NocturneColors.foreground
+                  )
                   .borderRadius(NocturneRadius.control)
-                  .onClick(() => { this.launchPlayer(idx); })
-              }
+                  .onClick(() => {
+                    const resumeHere =
+                      this.detailResumeContext !== null && this.isEpisodeResumeHighlighted(idx)
+                        ? this.detailResumeContext.positionMs
+                        : 0;
+                    this.launchPlayer(idx, resumeHere);
+                  })
+              },
+              (ep: Episode, idx: number) => `${this.selectedPlayFlag}::${idx}::${ep.name}`
             )
           }
         }
@@ -1227,7 +2153,6 @@ struct Index {
     Row() {
       this.DockTab('discover', '发现')
       this.DockTab('search', '搜索')
-      this.DockTab('live', '直播')
       this.DockTab('mine', '我的')
     }
     .width('92%')
@@ -1252,7 +2177,14 @@ struct Index {
       .backgroundColor(this.activeTab === tab ? NocturneColors.accent : Color.Transparent)
       .fontColor(this.activeTab === tab ? NocturneColors.accentForeground : NocturneColors.mutedForeground)
       .borderRadius(NocturneRadius.pill)
+      .accessibilityText(`${label}标签${this.activeTab === tab ? '，已选中' : ''}`)
       .onClick(() => {
+        // HIG-50: Leaving source tab cancels any pending detail fetch or player launch
+        if (this.activeTab !== tab) {
+          this.detailReqSeq += 1;
+          this.playLaunchSeq += 1;
+          this.detailLoading = false;
+        }
         this.activeTab = tab;
         if (tab === 'mine') {
           this.refreshHistory();

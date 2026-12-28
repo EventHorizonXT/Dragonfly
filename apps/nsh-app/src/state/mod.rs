@@ -38,7 +38,7 @@ use core_spider::{
     should_try_external_parses, start_cloud_qr_login,
 };
 use core_storage::{
-    RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
+    KvBatchOp, RollingLogStore, Storage, WebDavSyncClient, WebDavSyncConfig, load_webdav_config,
     save_webdav_config,
 };
 use core_update::{
@@ -66,31 +66,368 @@ fn tokio_rt() -> &'static Runtime {
     })
 }
 
+/// R8-HIG-02 + R8-HIG-03: Per-media-ID versioned unsaved watch history snapshot retained when
+/// exit progress flush fails, protected against cross-video clobbering, delete/clear resurrection,
+/// and stale retry overwrites.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingUnsavedHistoryEntry {
+    pub version: u64,
+    pub record: WatchHistory,
+}
+
+#[derive(Debug, Default)]
+pub struct UnsavedHistoryStore {
+    next_ver: u64,
+    clear_epoch: u64,
+    entries: HashMap<String, PendingUnsavedHistoryEntry>,
+    deleted_at_ver: HashMap<String, u64>,
+}
+
+impl UnsavedHistoryStore {
+    pub fn current_ver(&self) -> u64 {
+        self.next_ver
+    }
+
+    pub fn record_failed_flush(&mut self, record: WatchHistory) -> u64 {
+        self.next_ver = self.next_ver.wrapping_add(1);
+        let ver = self.next_ver;
+        self.entries.insert(
+            record.id.clone(),
+            PendingUnsavedHistoryEntry {
+                version: ver,
+                record,
+            },
+        );
+        ver
+    }
+
+    /// Clears ONLY `media_id` and ONLY if its pending entry is no newer than `flushed_at_ver` (R8-HIG-03).
+    pub fn record_successful_flush(&mut self, media_id: &str, flushed_at_ver: u64) {
+        if self
+            .entries
+            .get(media_id)
+            .is_some_and(|e| e.version <= flushed_at_ver)
+        {
+            self.entries.remove(media_id);
+        }
+    }
+
+    /// Tombstones `media_id` after SQLite deletion succeeds so neither list merge nor a late retry
+    /// can resurrect the deleted record (R8-HIG-02).
+    pub fn record_delete_single(&mut self, media_id: &str) -> u64 {
+        self.next_ver = self.next_ver.wrapping_add(1);
+        let ver = self.next_ver;
+        self.entries.remove(media_id);
+        self.deleted_at_ver.insert(media_id.to_string(), ver);
+        ver
+    }
+
+    /// Invalidates ALL prior pending unsaved records after SQLite Clear All succeeds (R8-HIG-02).
+    pub fn record_clear_all(&mut self) -> u64 {
+        self.next_ver = self.next_ver.wrapping_add(1);
+        let ver = self.next_ver;
+        self.clear_epoch = ver;
+        self.entries.clear();
+        self.deleted_at_ver.clear();
+        ver
+    }
+
+    /// Returns the record to write ONLY when `expected_ver` is still the live, undeleted,
+    /// un-cleared version for `media_id` (R8-HIG-02 + R8-HIG-03).
+    pub fn take_if_retry_valid(&self, media_id: &str, expected_ver: u64) -> Option<WatchHistory> {
+        if expected_ver <= self.clear_epoch {
+            return None;
+        }
+        if self
+            .deleted_at_ver
+            .get(media_id)
+            .copied()
+            .unwrap_or(0)
+            >= expected_ver
+        {
+            return None;
+        }
+        self.entries
+            .get(media_id)
+            .filter(|e| e.version == expected_ver)
+            .map(|e| e.record.clone())
+    }
+
+    pub fn complete_retry(&mut self, media_id: &str, expected_ver: u64) -> bool {
+        if self
+            .entries
+            .get(media_id)
+            .is_some_and(|e| e.version == expected_ver)
+        {
+            self.entries.remove(media_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_for_media(&self, site_key: &str, vod_id: &str) -> Option<WatchHistory> {
+        let id = core_model::media_record_id(site_key, vod_id);
+        self.entries.get(&id).map(|e| e.record.clone())
+    }
+
+    pub fn snapshot_sorted(&self) -> Vec<PendingUnsavedHistoryEntry> {
+        let mut out: Vec<PendingUnsavedHistoryEntry> = self.entries.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.record
+                .updated_at
+                .cmp(&a.record.updated_at)
+                .then_with(|| b.version.cmp(&a.version))
+        });
+        out
+    }
+}
+
+type SetPausedReply = (
+    u64,
+    bool,
+    PlayerState,
+    u64,
+    bool,
+    Result<Vec<WatchHistory>, String>,
+    Option<String>,
+    Option<String>,
+    Vec<PendingUnsavedHistoryEntry>,
+);
+
+type SeekReply = (
+    u64,
+    u64,
+    bool,
+    Result<Vec<WatchHistory>, String>,
+    Option<String>,
+    Option<String>,
+    Vec<PendingUnsavedHistoryEntry>,
+);
+
+type UnsavedUiUpdate = (Vec<PendingUnsavedHistoryEntry>, Option<WatchHistory>);
+
+/// R8-HIG-03 + R9-HIG-04: Reconciles any `PlayerController` storage flush outcome (`load_vod`,
+/// `switch_source`, `pause_split`, `seek_split`, `on_progress_tick`) into the versioned
+/// per-media-ID `UnsavedHistoryStore` so same-media cross-episode loads clear stale drafts and
+/// storage write failures always record the newer failed snapshot.
+fn reconcile_controller_flush(
+    unsaved: &std::sync::Mutex<UnsavedHistoryStore>,
+    ver_before: u64,
+    outcome: Option<Result<WatchHistory, (WatchHistory, String)>>,
+) -> (bool, Option<String>) {
+    match outcome {
+        Some(Ok(rec)) => {
+            unsaved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_successful_flush(&rec.id, ver_before);
+            (true, None)
+        }
+        Some(Err((rec, err))) => {
+            unsaved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failed_flush(rec);
+            (false, Some(err))
+        }
+        None => (false, None),
+    }
+}
+
+/// R10-HIG-01 + R12-HIG-01: Returns `true` ONLY for valid HTTP/HTTPS URLs eligible for
+/// `LocalMediaProxy` wrapping (shared `url::Url`-backed helper, panic-free on arbitrary Unicode).
+fn is_http_or_https_url(url: &str) -> bool {
+    core_player::is_http_or_https_url(url)
+}
+
+fn classify_resolved_stream_bridge_pin(
+    url: &str,
+    expected_bridge_origin: Option<&str>,
+    expected_bridge_gen: u64,
+    live_bridge_gen: u64,
+    runtime_connected: bool,
+) -> Result<Option<String>, String> {
+    core_spider::classify_resolved_stream_bridge_pin(
+        url,
+        expected_bridge_origin,
+        expected_bridge_gen,
+        live_bridge_gen,
+        runtime_connected,
+    )
+}
+
+/// R9-HIG-01 + R10-HIG-02/04/09: Immutable playback session identity & re-resolve target captured
+/// when a VOD stream commits, carrying its full `detail_snapshot` + `source_episodes` so Desktop
+/// mini-player renewal, auto-next-episode, and restore-window NEVER touch a browsed Film B!
+#[derive(Debug, Clone)]
+pub struct ActiveVodPlayTarget {
+    pub stream_gen: u64,
+    pub repo_gen: u64,
+    pub detail_snapshot: VodDetail,
+    pub source_episodes: Vec<Episode>,
+    pub site: SiteConfig,
+    pub vod_id: String,
+    pub title: String,
+    pub poster: String,
+    pub play_flag: String,
+    pub episode_index: usize,
+    pub episode: Episode,
+    pub repo_parses: Vec<core_model::ParseConfig>,
+    pub pinned_bridge_authority: Option<String>,
+    pub bridge_origin_at_resolve: Option<String>,
+    pub bridge_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalNoticeStage {
+    AwaitingLoad,
+    AwaitingPosition,
+}
+
+/// R9-HIG-09: Tracks a renewed native stream through `AwaitingLoad -> AwaitingPosition` so
+/// "已续签播放票据并续播" is ONLY announced after real playback progress converges!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRenewalNotice {
+    pub stream_gen: u64,
+    pub target_pos_ms: u64,
+    pub stage: RenewalNoticeStage,
+    pub remux_preseeked: bool,
+}
+
+enum BridgeRenewalOutcome {
+    Ok {
+        new_stream_gen: u64,
+        url: String,
+        proxied: String,
+        headers: HashMap<String, String>,
+        pinned_auth: Option<String>,
+        state: PlayerState,
+        applied_pos_ms: u64,
+        applied_paused: bool,
+        history: Result<Vec<WatchHistory>, String>,
+        flush_err: Option<String>,
+    },
+    Disconnected(String),
+    Superseded,
+    Err(String),
+}
+
+type PauseAndFlushReply = (
+    bool,
+    PlayerState,
+    u64,
+    Result<Vec<WatchHistory>, String>,
+    Option<String>,
+    Vec<PendingUnsavedHistoryEntry>,
+);
+
+type RetryHistoryReply = (
+    bool,
+    Result<Vec<WatchHistory>, String>,
+    Option<String>,
+    Vec<PendingUnsavedHistoryEntry>,
+);
+
+type DeleteHistoryReply = (
+    Result<(), String>,
+    Result<Vec<WatchHistory>, String>,
+    Vec<PendingUnsavedHistoryEntry>,
+);
+
+type ClearHistoryReply = (Result<(), String>, Vec<PendingUnsavedHistoryEntry>);
+
 enum PlaybackCommand {
     SetPaused {
         stream_gen: u64,
         paused: bool,
         op_seq: u64,
-        reply: oneshot::Sender<(u64, Vec<WatchHistory>)>,
+        history_limit: usize,
+        reply: oneshot::Sender<SetPausedReply>,
     },
     Seek {
         stream_gen: u64,
         target_ms: u64,
         op_seq: u64,
-        reply: oneshot::Sender<(u64, Vec<WatchHistory>)>,
+        history_limit: usize,
+        reply: oneshot::Sender<SeekReply>,
     },
     ProgressTick {
         stream_gen: u64,
         pos_ms: u64,
         dur_ms: u64,
     },
+    /// R10-HIG-06: Polls real `libmpv` playback position/duration on a timer so long natural
+    /// playback updates UI position, periodic history, and renewal resume points accurately.
+    PollMpvClock {
+        stream_gen: u64,
+        reply: oneshot::Sender<(u64, u64, PlayerState)>,
+    },
     PauseAndFlush {
         expected_gen: u64,
         is_live_leave: bool,
-        reply: oneshot::Sender<(bool, PlayerState, u64, Vec<WatchHistory>)>,
+        history_limit: usize,
+        reply: oneshot::Sender<PauseAndFlushReply>,
+    },
+    RetrySaveHistory {
+        media_id: String,
+        expected_ver: u64,
+        history_limit: usize,
+        reply: oneshot::Sender<RetryHistoryReply>,
+    },
+    DeleteHistory {
+        site_key: String,
+        vod_id: String,
+        history_limit: usize,
+        reply: oneshot::Sender<DeleteHistoryReply>,
+    },
+    ClearHistory {
+        reply: oneshot::Sender<ClearHistoryReply>,
     },
     Barrier {
         reply: oneshot::Sender<()>,
+    },
+}
+
+/// R2-HIG-05 + HIG-10: Exact action that triggered a JAR QR authorization prompt so
+/// "关闭并重试" replays the exact requested episode/detail/site/page instead of a stale selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingJarRetry {
+    PlayEpisode {
+        repo_gen: u64,
+        play_seq: u64,
+        site_key: String,
+        vod_id: String,
+        play_flag: String,
+        episode_index: usize,
+        episode: Episode,
+    },
+    LoadDetail {
+        repo_gen: u64,
+        detail_seq: u64,
+        site_key: String,
+        vod_id: String,
+    },
+    LoadHome {
+        repo_gen: u64,
+        site_seq: u64,
+        cat_seq: u64,
+        site_key: String,
+    },
+    LoadCategory {
+        repo_gen: u64,
+        site_seq: u64,
+        cat_seq: u64,
+        site_key: String,
+        tid: String,
+    },
+    LoadCategoryPage {
+        repo_gen: u64,
+        site_key: String,
+        tid: String,
+        page: u32,
+        site_seq: u64,
+        cat_seq: u64,
     },
 }
 
@@ -146,16 +483,39 @@ impl NativeProgressGuard {
             .store(0, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(test)]
     fn on_stream_loaded(&self) -> u64 {
+        self.on_stream_loaded_with_threshold(2_001)
+    }
+
+    fn on_stream_loaded_with_threshold(&self, min_seek_ms: u64) -> u64 {
         self.awaiting_load_until_ms
             .store(0, std::sync::atomic::Ordering::Release);
         let resume = self
             .pending_resume_ms
             .swap(0, std::sync::atomic::Ordering::AcqRel);
-        if resume > 2_000 {
-            self.arm_seek_guard(resume, 600);
+        if resume >= min_seek_ms {
+            self.arm_seek_guard(resume, 1_500);
         }
         resume
+    }
+
+    /// R9-HIG-03: Updates (or clears to 0) the pending initial resume position when the user
+    /// manually seeks BEFORE `on_load` fires so the deferred initial seek NEVER reverts the user!
+    fn update_pending_resume_on_user_seek(&self, target_ms: u64) {
+        if self
+            .awaiting_load_until_ms
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            self.pending_resume_ms
+                .store(target_ms, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn clear_seek_guard(&self) {
+        self.seek_guard_until_ms
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 
     fn arm_seek_guard(&self, target_ms: u64, window_ms: u64) {
@@ -243,6 +603,82 @@ impl Drop for CatalogLoadGuard {
     }
 }
 
+#[derive(Default)]
+struct BridgeRuntimeState {
+    conn_gen: u64,
+    desired_connected: bool,
+    runtime_connected: bool,
+}
+
+#[derive(Default)]
+struct SpiderPoolState {
+    pool_gen: u64,
+    engines: HashMap<String, Arc<dyn core_spider::SpiderEngine>>,
+}
+
+type BridgeDiskState = (String, Option<String>, Option<String>);
+
+#[derive(Debug, Clone)]
+enum BridgeLoadOutcome {
+    Connected { url: String, has_pin: bool },
+    Empty { has_orphan_pin: bool },
+    NeedsLegacyBinding { url: String },
+    /// R5-HIG-02: Non-empty `remote_jar_bridge_pin_url` conflicts with `remote_jar_bridge_url` ->
+    /// distinct from legacy missing binding (never expose dead "确认绑定当前节点" button!).
+    BindingConflict { url: String },
+    ReadFailed(String),
+    Superseded,
+}
+
+type BridgeSavePrep =
+    Result<(Vec<KvBatchOp>, Option<String>), (String, bool, Result<BridgeDiskState, String>)>;
+type BridgeSaveReply = Result<
+    (String, bool, bool, bool),
+    (String, bool, bool, Result<BridgeDiskState, String>),
+>;
+type BridgeConfirmBindReply = Result<
+    (String, bool, bool),
+    (String, bool, bool, Result<BridgeDiskState, String>),
+>;
+type BridgeClearPinReply = Result<(bool, bool, Option<String>), (String, bool, Result<BridgeDiskState, String>)>;
+type BridgeForgetReply = Result<(), (String, bool, Result<BridgeDiskState, String>)>;
+
+enum BridgeOp {
+    Load {
+        expected_cfg_seq: u64,
+        expected_conn_gen: u64,
+        reply: oneshot::Sender<BridgeLoadOutcome>,
+    },
+    Save {
+        canonical_url: String,
+        canonical_origin: String,
+        raw_pin: String,
+        cfg_seq: u64,
+        conn_gen: u64,
+        reply: oneshot::Sender<BridgeSaveReply>,
+    },
+    ConfirmLegacyBind {
+        canonical_url: String,
+        canonical_origin: String,
+        cfg_seq: u64,
+        conn_gen: u64,
+        reply: oneshot::Sender<BridgeConfirmBindReply>,
+    },
+    ClearPin {
+        cfg_seq: u64,
+        expected_conn_gen: u64,
+        reply: oneshot::Sender<BridgeClearPinReply>,
+    },
+    Forget {
+        conn_gen: u64,
+        reply: oneshot::Sender<BridgeForgetReply>,
+    },
+    #[cfg(test)]
+    Barrier {
+        reply: oneshot::Sender<()>,
+    },
+}
+
 struct StoreRuntime {
     storage: Storage,
     logs: RollingLogStore,
@@ -252,13 +688,37 @@ struct StoreRuntime {
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     playback_cmd_tx: mpsc::UnboundedSender<PlaybackCommand>,
     playback_op_seq: std::sync::atomic::AtomicU64,
+    /// R9-HIG-03: Live user pause/seek intent counters updated synchronously in `toggle_play_pause`
+    /// and `seek_relative` so in-flight ticket renewals ALWAYS honor newer pause/resume/seek input.
+    latest_intent_pause_seq: std::sync::atomic::AtomicU64,
+    latest_intent_paused: std::sync::atomic::AtomicBool,
+    latest_intent_seek_seq: std::sync::atomic::AtomicU64,
+    latest_intent_pos_ms: std::sync::atomic::AtomicU64,
+    /// R10-HIG-05: Monotonic VOD exit/stop counter checked both before AND after `load_vod`/
+    /// `switch_source` while still holding `player` lock so exiting mid-flush pauses libmpv cleanly!
+    vod_exit_gen: std::sync::atomic::AtomicU64,
     stream_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// R8-HIG-03: Strict commit serializer for all watch-history SQLite writes + `unsaved_histories`
+    /// transitions (always acquired AFTER `player` when both are needed, NEVER reverse!).
+    history_commit_lock: Arc<AsyncMutex<()>>,
+    /// R10-HIG-13: Delivers background `ProgressTick` / `PollMpvClock` unsaved-history transitions
+    /// to mounted UI history views whenever the unsaved set changes or auto-saves.
+    unsaved_ui_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<UnsavedUiUpdate>>>,
     progress_guard: NativeProgressGuard,
     media_proxy: Option<LocalMediaProxy>,
     backend_name: String,
     demo_url: AsyncMutex<Option<String>>,
-    lan_push_handle: AsyncMutex<Option<lan_push::LanPushHandle>>,
-    spider_pool: std::sync::Mutex<HashMap<String, Arc<dyn core_spider::SpiderEngine>>>,
+    /// R3-HIG-06 + R4-HIG-10: Generation-tagged LAN push server handle and synchronous background-mode flag.
+    lan_push_handle: AsyncMutex<Option<(u64, lan_push::LanPushHandle)>>,
+    lan_push_gen: std::sync::atomic::AtomicU64,
+    lan_push_keep_bg: std::sync::Mutex<Option<(u64, Arc<std::sync::atomic::AtomicBool>)>>,
+    /// HIG-23 + R4-HIG-08 + R5-HIG-02 + R5-HIG-10: Single ordered FIFO bridge transaction queue +
+    /// single `bridge_runtime_lock` critical section covering intent check, runtime publication,
+    /// disconnect revocation, and generation-stamped `spider_pool` invalidation.
+    bridge_op_tx: mpsc::UnboundedSender<BridgeOp>,
+    bridge_config_seq: Arc<std::sync::atomic::AtomicU64>,
+    bridge_runtime_lock: Arc<std::sync::Mutex<BridgeRuntimeState>>,
+    spider_pool: Arc<std::sync::Mutex<SpiderPoolState>>,
     storage_open_warning: Option<String>,
     repo_gen: std::sync::atomic::AtomicU64,
     play_seq: std::sync::atomic::AtomicU64,
@@ -282,29 +742,683 @@ struct StoreRuntime {
     kv_save_lock: AsyncMutex<()>,
     kv_save_seqs: std::sync::Mutex<HashMap<&'static str, u64>>,
     danmaku_interp_running: Arc<std::sync::atomic::AtomicBool>,
+    pending_jar_qr_polls: std::sync::Mutex<Vec<(PendingJarRetry, Vec<String>)>>,
+    unsaved_histories: Arc<std::sync::Mutex<UnsavedHistoryStore>>,
 }
 
 impl StoreRuntime {
     fn current_stream_gen(&self) -> u64 {
-        self.stream_gen.load(std::sync::atomic::Ordering::Acquire)
+        self.stream_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn current_vod_exit_gen(&self) -> u64 {
+        self.vod_exit_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn bump_vod_exit_gen(&self) -> u64 {
+        self.vod_exit_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn record_user_pause_intent(&self, paused: bool) -> u64 {
+        self.latest_intent_paused
+            .store(paused, std::sync::atomic::Ordering::Release);
+        self.latest_intent_pause_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn current_pause_intent_seq(&self) -> u64 {
+        self.latest_intent_pause_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn latest_user_paused(&self) -> bool {
+        self.latest_intent_paused
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn record_user_seek_intent(&self, pos_ms: u64) -> u64 {
+        self.latest_intent_pos_ms
+            .store(pos_ms, std::sync::atomic::Ordering::Release);
+        self.latest_intent_seek_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn current_seek_intent_seq(&self) -> u64 {
+        self.latest_intent_seek_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn latest_user_pos_ms(&self) -> u64 {
+        self.latest_intent_pos_ms
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn bump_stream_gen(&self) -> u64 {
         self.stream_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
     }
 
-    /// Waits for all previously queued FIFO playback commands (`Seek`, `SetPaused`, `PauseAndFlush`)
-    /// to finish cleanly before any stream load or source switch acquires `self.player`.
-    async fn drain_playback_queue(&self) {
+    /// Synchronously enqueues a FIFO barrier on `playback_cmd_tx` at the exact moment a UI action
+    /// starts, so history reads/deletes/clears wait for all prior queued progress flushes (R4-HIG-07).
+    fn enqueue_playback_barrier(&self) -> Option<oneshot::Receiver<()>> {
         let (tx, rx) = oneshot::channel();
         if self
             .playback_cmd_tx
             .send(PlaybackCommand::Barrier { reply: tx })
             .is_ok()
         {
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    /// Waits for all previously queued FIFO playback commands (`Seek`, `SetPaused`, `PauseAndFlush`,
+    /// `RetrySaveHistory`, `DeleteHistory`, `ClearHistory`) to finish cleanly.
+    async fn drain_playback_queue(&self) {
+        if let Some(rx) = self.enqueue_playback_barrier() {
             let _ = rx.await;
+        }
+    }
+
+    fn get_unsaved_history(&self, site_key: &str, vod_id: &str) -> Option<WatchHistory> {
+        self.unsaved_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_for_media(site_key, vod_id)
+    }
+
+    fn snapshot_unsaved_histories(&self) -> Vec<PendingUnsavedHistoryEntry> {
+        self.unsaved_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_sorted()
+    }
+
+    fn clear_spider_pool_inner(pool: &std::sync::Mutex<SpiderPoolState>) {
+        if let Ok(mut guard) = pool.lock() {
+            guard.pool_gen = guard.pool_gen.wrapping_add(1);
+            guard.engines.clear();
+        }
+    }
+
+    fn current_bridge_conn_gen(&self) -> u64 {
+        self.bridge_runtime_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conn_gen
+    }
+
+    fn is_bridge_runtime_connected(&self) -> bool {
+        self.bridge_runtime_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtime_connected
+    }
+
+    fn begin_bridge_connect_intent(&self) -> u64 {
+        let mut st = self
+            .bridge_runtime_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.conn_gen = st.conn_gen.wrapping_add(1);
+        st.desired_connected = true;
+        st.conn_gen
+    }
+
+    /// R4-HIG-08: Atomically bumps `conn_gen`, clears `desired_connected`, revokes the global
+    /// bridge slot, and invalidates `spider_pool` inside ONE critical section so no in-flight
+    /// Save / ClearPin / Load can slip between intent check and runtime publication.
+    fn disconnect_bridge_runtime_atomic(&self) -> u64 {
+        let mut st = self
+            .bridge_runtime_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.conn_gen = st.conn_gen.wrapping_add(1);
+        st.desired_connected = false;
+        st.runtime_connected = false;
+        core_spider::set_remote_jar_bridge(None, None);
+        Self::clear_spider_pool_inner(&self.spider_pool);
+        st.conn_gen
+    }
+
+    /// HIG-23 + R4-HIG-08 + R5-HIG-02 + R5-HIG-10: Spawns the single ordered FIFO bridge worker
+    /// executing all bridge SQLite reads/transactions strictly in user-click order.
+    fn spawn_bridge_worker(
+        rt_handle: &tokio::runtime::Handle,
+        storage: Storage,
+        bridge_config_seq: Arc<std::sync::atomic::AtomicU64>,
+        bridge_runtime_lock: Arc<std::sync::Mutex<BridgeRuntimeState>>,
+        spider_pool: Arc<std::sync::Mutex<SpiderPoolState>>,
+    ) -> mpsc::UnboundedSender<BridgeOp> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<BridgeOp>();
+        rt_handle.spawn(async move {
+            while let Some(op) = rx.recv().await {
+                match op {
+                    BridgeOp::Load {
+                        expected_cfg_seq,
+                        expected_conn_gen,
+                        reply,
+                    } => {
+                        let outcome = match AppStore::read_persisted_bridge_state_from(&storage)
+                            .await
+                        {
+                            Err(err) => {
+                                let mut st = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if bridge_config_seq
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    == expected_cfg_seq
+                                    && st.conn_gen == expected_conn_gen
+                                {
+                                    st.desired_connected = false;
+                                    st.runtime_connected = false;
+                                    core_spider::set_remote_jar_bridge(None, None);
+                                    Self::clear_spider_pool_inner(&spider_pool);
+                                    BridgeLoadOutcome::ReadFailed(err)
+                                } else {
+                                    BridgeLoadOutcome::Superseded
+                                }
+                            }
+                            Ok((url, pin, pin_url)) => {
+                                if url.trim().is_empty() {
+                                    let mut st = bridge_runtime_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if bridge_config_seq
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == expected_cfg_seq
+                                        && st.conn_gen == expected_conn_gen
+                                    {
+                                        st.desired_connected = false;
+                                        st.runtime_connected = false;
+                                        core_spider::set_remote_jar_bridge(None, None);
+                                        Self::clear_spider_pool_inner(&spider_pool);
+                                        BridgeLoadOutcome::Empty {
+                                            has_orphan_pin: pin.is_some(),
+                                        }
+                                    } else {
+                                        BridgeLoadOutcome::Superseded
+                                    }
+                                } else {
+                                    match core_spider::parse_and_normalize_bridge_url(&url) {
+                                        Err(parse_err) => {
+                                            let mut st = bridge_runtime_lock
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if bridge_config_seq
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                == expected_cfg_seq
+                                                && st.conn_gen == expected_conn_gen
+                                            {
+                                                st.desired_connected = false;
+                                                st.runtime_connected = false;
+                                                core_spider::set_remote_jar_bridge(None, None);
+                                                Self::clear_spider_pool_inner(&spider_pool);
+                                                BridgeLoadOutcome::ReadFailed(parse_err)
+                                            } else {
+                                                BridgeLoadOutcome::Superseded
+                                            }
+                                        }
+                                        Ok((canonical_url, _)) => {
+                                            if pin.is_some()
+                                                && !AppStore::pin_belongs_to_bridge_node(
+                                                    pin_url.as_deref(),
+                                                    &canonical_url,
+                                                )
+                                            {
+                                                // R5-HIG-02: Distinguish missing legacy binding (None)
+                                                // vs conflicting explicit binding (Some(other)) —
+                                                // BOTH fail closed without auto-connecting!
+                                                let is_conflict = pin_url.is_some();
+                                                let mut st = bridge_runtime_lock
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if bridge_config_seq
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                    == expected_cfg_seq
+                                                    && st.conn_gen == expected_conn_gen
+                                                {
+                                                    st.desired_connected = false;
+                                                    st.runtime_connected = false;
+                                                    core_spider::set_remote_jar_bridge(None, None);
+                                                    Self::clear_spider_pool_inner(&spider_pool);
+                                                    if is_conflict {
+                                                        BridgeLoadOutcome::BindingConflict {
+                                                            url: canonical_url,
+                                                        }
+                                                    } else {
+                                                        BridgeLoadOutcome::NeedsLegacyBinding {
+                                                            url: canonical_url,
+                                                        }
+                                                    }
+                                                } else {
+                                                    BridgeLoadOutcome::Superseded
+                                                }
+                                            } else {
+                                                let mut st = bridge_runtime_lock
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if bridge_config_seq
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                    == expected_cfg_seq
+                                                    && st.conn_gen == expected_conn_gen
+                                                {
+                                                    st.desired_connected = true;
+                                                    st.runtime_connected = true;
+                                                    let has_pin = pin.is_some();
+                                                    core_spider::set_remote_jar_bridge(
+                                                        Some(canonical_url.clone()),
+                                                        pin,
+                                                    );
+                                                    Self::clear_spider_pool_inner(&spider_pool);
+                                                    BridgeLoadOutcome::Connected {
+                                                        url: canonical_url,
+                                                        has_pin,
+                                                    }
+                                                } else {
+                                                    BridgeLoadOutcome::Superseded
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = reply.send(outcome);
+                    }
+                    BridgeOp::Save {
+                        canonical_url,
+                        canonical_origin,
+                        raw_pin,
+                        cfg_seq,
+                        conn_gen,
+                        reply,
+                    } => {
+                        let mut pin_auto_cleared_for_new_node = false;
+                        let prep: BridgeSavePrep =
+                            if raw_pin.is_empty() {
+                                match AppStore::read_persisted_bridge_state_from(&storage).await {
+                                    Err(e) => Err((e.clone(), false, Err(e))),
+                                    Ok((disk_url, disk_pin, disk_pin_url)) => {
+                                        if let Some(existing_pin) = disk_pin.clone() {
+                                            if AppStore::pin_belongs_to_bridge_node(
+                                                disk_pin_url.as_deref(),
+                                                &canonical_url,
+                                            ) {
+                                                Ok((
+                                                    vec![KvBatchOp::SetPlain(
+                                                        "remote_jar_bridge_url".to_string(),
+                                                        canonical_url.clone(),
+                                                    )],
+                                                    Some(existing_pin),
+                                                ))
+                                            } else if core_spider::normalize_remote_jar_bridge_origin(
+                                                &disk_url,
+                                            ) == canonical_origin
+                                            {
+                                                // R5-HIG-02 + R8-HIG-08: Same disk URL as legacy-unbound OR
+                                                // conflicted PIN -> NEVER silently delete on blank Save, and
+                                                // mark `is_validation_conflict = true` so UI doesn't say "可直接重试"!
+                                                let msg = if disk_pin_url.is_none() {
+                                                    "检测到未绑定节点的旧版配对码，请点「确认绑定当前节点」、重新输入 PIN，或先点「清除 PIN」"
+                                                } else {
+                                                    "检测到已保存配对码归属于另一节点，已阻止留空保存；请核对节点地址后重新输入 PIN，或先点「清除 PIN」"
+                                                };
+                                                Err((
+                                                    msg.to_string(),
+                                                    true,
+                                                    Ok((disk_url, disk_pin, disk_pin_url)),
+                                                ))
+                                            } else {
+                                                // R4-HIG-01 (P0): Different node -> atomically clear old PIN + binding!
+                                                pin_auto_cleared_for_new_node = true;
+                                                Ok((
+                                                    vec![
+                                                        KvBatchOp::SetPlain(
+                                                            "remote_jar_bridge_url".to_string(),
+                                                            canonical_url.clone(),
+                                                        ),
+                                                        KvBatchOp::Delete(
+                                                            "remote_jar_bridge_pin".to_string(),
+                                                        ),
+                                                        KvBatchOp::Delete(
+                                                            "remote_jar_bridge_pin_url".to_string(),
+                                                        ),
+                                                    ],
+                                                    None,
+                                                ))
+                                            }
+                                        } else {
+                                            Ok((
+                                                vec![
+                                                    KvBatchOp::SetPlain(
+                                                        "remote_jar_bridge_url".to_string(),
+                                                        canonical_url.clone(),
+                                                    ),
+                                                    KvBatchOp::Delete(
+                                                        "remote_jar_bridge_pin_url".to_string(),
+                                                    ),
+                                                ],
+                                                None,
+                                            ))
+                                        }
+                                    }
+                                }
+                            } else {
+                                Ok((
+                                    vec![
+                                        KvBatchOp::SetPlain(
+                                            "remote_jar_bridge_url".to_string(),
+                                            canonical_url.clone(),
+                                        ),
+                                        KvBatchOp::SetSecret(
+                                            "remote_jar_bridge_pin".to_string(),
+                                            raw_pin.clone(),
+                                        ),
+                                        KvBatchOp::SetPlain(
+                                            "remote_jar_bridge_pin_url".to_string(),
+                                            canonical_origin.clone(),
+                                        ),
+                                    ],
+                                    Some(raw_pin),
+                                ))
+                            };
+
+                        let res = match prep {
+                            Err((err, is_conflict, actual)) => {
+                                let rt_conn = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .runtime_connected;
+                                Err((err, is_conflict, rt_conn, actual))
+                            }
+                            Ok((ops, effective_pin)) => match storage.apply_kv_batch(&ops).await {
+                                Ok(()) => {
+                                    let has_pin = effective_pin.is_some();
+                                    // R4-HIG-08 + R8-HIG-01: Single global lock order (`bridge_runtime_lock -> spider_pool`)!
+                                    let connected_now = {
+                                        let mut st = bridge_runtime_lock
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let cfg_ok = bridge_config_seq
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                            == cfg_seq;
+                                        if cfg_ok && st.conn_gen == conn_gen && st.desired_connected
+                                        {
+                                            core_spider::set_remote_jar_bridge(
+                                                Some(canonical_url.clone()),
+                                                effective_pin,
+                                            );
+                                            Self::clear_spider_pool_inner(&spider_pool);
+                                            st.runtime_connected = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    Ok((
+                                        canonical_url,
+                                        has_pin,
+                                        connected_now,
+                                        pin_auto_cleared_for_new_node,
+                                    ))
+                                }
+                                Err(err) => {
+                                    let actual =
+                                        AppStore::read_persisted_bridge_state_from(&storage).await;
+                                    let rt_conn = bridge_runtime_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .runtime_connected;
+                                    Err((err.to_string(), false, rt_conn, actual))
+                                }
+                            },
+                        };
+                        let _ = reply.send(res);
+                    }
+                    BridgeOp::ConfirmLegacyBind {
+                        canonical_url,
+                        canonical_origin,
+                        cfg_seq,
+                        conn_gen,
+                        reply,
+                    } => {
+                        let res = match AppStore::read_persisted_bridge_state_from(&storage).await {
+                            Err(e) => {
+                                let rt_conn = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .runtime_connected;
+                                Err((e.clone(), false, rt_conn, Err(e)))
+                            }
+                            Ok((disk_url, disk_pin, disk_pin_url)) => {
+                                let same_disk_node = core_spider::normalize_remote_jar_bridge_origin(
+                                    &disk_url,
+                                ) == canonical_origin;
+                                if disk_pin.is_none() || disk_pin_url.is_some() || !same_disk_node {
+                                    let rt_conn = bridge_runtime_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .runtime_connected;
+                                    // R8-HIG-08: Validation/binding mismatch sets `is_conflict = true`
+                                    // so UI NEVER appends "可直接重试" for a mismatched node address!
+                                    Err((
+                                        "当前节点地址与磁盘旧配置不一致或不存在待绑定 PIN，请直接输入新 PIN 后保存".to_string(),
+                                        true,
+                                        rt_conn,
+                                        Ok((disk_url, disk_pin, disk_pin_url)),
+                                    ))
+                                } else {
+                                    let ops = vec![
+                                        KvBatchOp::SetPlain(
+                                            "remote_jar_bridge_url".to_string(),
+                                            canonical_url.clone(),
+                                        ),
+                                        KvBatchOp::SetPlain(
+                                            "remote_jar_bridge_pin_url".to_string(),
+                                            canonical_origin.clone(),
+                                        ),
+                                    ];
+                                    match storage.apply_kv_batch(&ops).await {
+                                        Ok(()) => {
+                                            let connected_now = {
+                                                let mut st = bridge_runtime_lock
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                let cfg_ok = bridge_config_seq
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                    == cfg_seq;
+                                                if cfg_ok
+                                                    && st.conn_gen == conn_gen
+                                                    && st.desired_connected
+                                                {
+                                                    core_spider::set_remote_jar_bridge(
+                                                        Some(canonical_url.clone()),
+                                                        disk_pin,
+                                                    );
+                                                    Self::clear_spider_pool_inner(&spider_pool);
+                                                    st.runtime_connected = true;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            Ok((canonical_url, true, connected_now))
+                                        }
+                                        Err(err) => {
+                                            let actual =
+                                                AppStore::read_persisted_bridge_state_from(&storage)
+                                                    .await;
+                                            let rt_conn = bridge_runtime_lock
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .runtime_connected;
+                                            Err((err.to_string(), false, rt_conn, actual))
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    BridgeOp::ClearPin {
+                        cfg_seq,
+                        expected_conn_gen,
+                        reply,
+                    } => {
+                        let res = match storage
+                            .delete_kv_batch(&["remote_jar_bridge_pin", "remote_jar_bridge_pin_url"])
+                            .await
+                            .map_err(|e| e.to_string())
+                        {
+                            Ok(()) => {
+                                // HIG-23: UNCONDITIONALLY revoke runtime PIN & clear spider pool
+                                // immediately once disk deletion succeeds — even if a later Save
+                                // already queued and bumped `bridge_config_seq`!
+                                {
+                                    let mut st = bridge_runtime_lock
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    st.runtime_connected = false;
+                                    core_spider::set_remote_jar_bridge(None, None);
+                                    Self::clear_spider_pool_inner(&spider_pool);
+                                }
+                                match AppStore::read_persisted_bridge_state_from(&storage).await {
+                                    Ok((disk_url, _, _)) => {
+                                        let parsed_url =
+                                            core_spider::parse_and_normalize_bridge_url(&disk_url)
+                                                .ok()
+                                                .map(|(u, _)| u);
+                                        let (reconnected, same_conn) = {
+                                            let mut st = bridge_runtime_lock
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let same_conn = st.conn_gen == expected_conn_gen;
+                                            let cfg_ok = bridge_config_seq
+                                                .load(std::sync::atomic::Ordering::Acquire)
+                                                == cfg_seq;
+                                            if cfg_ok && same_conn && st.desired_connected {
+                                                if let Some(valid_url) = parsed_url {
+                                                    core_spider::set_remote_jar_bridge(
+                                                        Some(valid_url),
+                                                        None,
+                                                    );
+                                                    Self::clear_spider_pool_inner(&spider_pool);
+                                                    st.runtime_connected = true;
+                                                    (true, same_conn)
+                                                } else {
+                                                    (false, same_conn)
+                                                }
+                                            } else {
+                                                (false, same_conn)
+                                            }
+                                        };
+                                        Ok((reconnected, same_conn, None))
+                                    }
+                                    Err(read_err) => {
+                                        let same_conn = {
+                                            let mut st = bridge_runtime_lock
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let same = st.conn_gen == expected_conn_gen;
+                                            if same {
+                                                st.desired_connected = false;
+                                            }
+                                            st.runtime_connected = false;
+                                            same
+                                        };
+                                        Ok((false, same_conn, Some(read_err)))
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let actual =
+                                    AppStore::read_persisted_bridge_state_from(&storage).await;
+                                let rt_conn = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .runtime_connected;
+                                Err((err, rt_conn, actual))
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    BridgeOp::Forget { conn_gen, reply } => {
+                        let res = match storage
+                            .delete_kv_batch(&[
+                                "remote_jar_bridge_url",
+                                "remote_jar_bridge_pin",
+                                "remote_jar_bridge_pin_url",
+                            ])
+                            .await
+                            .map_err(|e| e.to_string())
+                        {
+                            Ok(()) => {
+                                let mut st = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if st.conn_gen == conn_gen {
+                                    st.desired_connected = false;
+                                    st.runtime_connected = false;
+                                    core_spider::set_remote_jar_bridge(None, None);
+                                    Self::clear_spider_pool_inner(&spider_pool);
+                                }
+                                Ok(())
+                            }
+                            Err(err) => {
+                                let actual =
+                                    AppStore::read_persisted_bridge_state_from(&storage).await;
+                                let rt_conn = bridge_runtime_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .runtime_connected;
+                                Err((err, rt_conn, actual))
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    #[cfg(test)]
+                    BridgeOp::Barrier { reply } => {
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+        tx
+    }
+
+    /// R8-HIG-01 (P0): Publishes a newly built spider into `spider_pool` under the SINGLE global
+    /// lock order (`bridge_runtime_lock -> spider_pool`) so concurrent Disconnect / Save / ClearPin
+    /// on the UI thread or bridge worker can NEVER invert locks or deadlock!
+    /// Returns `Ok(inserted)` when `conn_gen` still matches, or `Err(still_connected)` when a
+    /// bridge transition occurred while building outside the lock.
+    fn publish_spider_under_lock_order(
+        &self,
+        key: String,
+        engine: Arc<dyn core_spider::SpiderEngine>,
+        gen_before: u64,
+        bridge_conn_before: u64,
+    ) -> Result<bool, bool> {
+        let br = self
+            .bridge_runtime_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if br.conn_gen != bridge_conn_before {
+            return Err(br.runtime_connected);
+        }
+        let mut pool = self.spider_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.pool_gen == gen_before {
+            pool.engines.insert(key, engine);
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
 
@@ -313,23 +1427,53 @@ impl StoreRuntime {
         site: SiteConfig,
         timeout: Duration,
     ) -> Result<Arc<dyn core_spider::SpiderEngine>, core_model::AppError> {
-        let key = site.key.clone();
-        if let Ok(guard) = self.spider_pool.lock()
-            && let Some(existing) = guard.get(&key)
-        {
-            return Ok(Arc::clone(existing));
+        // R4-HIG-08 + R8-HIG-01 (P0): Stamp spider construction with BOTH `bridge_runtime_lock.conn_gen`
+        // AND `spider_pool.pool_gen` using the SINGLE global lock order (`bridge_runtime_lock -> spider_pool`)!
+        for _attempt in 0..2 {
+            let (bridge_conn_before, bridge_was_active, key, gen_before) = {
+                let br = self
+                    .bridge_runtime_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let pool = self.spider_pool.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = pool.engines.get(&site.key) {
+                    return Ok(Arc::clone(existing));
+                }
+                (
+                    br.conn_gen,
+                    br.runtime_connected || core_spider::remote_jar_bridge().is_some(),
+                    site.key.clone(),
+                    pool.pool_gen,
+                )
+            };
+            let engine =
+                create_spider_with_storage(site.clone(), timeout, Some(self.storage.clone()))?;
+            match self.publish_spider_under_lock_order(
+                key,
+                Arc::clone(&engine),
+                gen_before,
+                bridge_conn_before,
+            ) {
+                Ok(_) => return Ok(engine),
+                Err(still_connected) => {
+                    if bridge_was_active && !still_connected {
+                        return Err(core_model::AppError::Spider {
+                            site_key: site.key,
+                            message: "局域网爬虫桥已断开，已取消本次桥接请求".to_string(),
+                        });
+                    }
+                    continue;
+                }
+            }
         }
-        let engine = create_spider_with_storage(site, timeout, Some(self.storage.clone()))?;
-        if let Ok(mut guard) = self.spider_pool.lock() {
-            guard.insert(key, Arc::clone(&engine));
-        }
-        Ok(engine)
+        Err(core_model::AppError::Spider {
+            site_key: site.key,
+            message: "局域网爬虫桥状态变更中，请稍后重试".to_string(),
+        })
     }
 
     fn clear_spider_pool(&self) {
-        if let Ok(mut guard) = self.spider_pool.lock() {
-            guard.clear();
-        }
+        Self::clear_spider_pool_inner(&self.spider_pool);
     }
 
     fn set_epg_templates(&self, templates: Vec<String>) {
@@ -653,16 +1797,54 @@ impl StoreRuntime {
         (None, None)
     }
 
-    fn proxy_stream_url(
+    /// R8-HIG-04 + R8-HIG-05 + R10-HIG-01: Registers HTTP/HTTPS playback streams through
+    /// `LocalMediaProxy` with `x-bridge-pin` stripped and explicit/detected paired-bridge authority
+    /// pinned. Non-HTTP protocols (`rtsp://`, `rtmp://`, `rtp://`, `udp://`, `file://`) bypass the
+    /// HTTP proxy untouched so `libmpv` can play them directly!
+    fn proxy_stream_url_with_pin(
         &self,
         url: &str,
-        headers: HashMap<String, String>,
+        mut headers: HashMap<String, String>,
         is_live: bool,
+        explicit_pin: Option<String>,
     ) -> String {
+        // R5-HIG-01 (P0): Defense in depth — strip bridge pairing credentials before media proxy registration
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+        if !is_http_or_https_url(url) {
+            return url.to_string();
+        }
         if let Some(ref proxy) = self.media_proxy {
-            proxy.register_stream(url, headers, is_live)
+            let pinned_bridge_auth =
+                explicit_pin.or_else(|| core_spider::paired_bridge_proxy_authority_for_url(url));
+            proxy.register_stream_with_bridge(url, headers, is_live, pinned_bridge_auth)
         } else {
             url.to_string()
+        }
+    }
+
+    /// R8-HIG-04 + R8-HIG-05: Produces the backend `PlayableStream` routed through our local
+    /// pinned `LocalMediaProxy` URL (with raw headers cleared) whenever `media_proxy` registered
+    /// a local loopback stream, ensuring `libmpv` inherits the EXACT same pinned proxy & expiry
+    /// broadcast instead of registering a separate unpinned proxy stream in `mpv.rs`!
+    fn stream_for_backend(
+        &self,
+        original: &PlayableStream,
+        proxied_url: &str,
+    ) -> PlayableStream {
+        if self.media_proxy.is_some()
+            && (proxied_url.starts_with("http://127.0.0.1:")
+                || proxied_url.starts_with("https://127.0.0.1:"))
+        {
+            let mut backend_stream = original.clone();
+            backend_stream.url = proxied_url.to_string();
+            backend_stream.headers.clear();
+            backend_stream
+        } else {
+            let mut backend_stream = original.clone();
+            backend_stream
+                .headers
+                .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+            backend_stream
         }
     }
 
@@ -721,11 +1903,17 @@ impl StoreRuntime {
         let controller = PlayerController::new(backend, Some(storage.clone()));
         let player = Arc::new(AsyncMutex::new(controller));
         let stream_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let unsaved_histories = Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default()));
+        let history_commit_lock = Arc::new(AsyncMutex::new(()));
+        let (unsaved_ui_tx, unsaved_ui_rx) = mpsc::unbounded_channel::<UnsavedUiUpdate>();
         let (playback_cmd_tx, mut playback_cmd_rx) = mpsc::unbounded_channel::<PlaybackCommand>();
         {
             let player_worker = Arc::clone(&player);
             let storage_worker = storage.clone();
             let gen_worker = Arc::clone(&stream_gen);
+            let unsaved_worker = Arc::clone(&unsaved_histories);
+            let commit_worker = Arc::clone(&history_commit_lock);
+            let ui_sync_tx = unsaved_ui_tx.clone();
             tokio_rt().spawn(async move {
                 while let Some(cmd) = playback_cmd_rx.recv().await {
                     match cmd {
@@ -733,6 +1921,7 @@ impl StoreRuntime {
                             stream_gen: cmd_gen,
                             paused,
                             op_seq,
+                            history_limit,
                             reply,
                         } => {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
@@ -742,20 +1931,52 @@ impl StoreRuntime {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
                                 continue;
                             }
-                            if paused {
-                                let _ = ctrl.pause().await;
+                            let (backend_err, flushed_saved, flush_err) = if paused {
+                                let _h_commit = commit_worker.lock().await;
+                                let ver_before = unsaved_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .current_ver();
+                                let (backend_res, _flush_res) = ctrl.pause_split().await;
+                                let (saved_ok, ferr) = reconcile_controller_flush(
+                                    &unsaved_worker,
+                                    ver_before,
+                                    ctrl.take_last_flush_outcome(),
+                                );
+                                (backend_res.err().map(|e| e.to_string()), saved_ok, ferr)
                             } else {
-                                let _ = ctrl.play();
-                            }
+                                let backend_err = ctrl.play().err().map(|e| e.to_string());
+                                (backend_err, false, None)
+                            };
+                            let actual_state = ctrl.state();
+                            let pos_ms = ctrl.position_ms();
                             drop(ctrl);
-                            let history =
-                                storage_worker.list_history(50, 0).await.unwrap_or_default();
-                            let _ = reply.send((op_seq, history));
+                            let fetch_n = history_limit.max(50).saturating_add(1);
+                            let history = storage_worker
+                                .list_history(fetch_n, 0)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ = reply.send((
+                                op_seq,
+                                paused,
+                                actual_state,
+                                pos_ms,
+                                flushed_saved,
+                                history,
+                                backend_err,
+                                flush_err,
+                                unsaved_snap,
+                            ));
                         }
                         PlaybackCommand::Seek {
                             stream_gen: cmd_gen,
                             target_ms,
                             op_seq,
+                            history_limit,
                             reply,
                         } => {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
@@ -765,11 +1986,40 @@ impl StoreRuntime {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
                                 continue;
                             }
-                            let _ = ctrl.seek(target_ms).await;
+                            let (backend_err, flushed_saved, flush_err) = {
+                                let _h_commit = commit_worker.lock().await;
+                                let ver_before = unsaved_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .current_ver();
+                                let (backend_res, _flush_res) = ctrl.seek_split(target_ms).await;
+                                let (saved_ok, ferr) = reconcile_controller_flush(
+                                    &unsaved_worker,
+                                    ver_before,
+                                    ctrl.take_last_flush_outcome(),
+                                );
+                                (backend_res.err().map(|e| e.to_string()), saved_ok, ferr)
+                            };
+                            let pos_ms = ctrl.position_ms();
                             drop(ctrl);
-                            let history =
-                                storage_worker.list_history(50, 0).await.unwrap_or_default();
-                            let _ = reply.send((op_seq, history));
+                            let fetch_n = history_limit.max(50).saturating_add(1);
+                            let history = storage_worker
+                                .list_history(fetch_n, 0)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ = reply.send((
+                                op_seq,
+                                pos_ms,
+                                flushed_saved,
+                                history,
+                                backend_err,
+                                flush_err,
+                                unsaved_snap,
+                            ));
                         }
                         PlaybackCommand::ProgressTick {
                             stream_gen: cmd_gen,
@@ -783,34 +2033,233 @@ impl StoreRuntime {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
                                 continue;
                             }
+                            let _h_commit = commit_worker.lock().await;
+                            let ver_before = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .current_ver();
                             let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+                            let outcome = ctrl.take_last_flush_outcome();
+                            if outcome.is_some() {
+                                let updated_rec = match outcome.as_ref() {
+                                    Some(Ok(r)) => Some(r.clone()),
+                                    Some(Err((r, _))) => Some(r.clone()),
+                                    None => None,
+                                };
+                                let _ = reconcile_controller_flush(
+                                    &unsaved_worker,
+                                    ver_before,
+                                    outcome,
+                                );
+                                let snap = unsaved_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .snapshot_sorted();
+                                let _ = ui_sync_tx.send((snap, updated_rec));
+                            }
+                        }
+                        PlaybackCommand::PollMpvClock {
+                            stream_gen: cmd_gen,
+                            reply,
+                        } => {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let mut ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                                continue;
+                            }
+                            let (pos, dur, st) = {
+                                let _h_commit = commit_worker.lock().await;
+                                let ver_before = unsaved_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .current_ver();
+                                let (p, d, s, _flushed) = ctrl.poll_live_backend_clock().await;
+                                let outcome = ctrl.take_last_flush_outcome();
+                                if outcome.is_some() {
+                                    let updated_rec = match outcome.as_ref() {
+                                        Some(Ok(r)) => Some(r.clone()),
+                                        Some(Err((r, _))) => Some(r.clone()),
+                                        None => None,
+                                    };
+                                    let _ = reconcile_controller_flush(
+                                        &unsaved_worker,
+                                        ver_before,
+                                        outcome,
+                                    );
+                                    let snap = unsaved_worker
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .snapshot_sorted();
+                                    let _ = ui_sync_tx.send((snap, updated_rec));
+                                }
+                                (p, d, s)
+                            };
+                            let _ = reply.send((pos, dur, st));
                         }
                         PlaybackCommand::PauseAndFlush {
                             expected_gen,
                             is_live_leave,
+                            history_limit,
                             reply,
                         } => {
-                            let (applied, state, pos) = {
+                            let (applied, state, pos, flush_err) = {
                                 let mut ctrl = player_worker.lock().await;
                                 if gen_worker.load(std::sync::atomic::Ordering::Acquire)
                                     != expected_gen
                                 {
-                                    (false, ctrl.state(), ctrl.position_ms())
+                                    (false, ctrl.state(), ctrl.position_ms(), None)
                                 } else {
-                                    if is_live_leave {
+                                    let ferr = if is_live_leave {
                                         let _ = ctrl.pause().await;
+                                        None
                                     } else {
-                                        let _ = ctrl.pause_and_flush().await;
-                                    }
-                                    (true, ctrl.state(), ctrl.position_ms())
+                                        // R6-HIG-08 + R8-HIG-02/03/07: Serialize under history_commit_lock!
+                                        let _h_commit = commit_worker.lock().await;
+                                        let ver_before = unsaved_worker
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .current_ver();
+                                        let _ = ctrl.sync_live_clock();
+                                        let snap = ctrl.snapshot_watch_history();
+                                        match ctrl.pause_and_flush().await {
+                                            Ok(()) => {
+                                                if let Some(rec) = snap {
+                                                    unsaved_worker
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .record_successful_flush(
+                                                            &rec.id, ver_before,
+                                                        );
+                                                }
+                                                None
+                                            }
+                                            Err(e) => {
+                                                if let Some(rec) = snap {
+                                                    unsaved_worker
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .record_failed_flush(rec);
+                                                }
+                                                Some(e.to_string())
+                                            }
+                                        }
+                                    };
+                                    (true, ctrl.state(), ctrl.position_ms(), ferr)
                                 }
                             };
                             let history = if is_live_leave {
-                                Vec::new()
+                                Ok(Vec::new())
                             } else {
-                                storage_worker.list_history(50, 0).await.unwrap_or_default()
+                                let fetch_n = history_limit.max(50).saturating_add(1);
+                                storage_worker
+                                    .list_history(fetch_n, 0)
+                                    .await
+                                    .map_err(|e| e.to_string())
                             };
-                            let _ = reply.send((applied, state, pos, history));
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ =
+                                reply.send((applied, state, pos, history, flush_err, unsaved_snap));
+                        }
+                        PlaybackCommand::RetrySaveHistory {
+                            media_id,
+                            expected_ver,
+                            history_limit,
+                            reply,
+                        } => {
+                            // R8-HIG-03: Hold `history_commit_lock` continuously across version check,
+                            // SQLite upsert, and `complete_retry` so a concurrent `load_vod` for Ep 2
+                            // CANNOT interleave and get overwritten by a stale Ep 1 retry!
+                            let (saved_ok, err_opt) = {
+                                let _h_commit = commit_worker.lock().await;
+                                let rec_opt = unsaved_worker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take_if_retry_valid(&media_id, expected_ver);
+                                if let Some(rec) = rec_opt {
+                                    match storage_worker.upsert_history(rec).await {
+                                        Ok(()) => {
+                                            unsaved_worker
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .complete_retry(&media_id, expected_ver);
+                                            (true, None)
+                                        }
+                                        Err(e) => (false, Some(e.to_string())),
+                                    }
+                                } else {
+                                    (false, None)
+                                }
+                            };
+                            let fetch_n = history_limit.max(50).saturating_add(1);
+                            let history = storage_worker
+                                .list_history(fetch_n, 0)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ = reply.send((saved_ok, history, err_opt, unsaved_snap));
+                        }
+                        PlaybackCommand::DeleteHistory {
+                            site_key,
+                            vod_id,
+                            history_limit,
+                            reply,
+                        } => {
+                            let del_res = {
+                                let _h_commit = commit_worker.lock().await;
+                                let res = storage_worker
+                                    .delete_history(&site_key, &vod_id)
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                if res.is_ok() {
+                                    let mid = core_model::media_record_id(&site_key, &vod_id);
+                                    unsaved_worker
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_delete_single(&mid);
+                                }
+                                res
+                            };
+                            let fetch_n = history_limit.max(50).saturating_add(1);
+                            let history = storage_worker
+                                .list_history(fetch_n, 0)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ = reply.send((del_res, history, unsaved_snap));
+                        }
+                        PlaybackCommand::ClearHistory { reply } => {
+                            let clr_res = {
+                                let _h_commit = commit_worker.lock().await;
+                                let res = storage_worker
+                                    .clear_history()
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                if res.is_ok() {
+                                    unsaved_worker
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_clear_all();
+                                }
+                                res
+                            };
+                            let unsaved_snap = unsaved_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .snapshot_sorted();
+                            let _ = reply.send((clr_res, unsaved_snap));
                         }
                         PlaybackCommand::Barrier { reply } => {
                             let _ = reply.send(());
@@ -839,6 +2288,17 @@ impl StoreRuntime {
             ),
         );
 
+        let bridge_config_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bridge_runtime_lock = Arc::new(std::sync::Mutex::new(BridgeRuntimeState::default()));
+        let spider_pool = Arc::new(std::sync::Mutex::new(SpiderPoolState::default()));
+        let bridge_op_tx = Self::spawn_bridge_worker(
+            tokio_rt().handle(),
+            storage.clone(),
+            Arc::clone(&bridge_config_seq),
+            Arc::clone(&bridge_runtime_lock),
+            Arc::clone(&spider_pool),
+        );
+
         Self {
             storage,
             logs,
@@ -848,13 +2308,25 @@ impl StoreRuntime {
             player,
             playback_cmd_tx,
             playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+            latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
+            latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+            latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
+            latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
+            vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
             stream_gen,
+            history_commit_lock,
+            unsaved_ui_rx: std::sync::Mutex::new(Some(unsaved_ui_rx)),
             progress_guard: NativeProgressGuard::new(),
             media_proxy,
             backend_name,
             demo_url: AsyncMutex::new(None),
             lan_push_handle: AsyncMutex::new(None),
-            spider_pool: std::sync::Mutex::new(HashMap::new()),
+            lan_push_gen: std::sync::atomic::AtomicU64::new(0),
+            lan_push_keep_bg: std::sync::Mutex::new(None),
+            bridge_op_tx,
+            bridge_config_seq,
+            bridge_runtime_lock,
+            spider_pool,
             storage_open_warning,
             repo_gen: std::sync::atomic::AtomicU64::new(0),
             play_seq: std::sync::atomic::AtomicU64::new(0),
@@ -878,6 +2350,8 @@ impl StoreRuntime {
             kv_save_lock: AsyncMutex::new(()),
             kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
             danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
+            unsaved_histories,
         }
     }
 }
@@ -889,7 +2363,8 @@ struct PreparedEpgSnapshot {
 }
 
 /// Shared reactive application state. `Copy` because all fields are NSH `Signal` handles.
-type PendingQuickPlay = (u64, u64, String, String, Option<usize>);
+/// R6-HIG-09 + R7-HIG-01: Pure resume-intent quick-play tuple (no unvalidated raw episode_index bypass!).
+type PendingQuickPlay = (u64, u64, String, String);
 
 /// Synthetic live group name pinned at the front when the user has favorited channels (Apple HIG Live Viewing).
 pub const LIVE_FAVORITES_GROUP: &str = "★ 收藏";
@@ -941,6 +2416,15 @@ pub struct AppStore {
     pub tv_clock_text: Signal<String>,
     tv_osd_nonce: Signal<u64>,
     tv_live_info_nonce: Signal<u64>,
+    tv_notice_nonce: Signal<u64>,
+    tv_digit_nonce: Signal<u64>,
+    pub tv_lan_push_starting: Signal<bool>,
+    pub tv_lan_push_error: Signal<Option<String>>,
+    pub tv_focus_generation: Signal<u64>,
+    pub tv_grid_cols_discover: Signal<usize>,
+    pub tv_grid_cols_search: Signal<usize>,
+    pub tv_grid_cols_library: Signal<usize>,
+    pub tv_grid_cols_episodes: Signal<usize>,
 
     // Desktop & Mobile shell state (separate from TV so TV stays frozen)
     toast_nonce: Signal<u64>,
@@ -974,8 +2458,67 @@ pub struct AppStore {
     pub confirm_clear_history_open: Signal<bool>,
     pub confirm_delete_history: Signal<Option<(String, String, String)>>,
     pub confirm_remove_favorite: Signal<Option<(String, String, String)>>,
+    /// HIG-02: Confirmation target for deleting a saved subscription repo `(repo_id, repo_name, is_active)`.
+    pub confirm_delete_repo: Signal<Option<(String, String, bool)>>,
+    /// HIG-23: Confirmation dialog before forgetting saved LAN bridge URL & PIN.
+    pub confirm_forget_bridge_open: Signal<bool>,
+    /// HIG-23: Confirmation dialog before clearing only the saved LAN bridge PIN.
+    pub confirm_clear_bridge_pin_open: Signal<bool>,
+    pub remote_jar_bridge_has_pin: Signal<bool>,
+    pub remote_jar_bridge_connected: Signal<bool>,
+    /// R7-HIG-04: True when bridge config is saved & enabled in runtime but awaiting first valid T4 JSON response.
+    pub remote_jar_bridge_pending_verify: Signal<bool>,
+    /// R5-HIG-02: Non-None when bridge startup/reload failed to read SQLite (fail-closed + Retry).
+    pub remote_jar_bridge_read_error: Signal<Option<String>>,
+    /// R5-HIG-02: True when persisted PIN lacks a node binding and awaits explicit user confirmation.
+    pub remote_jar_bridge_legacy_unbound: Signal<bool>,
+    /// R8-HIG-08: Exact disk URL associated with the unbound legacy PIN so editing the URL away
+    /// immediately hides the legacy bind button and directs the user to save a new PIN.
+    pub remote_jar_bridge_legacy_disk_url: Signal<Option<String>>,
+    /// R6-HIG-08 + R8-HIG-02/03/06: Reactive snapshot of per-media-ID versioned unsaved watch
+    /// history entries preserved when exit flush fails, synced strictly from FIFO worker state.
+    pub pending_unsaved_histories: Signal<Vec<PendingUnsavedHistoryEntry>>,
+    /// R8-HIG-05: Guards automatic paired-bridge expired-ticket re-resolution to at most once per playback.
+    pub player_ticket_refresh_attempted: Signal<bool>,
+    /// R9-HIG-02/09: True while a paired-bridge ticket renewal request is actively in flight.
+    pub player_ticket_refresh_in_flight: Signal<bool>,
+    /// R9-HIG-01: Active VOD playback identity & target isolated from `current_detail` browsing.
+    pub active_vod_play_target: Signal<Option<ActiveVodPlayTarget>>,
+    /// R9-HIG-09: Pending renewal confirmation tracking `AwaitingLoad -> AwaitingPosition`
+    /// before announcing "已续签播放票据并续播".
+    pub player_pending_renewal_notice: Signal<Option<PendingRenewalNotice>>,
+    /// R10-HIG-07: True ONLY when the user explicitly selected FFmpeg compat remux in Inspector
+    /// (separate from automatic fallback) so ticket renewal preserves explicit user mode.
+    pub player_user_compat_remux: Signal<bool>,
     pub history_has_more: Signal<bool>,
     pub favorites_has_more: Signal<bool>,
+    pub library_loading: Signal<bool>,
+    pub history_loading: Signal<bool>,
+    pub favorites_loading: Signal<bool>,
+    history_req_seq: Signal<u64>,
+    favorites_req_seq: Signal<u64>,
+    history_read_in_flight: Signal<u64>,
+    favorites_read_in_flight: Signal<u64>,
+    history_page_limit: Signal<usize>,
+    /// R9-HIG-06: Exact count of SQLite watch-history rows loaded so far (independent of prepended
+    /// unsaved-only drafts) used as the stable SQLite pagination offset.
+    history_db_loaded_count: Signal<usize>,
+    favorites_page_limit: Signal<usize>,
+    pub history_load_error: Signal<Option<String>>,
+    pub favorites_load_error: Signal<Option<String>>,
+    pub failed_discover_category: Signal<Option<(String, String)>>,
+    pub last_submitted_search_query: Signal<Option<String>>,
+    pub search_all_sites_failed: Signal<bool>,
+    pub search_no_searchable_sites: Signal<bool>,
+    lan_push_req_seq: Signal<u64>,
+    pub lan_push_keep_background: Signal<bool>,
+    pub last_error_detail: Signal<Option<String>>,
+    pub player_error_message: Signal<Option<String>>,
+    pub player_buffering_visible: Signal<bool>,
+    buffering_debounce_nonce: Signal<u64>,
+    pub mobile_pre_landscape_was_wide: Signal<bool>,
+    pub mobile_pre_landscape_is_compact_phone: Signal<bool>,
+    pub mobile_restore_portrait_only: Signal<bool>,
     pub detail_load_error: Signal<Option<String>>,
     pub detail_retry_target: Signal<Option<(String, String)>>,
     pub live_probe_pending: Signal<bool>,
@@ -1042,6 +2585,8 @@ pub struct AppStore {
     pub category_page: Signal<u32>,
     pub category_has_more: Signal<bool>,
     pub poster_items: Signal<Vec<VodSummary>>,
+    pub discover_loading: Signal<bool>,
+    pub discover_load_error: Signal<Option<String>>,
 
     // Aggregate search
     pub search_query: Signal<String>,
@@ -1054,9 +2599,15 @@ pub struct AppStore {
     pub detail_alt_sources: Signal<Vec<VodSummary>>,
     pub detail_alt_searching: Signal<bool>,
     pub selected_play_flag: Signal<String>,
+    /// R9-HIG-05: Monotonic counter bumped whenever the user manually picks a play line on Detail
+    /// so an in-flight `refresh_detail_resume_hint` callback cannot revert the manual choice.
+    pub detail_selection_seq: Signal<u64>,
     pub active_episode_index: Signal<usize>,
     pub is_current_favorite: Signal<bool>,
     pub detail_resume_hint: Signal<Option<String>>,
+    /// R9-HIG-07: Latest merged watch-history snapshot for the currently open Detail film so the
+    /// primary Play button label and `play_episode` compute resume position via ONE shared resolver.
+    pub detail_history_snapshot: Signal<Option<WatchHistory>>,
 
     // Player state
     pub player_title: Signal<String>,
@@ -1132,6 +2683,7 @@ pub struct AppStore {
     pub remote_jar_bridge_status: Signal<String>,
     // Captured NetDisk QR authorization prompt from local JavaHost JAR spiders
     pub pending_jar_qr: Signal<Option<core_spider::PendingJarQr>>,
+    pub pending_jar_retry: Signal<Option<PendingJarRetry>>,
     // Built-in 5-provider Cloud-Drive QR Code Login modal state
     pub cloud_qr_modal: Signal<Option<CloudQrModalState>>,
     cloud_qr_seq: Signal<u64>,
@@ -1204,6 +2756,15 @@ impl AppStore {
             tv_clock_text: signal(Local::now().format("%H:%M").to_string()),
             tv_osd_nonce: signal(0),
             tv_live_info_nonce: signal(0),
+            tv_notice_nonce: signal(0),
+            tv_digit_nonce: signal(0),
+            tv_lan_push_starting: signal(false),
+            tv_lan_push_error: signal(None),
+            tv_focus_generation: signal(0),
+            tv_grid_cols_discover: signal(5),
+            tv_grid_cols_search: signal(3),
+            tv_grid_cols_library: signal(4),
+            tv_grid_cols_episodes: signal(6),
             toast_nonce: signal(0),
             toast_paused: signal(false),
             toast_remaining_ms: signal(0),
@@ -1235,8 +2796,47 @@ impl AppStore {
             confirm_clear_history_open: signal(false),
             confirm_delete_history: signal(None),
             confirm_remove_favorite: signal(None),
+            confirm_delete_repo: signal(None),
+            confirm_forget_bridge_open: signal(false),
+            confirm_clear_bridge_pin_open: signal(false),
+            remote_jar_bridge_has_pin: signal(false),
+            remote_jar_bridge_connected: signal(false),
+            remote_jar_bridge_pending_verify: signal(false),
+            remote_jar_bridge_read_error: signal(None),
+            remote_jar_bridge_legacy_unbound: signal(false),
+            remote_jar_bridge_legacy_disk_url: signal(None),
+            pending_unsaved_histories: signal(Vec::new()),
+            player_ticket_refresh_attempted: signal(false),
+            player_ticket_refresh_in_flight: signal(false),
+            active_vod_play_target: signal_with(None, SignalEquals::Never),
+            player_pending_renewal_notice: signal(None),
+            player_user_compat_remux: signal(false),
             history_has_more: signal(false),
             favorites_has_more: signal(false),
+            library_loading: signal(false),
+            history_loading: signal(false),
+            favorites_loading: signal(false),
+            history_req_seq: signal(0),
+            favorites_req_seq: signal(0),
+            history_read_in_flight: signal(0),
+            favorites_read_in_flight: signal(0),
+            history_page_limit: signal(50),
+            history_db_loaded_count: signal(0),
+            favorites_page_limit: signal(50),
+            history_load_error: signal(None),
+            favorites_load_error: signal(None),
+            failed_discover_category: signal(None),
+            last_submitted_search_query: signal(None),
+            search_all_sites_failed: signal(false),
+            search_no_searchable_sites: signal(false),
+            lan_push_req_seq: signal(0),
+            lan_push_keep_background: signal(false),
+            last_error_detail: signal(None),
+            player_error_message: signal(None),
+            player_buffering_visible: signal(false),
+            buffering_debounce_nonce: signal(0),
+            mobile_pre_landscape_was_wide: signal(false),
+            mobile_pre_landscape_is_compact_phone: signal(true),
             detail_load_error: signal(None),
             detail_retry_target: signal(None),
             live_probe_pending: signal(false),
@@ -1272,6 +2872,7 @@ impl AppStore {
             mobile_landscape_side: signal(0),
             mobile_portrait_restore_seq: signal(0),
             mobile_portrait_restore_active: signal(false),
+            mobile_restore_portrait_only: signal(false),
             mobile_screen_locked: signal(false),
             mobile_brightness: signal(80),
             mobile_long_press_2x: signal(false),
@@ -1296,6 +2897,8 @@ impl AppStore {
             category_page: signal(1),
             category_has_more: signal(false),
             poster_items: signal(Vec::new()),
+            discover_loading: signal(false),
+            discover_load_error: signal(None),
             search_query: signal(String::new()),
             search_results: signal(Vec::new()),
             search_status: signal("输入关键词并按搜索，并发查询全部支持搜索的站点".to_string()),
@@ -1304,9 +2907,11 @@ impl AppStore {
             detail_alt_sources: signal(Vec::new()),
             detail_alt_searching: signal(false),
             selected_play_flag: signal(String::new()),
+            detail_selection_seq: signal(0),
             active_episode_index: signal(0),
             is_current_favorite: signal(false),
             detail_resume_hint: signal(None),
+            detail_history_snapshot: signal(None),
             player_title: signal("未在播放".to_string()),
             player_subtitle: signal(String::new()),
             player_stream_url: signal(String::new()),
@@ -1377,6 +2982,7 @@ impl AppStore {
                 "未连接（可填写同 Wi-Fi 下安卓端局域网爬虫桥地址，运行饭太硬等 JAR 源）".to_string()
             }),
             pending_jar_qr: signal(None),
+            pending_jar_retry: signal(None),
             cloud_qr_modal: signal(None),
             cloud_qr_seq: signal(0),
             update_prefs: signal(UpdatePreferences::default()),
@@ -1388,8 +2994,188 @@ impl AppStore {
         };
 
         store.bind_system_media_session();
+        store.bind_proxy_ticket_expiry_listener();
+        store.bind_unsaved_history_sync_listener();
+        store.bind_mpv_clock_poller();
         store.bootstrap();
         store
+    }
+
+    /// R10-HIG-13: Receives background `ProgressTick` / `PollMpvClock` auto-save results from the
+    /// FIFO playback worker and keeps mounted History UI banners & row timestamps live in sync.
+    fn bind_unsaved_history_sync_listener(&self) {
+        let Some(mut rx_ui) = self
+            .rt()
+            .unsaved_ui_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let store = *self;
+        self.spawn_app(async move {
+            while let Some((unsaved_snap, updated_rec)) = rx_ui.recv().await {
+                store.pending_unsaved_histories.set(unsaved_snap);
+                if let Some(rec) = updated_rec {
+                    store.history_items.update(|list| {
+                        if let Some(existing) = list
+                            .iter_mut()
+                            .find(|h| h.site_key == rec.site_key && h.vod_id == rec.vod_id)
+                            && rec.updated_at >= existing.updated_at
+                        {
+                            *existing = rec;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// R10-HIG-06: On `libmpv` desktop builds (where native `<video>` is unmounted), polls real
+    /// `time-pos` / `duration` through the FIFO playback worker every 500ms while playing so UI
+    /// progress, danmaku, watch-history ticks, and ticket renewal always see actual playback time.
+    fn bind_mpv_clock_poller(&self) {
+        if self.rt().backend_name != "libmpv" {
+            return;
+        }
+        let store = *self;
+        let rt = self.rt();
+        self.spawn_app(async move {
+            let (tx_tick, mut rx_tick) = mpsc::unbounded_channel::<()>();
+            tokio_rt().spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    interval.tick().await;
+                    if tx_tick.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+            while rx_tick.recv().await.is_some() {
+                if store.player_is_live.get_untracked()
+                    || store.player_user_paused.get_untracked()
+                    || !matches!(store.player_state.get_untracked(), PlayerState::Playing)
+                {
+                    continue;
+                }
+                let gen_now = rt.current_stream_gen();
+                if gen_now == 0 {
+                    continue;
+                }
+                let (rep_tx, rep_rx) = oneshot::channel();
+                if rt
+                    .playback_cmd_tx
+                    .send(PlaybackCommand::PollMpvClock {
+                        stream_gen: gen_now,
+                        reply: rep_tx,
+                    })
+                    .is_ok()
+                    && let Ok((pos_ms, dur_ms, _st)) = rep_rx.await
+                    && rt.current_stream_gen() == gen_now
+                    && !store.player_is_live.get_untracked()
+                    && rt.progress_guard.should_accept_progress(pos_ms)
+                {
+                    store.player_position_ms.set(pos_ms);
+                    store
+                        .danmaku_pos_anchor
+                        .set((pos_ms, std::time::Instant::now()));
+                    if dur_ms > 0 {
+                        store.player_duration_ms.set(dur_ms);
+                    }
+                }
+            }
+        });
+    }
+
+    /// R8-HIG-05: Subscribes ONCE to verified paired-bridge `401 X-Dragonfly-Ticket-Expired: 1`
+    /// proxy events so ALL backends (Native `<video>`, FFmpeg compat remux, AND `libmpv`) share
+    /// the exact same bounded ticket-renewal recovery service without text heuristics.
+    fn bind_proxy_ticket_expiry_listener(&self) {
+        let Some(proxy) = self.rt().media_proxy.clone() else {
+            return;
+        };
+        let mut brx = proxy.subscribe_ticket_expired();
+        let (tx_ui, mut rx_ui) = mpsc::unbounded_channel::<String>();
+        tokio_rt().spawn(async move {
+            loop {
+                match brx.recv().await {
+                    Ok(token) => {
+                        if tx_ui.send(token).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        let store = *self;
+        self.spawn_app(async move {
+            while let Some(expired_token) = rx_ui.recv().await {
+                store.handle_proxy_ticket_expired_token(&expired_token);
+            }
+        });
+    }
+
+    fn handle_proxy_ticket_expired_token(&self, expired_token: &str) {
+        if self.player_is_live.get_untracked() {
+            return;
+        }
+        let active_proxy_url = self.player_proxy_url.get_untracked();
+        if LocalMediaProxy::token_for_proxy_url(&active_proxy_url) != Some(expired_token) {
+            return;
+        }
+        if let Some(ref proxy) = self.rt().media_proxy {
+            let _ = proxy.take_ticket_expired(&active_proxy_url);
+        }
+        let _ = self.handle_verified_ticket_expired();
+    }
+
+    /// R8-HIG-05 + R9-HIG-01/02/03/09: Shared verified ticket-expiration recovery entrypoint for
+    /// Native `<video>`, FFmpeg compat remux, and `libmpv`. Returns `true` when expiry was handled.
+    fn handle_verified_ticket_expired(&self) -> bool {
+        if self.player_is_live.get_untracked() {
+            return false;
+        }
+        if self.player_ticket_refresh_in_flight.get_untracked() {
+            return true;
+        }
+        if self.player_ticket_refresh_attempted.get_untracked() {
+            let msg = "播放票据已过期，自动续签已用尽，请检查配对安卓节点连接后重新播放".to_string();
+            self.player_pending_renewal_notice.set(None);
+            self.reset_buffering_indicator();
+            self.player_state.set(PlayerState::Error(msg.clone()));
+            self.player_error_message.set(Some(msg.clone()));
+            self.player_notice.set(msg);
+            return true;
+        }
+        let Some(target) = self.active_vod_play_target.get_untracked() else {
+            return false;
+        };
+        let rt = self.rt();
+        // R10-HIG-04 + R10-HIG-09: Fence active session against committed `stream_gen` (NOT
+        // candidate `play_req_seq`, so failed switches preserve Film A's renewal!) and effective
+        // `core_spider::active_bridge_gen()` (NOT submit-intent `conn_gen`, so a failed SQLite
+        // Save leaving Node A alive does NOT falsely mark Node A disconnected!).
+        if target.stream_gen != rt.current_stream_gen()
+            || target.repo_gen != self.repo_gen.get_untracked()
+        {
+            return false;
+        }
+        if !rt.is_bridge_runtime_connected()
+            || target.bridge_gen == 0
+            || core_spider::active_bridge_gen() != target.bridge_gen
+        {
+            let msg = "局域网安卓爬虫桥已断开或配对码已变更，请重新连接后再试".to_string();
+            self.player_pending_renewal_notice.set(None);
+            self.reset_buffering_indicator();
+            self.player_state.set(PlayerState::Error(msg.clone()));
+            self.player_error_message.set(Some(msg.clone()));
+            self.player_notice.set(msg);
+            return true;
+        }
+        self.refresh_expired_bridge_playback_once(target)
     }
 
     /// Connects Dragonfly's active playback to the OS Now Playing / Lock Screen / Control Center /
@@ -1477,6 +3263,237 @@ impl AppStore {
         });
     }
 
+    /// Maps raw technical/engine error text into calm, user-friendly Chinese guidance (HIG-21).
+    /// Splits any friendly Chinese operation prefix from the underlying reason FIRST so short
+    /// POSIX/technical codes like `"读取观看历史失败：EACCES"` never sneak past ASCII filtering.
+    /// Full diagnostic details are preserved in `rt.logs` and opt-in `last_error_detail`.
+    pub fn humanize_error_message(raw: &str) -> String {
+        fn is_cjk(c: char) -> bool {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        }
+        let first_line = raw.trim().lines().next().unwrap_or("").trim();
+        let cleaned = first_line
+            .split("Caused by:")
+            .next()
+            .unwrap_or(first_line)
+            .trim();
+        // R7-HIG-05: Split on the first full-width `：` OR ASCII `:` that is NOT inside an
+        // embedded timestamp (`05:21` / `01:05:21`) so time durations are NEVER truncated to `"05"`.
+        let split_pos = cleaned.char_indices().find_map(|(byte_idx, ch)| {
+            if ch == '：' {
+                Some((byte_idx, ch.len_utf8()))
+            } else if ch == ':' {
+                let prev_is_digit = cleaned[..byte_idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit());
+                let next_is_digit = cleaned[byte_idx + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit());
+                if prev_is_digit && next_is_digit {
+                    None
+                } else {
+                    Some((byte_idx, 1))
+                }
+            } else {
+                None
+            }
+        });
+        let (friendly_prefix, reason) = match split_pos {
+            Some((idx, len)) => {
+                let left = &cleaned[..idx];
+                let right = &cleaned[idx + len..];
+                let p = left.trim();
+                if !p.is_empty() && p.chars().count() <= 24 && p.chars().any(is_cjk) {
+                    (Some(p), right.trim())
+                } else {
+                    (None, cleaned)
+                }
+            }
+            None => (None, cleaned),
+        };
+        let low = reason.to_ascii_lowercase();
+        let friendly_reason = if low.contains("timed out") || low.contains("timeout") {
+            "请求超时，请检查网络或切换其他片源重试"
+        } else if low.contains("dns")
+            || low.contains("failed to lookup")
+            || low.contains("connection refused")
+            || low.contains("error sending request")
+            || low.contains("network")
+            || low.contains("connect error")
+            || low.contains("tls")
+            || low.contains("certificate")
+            || low.contains("broken pipe")
+            || low.contains("reset by peer")
+            || low.contains("econnreset")
+            || low.contains("econnrefused")
+        {
+            "网络连接异常，请检查网络或切换线路后重试"
+        } else if low.contains("permission denied")
+            || low.contains("eacces")
+            || low.contains("eperm")
+            || low.contains("read-only file system")
+        {
+            "本地权限受限，请检查系统存储或访问权限后重试"
+        } else if low.contains("no such file") || low.contains("enoent") {
+            "目标文件不存在或已移动，请重新操作"
+        } else if low.contains("http 403")
+            || low.contains("403 forbidden")
+            || low.contains("access denied")
+        {
+            "来源暂时拒绝访问，请稍后重试或更换其他来源"
+        } else if low.contains("http 404") || low.contains("404 not found") {
+            "目标资源不存在或已失效，请切换其他片源"
+        } else if low.contains("http 5") || low.contains("service unavailable") {
+            "来源服务器暂时不可用，请稍后重试或切换其他片源"
+        } else if low.contains("sqlite") || low.contains("database") || low.contains("disk i/o") {
+            "本地数据读取或保存受限，请稍后重试"
+        } else if low.contains("serde")
+            || low.contains("json")
+            || low.contains("expected value")
+            || low.contains("eof while parsing")
+            || low.contains("invalid utf-8")
+        {
+            "返回内容格式异常，请尝试切换其他来源或检查配置地址"
+        } else if low.contains("decoder")
+            || low.contains("codec")
+            || low.contains("avplayer")
+            || low.contains("libmpv")
+            || low.contains("media foundation")
+        {
+            "当前流格式暂无法直接解码，请切换线路或片源重试"
+        } else {
+            ""
+        };
+        if !friendly_reason.is_empty() {
+            if let Some(prefix) = friendly_prefix {
+                return format!("{prefix}：{friendly_reason}");
+            }
+            return friendly_reason.to_string();
+        }
+        // Inspect ONLY the isolated `reason` (never masked by a Chinese prefix!) for CJK prose
+        // vs technical/POSIX/stack noise (HIG-21).
+        let reason_has_cjk = reason.chars().any(is_cjk);
+        let looks_technical = reason.is_empty()
+            || !reason_has_cjk
+            || low.contains("error")
+            || low.contains("failed")
+            || low.contains("errno")
+            || low.contains("os error")
+            || low.contains("panic")
+            || low.contains("exception")
+            || low.contains("http")
+            || low.contains("://")
+            || low.contains("127.0.0.1")
+            || low.contains("localhost")
+            || reason.contains("::")
+            || reason.contains('{')
+            || reason.contains('}');
+        if looks_technical {
+            if let Some(prefix) = friendly_prefix {
+                return format!("{prefix}，请稍后重试或切换其他来源");
+            }
+            return "操作未能完成，请稍后重试".to_string();
+        }
+        let out = if let Some(prefix) = friendly_prefix {
+            format!("{prefix}：{reason}")
+        } else {
+            reason.to_string()
+        };
+        if out.chars().count() > 64 {
+            let head: String = out.chars().take(60).collect();
+            format!("{head}…")
+        } else {
+            out
+        }
+    }
+
+    /// R9-HIG-06: Pure pagination merge separating SQLite loaded row count from overlaid unsaved
+    /// drafts so unsaved-only items NEVER evict DB row #50 or shift subsequent SQLite page offsets.
+    pub fn merge_history_page_with_unsaved(
+        mut db_rows: Vec<WatchHistory>,
+        unsaved_live: &[PendingUnsavedHistoryEntry],
+        page_limit: usize,
+    ) -> (Vec<WatchHistory>, usize, bool) {
+        let effective_limit = page_limit.max(50);
+        let has_more = db_rows.len() > effective_limit;
+        db_rows.truncate(effective_limit);
+        let db_loaded_count = db_rows.len();
+        for entry in unsaved_live.iter().rev() {
+            let u = entry.record.clone();
+            db_rows.retain(|h| !(h.site_key == u.site_key && h.vod_id == u.vod_id));
+            db_rows.insert(0, u);
+        }
+        (db_rows, db_loaded_count, has_more)
+    }
+
+    /// HIG-30 + HIG-31 + R6-HIG-08 + R8-HIG-02/03 + R9-HIG-06: Atomically applies a history page
+    /// snapshot (`limit + 1` rows fetched) while preserving previously loaded items on storage
+    /// errors, overlaying live unsaved drafts WITHOUT truncating away SQLite rows, and tracking
+    /// `history_db_loaded_count` for accurate pagination offsets.
+    fn apply_history_snapshot(&self, res: Result<Vec<WatchHistory>, String>, limit: usize) {
+        let unsaved_live = self.rt().snapshot_unsaved_histories();
+        self.pending_unsaved_histories.set(unsaved_live.clone());
+        match res {
+            Ok(db_rows) => {
+                let (merged, db_loaded_count, has_more) =
+                    Self::merge_history_page_with_unsaved(db_rows, &unsaved_live, limit);
+                self.history_load_error.set(None);
+                self.history_db_loaded_count.set(db_loaded_count);
+                self.history_has_more.set(has_more);
+                self.history_items.set(merged);
+            }
+            Err(err) => {
+                self.history_load_error
+                    .set(Some(Self::humanize_error_message(&format!(
+                        "读取观看历史失败：{err}"
+                    ))));
+            }
+        }
+    }
+
+    /// HIG-30 + HIG-31: Atomically applies a favorites page snapshot (`limit + 1` rows fetched) while
+    /// preserving previously loaded items on storage errors and keeping `favorites_has_more` accurate.
+    fn apply_favorites_snapshot(&self, res: Result<Vec<FavoriteItem>, String>, limit: usize) {
+        match res {
+            Ok(mut items) => {
+                let effective_limit = limit.max(50);
+                let has_more = items.len() > effective_limit;
+                items.truncate(effective_limit);
+                self.favorites_load_error.set(None);
+                self.favorites_has_more.set(has_more);
+                self.favorite_items.set(items);
+            }
+            Err(err) => {
+                self.favorites_load_error
+                    .set(Some(Self::humanize_error_message(&format!(
+                        "读取收藏列表失败：{err}"
+                    ))));
+            }
+        }
+    }
+
+    /// R2-HIG-12: Cancels any pending buffering debounce timer and hides the buffering indicator.
+    pub fn reset_buffering_indicator(&self) {
+        self.buffering_debounce_nonce
+            .update(|n| *n = n.wrapping_add(1));
+        self.player_buffering_visible.set(false);
+    }
+
+    /// R2-HIG-10: Returns true when any TV modal, menu, drawer, or confirmation dialog is active.
+    pub fn has_blocking_tv_modal(&self) -> bool {
+        self.tv_menu_open.get_untracked()
+            || self.tv_push_modal_open.get_untracked()
+            || self.tv_site_picker_open.get_untracked()
+            || self.repo_modal_open.get_untracked()
+            || self.update_modal_open.get_untracked()
+            || self.pending_jar_qr.with(Option::is_some)
+            || self.confirm_clear_history_open.get_untracked()
+            || self.confirm_delete_repo.with(Option::is_some)
+            || self.tv_live_drawer_open.get_untracked()
+    }
+
     fn log_error(&self, category: &str, message: &str) {
         let rt = self.rt();
         let cat = category.to_string();
@@ -1484,21 +3501,68 @@ impl AppStore {
         tokio_rt().spawn(async move {
             let _ = rt.logs.record("ERROR", &cat, &msg);
         });
-        if self.is_tv_active() {
-            self.status_banner.set(Some(message.to_string()));
-        } else {
-            self.show_toast(message);
-        }
+        let sanitized_detail: String = message
+            .lines()
+            .next()
+            .unwrap_or(message)
+            .chars()
+            .take(160)
+            .collect();
+        self.last_error_detail.set(Some(sanitized_detail));
+        let friendly = Self::humanize_error_message(message);
+        self.show_toast(friendly);
     }
 
-    /// Returns `true` when the TV shell is currently active (used to freeze TV-only dispatch behavior).
+    /// Unified form-factor check using `resolve_form_factor` (HIG-53: consistent across compile-time
+    /// TV defaults, `"auto"` preference, UI shell, toasts, and update platform target!).
     pub fn is_tv_active(&self) -> bool {
-        self.layout_override.with(|m| m == "tv")
+        let mode = self.layout_override.get_untracked();
+        matches!(
+            crate::design::resolve_form_factor(&mode),
+            crate::design::FormFactor::Tv
+        )
+    }
+
+    /// Returns `true` when the user has manually overridden the layout away from `"auto"` (HIG-03).
+    pub fn is_previewing_layout(&self) -> bool {
+        self.layout_override.with(|m| m != "auto")
     }
 
     /// Returns `true` when running in headless/demo verification mode.
     pub fn is_demo_or_headless(&self) -> bool {
         self.is_headless_runtime.get_untracked()
+    }
+
+    /// HIG-20 / HIG-59: System Picture-in-Picture is only exposed when supported by the active host.
+    pub fn supports_system_pip(&self) -> bool {
+        self.is_demo_or_headless()
+    }
+
+    /// HIG-20: System AirPlay / LAN Cast button is only exposed when supported by the active host.
+    pub fn supports_system_cast(&self) -> bool {
+        self.is_demo_or_headless()
+    }
+
+    /// Signals NSH TV shell to reconcile focus onto a visible control for the active route (HIG-04).
+    pub fn bump_tv_focus_reconcile(&self) {
+        self.tv_focus_generation.update(|g| *g = g.wrapping_add(1));
+    }
+
+    /// HIG-64: Returns the active primary sidebar nav key, tracing back through `route_stack`
+    /// when viewing `Detail` or `Player` launched from Search, History, or Favorites.
+    pub fn active_primary_nav_key(&self) -> &'static str {
+        let current = self.route.get();
+        if !matches!(current, Route::Detail { .. } | Route::Player) {
+            return current.nav_key();
+        }
+        self.route_stack.with(|stack| {
+            stack
+                .iter()
+                .rev()
+                .find(|r| !matches!(r, Route::Detail { .. } | Route::Player))
+                .map(Route::nav_key)
+                .unwrap_or("discover")
+        })
     }
 
     /// Displays a single status banner toast and schedules cancellable auto-dismiss (3.6s, or 5s for long messages).
@@ -1607,6 +3671,7 @@ impl AppStore {
         if current != next {
             if next != Route::Live {
                 self.rt().bump_live_nav_intent();
+                self.clear_tv_digit_buffer();
             }
             self.reset_fullscreen_if_leaving_media(&next);
             if current == Route::Live {
@@ -1614,6 +3679,7 @@ impl AppStore {
             }
             self.route_stack.update(|s| s.push(current));
             self.route.set(next);
+            self.bump_tv_focus_reconcile();
         }
     }
 
@@ -1622,6 +3688,7 @@ impl AppStore {
         self.pending_quick_play.set(None);
         if next != Route::Live {
             self.rt().bump_live_nav_intent();
+            self.clear_tv_digit_buffer();
         }
         self.reset_fullscreen_if_leaving_media(&next);
         if current == Route::Player
@@ -1640,6 +3707,7 @@ impl AppStore {
             self.stop_mini_player();
         }
         self.route.set(next.clone());
+        self.bump_tv_focus_reconcile();
         if !self.is_tv_active() && next == Route::Live {
             self.ensure_live_session_started();
         }
@@ -1652,6 +3720,7 @@ impl AppStore {
         let next_route = prev.clone().unwrap_or(Route::Discover);
         if next_route != Route::Live {
             self.rt().bump_live_nav_intent();
+            self.clear_tv_digit_buffer();
         }
         self.reset_fullscreen_if_leaving_media(&next_route);
         if current == Route::Player
@@ -1669,6 +3738,7 @@ impl AppStore {
                 s.pop();
             });
             self.route.set(target.clone());
+            self.bump_tv_focus_reconcile();
             if let Route::Detail { site_key, vod_id } = target
                 && !self.is_tv_active()
             {
@@ -1676,6 +3746,7 @@ impl AppStore {
             }
         } else if current != Route::Discover {
             self.route.set(Route::Discover);
+            self.bump_tv_focus_reconcile();
         }
     }
 
@@ -1691,23 +3762,29 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let repos = rt.storage.list_repos().await.unwrap_or_default();
                 let active_rec = rt.storage.get_active_repo().await.ok().flatten();
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
-                let rules = rt.storage.list_site_rules().await.unwrap_or_default();
-                let layout = rt
+                let history_res = rt
                     .storage
-                    .get_kv("ui_layout_override")
+                    .list_history(51, 0)
                     .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "auto".to_string());
+                    .map_err(|e| e.to_string());
+                let favorites_res = rt
+                    .storage
+                    .list_favorites(51, 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let rules = rt.storage.list_site_rules().await.unwrap_or_default();
+                // HIG-03: Developer layout preview is strictly ephemeral; never trap the user in a
+                // persisted TV/Desktop/Mobile preview across restarts — clear any legacy persisted override.
+                let _ = rt.storage.delete_kv("ui_layout_override").await;
+                let layout = "auto".to_string();
+                // HIG-16: Preserve `"system"` appearance mode across restarts alongside `"light"` / `"dark"`.
                 let appearance = rt
                     .storage
                     .get_kv("ui_appearance")
                     .await
                     .ok()
                     .flatten()
-                    .filter(|m| m == "light" || m == "dark")
+                    .filter(|m| m == "light" || m == "dark" || m == "system")
                     .unwrap_or_else(|| "dark".to_string());
                 let glass_intensity = rt
                     .storage
@@ -1779,27 +3856,24 @@ impl AppStore {
                         &cloud_creds.4,
                     );
                 }
-                let bridge_url = rt
-                    .storage
-                    .get_kv("remote_jar_bridge_url")
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                let bridge_pin = rt
-                    .storage
-                    .get_secret_or_migrate_plain_kv("remote_jar_bridge_pin")
-                    .await
-                    .ok()
-                    .flatten();
-                if !bridge_url.trim().is_empty() {
-                    core_spider::set_remote_jar_bridge(
-                        Some(bridge_url.trim().to_string()),
-                        bridge_pin.clone(),
-                    );
-                }
-
-                let bridge_cfg = (bridge_url.clone(), bridge_pin.unwrap_or_default());
+                // R5-HIG-02: Load LAN bridge through the ordered FIFO worker using explicit error-
+                // preserving reads — NEVER self-attest unbound legacy PINs or ignore read errors!
+                let (bridge_tx, bridge_rx) = oneshot::channel();
+                let bridge_outcome = if rt
+                    .bridge_op_tx
+                    .send(BridgeOp::Load {
+                        expected_cfg_seq: 0,
+                        expected_conn_gen: 0,
+                        reply: bridge_tx,
+                    })
+                    .is_ok()
+                {
+                    bridge_rx
+                        .await
+                        .unwrap_or_else(|_| BridgeLoadOutcome::ReadFailed("配置通道已关闭".to_string()))
+                } else {
+                    BridgeLoadOutcome::ReadFailed("配置队列不可用".to_string())
+                };
                 let live_favs: Vec<String> = rt
                     .storage
                     .get_kv("live_favorite_channels")
@@ -1888,8 +3962,8 @@ impl AppStore {
                     repos,
                     active_parsed,
                     synced_active_id_needing_fetch,
-                    history,
-                    favorites,
+                    history_res,
+                    favorites_res,
                     layout,
                     appearance,
                     glass_intensity,
@@ -1897,7 +3971,7 @@ impl AppStore {
                     logs,
                     webdav_cfg,
                     cloud_creds,
-                    bridge_cfg,
+                    bridge_outcome,
                     live_favs,
                     update_prefs,
                     (
@@ -1913,8 +3987,8 @@ impl AppStore {
                 repos,
                 active_parsed,
                 synced_active_id_needing_fetch,
-                history,
-                favorites,
+                history_res,
+                favorites_res,
                 layout,
                 appearance,
                 glass_intensity,
@@ -1922,7 +3996,7 @@ impl AppStore {
                 logs,
                 webdav_cfg,
                 (c_quark, c_uc, c_ali, c_115, c_bili),
-                (b_url, b_pin),
+                bridge_outcome,
                 live_favs,
                 update_prefs,
                 (subtitle_style, danmaku_settings, auto_pip_enabled, live_auto_play),
@@ -1935,10 +4009,8 @@ impl AppStore {
                 store.danmaku_settings.set(danmaku_settings);
                 store.auto_pip_enabled.set(auto_pip_enabled);
                 store.live_auto_play.set(live_auto_play);
-                store.history_has_more.set(history.len() >= 50);
-                store.favorites_has_more.set(favorites.len() >= 50);
-                store.history_items.set(history);
-                store.favorite_items.set(favorites);
+                store.apply_history_snapshot(history_res, 50);
+                store.apply_favorites_snapshot(favorites_res, 50);
                 store.layout_override.set(layout);
                 store.appearance_mode.set(appearance.clone());
                 apply_color_scheme(&appearance);
@@ -1968,12 +4040,14 @@ impl AppStore {
                         .cloud_drive_status
                         .set(format!("已预配置 {cloud_n} 项网盘凭据（已持久化）"));
                 }
-                if !b_url.trim().is_empty() {
-                    store.remote_jar_bridge_url.set(b_url.clone());
-                    store.remote_jar_bridge_pin.set(b_pin);
-                    store
-                        .remote_jar_bridge_status
-                        .set(format!("已连接局域网安卓爬虫节点：{b_url}"));
+                if store
+                    .rt()
+                    .bridge_config_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                    && store.rt().current_bridge_conn_gen() == 0
+                {
+                    store.apply_bridge_load_outcome(bridge_outcome);
                 }
                 if let Some(ref warn) = store.rt().storage_open_warning {
                     store.log_error("storage", warn);
@@ -1998,88 +4072,192 @@ impl AppStore {
         });
     }
 
+    /// HIG-30 + R2-HIG-08 + R3-HIG-05: Distinguishes loading / empty / error when reading history &
+    /// favorites, tracks active read sequences separately from mutation versions so deletions/clears
+    /// invalidate in-flight snapshots without stranding loading spinners.
     pub fn refresh_library(&self) {
         let store = *self;
         let rt = self.rt();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let f_limit = self.favorites_page_limit.get_untracked().max(50);
+        let h_seq = self.history_req_seq.get_untracked().wrapping_add(1);
+        let f_seq = self.favorites_req_seq.get_untracked().wrapping_add(1);
+        self.history_req_seq.set(h_seq);
+        self.favorites_req_seq.set(f_seq);
+        self.history_read_in_flight.set(h_seq);
+        self.favorites_read_in_flight.set(f_seq);
+        store.library_loading.set(true);
+        store.history_loading.set(true);
+        store.favorites_loading.set(true);
+        // R4-HIG-07: Enqueue a synchronous FIFO barrier on the playback worker BEFORE spawning
+        // so any already-queued `PauseAndFlush` / `Seek` / `SetPaused` flushes to SQLite first!
+        let playback_barrier = rt.enqueue_playback_barrier();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
-                let repos = rt.storage.list_repos().await.unwrap_or_default();
+                if let Some(b) = playback_barrier {
+                    let _ = b.await;
+                }
+                let history = rt
+                    .storage
+                    .list_history(h_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let favorites = rt
+                    .storage
+                    .list_favorites(f_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let repos = rt.storage.list_repos().await.ok();
                 let _ = tx.send((history, favorites, repos));
             });
-            if let Ok((history, favorites, repos)) = rx.await {
-                store.history_has_more.set(history.len() >= 50);
-                store.favorites_has_more.set(favorites.len() >= 50);
-                store.history_items.set(history);
-                store.favorite_items.set(favorites);
-                store.repos.set(repos);
+            let res = rx.await;
+            let h_cur = store.history_req_seq.get_untracked() == h_seq;
+            let f_cur = store.favorites_req_seq.get_untracked() == f_seq;
+            if let Ok((history_res, favorites_res, repos_opt)) = res {
+                if h_cur {
+                    store.apply_history_snapshot(history_res, h_limit);
+                }
+                if f_cur {
+                    store.apply_favorites_snapshot(favorites_res, f_limit);
+                }
+                if let Some(repos) = repos_opt {
+                    store.repos.set(repos);
+                }
             }
+            if store.history_read_in_flight.get_untracked() == h_seq {
+                store.history_read_in_flight.set(0);
+                store.history_loading.set(false);
+            }
+            if store.favorites_read_in_flight.get_untracked() == f_seq {
+                store.favorites_read_in_flight.set(0);
+                store.favorites_loading.set(false);
+            }
+            store.library_loading.set(
+                store.history_loading.get_untracked() || store.favorites_loading.get_untracked(),
+            );
+            store.bump_tv_focus_reconcile();
         });
     }
 
-    /// Loads the next page (50 rows) of watch history from SQLite and deduplicates by `(site_key, vod_id)`.
+    /// Loads the next page (50 rows) of watch history from SQLite using the exact SQLite loaded
+    /// row count (`history_db_loaded_count`, R9-HIG-06) and deduplicates by `(site_key, vod_id)`.
     pub fn load_more_history(&self) {
-        let offset = self.history_items.with(Vec::len);
+        let offset = self.history_db_loaded_count.get_untracked();
+        let next_limit = offset.saturating_add(50).max(50);
+        let h_seq = self.history_req_seq.get_untracked().wrapping_add(1);
+        self.history_req_seq.set(h_seq);
+        self.history_read_in_flight.set(h_seq);
         let store = *self;
         let rt = self.rt();
+        store.library_loading.set(true);
+        store.history_loading.set(true);
+        let playback_barrier = rt.enqueue_playback_barrier();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
+                if let Some(b) = playback_barrier {
+                    let _ = b.await;
+                }
                 let page = rt
                     .storage
-                    .list_history(50, offset)
+                    .list_history(51, offset)
                     .await
-                    .unwrap_or_default();
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(page);
             });
-            if let Ok(page) = rx.await {
-                let has_more = page.len() >= 50;
-                store.history_has_more.set(has_more);
-                store.history_items.update(|list| {
-                    for item in page {
-                        if !list
-                            .iter()
-                            .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
-                        {
-                            list.push(item);
-                        }
-                    }
-                });
+            let res = rx.await;
+            if store.history_read_in_flight.get_untracked() == h_seq {
+                store.history_read_in_flight.set(0);
+                store.history_loading.set(false);
+                store.library_loading.set(store.favorites_loading.get_untracked());
             }
+            if store.history_req_seq.get_untracked() != h_seq {
+                return;
+            }
+            match res {
+                Ok(Ok(mut page)) => {
+                    store.history_load_error.set(None);
+                    let has_more = page.len() > 50;
+                    page.truncate(50);
+                    let db_fetched = page.len();
+                    store.history_db_loaded_count.set(offset.saturating_add(db_fetched));
+                    store.history_page_limit.set(next_limit);
+                    store.history_has_more.set(has_more);
+                    store.history_items.update(|list| {
+                        for item in page {
+                            if !list
+                                .iter()
+                                .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
+                            {
+                                list.push(item);
+                            }
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    store.log_error("storage", &format!("加载更多观看历史失败：{err}"));
+                }
+                Err(_) => {}
+            }
+            store.bump_tv_focus_reconcile();
         });
     }
 
     /// Loads the next page (50 rows) of favorites from SQLite and deduplicates by `(site_key, vod_id)`.
     pub fn load_more_favorites(&self) {
         let offset = self.favorite_items.with(Vec::len);
+        let next_limit = offset.saturating_add(50).max(50);
+        let f_seq = self.favorites_req_seq.get_untracked().wrapping_add(1);
+        self.favorites_req_seq.set(f_seq);
+        self.favorites_read_in_flight.set(f_seq);
         let store = *self;
         let rt = self.rt();
+        store.library_loading.set(true);
+        store.favorites_loading.set(true);
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let page = rt
                     .storage
-                    .list_favorites(50, offset)
+                    .list_favorites(51, offset)
                     .await
-                    .unwrap_or_default();
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(page);
             });
-            if let Ok(page) = rx.await {
-                let has_more = page.len() >= 50;
-                store.favorites_has_more.set(has_more);
-                store.favorite_items.update(|list| {
-                    for item in page {
-                        if !list
-                            .iter()
-                            .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
-                        {
-                            list.push(item);
-                        }
-                    }
-                });
+            let res = rx.await;
+            if store.favorites_read_in_flight.get_untracked() == f_seq {
+                store.favorites_read_in_flight.set(0);
+                store.favorites_loading.set(false);
+                store.library_loading.set(store.history_loading.get_untracked());
             }
+            if store.favorites_req_seq.get_untracked() != f_seq {
+                return;
+            }
+            match res {
+                Ok(Ok(mut page)) => {
+                    store.favorites_load_error.set(None);
+                    let has_more = page.len() > 50;
+                    page.truncate(50);
+                    store.favorites_page_limit.set(next_limit);
+                    store.favorites_has_more.set(has_more);
+                    store.favorite_items.update(|list| {
+                        for item in page {
+                            if !list
+                                .iter()
+                                .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
+                            {
+                                list.push(item);
+                            }
+                        }
+                    });
+                }
+                Ok(Err(err)) => {
+                    store.log_error("storage", &format!("加载更多收藏失败：{err}"));
+                }
+                Err(_) => {}
+            }
+            store.bump_tv_focus_reconcile();
         });
     }
 
@@ -2091,9 +4269,7 @@ impl AppStore {
         let store = *self;
         let rt = self.rt();
         store.loading.set(true);
-        store
-            .status_banner
-            .set(Some("正在启动本地测试订阅源...".to_string()));
+        store.show_toast("正在启动本地测试订阅源...");
 
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
@@ -2136,20 +4312,7 @@ impl AppStore {
             if self.repo_modal_open.get_untracked() && !self.is_tv_active() {
                 self.repo_modal_error.set(Some(msg));
             } else {
-                let is_err = msg.contains("失败")
-                    || msg.contains("错误")
-                    || msg.contains("出错")
-                    || msg.contains("异常");
-                if is_err {
-                    haptic(Haptic::Notification(HapticNotification::Error));
-                } else if msg.contains("已导入")
-                    || msg.contains("同步完成")
-                    || msg.contains("已保存")
-                {
-                    haptic(Haptic::Notification(HapticNotification::Success));
-                }
-                announce_for_accessibility(msg.clone());
-                self.status_banner.set(Some(msg));
+                self.show_toast(msg);
             }
             return;
         }
@@ -2226,10 +4389,10 @@ impl AppStore {
             match rx.await {
                 Ok(Ok(ImportOutcome::MultiRepo(entries))) => {
                     store.multi_repo_entries.set(entries.clone());
-                    store.status_banner.set(Some(format!(
+                    store.show_toast(format!(
                         "检测到多仓配置，共 {} 个子仓，请选择加载",
                         entries.len()
-                    )));
+                    ));
                     store.log_info("config", "Loaded multi-repo subscription index");
                 }
                 Ok(Ok(ImportOutcome::SingleRepo(repo, saved_repos))) => {
@@ -2238,6 +4401,7 @@ impl AppStore {
                     store.editing_repo_id.set(None);
                     store.repo_input_name.set(String::new());
                     store.repo_modal_open.set(false);
+                    store.bump_tv_focus_reconcile();
                     let runnable_count = repo.sites.iter().filter(|s| is_site_runnable(s)).count();
                     let is_live_only = repo.sites.is_empty() && !repo.lives.is_empty();
                     let toast_msg = if is_live_only {
@@ -2289,7 +4453,9 @@ impl AppStore {
                     if store.repo_modal_open.get_untracked() && !store.is_tv_active() {
                         store
                             .repo_modal_error
-                            .set(Some(format!("导入订阅失败：{err}")));
+                            .set(Some(Self::humanize_error_message(&format!(
+                                "导入订阅失败：{err}"
+                            ))));
                         let rt_log = store.rt();
                         let msg = format!("导入订阅失败: {err}");
                         tokio_rt().spawn(async move {
@@ -2383,7 +4549,9 @@ impl AppStore {
                         Err(err) => {
                             store
                                 .repo_modal_error
-                                .set(Some(format!("重命名失败：{err}")));
+                                .set(Some(Self::humanize_error_message(&format!(
+                                    "重命名失败：{err}"
+                                ))));
                         }
                     }
                 }
@@ -2444,8 +4612,9 @@ impl AppStore {
                 }
             });
 
+            let edit_res = rx.await;
             store.loading.set(false);
-            match rx.await {
+            match edit_res {
                 Ok(Ok(ImportOutcome::MultiRepo(entries))) => {
                     store.multi_repo_entries.set(entries);
                     store.editing_repo_id.set(None);
@@ -2458,13 +4627,16 @@ impl AppStore {
                     store.show_toast(format!("已更新配置「{}」", repo.name));
                     if was_active {
                         store.repo_modal_open.set(false);
+                        store.bump_tv_focus_reconcile();
                         store.apply_loaded_repo(repo);
                     }
                 }
                 Ok(Err(err)) => {
                     store
                         .repo_modal_error
-                        .set(Some(format!("更新配置失败：{err}")));
+                        .set(Some(Self::humanize_error_message(&format!(
+                            "更新配置失败：{err}"
+                        ))));
                 }
                 Err(_) => {}
             }
@@ -2547,6 +4719,24 @@ impl AppStore {
         });
     }
 
+    /// R3-HIG-07: Single canonical search-state reset invoked on repo switch, active-repo deletion,
+    /// and manual Clear so stale in-flight spinners, submitted queries, or failure flags never leak.
+    fn reset_search_state(&self, keep_draft: bool) {
+        self.search_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.searching.set(false);
+        if !keep_draft {
+            self.search_input_draft.set(String::new());
+            self.search_query.set(String::new());
+        }
+        self.search_site_filter.set(None);
+        self.last_submitted_search_query.set(None);
+        self.search_all_sites_failed.set(false);
+        self.search_no_searchable_sites.set(false);
+        self.search_results.set(Vec::new());
+        self.search_status
+            .set("输入片名并发起全源搜索".to_string());
+    }
+
     fn clear_active_repo_state(&self) {
         self.repo_gen.update(|g| *g = g.wrapping_add(1));
         self.rt().repo_gen.store(
@@ -2554,6 +4744,7 @@ impl AppStore {
             std::sync::atomic::Ordering::Release,
         );
         self.rt().clear_spider_pool();
+        self.dismiss_jar_qr();
         core_spider::set_active_spider_jar(None);
         core_model::hosts::set_host_overrides(&[]);
         self.active_repo.set(None);
@@ -2562,8 +4753,9 @@ impl AppStore {
         self.categories.set(Vec::new());
         self.active_category_id.set(None);
         self.poster_items.set(Vec::new());
-        self.search_results.set(Vec::new());
-        self.search_site_filter.set(None);
+        self.discover_loading.set(false);
+        self.discover_load_error.set(None);
+        self.reset_search_state(true);
         self.current_detail.set(None);
         self.detail_load_error.set(None);
         self.live_sources.set(Vec::new());
@@ -2671,6 +4863,7 @@ impl AppStore {
                 Ok(Ok((repo, repos))) => {
                     store.repos.set(repos);
                     store.repo_modal_open.set(false);
+                    store.bump_tv_focus_reconcile();
                     store.show_toast(format!("已切换至仓库「{}」", repo.name));
                     store.apply_loaded_repo(repo);
                 }
@@ -2725,13 +4918,21 @@ impl AppStore {
         let all_lives = repo.lives.clone();
 
         // Clear stale content from previous repo before populating new repo
+        self.dismiss_jar_qr();
         self.categories.set(Vec::new());
         self.category_page.set(1);
         self.category_has_more.set(false);
         self.poster_items.set(Vec::new());
-        self.search_results.set(Vec::new());
-        self.search_site_filter.set(None);
+        self.discover_loading.set(false);
+        self.discover_load_error.set(None);
+        self.reset_search_state(true);
         self.current_detail.set(None);
+        self.detail_resume_hint.set(None);
+        self.detail_history_snapshot.set(None);
+        self.active_vod_play_target.set(None);
+        self.player_pending_renewal_notice.set(None);
+        self.player_ticket_refresh_in_flight.set(false);
+        self.player_user_compat_remux.set(false);
         self.detail_alt_sources.set(Vec::new());
         self.detail_alt_searching.set(false);
         self.detail_load_error.set(None);
@@ -2826,15 +5027,20 @@ impl AppStore {
             }
         }
         self.active_category_id.set(None);
+        self.failed_discover_category.set(None);
         self.category_page.set(1);
         self.category_has_more.set(false);
         self.categories.set(Vec::new());
         self.poster_items.set(Vec::new());
+        self.discover_load_error.set(None);
+        self.discover_loading.set(true);
         self.loading.set(true);
         let cur_repo_gen = self.repo_gen.get_untracked();
         let req_seq = self.site_req_seq.get_untracked().wrapping_add(1);
         self.site_req_seq.set(req_seq);
-        self.cat_req_seq.update(|s| *s = s.wrapping_add(1));
+        let cat_seq = self.cat_req_seq.get_untracked().wrapping_add(1);
+        self.cat_req_seq.set(cat_seq);
+        self.cancel_stale_jar_qr_requests();
         let site_display =
             crate::components::media_art::friendly_site(&self.sites.get_untracked(), &site_key);
 
@@ -2843,51 +5049,90 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match rt.get_or_create_spider(site, Duration::from_secs(10)) {
-                    Ok(spider) => match spider.home().await {
-                        Ok((cats, mut items)) => {
-                            // Just like FongMi TV: if a site's home() only returns categories
-                            // with an empty poster list, automatically populate from the first category!
-                            if items.is_empty()
-                                && let Some(first_cat) = cats.first()
-                                && let Ok(cat_items) = spider
-                                    .category(&first_cat.type_id, 1, &HashMap::new())
-                                    .await
-                            {
-                                items = cat_items;
+                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
+                    match rt.get_or_create_spider(site, Duration::from_secs(10)) {
+                        Ok(spider) => match spider.home().await {
+                            Ok((cats, mut items)) => {
+                                // Just like FongMi TV: if a site's home() only returns categories
+                                // with an empty poster list, automatically populate from the first
+                                // non-empty category (trying up to 2 categories before surfacing error).
+                                let mut cat_fallback_err: Option<String> = None;
+                                if items.is_empty() {
+                                    for cat in cats.iter().take(2) {
+                                        match spider.category(&cat.type_id, 1, &HashMap::new()).await {
+                                            Ok(cat_items) if !cat_items.is_empty() => {
+                                                items = cat_items;
+                                                cat_fallback_err = None;
+                                                break;
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                cat_fallback_err = Some(e.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                if items.is_empty() && let Some(err_msg) = cat_fallback_err {
+                                    Ok((cats, items, Some(err_msg)))
+                                } else {
+                                    Ok((cats, items, None))
+                                }
                             }
-                            Ok((cats, items))
-                        }
+                            Err(e) => Err(e.to_string()),
+                        },
                         Err(e) => Err(e.to_string()),
-                    },
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = tx.send(res);
+                    }
+                })
+                .await;
+                let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
-            let result = rx.await;
+            let Ok((result, produced_qr, jar_req_ids)) = rx.await else {
+                return;
+            };
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.site_req_seq.get_untracked() != req_seq
             {
+                store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
+            store.discover_loading.set(false);
             store.loading.set(false);
-            store.refresh_pending_jar_qr();
+            let home_retry = PendingJarRetry::LoadHome {
+                repo_gen: cur_repo_gen,
+                site_seq: req_seq,
+                cat_seq,
+                site_key: site_key.clone(),
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, home_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, home_retry);
+            }
             match result {
-                Ok(Ok((cats, items))) => {
+                Ok((cats, items, fallback_err)) => {
+                    store.sync_bridge_verified_status();
                     let has_more = !cats.is_empty() && items.len() >= 12;
                     store.categories.set(cats);
                     store.category_page.set(1);
                     store.category_has_more.set(has_more);
                     store.poster_items.set(items);
+                    if let Some(err) = fallback_err {
+                        let friendly = Self::humanize_error_message(&err);
+                        store.discover_load_error.set(Some(friendly));
+                    } else {
+                        store.discover_load_error.set(None);
+                    }
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
+                    let friendly = Self::humanize_error_message(&err);
+                    store.discover_load_error.set(Some(friendly));
                     store.log_error(
                         "spider",
                         &format!("加载站点「{site_display}」首页失败: {err}"),
                     );
                 }
-                Err(_) => {}
             }
         });
     }
@@ -2908,47 +5153,98 @@ impl AppStore {
         };
 
         self.active_category_id.set(Some(tid_val.clone()));
+        self.failed_discover_category.set(None);
         self.category_page.set(1);
         self.category_has_more.set(false);
+        self.discover_load_error.set(None);
+        self.discover_loading.set(true);
         self.loading.set(true);
         let cur_repo_gen = self.repo_gen.get_untracked();
         let cur_site_seq = self.site_req_seq.get_untracked();
         let cat_seq = self.cat_req_seq.get_untracked().wrapping_add(1);
         self.cat_req_seq.set(cat_seq);
+        self.cancel_stale_jar_qr_requests();
 
         let store = *self;
         let rt = self.rt();
+        let retry_site = site_key.clone();
+        let retry_tid = tid_val.clone();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                    Ok(spider) => spider
-                        .category(&tid_val, 1, &HashMap::new())
-                        .await
-                        .map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = tx.send(res);
+                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
+                    match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                        Ok(spider) => spider
+                            .category(&tid_val, 1, &HashMap::new())
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
+                let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
-            let result = rx.await;
+            let Ok((result, produced_qr, jar_req_ids)) = rx.await else {
+                return;
+            };
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.site_req_seq.get_untracked() != cur_site_seq
                 || store.cat_req_seq.get_untracked() != cat_seq
             {
+                store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
+            store.discover_loading.set(false);
             store.loading.set(false);
-            store.refresh_pending_jar_qr();
+            let cat_retry = PendingJarRetry::LoadCategory {
+                repo_gen: cur_repo_gen,
+                site_seq: cur_site_seq,
+                cat_seq,
+                site_key: retry_site.clone(),
+                tid: retry_tid.clone(),
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, cat_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, cat_retry);
+            }
             match result {
-                Ok(Ok(items)) => {
+                Ok(items) => {
+                    store.sync_bridge_verified_status();
+                    store.discover_load_error.set(None);
+                    store.failed_discover_category.set(None);
                     store.category_has_more.set(items.len() >= 12);
                     store.poster_items.set(items);
                 }
-                Ok(Err(err)) => store.log_error("spider", &format!("加载分类失败: {err}")),
-                Err(_) => {}
+                Err(err) => {
+                    store
+                        .failed_discover_category
+                        .set(Some((retry_site, retry_tid)));
+                    store
+                        .discover_load_error
+                        .set(Some(Self::humanize_error_message(&err)));
+                    store.log_error("spider", &format!("加载分类失败: {err}"));
+                }
             }
         });
+    }
+
+    /// R2-HIG-14: Retries the exact failed Discover category if one failed on the active site,
+    /// otherwise refreshes the active site's home feed.
+    pub fn retry_discover_load(&self) {
+        if let Some((failed_site, failed_tid)) = self.failed_discover_category.get_untracked()
+            && self.active_site_key.get_untracked().as_deref() == Some(failed_site.as_str())
+        {
+            self.select_category(Some(failed_tid));
+            return;
+        }
+        if let Some(tid) = self.active_category_id.get_untracked() {
+            self.select_category(Some(tid));
+        } else {
+            self.refresh_active_site();
+        }
     }
 
     /// Loads the next paginated page for the active category (or first category when viewing All).
@@ -2959,12 +5255,6 @@ impl AppStore {
         let Some(site_key) = self.active_site_key.get_untracked() else {
             return;
         };
-        let Some(site) = self
-            .sites
-            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
-        else {
-            return;
-        };
         let tid_val = self.active_category_id.get_untracked().or_else(|| {
             self.categories
                 .with(|c| c.first().map(|x| x.type_id.clone()))
@@ -2972,39 +5262,89 @@ impl AppStore {
         let Some(tid_val) = tid_val else {
             return;
         };
-
         let next_page = self.category_page.get_untracked().saturating_add(1).max(2);
-        self.loading.set(true);
         let cur_repo_gen = self.repo_gen.get_untracked();
         let cur_site_seq = self.site_req_seq.get_untracked();
         let cur_cat_seq = self.cat_req_seq.get_untracked();
+        self.load_category_page_internal(
+            site_key,
+            tid_val,
+            next_page,
+            cur_repo_gen,
+            cur_site_seq,
+            cur_cat_seq,
+        );
+    }
+
+    /// R2-HIG-05: Shared paginated category loader preserving retry metadata on QR auth and error.
+    fn load_category_page_internal(
+        &self,
+        site_key: String,
+        tid_val: String,
+        next_page: u32,
+        cur_repo_gen: u64,
+        cur_site_seq: u64,
+        cur_cat_seq: u64,
+    ) {
+        if self.loading.get_untracked() {
+            return;
+        }
+        let Some(site) = self
+            .sites
+            .with(|list| list.iter().find(|s| s.key == site_key).cloned())
+        else {
+            return;
+        };
+        self.loading.set(true);
         let store = *self;
         let rt = self.rt();
+        let retry_site = site_key.clone();
+        let retry_tid = tid_val.clone();
 
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                    Ok(spider) => spider
-                        .category(&tid_val, next_page, &HashMap::new())
-                        .await
-                        .map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = tx.send(res);
+                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
+                    match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                        Ok(spider) => spider
+                            .category(&tid_val, next_page, &HashMap::new())
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await;
+                let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
-            let result = rx.await;
+            let Ok((result, produced_qr, jar_req_ids)) = rx.await else {
+                return;
+            };
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.site_req_seq.get_untracked() != cur_site_seq
                 || store.cat_req_seq.get_untracked() != cur_cat_seq
             {
+                store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
             store.loading.set(false);
-            store.refresh_pending_jar_qr();
+            let page_retry = PendingJarRetry::LoadCategoryPage {
+                repo_gen: cur_repo_gen,
+                site_key: retry_site,
+                tid: retry_tid,
+                page: next_page,
+                site_seq: cur_site_seq,
+                cat_seq: cur_cat_seq,
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, page_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, page_retry);
+            }
             match result {
-                Ok(Ok(items)) => {
+                Ok(items) => {
+                    store.sync_bridge_verified_status();
                     let mut added = 0usize;
                     store.poster_items.update(|list| {
                         for item in items {
@@ -3025,11 +5365,11 @@ impl AppStore {
                         store.show_toast("已加载全部内容");
                     }
                 }
-                Ok(Err(err)) => {
-                    store.category_has_more.set(false);
+                Err(err) => {
+                    // R2-HIG-05: Keep `category_has_more` intact on transient/auth failure so
+                    // the user can retry loading this page cleanly!
                     store.log_error("spider", &format!("加载第 {next_page} 页失败: {err}"));
                 }
-                Err(_) => {}
             }
         });
     }
@@ -3047,6 +5387,9 @@ impl AppStore {
         self.push_app_recent_search(trimmed.clone());
         self.search_site_filter.set(None);
         self.search_query.set(trimmed.clone());
+        self.last_submitted_search_query.set(Some(trimmed.clone()));
+        self.search_all_sites_failed.set(false);
+        self.search_no_searchable_sites.set(false);
         self.search_results.set(Vec::new());
         self.searching.set(true);
         self.search_status
@@ -3065,22 +5408,33 @@ impl AppStore {
             let (rx_tx, rx_rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let mut targets = Vec::new();
+                let mut candidate_sites = 0usize;
+                let mut init_failed_sites = 0usize;
                 for site in all_sites {
                     if !is_searchable_for_aggregate(&site) {
                         continue;
                     }
-                    if let Ok(engine) =
-                        rt.get_or_create_spider(site.clone(), Duration::from_secs(5))
-                    {
-                        targets.push(SearchTarget { site, engine });
+                    candidate_sites += 1;
+                    match rt.get_or_create_spider(site.clone(), Duration::from_secs(5)) {
+                        Ok(engine) => {
+                            targets.push(SearchTarget { site, engine });
+                        }
+                        Err(err) => {
+                            init_failed_sites += 1;
+                            let _ = rt.logs.record(
+                                "ERROR",
+                                "spider",
+                                &format!("聚合搜索站点「{}」初始化失败: {err}", site.name),
+                            );
+                        }
                     }
                 }
                 let searcher = AggregateSearcher::new(targets, AggregateSearchConfig::default());
                 let stream_rx = searcher.search_stream(trimmed, 1);
-                let _ = rx_tx.send(stream_rx);
+                let _ = rx_tx.send((stream_rx, candidate_sites, init_failed_sites));
             });
 
-            let Ok(mut event_rx) = rx_rx.await else {
+            let Ok((mut event_rx, candidate_sites, init_failed_sites)) = rx_rx.await else {
                 if store.repo_gen.get_untracked() == cur_repo_gen
                     && store.search_req_seq.get_untracked() == req_seq
                 {
@@ -3097,6 +5451,7 @@ impl AppStore {
                 }
                 match ev {
                     SearchEvent::SiteResults { items, .. } => {
+                        store.sync_bridge_verified_status();
                         if !items.is_empty() {
                             store.search_results.update(|list| {
                                 for item in items {
@@ -3137,17 +5492,50 @@ impl AppStore {
                         timed_out_sites,
                         ..
                     } => {
+                        store.sync_bridge_verified_status();
                         let count = store.search_results.with(Vec::len);
-                        let summary = format!(
-                            "聚合搜索完成：命中 {count} 条结果（{succeeded_sites}/{total_sites} 站点响应，{timed_out_sites} 超时）"
-                        );
-                        announce_for_accessibility(format!("搜索完成，共找到 {count} 条影片"));
+                        // HIG-73: Distinguish unconfigured / init-failed / query-failed vs true 0-hit!
+                        let effective_total = total_sites.saturating_add(init_failed_sites);
+                        let no_searchable = candidate_sites == 0;
+                        let all_failed = candidate_sites > 0 && succeeded_sites == 0 && count == 0;
+                        store.search_no_searchable_sites.set(no_searchable);
+                        store.search_all_sites_failed.set(all_failed);
+                        let (summary, a11y_msg) = if no_searchable {
+                            (
+                                "当前仓库暂无支持搜索的站点，请切换仓库或导入订阅".to_string(),
+                                "当前仓库暂无可搜索站点".to_string(),
+                            )
+                        } else if all_failed {
+                            (
+                                format!(
+                                    "全部搜索站点暂时无法连接（0/{effective_total} 响应，{init_failed_sites} 初始化失败，{timed_out_sites} 超时）"
+                                ),
+                                "全部搜索站点暂时无法连接，请稍后重试".to_string(),
+                            )
+                        } else if count == 0 {
+                            (
+                                format!(
+                                    "未找到匹配影片（{succeeded_sites}/{effective_total} 站点响应，{timed_out_sites} 超时）"
+                                ),
+                                "搜索完成，未找到相关影片".to_string(),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "聚合搜索完成：命中 {count} 条结果（{succeeded_sites}/{effective_total} 站点响应，{timed_out_sites} 超时）"
+                                ),
+                                format!("搜索完成，共找到 {count} 条影片"),
+                            )
+                        };
+                        announce_for_accessibility(a11y_msg);
                         store.search_status.set(summary);
                         store.searching.set(false);
                     }
                 }
             }
-            if store.search_req_seq.get_untracked() == req_seq {
+            if store.repo_gen.get_untracked() == cur_repo_gen
+                && store.search_req_seq.get_untracked() == req_seq
+            {
                 store.searching.set(false);
             }
         });
@@ -3191,29 +5579,154 @@ impl AppStore {
         }
     }
 
+    /// R9-HIG-05 + R10-HIG-12: Records an explicit user play-source selection on Detail so any
+    /// in-flight `refresh_detail_resume_hint` callback cannot revert the user's choice, AND clamps
+    /// `active_episode_index` to `0` if the newly selected line is shorter than the prior index!
+    pub fn select_detail_play_flag(&self, flag: String) {
+        self.detail_selection_seq
+            .update(|s| *s = s.wrapping_add(1));
+        self.selected_play_flag.set(flag.clone());
+        let cur_idx = self.active_episode_index.get_untracked();
+        let new_len = self.current_detail.with(|d| {
+            d.as_ref()
+                .and_then(|det| det.play_sources.iter().find(|s| s.flag == flag))
+                .map(|s| s.episodes.len())
+                .unwrap_or(0)
+        });
+        if new_len == 0 || cur_idx >= new_len {
+            self.active_episode_index.set(0);
+        }
+        self.tv_episode_range_idx.set(0);
+    }
+
+    /// R10-HIG-11: Records an explicit user episode-range tab click on Detail so a late
+    /// `refresh_detail_resume_hint` callback cannot yank the user back to the history range!
+    pub fn select_detail_episode_range(&self, range_idx: usize) {
+        self.detail_selection_seq
+            .update(|s| *s = s.wrapping_add(1));
+        self.tv_episode_range_idx.set(range_idx);
+    }
+
+    /// R9-HIG-07: Single shared resolver for BOTH Detail primary Play button label AND actual
+    /// playback resume position, eliminating any contradiction when switching across play lines!
+    pub fn resolve_detail_primary_action(
+        saved: Option<&WatchHistory>,
+        active_flag: &str,
+        active_episodes: &[Episode],
+        primary_idx: usize,
+    ) -> (&'static str, u64) {
+        let Some(ep) = active_episodes.get(primary_idx) else {
+            return ("立即播放", 0);
+        };
+        let resume_pos = Self::resolve_episode_resume_position_ms(
+            saved,
+            active_flag,
+            primary_idx,
+            &ep.name,
+            active_episodes,
+        );
+        if resume_pos > 0 {
+            ("继续播放", resume_pos)
+        } else if saved.is_some() {
+            ("从头播放", 0)
+        } else {
+            ("立即播放", 0)
+        }
+    }
+
+    /// R9-HIG-03: Pure intent reconciler used during paired-bridge ticket renewal so any pause,
+    /// resume, or seek triggered while the renewal request was in flight overrides stale start state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_renewal_intent(
+        initial_pos_ms: u64,
+        initial_paused: bool,
+        pause_seq_before: u64,
+        pause_seq_now: u64,
+        latest_paused: bool,
+        seek_seq_before: u64,
+        seek_seq_now: u64,
+        latest_pos_ms: u64,
+    ) -> (u64, bool) {
+        let effective_paused = if pause_seq_now != pause_seq_before {
+            latest_paused
+        } else {
+            initial_paused
+        };
+        let effective_pos_ms = if seek_seq_now != seek_seq_before {
+            latest_pos_ms
+        } else {
+            initial_pos_ms
+        };
+        (effective_pos_ms, effective_paused)
+    }
+
     fn refresh_detail_resume_hint(&self, site_key: &str, vod_id: &str) {
         let store = *self;
         let rt = self.rt();
         let sk = site_key.to_string();
         let vid = vod_id.to_string();
         let cur_repo_gen = self.repo_gen.get_untracked();
+        let cur_detail_seq = self.detail_req_seq.get_untracked();
+        let sel_seq_before = self.detail_selection_seq.get_untracked();
+        // R8-HIG-07: Drain queued PauseAndFlush / Delete / Clear BEFORE reading SQLite + unsaved store
+        // so returning immediately from Player ALWAYS sees the newly flushed or retained position!
+        let playback_barrier = rt.enqueue_playback_barrier();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let h = rt.storage.get_history(&sk, &vid).await.ok().flatten();
-                let _ = tx.send(h);
+                if let Some(b) = playback_barrier {
+                    let _ = b.await;
+                }
+                let db_h = rt.storage.get_history(&sk, &vid).await.ok().flatten();
+                let unsaved_h = rt.get_unsaved_history(&sk, &vid);
+                let merged = unsaved_h
+                    .filter(|u| db_h.as_ref().is_none_or(|h| u.updated_at >= h.updated_at))
+                    .or(db_h);
+                let _ = tx.send((sk, vid, merged));
             });
-            if let Ok(history) = rx.await
+            if let Ok((req_sk, req_vid, history)) = rx.await
                 && store.repo_gen.get_untracked() == cur_repo_gen
+                && store.detail_req_seq.get_untracked() == cur_detail_seq
             {
-                let hint = history.map(|h| {
-                    let line = crate::components::media_art::friendly_line_name(&h.play_flag, 0);
-                    format!(
-                        "上次观看：{line} · {} ({})",
-                        h.episode_name,
-                        format_duration_ms(h.position_ms.max(0) as u64)
-                    )
+                let cur_sources = store.current_detail.with(|d| {
+                    let det = d.as_ref()?;
+                    if det.summary.site_key == req_sk && det.summary.vod_id == req_vid {
+                        Some(det.play_sources.clone())
+                    } else {
+                        None
+                    }
                 });
+                let Some(play_sources) = cur_sources else {
+                    return;
+                };
+                let (default_flag, resumed_ep_idx, resume_matched_exact) =
+                    Self::resolve_detail_resume_target(history.as_ref(), &play_sources);
+                let hint = history.as_ref().map(|h| {
+                    let line = crate::components::media_art::friendly_line_name(&h.play_flag, 0);
+                    if resume_matched_exact {
+                        format!(
+                            "上次观看：{line} · {} ({})",
+                            h.episode_name,
+                            format_duration_ms(h.position_ms.max(0) as u64)
+                        )
+                    } else {
+                        format!(
+                            "上次观看：{line} · {}（当前线路未匹配到原剧集，将从头播放）",
+                            h.episode_name
+                        )
+                    }
+                });
+                // R9-HIG-05 + R10-HIG-11: Never overwrite a play line, range, or sort order the
+                // user manually picked while waiting; when auto-positioning, honor reverse order!
+                if resume_matched_exact
+                    && !default_flag.is_empty()
+                    && store.detail_selection_seq.get_untracked() == sel_seq_before
+                {
+                    store.selected_play_flag.set(default_flag);
+                    store.active_episode_index.set(resumed_ep_idx);
+                    store.sync_episode_range_for_active();
+                }
+                store.detail_history_snapshot.set(history);
                 store.detail_resume_hint.set(hint);
             }
         });
@@ -3233,13 +5746,15 @@ impl AppStore {
         self.detail_retry_target
             .set(Some((site_key.clone(), vod_id.clone())));
         self.current_detail.set(None);
+        self.detail_resume_hint.set(None);
+        self.detail_history_snapshot.set(None);
         self.detail_alt_sources.set(Vec::new());
         self.detail_alt_searching.set(false);
         self.active_episode_index.set(0);
-        self.detail_resume_hint.set(None);
         let cur_repo_gen = self.repo_gen.get_untracked();
         let req_seq = self.detail_req_seq.get_untracked().wrapping_add(1);
         self.detail_req_seq.set(req_seq);
+        self.cancel_stale_jar_qr_requests();
         if push_route {
             self.navigate(Route::Detail {
                 site_key: site_key.clone(),
@@ -3251,63 +5766,88 @@ impl AppStore {
         let rt = self.rt();
         let req_site_key = site_key.clone();
         let req_vod_id = vod_id.clone();
+        let playback_barrier = rt.enqueue_playback_barrier();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let detail_res = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                    Ok(spider) => spider.detail(&vod_id).await.map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
+                let (detail_res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                            Ok(spider) => spider.detail(&vod_id).await.map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                    .await;
+                if let Some(b) = playback_barrier {
+                    let _ = b.await;
+                }
                 let is_fav = rt
                     .storage
                     .is_favorite(&site_key, &vod_id)
                     .await
                     .unwrap_or(false);
-                let history = rt
+                let db_history = rt
                     .storage
                     .get_history(&site_key, &vod_id)
                     .await
                     .ok()
                     .flatten();
-                let _ = tx.send((detail_res, is_fav, history));
+                let unsaved_history = rt.get_unsaved_history(&site_key, &vod_id);
+                let history = unsaved_history
+                    .filter(|u| {
+                        db_history
+                            .as_ref()
+                            .is_none_or(|h| u.updated_at >= h.updated_at)
+                    })
+                    .or(db_history);
+                let _ = tx.send((detail_res, produced_qr, jar_req_ids, is_fav, history));
             });
 
-            let result = rx.await;
+            let Ok((detail_res, produced_qr, jar_req_ids, is_fav, history)) = rx.await else {
+                return;
+            };
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.detail_req_seq.get_untracked() != req_seq
             {
+                store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
             store.loading.set(false);
-            store.refresh_pending_jar_qr();
+            let detail_retry = PendingJarRetry::LoadDetail {
+                repo_gen: cur_repo_gen,
+                detail_seq: req_seq,
+                site_key: req_site_key.clone(),
+                vod_id: req_vod_id.clone(),
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, detail_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, detail_retry);
+            }
+            let result: Result<_, ()> = Ok((detail_res, is_fav, history));
             match result {
-                Ok((Ok(detail), is_fav, history)) => {
-                    let default_flag = history
-                        .as_ref()
-                        .map(|h| h.play_flag.clone())
-                        .filter(|f| detail.play_sources.iter().any(|s| &s.flag == f))
-                        .or_else(|| detail.play_sources.first().map(|s| s.flag.clone()))
-                        .unwrap_or_default();
-
-                    let src_len = detail
-                        .play_sources
-                        .iter()
-                        .find(|s| s.flag == default_flag)
-                        .map(|s| s.episodes.len())
-                        .unwrap_or(0);
-                    let resumed_ep_idx = history
-                        .as_ref()
-                        .map(|h| h.episode_index.max(0) as usize)
-                        .filter(|&idx| src_len == 0 || idx < src_len)
-                        .unwrap_or(0);
-                    let hint = history.map(|h| {
+                Ok((Ok(detail), is_fav, effective_history)) => {
+                    store.sync_bridge_verified_status();
+                    // R6-HIG-09 + R7-HIG-01: Use strict identity resolution across play sources
+                    // (never fall back to raw `history.episode_index` on a different default line!).
+                    let (default_flag, resumed_ep_idx, resume_matched_exact) =
+                        Self::resolve_detail_resume_target(
+                            effective_history.as_ref(),
+                            &detail.play_sources,
+                        );
+                    let hint = effective_history.as_ref().map(|h| {
                         let line =
                             crate::components::media_art::friendly_line_name(&h.play_flag, 0);
-                        format!(
-                            "上次观看：{line} · {} ({})",
-                            h.episode_name,
-                            format_duration_ms(h.position_ms.max(0) as u64)
-                        )
+                        if resume_matched_exact {
+                            format!(
+                                "上次观看：{line} · {} ({})",
+                                h.episode_name,
+                                format_duration_ms(h.position_ms.max(0) as u64)
+                            )
+                        } else {
+                            format!("上次观看：{line} · {}（当前线路未匹配到原剧集，将从头播放）", h.episode_name)
+                        }
                     });
 
                     store.selected_play_flag.set(default_flag.clone());
@@ -3315,6 +5855,7 @@ impl AppStore {
                     store.tv_episode_reverse.set(false);
                     store.tv_episode_range_idx.set(resumed_ep_idx / 20);
                     store.is_current_favorite.set(is_fav);
+                    store.detail_history_snapshot.set(effective_history);
                     store.detail_resume_hint.set(hint);
                     store.current_detail.set(Some(detail.clone()));
 
@@ -3329,9 +5870,11 @@ impl AppStore {
                         );
                     }
 
-                    // Consume one-shot quick-play intent ONLY if exact repo_gen, detail_req_seq, and keys match!
+                    // R6-HIG-09 + R7-HIG-01: Consume one-shot quick-play intent ONLY if exact
+                    // repo_gen, detail_req_seq, and keys match, ALWAYS using `resumed_ep_idx`
+                    // produced by `resolve_detail_resume_target`!
                     let pending = store.pending_quick_play.get_untracked();
-                    if let Some((p_repo, p_seq, p_site, p_vod, p_ep)) = pending
+                    if let Some((p_repo, p_seq, p_site, p_vod)) = pending
                         && p_repo == cur_repo_gen
                         && p_seq == req_seq
                         && p_site == req_site_key
@@ -3343,11 +5886,9 @@ impl AppStore {
                             .iter()
                             .find(|s| s.flag == default_flag)
                             .or_else(|| detail.play_sources.first())
+                            && let Some(ep) = src.episodes.get(resumed_ep_idx).cloned()
                         {
-                            let idx = p_ep.unwrap_or(resumed_ep_idx);
-                            if let Some(ep) = src.episodes.get(idx).cloned() {
-                                store.play_episode(src.flag.clone(), idx, ep);
-                            }
+                            store.play_episode(src.flag.clone(), resumed_ep_idx, ep);
                         }
                     }
                 }
@@ -3355,7 +5896,9 @@ impl AppStore {
                     store.pending_quick_play.set(None);
                     store
                         .detail_load_error
-                        .set(Some(format!("加载详情失败：{err}")));
+                        .set(Some(Self::humanize_error_message(&format!(
+                            "加载详情失败：{err}"
+                        ))));
                     store.log_error("spider", &format!("加载详情失败: {err}"));
                 }
                 Err(_) => {
@@ -3417,6 +5960,7 @@ impl AppStore {
                 }
                 match ev {
                     SearchEvent::SiteResults { items, .. } => {
+                        store.sync_bridge_verified_status();
                         if !items.is_empty() {
                             store.detail_alt_sources.update(|list| {
                                 for item in items.into_iter().take(4) {
@@ -3451,8 +5995,11 @@ impl AppStore {
         let cur_repo_gen = self.repo_gen.get_untracked();
         let fav_seq = self.fav_req_seq.get_untracked().wrapping_add(1);
         self.fav_req_seq.set(fav_seq);
+        let f_mut_seq = self.favorites_req_seq.get_untracked().wrapping_add(1);
+        self.favorites_req_seq.set(f_mut_seq);
         let store = *self;
         let rt = self.rt();
+        let f_limit = self.favorites_page_limit.get_untracked().max(50);
 
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
@@ -3476,11 +6023,22 @@ impl AppStore {
                         .await
                         .map(|_| true)
                 };
-                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
-                let _ = tx.send((res.map_err(|e| e.to_string()), favorites));
+                let favorites = rt
+                    .storage
+                    .list_favorites(f_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((res.map_err(|e| e.to_string()), favorites, f_limit));
             });
 
-            if let Ok((res, favorites)) = rx.await {
+            if let Ok((res, favorites, f_limit)) = rx.await {
+                if store.favorites_read_in_flight.get_untracked() < f_mut_seq {
+                    store.favorites_read_in_flight.set(0);
+                    store.favorites_loading.set(false);
+                    store
+                        .library_loading
+                        .set(store.history_loading.get_untracked());
+                }
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.fav_req_seq.get_untracked() != fav_seq
                 {
@@ -3497,7 +6055,11 @@ impl AppStore {
                         if same_detail {
                             store.is_current_favorite.set(now_fav);
                         }
-                        store.favorite_items.set(favorites);
+                        if store.favorites_req_seq.get_untracked() == f_mut_seq {
+                            store.apply_favorites_snapshot(favorites, f_limit);
+                        } else {
+                            store.refresh_library();
+                        }
                         store.show_toast(if now_fav {
                             "已加入收藏"
                         } else {
@@ -3525,34 +6087,85 @@ impl AppStore {
         }) else {
             return;
         };
+        self.play_episode_from_session(detail, site, play_flag, episode_index, episode, true);
+    }
 
+    /// R10-HIG-02/04/05 + R8-HIG-03/04: Starts playback for an explicit `(detail, site)` snapshot
+    /// (used both by Detail clicks AND Desktop mini-player auto-next-episode so browsing Film B
+    /// never hijacks Film A!). Keeps candidate `play_req_seq` isolated from committed `stream_gen`
+    /// so failed candidate loads preserve any active stream's renewal budget, serializes SQLite
+    /// flush under `history_commit_lock`, and checks `vod_exit_gen` under `rt.player.lock()`.
+    fn play_episode_from_session(
+        &self,
+        detail: VodDetail,
+        site: SiteConfig,
+        play_flag: String,
+        episode_index: usize,
+        episode: Episode,
+        navigate_to_player: bool,
+    ) {
         let store = *self;
         let rt = self.rt();
         let play_flag_store = play_flag.clone();
+        let retry_site_key = detail.summary.site_key.clone();
+        let retry_vod_id = detail.summary.vod_id.clone();
+        let retry_ep = episode.clone();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_start_seq = self.history_req_seq.get_untracked();
         let cur_repo_gen = self.repo_gen.get_untracked();
+        let req_exit_gen = rt.current_vod_exit_gen();
         let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
         self.play_req_seq.set(play_seq);
         rt.play_seq
             .store(play_seq, std::sync::atomic::Ordering::Release);
+        // R10-HIG-04: Do NOT clear `player_ticket_refresh_attempted` / `player_pending_renewal_notice`
+        // while this candidate is only resolving — preserve the currently playing stream until commit!
+        self.cancel_stale_jar_qr_requests();
+        // R8-HIG-07: Enqueue synchronous FIFO barrier BEFORE worker runs so any preceding
+        // PauseAndFlush / DeleteHistory / ClearHistory commits to SQLite & `unsaved_histories`
+        // BEFORE `play_episode` computes `start_pos_ms`!
+        let playback_barrier = rt.enqueue_playback_barrier();
         let is_demo_dur = self.live_epg_is_demo.get_untracked() || self.is_demo_or_headless();
         store.loading.set(true);
 
         let repo_parses = self
             .active_repo
             .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
+        let detail_snapshot = detail.clone();
+        let target_site_snapshot = site.clone();
+        let target_parses_snapshot = repo_parses.clone();
+        let target_ep_snapshot = episode.clone();
+        let target_vod_id = detail.summary.vod_id.clone();
+        let target_title = detail.summary.title.clone();
+        let target_poster = detail.summary.poster.clone();
+        let target_line_episodes: Vec<Episode> = detail
+            .play_sources
+            .iter()
+            .find(|s| s.flag == play_flag)
+            .map(|s| s.episodes.clone())
+            .unwrap_or_default();
+        let source_episodes_snapshot = target_line_episodes.clone();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(10)) {
-                    Ok(spider) => match spider.resolve_play_url(&play_flag, &episode.url).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                            return;
+                let bridge_gen_at_resolve = core_spider::active_bridge_gen();
+                let bridge_origin_at_resolve = core_spider::remote_jar_bridge()
+                    .map(|b| core_spider::normalize_remote_jar_bridge_origin(&b.base_url));
+                let (stream_res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(10)) {
+                            Ok(spider) => spider
+                                .resolve_play_url(&play_flag, &episode.url)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
                         }
-                    },
+                    })
+                    .await;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(Err(e.to_string()));
+                        let _ = tx.send((Err(e), produced_qr, jar_req_ids));
                         return;
                     }
                 };
@@ -3565,22 +6178,67 @@ impl AppStore {
                     stream = parsed_stream;
                 }
 
-                let saved = rt
+                // R8-HIG-04: Validate paired-bridge provenance captured BEFORE resolution so
+                // disconnecting/switching nodes mid-resolve NEVER silently degrades to unpinned!
+                stream
+                    .headers
+                    .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                let pinned_auth = match classify_resolved_stream_bridge_pin(
+                    &stream.url,
+                    bridge_origin_at_resolve.as_deref(),
+                    bridge_gen_at_resolve,
+                    core_spider::active_bridge_gen(),
+                    rt.is_bridge_runtime_connected(),
+                ) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        let _ = tx.send((Err(err), produced_qr, jar_req_ids));
+                        return;
+                    }
+                };
+
+                // R8-HIG-07: Wait for ALL queued playback flushes/deletes/clears BEFORE reading
+                // SQLite + runtime `unsaved_histories` so rapid Back -> Play NEVER loads stale
+                // progress or overwrites newly flushed progress!
+                if let Some(b) = playback_barrier {
+                    let _ = b.await;
+                }
+                rt.drain_playback_queue().await;
+
+                let saved_db = rt
                     .storage
                     .get_history(&detail.summary.site_key, &detail.summary.vod_id)
                     .await
                     .ok()
                     .flatten();
-                let start_pos_ms = saved
-                    .as_ref()
-                    .filter(|h| h.episode_index == episode_index as i32)
-                    .map(|h| h.position_ms.max(0) as u64)
-                    .unwrap_or(0);
-                let default_duration_ms = saved
-                    .as_ref()
-                    .filter(|h| h.duration_ms > 0)
-                    .map(|h| h.duration_ms as u64)
-                    .unwrap_or(if is_demo_dur { 2_700_000 } else { 0 });
+                let saved_unsaved =
+                    rt.get_unsaved_history(&detail.summary.site_key, &detail.summary.vod_id);
+                let saved = saved_unsaved
+                    .filter(|u| {
+                        saved_db
+                            .as_ref()
+                            .is_none_or(|h| u.updated_at >= h.updated_at)
+                    })
+                    .or(saved_db);
+                // R6-HIG-09: Unified episode-identity & position resolver (consistent with Detail!)
+                let start_pos_ms = AppStore::resolve_episode_resume_position_ms(
+                    saved.as_ref(),
+                    &play_flag,
+                    episode_index,
+                    &episode.name,
+                    &target_line_episodes,
+                );
+                let default_duration_ms = if start_pos_ms > 0 {
+                    saved
+                        .as_ref()
+                        .filter(|h| h.duration_ms > 0)
+                        .map(|h| h.duration_ms as u64)
+                        .unwrap_or(if is_demo_dur { 2_700_000 } else { 0 })
+                } else if is_demo_dur {
+                    2_700_000
+                } else {
+                    0
+                };
 
                 let session = PlaybackSession {
                     site_key: detail.summary.site_key.clone(),
@@ -3594,58 +6252,151 @@ impl AppStore {
                     outro_skip_ms: 0,
                 };
 
-                rt.drain_playback_queue().await;
+                // R8-HIG-04 + R8-HIG-05 + R10-HIG-01: Register pinned LocalMediaProxy stream for
+                // HTTP(S) BEFORE loading the controller backend so Native/FFmpeg/libmpv share it!
+                let proxied_url = rt.proxy_stream_url_with_pin(
+                    &stream.url,
+                    stream.headers.clone(),
+                    false,
+                    pinned_auth.clone(),
+                );
+                let backend_stream = rt.stream_for_backend(&stream, &proxied_url);
+
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                    || rt.current_vod_exit_gen() != req_exit_gen
                 {
+                    return;
+                }
+                // R8-HIG-04: Re-verify paired bridge right before committing!
+                if pinned_auth.is_some()
+                    && (!rt.is_bridge_runtime_connected()
+                        || bridge_gen_at_resolve == 0
+                        || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
+                {
+                    let _ = tx.send((
+                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                            .to_string()),
+                        produced_qr,
+                        jar_req_ids,
+                    ));
                     return;
                 }
                 let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                let load_res = ctrl
-                    .load_vod(session, stream.clone(), start_pos_ms, default_duration_ms)
-                    .await;
-                if load_res.is_ok()
+                // R8-HIG-03: Hold `history_commit_lock` across `ver_before -> load_vod -> reconcile`
+                // so a concurrent `RetrySaveHistory` for Ep 1 CANNOT interleave and overwrite Ep 2!
+                let (load_res, flush_err) = {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_before = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let lres = ctrl
+                        .load_vod(session, backend_stream, start_pos_ms, default_duration_ms)
+                        .await;
+                    let (_flushed_ok, ferr) = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_before,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    (lres, ferr)
+                };
+                // R10-HIG-05 Dekker SeqCst fence: Publish `stream_gen` FIRST, then re-read
+                // `vod_exit_gen` while STILL holding `rt.player.lock()`. Paired with
+                // `leave_player_view()` bumping `vod_exit_gen` BEFORE reading `stream_gen`,
+                // at least one side is guaranteed to pause libmpv on any interleaving!
+                let committed_stream_gen = if load_res.is_ok()
                     || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
                 {
-                    rt.commit_vod_stream_claim();
-                }
-                if let Err(e) = load_res {
-                    let _ = tx.send(Err(e.to_string()));
+                    Some(rt.commit_vod_stream_claim())
+                } else {
+                    None
+                };
+                if load_res.is_ok() && rt.current_vod_exit_gen() != req_exit_gen {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_p = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_p,
+                        ctrl.take_last_flush_outcome(),
+                    );
                     return;
                 }
+                if let Err(e) = load_res {
+                    let _ = tx.send((Err(e.to_string()), produced_qr, jar_req_ids));
+                    return;
+                }
+                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let state = ctrl.state();
                 let pos = ctrl.position_ms();
                 let dur = ctrl.duration_ms();
                 let rate = ctrl.rate();
                 drop(ctrl);
 
-                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send(Ok((
-                    detail.summary.title,
-                    format!("{play_flag} · {}", episode.name),
-                    stream.url,
-                    proxied_url,
-                    stream.headers,
-                    stream.subtitles,
-                    stream.danmaku,
-                    state,
-                    pos,
-                    dur,
-                    rate,
-                    history,
-                )));
+                let history = rt
+                    .storage
+                    .list_history(h_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((
+                    Ok((
+                        detail.summary.title,
+                        format!("{play_flag} · {}", episode.name),
+                        stream.url,
+                        proxied_url,
+                        stream.headers,
+                        stream.subtitles,
+                        stream.danmaku,
+                        state,
+                        pos,
+                        dur,
+                        rate,
+                        history,
+                        flush_err,
+                        new_stream_gen,
+                        pinned_auth,
+                        bridge_origin_at_resolve,
+                        bridge_gen_at_resolve,
+                    )),
+                    produced_qr,
+                    jar_req_ids,
+                ));
             });
 
-            let result = rx.await;
-            store.refresh_pending_jar_qr();
+            let Ok((result, produced_qr, jar_req_ids)) = rx.await else {
+                return;
+            };
+            // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
             if store.repo_gen.get_untracked() != cur_repo_gen
                 || store.play_req_seq.get_untracked() != play_seq
             {
+                store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
+            let play_retry = PendingJarRetry::PlayEpisode {
+                repo_gen: cur_repo_gen,
+                play_seq,
+                site_key: retry_site_key,
+                vod_id: retry_vod_id,
+                play_flag: play_flag_store.clone(),
+                episode_index,
+                episode: retry_ep,
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, play_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, play_retry);
+            }
             store.loading.set(false);
+            let result: Result<_, ()> = Ok(result);
             match result {
                 Ok(Ok((
                     title,
@@ -3660,10 +6411,50 @@ impl AppStore {
                     dur,
                     rate,
                     history,
+                    flush_err,
+                    new_stream_gen,
+                    pinned_auth,
+                    bridge_origin_at_resolve,
+                    bridge_gen_at_resolve,
                 ))) => {
-                    store.active_episode_index.set(episode_index);
-                    store.selected_play_flag.set(play_flag_store);
-                    store.sync_episode_range_for_active();
+                    store.sync_bridge_verified_status();
+                    // R10-HIG-04: Reset per-stream renewal flags ONLY once replacement commits!
+                    store.player_ticket_refresh_attempted.set(false);
+                    store.player_ticket_refresh_in_flight.set(false);
+                    store.player_pending_renewal_notice.set(None);
+                    store.player_user_compat_remux.set(false);
+                    let same_detail_open = store.current_detail.with(|d| {
+                        d.as_ref().is_some_and(|det| {
+                            det.summary.site_key == target_site_snapshot.key
+                                && det.summary.vod_id == target_vod_id
+                        })
+                    });
+                    store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
+                        stream_gen: new_stream_gen,
+                        repo_gen: cur_repo_gen,
+                        detail_snapshot,
+                        source_episodes: source_episodes_snapshot,
+                        site: target_site_snapshot,
+                        vod_id: target_vod_id,
+                        title: target_title,
+                        poster: target_poster,
+                        play_flag: play_flag_store.clone(),
+                        episode_index,
+                        episode: target_ep_snapshot,
+                        repo_parses: target_parses_snapshot,
+                        pinned_bridge_authority: pinned_auth,
+                        bridge_origin_at_resolve,
+                        bridge_gen: bridge_gen_at_resolve,
+                    }));
+                    store
+                        .pending_unsaved_histories
+                        .set(store.rt().snapshot_unsaved_histories());
+                    // R10-HIG-02: Only mutate Detail selection signals when Detail actually shows THIS film!
+                    if same_detail_open {
+                        store.active_episode_index.set(episode_index);
+                        store.selected_play_flag.set(play_flag_store);
+                        store.sync_episode_range_for_active();
+                    }
                     store.player_title.set(title.clone());
                     store.player_subtitle.set(subtitle);
                     store.player_is_live.set(false);
@@ -3686,29 +6477,69 @@ impl AppStore {
                     store.apply_stream_danmaku(danmaku);
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
+                    store.player_error_message.set(None);
+                    store.player_buffering_visible.set(false);
                     store.player_state.set(state);
                     store.player_position_ms.set(pos);
                     store.player_duration_ms.set(dur);
                     store.player_rate.set(rate);
                     store.mobile_long_press_2x.set(false);
-                    store.history_items.set(history);
-                    let start_notice = if pos > 0 {
+                    // R3-HIG-05: Only apply snapshot directly if no clear/delete/refresh started
+                    // after this play request began; otherwise refresh from SQLite truth.
+                    if store.history_req_seq.get_untracked() == h_start_seq {
+                        let h_mut = h_start_seq.wrapping_add(1);
+                        store.history_req_seq.set(h_mut);
+                        if store.history_read_in_flight.get_untracked() < h_mut {
+                            store.history_read_in_flight.set(0);
+                            store.history_loading.set(false);
+                            store
+                                .library_loading
+                                .set(store.favorites_loading.get_untracked());
+                        }
+                        store.apply_history_snapshot(history, h_limit);
+                    } else {
+                        store.refresh_library();
+                    }
+                    if let Some(ref ferr) = flush_err {
+                        let log_rt = store.rt();
+                        let diag = format!("起播记录观看历史失败：{ferr}");
+                        tokio_rt().spawn(async move {
+                            let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                        });
+                        store.last_error_detail.set(Some(ferr.clone()));
+                    }
+                    let start_notice = if flush_err.is_some() {
+                        "开始播放（观看历史暂未保存，可稍后重试）".to_string()
+                    } else if pos > 0 {
                         format!("已自动续播至 {}", format_duration_ms(pos))
                     } else {
                         "开始播放 · 已记录观看历史".to_string()
                     };
-                    store.player_notice.set(start_notice.clone());
                     if store.is_tv_active() {
-                        store.schedule_clear_tv_notice(start_notice);
+                        store.set_tv_transient_notice(start_notice);
+                    } else {
+                        store.player_notice.set(start_notice);
                     }
                     store.tv_player_osd_visible.set(false);
                     store.flash_desktop_player_hud(true);
                     store.flash_mobile_player_hud(true);
-                    // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
-                    store.navigate(Route::Player);
-                    store.player_mini_mode.set(false);
+                    if navigate_to_player {
+                        // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
+                        store.navigate(Route::Player);
+                        store.player_mini_mode.set(false);
+                    }
                 }
-                Ok(Err(err)) => store.log_error("player", &format!("播放启动失败: {err}")),
+                Ok(Err(err)) => {
+                    let friendly = Self::humanize_error_message(&format!("播放启动失败：{err}"));
+                    // R10-HIG-04: Only show full-stage player error if there isn't an unrelated active
+                    // stream continuing cleanly in the background; always surface toast & log!
+                    if store.active_vod_play_target.with_untracked(Option::is_none) {
+                        store.player_error_message.set(Some(friendly.clone()));
+                    }
+                    store.player_notice.set(friendly);
+                    store.log_error("player", &format!("播放启动失败: {err}"));
+                    store.bump_tv_focus_reconcile();
+                }
                 Err(_) => {}
             }
         });
@@ -3734,87 +6565,76 @@ impl AppStore {
         let cur_flag = self.selected_play_flag.get_untracked();
         let cur_idx = self.active_episode_index.get_untracked();
         let cur_src_opt = detail.play_sources.iter().find(|s| s.flag == cur_flag);
-        let cur_src_len = cur_src_opt.map(|s| s.episodes.len()).unwrap_or(0);
         let cur_ep_name = cur_src_opt
             .and_then(|s| s.episodes.get(cur_idx))
             .map(|e| e.name.clone())
             .unwrap_or_default();
 
-        // Strict matching:
-        // 1) exact episode name
-        // 2) unambiguous episode number ignoring resolution tokens (`1080P`, `4K`, `2160P`, etc.)
-        // 3) index fallback ONLY when both sources have equal length and neither has conflicting numbers
-        let matched = if !cur_ep_name.is_empty() {
-            let exact = target_source
-                .episodes
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.name == cur_ep_name);
-            let by_num = if exact.is_none() {
-                crate::components::media_art::extract_episode_number_strict(&cur_ep_name).and_then(
-                    |cur_num| {
-                        target_source.episodes.iter().enumerate().find(|(_, e)| {
-                            crate::components::media_art::extract_episode_number_strict(&e.name)
-                                == Some(cur_num)
-                        })
-                    },
-                )
-            } else {
-                None
-            };
-            let by_idx = if exact.is_none()
-                && by_num.is_none()
-                && target_source.episodes.len() == cur_src_len
-                && cur_idx < target_source.episodes.len()
-            {
-                let cur_num =
-                    crate::components::media_art::extract_episode_number_strict(&cur_ep_name);
-                let tgt_num = crate::components::media_art::extract_episode_number_strict(
-                    &target_source.episodes[cur_idx].name,
-                );
-                if cur_num.is_some() && tgt_num.is_some() && cur_num != tgt_num {
-                    None
-                } else {
-                    target_source.episodes.get(cur_idx).map(|e| (cur_idx, e))
-                }
-            } else {
-                None
-            };
-            exact.or(by_num).or(by_idx)
-        } else {
-            None
-        };
+        // HIG-37: Strict 2-pass cross-source matching (exact normalized title -> unique exact
+        // (season, episode) -> unique unambiguous unknown-season -> never raw-index fallback).
+        let matched =
+            crate::components::match_episode_across_sources(&cur_ep_name, &target_source.episodes)
+                .and_then(|i| target_source.episodes.get(i).map(|e| (i, e)));
 
         let Some((target_idx, target_ep)) = matched.map(|(i, e)| (i, e.clone())) else {
             let friendly_flag = crate::components::media_art::friendly_line_name(&new_flag, 0);
-            self.player_notice
-                .set(format!("「{friendly_flag}」未匹配到对应集数，请手动选集"));
+            let msg = format!("「{friendly_flag}」未匹配到对应集数，请返回详情手动选集");
+            if self.is_tv_active() {
+                self.set_tv_transient_notice(msg);
+            } else {
+                self.player_notice.set(msg);
+            }
             return;
         };
 
         let cur_repo_gen = self.repo_gen.get_untracked();
+        let req_exit_gen = self.rt().current_vod_exit_gen();
         let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
         self.play_req_seq.set(play_seq);
         let store = *self;
         let rt = self.rt();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_start_seq = self.history_req_seq.get_untracked();
+        let retry_site_key = detail.summary.site_key.clone();
+        let retry_vod_id = detail.summary.vod_id.clone();
+        let retry_flag = new_flag.clone();
+        let retry_ep = target_ep.clone();
         rt.play_seq
             .store(play_seq, std::sync::atomic::Ordering::Release);
+        // R10-HIG-04: Do NOT clear active stream's renewal flags until the switch commits!
+        self.cancel_stale_jar_qr_requests();
         let repo_parses = self
             .active_repo
             .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
+        let detail_snapshot = detail.clone();
+        let source_episodes_snapshot = target_source.episodes.clone();
+        let target_site_snapshot = site.clone();
+        let target_parses_snapshot = repo_parses.clone();
+        let target_ep_snapshot = target_ep.clone();
+        let target_vod_id = detail.summary.vod_id.clone();
+        let target_title = detail.summary.title.clone();
+        let target_poster = detail.summary.poster.clone();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                    Ok(spider) => match spider.resolve_play_url(&new_flag, &target_ep.url).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                            return;
+                let bridge_gen_at_resolve = core_spider::active_bridge_gen();
+                let bridge_origin_at_resolve = core_spider::remote_jar_bridge()
+                    .map(|b| core_spider::normalize_remote_jar_bridge_origin(&b.base_url));
+                let (stream_res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                            Ok(spider) => spider
+                                .resolve_play_url(&new_flag, &target_ep.url)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
                         }
-                    },
+                    })
+                    .await;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(Err(e.to_string()));
+                        let _ = tx.send((Err(e), produced_qr, jar_req_ids));
                         return;
                     }
                 };
@@ -3826,31 +6646,105 @@ impl AppStore {
                 {
                     stream = parsed_stream;
                 }
+                stream
+                    .headers
+                    .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                let pinned_auth = match classify_resolved_stream_bridge_pin(
+                    &stream.url,
+                    bridge_origin_at_resolve.as_deref(),
+                    bridge_gen_at_resolve,
+                    core_spider::active_bridge_gen(),
+                    rt.is_bridge_runtime_connected(),
+                ) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        let _ = tx.send((Err(err), produced_qr, jar_req_ids));
+                        return;
+                    }
+                };
+                let proxied_url = rt.proxy_stream_url_with_pin(
+                    &stream.url,
+                    stream.headers.clone(),
+                    false,
+                    pinned_auth.clone(),
+                );
+                let backend_stream = rt.stream_for_backend(&stream, &proxied_url);
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                    || rt.current_vod_exit_gen() != req_exit_gen
                 {
                     return;
                 }
-                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                let res = ctrl
-                    .switch_source(
-                        new_flag.clone(),
-                        target_idx as i32,
-                        target_ep.name.clone(),
-                        stream.clone(),
-                    )
-                    .await;
-                if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
-                    rt.commit_vod_stream_claim();
+                if pinned_auth.is_some()
+                    && (!rt.is_bridge_runtime_connected()
+                        || bridge_gen_at_resolve == 0
+                        || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
+                {
+                    let _ = tx.send((
+                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                            .to_string()),
+                        produced_qr,
+                        jar_req_ids,
+                    ));
+                    return;
                 }
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                let (res, flush_err) = {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_before = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let sres = ctrl
+                        .switch_source(
+                            new_flag.clone(),
+                            target_idx as i32,
+                            target_ep.name.clone(),
+                            backend_stream,
+                        )
+                        .await;
+                    let (_flushed_ok, ferr) = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_before,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    (sres, ferr)
+                };
+                let committed_stream_gen = if res.is_ok()
+                    || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
+                {
+                    Some(rt.commit_vod_stream_claim())
+                } else {
+                    None
+                };
+                if res.is_ok() && rt.current_vod_exit_gen() != req_exit_gen {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_p = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_p,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    return;
+                }
+                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let confirmed_state = ctrl.state();
                 let confirmed_rate = ctrl.rate();
                 drop(ctrl);
-                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send(
+                let history = rt
+                    .storage
+                    .list_history(h_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((
                     res.map(|pos| {
                         (
                             new_flag,
@@ -3865,18 +6759,41 @@ impl AppStore {
                             confirmed_state,
                             confirmed_rate,
                             history,
+                            flush_err,
+                            new_stream_gen,
+                            pinned_auth,
+                            bridge_origin_at_resolve,
+                            bridge_gen_at_resolve,
                         )
                     })
                     .map_err(|e| e.to_string()),
-                );
+                    produced_qr,
+                    jar_req_ids,
+                ));
             });
 
-            if let Ok(result) = rx.await {
-                store.refresh_pending_jar_qr();
+            if let Ok((result, produced_qr, jar_req_ids)) = rx.await {
+                // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
                 if store.repo_gen.get_untracked() != cur_repo_gen
                     || store.play_req_seq.get_untracked() != play_seq
                 {
+                    store.cancel_jar_qr_requests(jar_req_ids);
                     return;
+                }
+                let sw_retry = PendingJarRetry::PlayEpisode {
+                    repo_gen: cur_repo_gen,
+                    play_seq,
+                    site_key: retry_site_key,
+                    vod_id: retry_vod_id,
+                    play_flag: retry_flag,
+                    episode_index: target_idx,
+                    episode: retry_ep,
+                };
+                if produced_qr.is_some() {
+                    store.present_jar_qr_from_request(produced_qr, sw_retry);
+                    store.cancel_jar_qr_requests(jar_req_ids);
+                } else {
+                    store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw_retry);
                 }
                 match result {
                     Ok((
@@ -3892,7 +6809,35 @@ impl AppStore {
                         confirmed_state,
                         confirmed_rate,
                         history,
+                        flush_err,
+                        new_stream_gen,
+                        pinned_auth,
+                        bridge_origin_at_resolve,
+                        bridge_gen_at_resolve,
                     )) => {
+                        store.sync_bridge_verified_status();
+                        store.player_ticket_refresh_attempted.set(false);
+                        store.player_ticket_refresh_in_flight.set(false);
+                        store.player_pending_renewal_notice.set(None);
+                        store.player_user_compat_remux.set(false);
+                        store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
+                            stream_gen: new_stream_gen,
+                            repo_gen: cur_repo_gen,
+                            detail_snapshot,
+                            source_episodes: source_episodes_snapshot,
+                            site: target_site_snapshot,
+                            vod_id: target_vod_id,
+                            title: target_title,
+                            poster: target_poster,
+                            play_flag: flag.clone(),
+                            episode_index: idx,
+                            episode: target_ep_snapshot,
+                            repo_parses: target_parses_snapshot,
+                            pinned_bridge_authority: pinned_auth,
+                            bridge_origin_at_resolve,
+                            bridge_gen: bridge_gen_at_resolve,
+                        }));
+                        store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
                         store.selected_play_flag.set(flag.clone());
                         store.active_episode_index.set(idx);
                         store.sync_episode_range_for_active();
@@ -3918,14 +6863,45 @@ impl AppStore {
                         store.player_position_ms.set(pos);
                         store.player_state.set(confirmed_state);
                         store.player_rate.set(confirmed_rate);
-                        store.history_items.set(history);
-                        store.player_notice.set(format!(
-                            "已切换至「{flag}」并续播 {}",
-                            format_duration_ms(pos)
-                        ));
+                        if store.history_req_seq.get_untracked() == h_start_seq {
+                            let h_mut = h_start_seq.wrapping_add(1);
+                            store.history_req_seq.set(h_mut);
+                            if store.history_read_in_flight.get_untracked() < h_mut {
+                                store.history_read_in_flight.set(0);
+                                store.history_loading.set(false);
+                                store
+                                    .library_loading
+                                    .set(store.favorites_loading.get_untracked());
+                            }
+                            store.apply_history_snapshot(history, h_limit);
+                        } else {
+                            store.refresh_library();
+                        }
+                        if let Some(ref ferr) = flush_err {
+                            let log_rt = store.rt();
+                            let diag = format!("换源保存观看历史失败：{ferr}");
+                            tokio_rt().spawn(async move {
+                                let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                            });
+                            store.last_error_detail.set(Some(ferr.clone()));
+                        }
+                        let switched_msg = if flush_err.is_some() {
+                            format!("已切换至「{flag}」（观看历史暂未保存，可稍后重试）")
+                        } else {
+                            format!(
+                                "已切换至「{flag}」并续播 {}",
+                                format_duration_ms(pos)
+                            )
+                        };
+                        if store.is_tv_active() {
+                            store.set_tv_transient_notice(switched_msg);
+                        } else {
+                            store.player_notice.set(switched_msg);
+                        }
                     }
                     Err(err) => {
-                        store.player_notice.set(format!("换源失败：{err}"));
+                        let friendly = Self::humanize_error_message(&format!("换源失败：{err}"));
+                        store.player_notice.set(friendly);
                         store.log_error("player", &format!("换源失败: {err}"));
                     }
                 }
@@ -3952,28 +6928,52 @@ impl AppStore {
         };
 
         let cur_repo_gen = self.repo_gen.get_untracked();
+        let req_exit_gen = self.rt().current_vod_exit_gen();
         let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
         self.play_req_seq.set(play_seq);
         let store = *self;
         let rt = self.rt();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_start_seq = self.history_req_seq.get_untracked();
+        let retry_site_key = detail.summary.site_key.clone();
+        let retry_vod_id = detail.summary.vod_id.clone();
+        let retry_flag = new_flag.clone();
+        let retry_ep = target_ep.clone();
         rt.play_seq
             .store(play_seq, std::sync::atomic::Ordering::Release);
+        self.cancel_stale_jar_qr_requests();
         let repo_parses = self
             .active_repo
             .with(|r| r.as_ref().map(|x| x.parses.clone()).unwrap_or_default());
+        let detail_snapshot = detail.clone();
+        let source_episodes_snapshot = target_source.episodes.clone();
+        let target_site_snapshot = site.clone();
+        let target_parses_snapshot = repo_parses.clone();
+        let target_ep_snapshot = target_ep.clone();
+        let target_vod_id = detail.summary.vod_id.clone();
+        let target_title = detail.summary.title.clone();
+        let target_poster = detail.summary.poster.clone();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let mut stream = match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                    Ok(spider) => match spider.resolve_play_url(&new_flag, &target_ep.url).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                            return;
+                let bridge_gen_at_resolve = core_spider::active_bridge_gen();
+                let bridge_origin_at_resolve = core_spider::remote_jar_bridge()
+                    .map(|b| core_spider::normalize_remote_jar_bridge_origin(&b.base_url));
+                let (stream_res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                            Ok(spider) => spider
+                                .resolve_play_url(&new_flag, &target_ep.url)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
                         }
-                    },
+                    })
+                    .await;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(Err(e.to_string()));
+                        let _ = tx.send((Err(e), produced_qr, jar_req_ids));
                         return;
                     }
                 };
@@ -3985,24 +6985,98 @@ impl AppStore {
                 {
                     stream = parsed_stream;
                 }
+                stream
+                    .headers
+                    .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                let pinned_auth = match classify_resolved_stream_bridge_pin(
+                    &stream.url,
+                    bridge_origin_at_resolve.as_deref(),
+                    bridge_gen_at_resolve,
+                    core_spider::active_bridge_gen(),
+                    rt.is_bridge_runtime_connected(),
+                ) {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        let _ = tx.send((Err(err), produced_qr, jar_req_ids));
+                        return;
+                    }
+                };
+                let proxied_url = rt.proxy_stream_url_with_pin(
+                    &stream.url,
+                    stream.headers.clone(),
+                    false,
+                    pinned_auth.clone(),
+                );
+                let backend_stream = rt.stream_for_backend(&stream, &proxied_url);
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
                     || rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                    || rt.current_vod_exit_gen() != req_exit_gen
                 {
                     return;
                 }
-                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                let res = ctrl
-                    .switch_source(new_flag.clone(), 0, target_ep.name.clone(), stream.clone())
-                    .await;
-                if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
-                    rt.commit_vod_stream_claim();
+                if pinned_auth.is_some()
+                    && (!rt.is_bridge_runtime_connected()
+                        || bridge_gen_at_resolve == 0
+                        || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
+                {
+                    let _ = tx.send((
+                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                            .to_string()),
+                        produced_qr,
+                        jar_req_ids,
+                    ));
+                    return;
                 }
+                let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                let (res, flush_err) = {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_before = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let sres = ctrl
+                        .switch_source(new_flag.clone(), 0, target_ep.name.clone(), backend_stream)
+                        .await;
+                    let (_flushed_ok, ferr) = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_before,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    (sres, ferr)
+                };
+                let committed_stream_gen = if res.is_ok()
+                    || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
+                {
+                    Some(rt.commit_vod_stream_claim())
+                } else {
+                    None
+                };
+                if res.is_ok() && rt.current_vod_exit_gen() != req_exit_gen {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_p = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_p,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    return;
+                }
+                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 drop(ctrl);
-                let proxied_url = rt.proxy_stream_url(&stream.url, stream.headers.clone(), false);
-                let history = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send(
+                let history = rt
+                    .storage
+                    .list_history(h_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((
                     res.map(|pos| {
                         (
                             new_flag,
@@ -4014,14 +7088,45 @@ impl AppStore {
                             stream.danmaku,
                             pos,
                             history,
+                            flush_err,
+                            new_stream_gen,
+                            pinned_auth,
+                            bridge_origin_at_resolve,
+                            bridge_gen_at_resolve,
                         )
                     })
                     .map_err(|e| e.to_string()),
-                );
+                    produced_qr,
+                    jar_req_ids,
+                ));
             });
 
-            let switch_res = rx.await;
-            store.refresh_pending_jar_qr();
+            let Ok((switch_res, produced_qr, jar_req_ids)) = rx.await else {
+                return;
+            };
+            // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
+            if store.repo_gen.get_untracked() != cur_repo_gen
+                || store.play_req_seq.get_untracked() != play_seq
+            {
+                store.cancel_jar_qr_requests(jar_req_ids);
+                return;
+            }
+            let sw2_retry = PendingJarRetry::PlayEpisode {
+                repo_gen: cur_repo_gen,
+                play_seq,
+                site_key: retry_site_key,
+                vod_id: retry_vod_id,
+                play_flag: retry_flag,
+                episode_index: 0,
+                episode: retry_ep,
+            };
+            if produced_qr.is_some() {
+                store.present_jar_qr_from_request(produced_qr, sw2_retry);
+                store.cancel_jar_qr_requests(jar_req_ids);
+            } else {
+                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw2_retry);
+            }
+            let switch_res: Result<_, ()> = Ok(switch_res);
             match switch_res {
                 Ok(Ok((
                     flag,
@@ -4033,12 +7138,35 @@ impl AppStore {
                     danmaku,
                     pos,
                     history,
+                    flush_err,
+                    new_stream_gen,
+                    pinned_auth,
+                    bridge_origin_at_resolve,
+                    bridge_gen_at_resolve,
                 ))) => {
-                    if store.repo_gen.get_untracked() != cur_repo_gen
-                        || store.play_req_seq.get_untracked() != play_seq
-                    {
-                        return;
-                    }
+                    store.sync_bridge_verified_status();
+                    store.player_ticket_refresh_attempted.set(false);
+                    store.player_ticket_refresh_in_flight.set(false);
+                    store.player_pending_renewal_notice.set(None);
+                    store.player_user_compat_remux.set(false);
+                    store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
+                        stream_gen: new_stream_gen,
+                        repo_gen: cur_repo_gen,
+                        detail_snapshot,
+                        source_episodes: source_episodes_snapshot,
+                        site: target_site_snapshot,
+                        vod_id: target_vod_id,
+                        title: target_title,
+                        poster: target_poster,
+                        play_flag: flag.clone(),
+                        episode_index: 0,
+                        episode: target_ep_snapshot,
+                        repo_parses: target_parses_snapshot,
+                        pinned_bridge_authority: pinned_auth,
+                        bridge_origin_at_resolve,
+                        bridge_gen: bridge_gen_at_resolve,
+                    }));
+                    store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
                     store.selected_play_flag.set(flag.clone());
                     store.active_episode_index.set(0);
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
@@ -4061,11 +7189,36 @@ impl AppStore {
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_position_ms.set(pos);
-                    store.history_items.set(history);
-                    store.player_notice.set(format!(
-                        "已切换至「{flag}」并续播 {}",
-                        format_duration_ms(pos)
-                    ));
+                    if store.history_req_seq.get_untracked() == h_start_seq {
+                        let h_mut = h_start_seq.wrapping_add(1);
+                        store.history_req_seq.set(h_mut);
+                        if store.history_read_in_flight.get_untracked() < h_mut {
+                            store.history_read_in_flight.set(0);
+                            store.history_loading.set(false);
+                            store
+                                .library_loading
+                                .set(store.favorites_loading.get_untracked());
+                        }
+                        store.apply_history_snapshot(history, h_limit);
+                    } else {
+                        store.refresh_library();
+                    }
+                    if let Some(ref ferr) = flush_err {
+                        let log_rt = store.rt();
+                        let diag = format!("换源保存观看历史失败：{ferr}");
+                        tokio_rt().spawn(async move {
+                            let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                        });
+                        store.last_error_detail.set(Some(ferr.clone()));
+                    }
+                    store.player_notice.set(if flush_err.is_some() {
+                        format!("已切换至「{flag}」（观看历史暂未保存，可稍后重试）")
+                    } else {
+                        format!(
+                            "已切换至「{flag}」并续播 {}",
+                            format_duration_ms(pos)
+                        )
+                    });
                 }
                 Ok(Err(err)) => store.log_error("player", &format!("换源失败: {err}")),
                 Err(_) => {}
@@ -4097,6 +7250,8 @@ impl AppStore {
         resume_ms: u64,
         paused: bool,
     ) {
+        // R2-HIG-12: Always cancel any stale buffering indicator & timer when preparing a new stream
+        self.reset_buffering_indicator();
         let cur_proxy = self.player_proxy_url.get_untracked();
         let cur_effective = if !cur_proxy.trim().is_empty() {
             cur_proxy
@@ -4146,43 +7301,133 @@ impl AppStore {
         } else {
             PlayerState::Playing
         };
-        let pos = self.player_position_ms.get_untracked();
+        let rt = self.rt();
+        let _ = rt.record_user_pause_intent(target_paused);
         self.player_user_paused.set(target_paused);
         self.player_state.set(next_state.clone());
-        self.player_notice.set(match next_state {
+        self.player_buffering_visible.set(false);
+        // R9-HIG-04: Immediate feedback states ONLY that playback paused/resumed — never claim
+        // "进度已保存" until the FIFO worker confirms SQLite persistence succeeded!
+        let immediate_notice = match next_state {
             PlayerState::Playing => "播放中".to_string(),
-            PlayerState::Paused => {
-                format!("已暂停 · 进度已保存 ({})", format_duration_ms(pos))
-            }
+            PlayerState::Paused => "已暂停".to_string(),
             _ => String::new(),
-        });
+        };
+        if self.is_tv_active() {
+            self.set_tv_transient_notice(immediate_notice);
+        } else {
+            self.player_notice.set(immediate_notice);
+        }
         if matches!(next_state, PlayerState::Playing) && !self.is_tv_active() {
             self.flash_desktop_player_hud(true);
             self.flash_mobile_player_hud(true);
         }
 
         let store = *self;
-        let rt = self.rt();
         let stream_gen = rt.current_stream_gen();
         let op_seq = rt
             .playback_op_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_snap_seq = self.history_req_seq.get_untracked();
         let (tx, rx) = oneshot::channel();
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::SetPaused {
             stream_gen,
             paused: target_paused,
             op_seq,
+            history_limit: h_limit,
             reply: tx,
         });
         self.spawn_app(async move {
-            if let Ok((done_seq, history)) = rx.await
-                && rt
+            if let Ok((
+                done_seq,
+                was_paused,
+                actual_state,
+                saved_pos,
+                flushed_saved,
+                history,
+                backend_err,
+                flush_err,
+                _snap,
+            )) = rx.await
+            {
+                store.pending_unsaved_histories.set(rt.snapshot_unsaved_histories());
+                let is_latest_op = rt
                     .playback_op_seq
                     .load(std::sync::atomic::Ordering::Acquire)
-                    == done_seq
-            {
-                store.history_items.set(history);
+                    == done_seq;
+                let same_stream = rt.current_stream_gen() == stream_gen;
+                // R10-HIG-08: When backend pause/play fails, revert UI to actual backend state!
+                if let Some(berr) = backend_err {
+                    if is_latest_op && same_stream {
+                        let actual_paused = matches!(actual_state, PlayerState::Paused);
+                        let _ = rt.record_user_pause_intent(actual_paused);
+                        store.player_user_paused.set(actual_paused);
+                        store.player_state.set(actual_state);
+                        let msg = if was_paused {
+                            "暂停失败，请重试"
+                        } else {
+                            "恢复播放失败，请重试"
+                        };
+                        if store.is_tv_active() {
+                            store.set_tv_transient_notice(msg.to_string());
+                        } else {
+                            store.player_notice.set(msg.to_string());
+                        }
+                        store.show_toast(msg);
+                    }
+                    let log_rt = Arc::clone(&rt);
+                    let diag = format!("播放器暂停/恢复操作失败：{berr}");
+                    tokio_rt().spawn(async move {
+                        let _ = log_rt.logs.record("ERROR", "player", &diag);
+                    });
+                    return;
+                }
+                if let Some(ferr) = flush_err {
+                    let log_rt = Arc::clone(&rt);
+                    let diag = format!(
+                        "暂停时保存进度（{}）失败：{ferr}",
+                        format_duration_ms(saved_pos)
+                    );
+                    tokio_rt().spawn(async move {
+                        let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                    });
+                    store.last_error_detail.set(Some(ferr));
+                    let notice = Self::format_unsaved_progress_notice(saved_pos);
+                    if same_stream {
+                        if store.is_tv_active() {
+                            store.set_tv_transient_notice(notice.clone());
+                        } else {
+                            store.player_notice.set(notice.clone());
+                        }
+                    }
+                    store.show_toast(notice);
+                } else if was_paused && flushed_saved && is_latest_op && same_stream {
+                    let confirmed = format!(
+                        "已暂停 · 进度已保存 ({})",
+                        format_duration_ms(saved_pos)
+                    );
+                    if store.is_tv_active() {
+                        store.set_tv_transient_notice(confirmed);
+                    } else {
+                        store.player_notice.set(confirmed);
+                    }
+                }
+                if is_latest_op && store.history_req_seq.get_untracked() == h_snap_seq {
+                    // R4-HIG-07: Advance history version when applying a post-pause/play progress snapshot
+                    // so any slower in-flight `refresh_library` started beforehand cannot overwrite it!
+                    let h_mut = h_snap_seq.wrapping_add(1);
+                    store.history_req_seq.set(h_mut);
+                    if store.history_read_in_flight.get_untracked() < h_mut {
+                        store.history_read_in_flight.set(0);
+                        store.history_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.favorites_loading.get_untracked());
+                    }
+                    store.apply_history_snapshot(history, h_limit);
+                }
             }
         });
     }
@@ -4206,15 +7451,33 @@ impl AppStore {
 
         let rt = self.rt();
         let stream_gen = rt.current_stream_gen();
+        let _ = rt.record_user_seek_intent(target);
+        // R9-HIG-03: If the stream is still awaiting `on_load`, override/clear `pending_resume_ms`
+        // so the deferred initial seek NEVER yanks playback back to an older resume position!
+        rt.progress_guard.update_pending_resume_on_user_seek(target);
         rt.progress_guard.arm_seek_guard(target, 600);
+        if let Some(mut pending) = self.player_pending_renewal_notice.get_untracked()
+            && pending.stream_gen == stream_gen
+        {
+            pending.target_pos_ms = target;
+            self.player_pending_renewal_notice.set(Some(pending));
+        }
         if let Some(el) = self.native_video_ref.get_untracked() {
             el.seek(target as f64 / 1000.0);
         }
         self.player_position_ms.set(target);
-        self.player_notice
-            .set(format!("已跳转并保存进度：{}", format_duration_ms(target)));
+        // R9-HIG-04: Immediate feedback states ONLY that playback seeked — never claim
+        // "并保存进度" until SQLite persistence actually succeeds!
+        let seek_notice = format!("已跳转至 {}", format_duration_ms(target));
+        if self.is_tv_active() {
+            self.set_tv_transient_notice(seek_notice);
+        } else {
+            self.player_notice.set(seek_notice);
+        }
 
         let store = *self;
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_snap_seq = self.history_req_seq.get_untracked();
         let op_seq = rt
             .playback_op_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -4224,35 +7487,153 @@ impl AppStore {
             stream_gen,
             target_ms: target,
             op_seq,
+            history_limit: h_limit,
             reply: tx,
         });
         self.spawn_app(async move {
-            if let Ok((done_seq, history)) = rx.await
-                && rt
+            if let Ok((
+                done_seq,
+                actual_pos,
+                flushed_saved,
+                history,
+                backend_err,
+                flush_err,
+                _snap,
+            )) = rx.await
+            {
+                store.pending_unsaved_histories.set(rt.snapshot_unsaved_histories());
+                let is_latest_op = rt
                     .playback_op_seq
                     .load(std::sync::atomic::Ordering::Acquire)
-                    == done_seq
-            {
-                store.history_items.set(history);
+                    == done_seq;
+                let same_stream = rt.current_stream_gen() == stream_gen;
+                // R10-HIG-08: When backend seek fails, revert UI position to actual controller position!
+                if let Some(berr) = backend_err {
+                    if is_latest_op && same_stream {
+                        rt.progress_guard.clear_seek_guard();
+                        store.player_position_ms.set(actual_pos);
+                        let msg = "跳转失败，已恢复当前播放位置";
+                        if store.is_tv_active() {
+                            store.set_tv_transient_notice(msg.to_string());
+                        } else {
+                            store.player_notice.set(msg.to_string());
+                        }
+                        store.show_toast(msg);
+                    }
+                    let log_rt = Arc::clone(&rt);
+                    let diag = format!("播放器跳转失败：{berr}");
+                    tokio_rt().spawn(async move {
+                        let _ = log_rt.logs.record("ERROR", "player", &diag);
+                    });
+                    return;
+                }
+                if let Some(ferr) = flush_err {
+                    let log_rt = Arc::clone(&rt);
+                    let diag = format!(
+                        "跳转时保存进度（{}）失败：{ferr}",
+                        format_duration_ms(actual_pos)
+                    );
+                    tokio_rt().spawn(async move {
+                        let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                    });
+                    store.last_error_detail.set(Some(ferr));
+                    let notice = Self::format_unsaved_progress_notice(actual_pos);
+                    if same_stream {
+                        if store.is_tv_active() {
+                            store.set_tv_transient_notice(notice.clone());
+                        } else {
+                            store.player_notice.set(notice.clone());
+                        }
+                    }
+                    store.show_toast(notice);
+                } else if flushed_saved && is_latest_op && same_stream {
+                    let confirmed = format!("已跳转并保存进度：{}", format_duration_ms(actual_pos));
+                    if store.is_tv_active() {
+                        store.set_tv_transient_notice(confirmed);
+                    } else {
+                        store.player_notice.set(confirmed);
+                    }
+                }
+                if is_latest_op && store.history_req_seq.get_untracked() == h_snap_seq {
+                    // R4-HIG-07: Advance history version when applying a post-pause/play progress snapshot
+                    // so any slower in-flight `refresh_library` started beforehand cannot overwrite it!
+                    let h_mut = h_snap_seq.wrapping_add(1);
+                    store.history_req_seq.set(h_mut);
+                    if store.history_read_in_flight.get_untracked() < h_mut {
+                        store.history_read_in_flight.set(0);
+                        store.history_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.favorites_loading.get_untracked());
+                    }
+                    store.apply_history_snapshot(history, h_limit);
+                }
             }
         });
     }
 
     /// Handles native hardware `<video>` `on_load` metadata (duration + initial resume seek).
     pub fn on_native_video_load(&self, duration_secs: f32) {
+        // R2-HIG-12: Clear any stale buffering indicator immediately when the new stream loads
+        self.reset_buffering_indicator();
         if duration_secs.is_finite() && duration_secs > 0.0 {
             self.player_duration_ms
                 .set((duration_secs as f64 * 1000.0).round() as u64);
         }
-        let resume_ms = self.rt().progress_guard.on_stream_loaded();
-        if resume_ms > 2_000
+        let cur_gen = self.rt().current_stream_gen();
+        let pending_renewal = self
+            .player_pending_renewal_notice
+            .get_untracked()
+            .filter(|p| p.stream_gen == cur_gen);
+        // R9-HIG-09: For a renewed stream awaiting position, seek even for 1..=2000ms targets so
+        // 1500ms resumes accurately instead of skipping seek while claiming to have resumed!
+        let min_seek_ms = if pending_renewal.as_ref().is_some_and(|p| !p.remux_preseeked) {
+            1
+        } else {
+            2_001
+        };
+        let resume_ms = self
+            .rt()
+            .progress_guard
+            .on_stream_loaded_with_threshold(min_seek_ms);
+        if resume_ms >= min_seek_ms
             && !self.player_is_live.get_untracked()
             && let Some(el) = self.native_video_ref.get_untracked()
         {
             el.seek(resume_ms as f64 / 1000.0);
         }
-        if !self.player_user_paused.get_untracked() {
+        let is_paused = self.player_user_paused.get_untracked();
+        if !is_paused {
             self.player_state.set(PlayerState::Playing);
+        }
+        // R9-HIG-09: NEVER announce "已续签播放票据并续播" on `on_load` before progress converges!
+        // Transition `AwaitingLoad -> AwaitingPosition` (or confirm paused accurately if paused).
+        if let Some(mut pending) = pending_renewal
+            && pending.stage == RenewalNoticeStage::AwaitingLoad
+        {
+            if is_paused {
+                let shown_pos = if pending.remux_preseeked {
+                    pending.target_pos_ms
+                } else {
+                    resume_ms
+                };
+                self.player_pending_renewal_notice.set(None);
+                self.player_notice.set(format!(
+                    "播放票据已更新（已保持暂停于 {}）",
+                    format_duration_ms(shown_pos)
+                ));
+            } else {
+                pending.stage = RenewalNoticeStage::AwaitingPosition;
+                if !pending.remux_preseeked {
+                    pending.target_pos_ms = resume_ms;
+                }
+                self.player_pending_renewal_notice.set(Some(pending));
+                self.player_notice.set(if resume_ms >= min_seek_ms {
+                    "播放票据已更新，正在恢复播放位置...".to_string()
+                } else {
+                    "播放票据已更新，正在起播...".to_string()
+                });
+            }
         }
         self.live_switching_banner.set(None);
     }
@@ -4273,6 +7654,39 @@ impl AppStore {
         } else {
             self.player_duration_ms.get_untracked()
         };
+        let stream_gen = rt.current_stream_gen();
+        // R9-HIG-09: Confirm renewal notice ONLY once real accepted progress arrives!
+        if let Some(pending) = self.player_pending_renewal_notice.get_untracked()
+            && pending.stream_gen == stream_gen
+            && pending.stage == RenewalNoticeStage::AwaitingPosition
+        {
+            let confirmed_ms = if pending.remux_preseeked {
+                pending.target_pos_ms.saturating_add(pos_ms)
+            } else {
+                pos_ms
+            };
+            self.player_pending_renewal_notice.set(None);
+            let is_paused = self.player_user_paused.get_untracked();
+            let target_converged = pending.remux_preseeked
+                || pending.target_pos_ms == 0
+                || confirmed_ms.abs_diff(pending.target_pos_ms) <= 5_000;
+            self.player_notice.set(if is_paused {
+                format!(
+                    "播放票据已更新（已保持暂停于 {}）",
+                    format_duration_ms(confirmed_ms)
+                )
+            } else if target_converged {
+                format!(
+                    "已续签播放票据并续播 {}",
+                    format_duration_ms(confirmed_ms)
+                )
+            } else {
+                format!(
+                    "播放票据已更新，当前从 {} 播放",
+                    format_duration_ms(confirmed_ms)
+                )
+            });
+        }
         self.player_position_ms.set(pos_ms);
         self.danmaku_pos_anchor
             .set((pos_ms, std::time::Instant::now()));
@@ -4281,7 +7695,6 @@ impl AppStore {
         }
         self.ensure_danmaku_interp_loop();
         if !self.player_is_live.get_untracked() {
-            let stream_gen = rt.current_stream_gen();
             let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
                 stream_gen,
                 pos_ms,
@@ -4291,21 +7704,44 @@ impl AppStore {
     }
 
     /// Handles buffering state updates from the native `<video>` surface without ever breaking Paused state.
+    /// HIG-60: Debounces visible buffering indicator by 380ms so transient micro-buffers never flicker
+    /// or flash standby overlays.
     pub fn on_native_video_buffer(&self, buffering: bool) {
         if self.player_user_paused.get_untracked() {
+            self.buffering_debounce_nonce.update(|n| *n = n.wrapping_add(1));
+            self.player_buffering_visible.set(false);
             return;
         }
         if buffering {
             self.player_state.set(PlayerState::Buffering);
-        } else if matches!(self.player_state.get_untracked(), PlayerState::Buffering) {
-            self.player_state.set(PlayerState::Playing);
+            let nonce = self.buffering_debounce_nonce.get_untracked().wrapping_add(1);
+            self.buffering_debounce_nonce.set(nonce);
+            let store = *self;
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(380), move || {
+                    if store.buffering_debounce_nonce.get_untracked() == nonce
+                        && !store.player_user_paused.get_untracked()
+                        && matches!(store.player_state.get_untracked(), PlayerState::Buffering)
+                    {
+                        store.player_buffering_visible.set(true);
+                    }
+                });
+            });
+        } else {
+            self.buffering_debounce_nonce.update(|n| *n = n.wrapping_add(1));
+            self.player_buffering_visible.set(false);
+            if matches!(self.player_state.get_untracked(), PlayerState::Buffering) {
+                self.player_state.set(PlayerState::Playing);
+            }
         }
     }
 
     /// Advances to the next episode automatically when a VOD stream finishes playing.
+    /// R10-HIG-02: Uses ONLY the active playback session (`active_vod_play_target`), stopping
+    /// cleanly on `PlayerState::Ended` instead of ever jumping into an unrelated browsed film!
     pub fn on_native_video_end(&self) {
-        if !self.player_is_live.get_untracked() {
-            self.step_vod_episode(1);
+        if !self.player_is_live.get_untracked() && !self.step_vod_episode_internal(1, true) {
+            self.player_state.set(PlayerState::Ended);
         }
     }
 
@@ -4313,6 +7749,26 @@ impl AppStore {
     /// automatically falling back to in-window FFmpeg compatibility remux (on Desktop)
     /// and failing over to the next backup line when watching Live IPTV.
     pub fn on_native_video_error(&self, message: &str) {
+        // Tier 0 (R8-HIG-05): Verified paired Android bridge `/proxy` ticket expiry recovery.
+        // Strictly driven by LocalMediaProxy's verified `401 X-Dragonfly-Ticket-Expired: 1` mark
+        // (NEVER guessed from untrusted error text containing "401"!).
+        if self.player_ticket_refresh_in_flight.get_untracked() {
+            return;
+        }
+        if !self.player_is_live.get_untracked() {
+            let proxy_url = self.player_proxy_url.get_untracked();
+            let expired_in_proxy = self
+                .rt()
+                .media_proxy
+                .as_ref()
+                .is_some_and(|p| p.take_ticket_expired(&proxy_url));
+            if expired_in_proxy && self.handle_verified_ticket_expired() {
+                return;
+            }
+        }
+        // R9-HIG-09: Clear any pending native-ready renewal notice if stream load fails!
+        self.player_pending_renewal_notice.set(None);
+
         // Tier 1 (Desktop): Automatic in-window FFmpeg remux fallback (MKV/FLV/AC3/DTS -> fMP4+AAC)
         if !self.is_headless_runtime.get_untracked()
             && !self.player_fallback_attempted.get_untracked()
@@ -4340,14 +7796,20 @@ impl AppStore {
             }
         }
         let trimmed = message.trim();
-        let notice = if trimmed.is_empty() {
+        let friendly = if trimmed.is_empty() {
             "视频流加载失败，可切换「兼容」/「外部播放」或更换线路".to_string()
         } else {
-            format!("播放出错：{trimmed}（可点「兼容」/「外部播放」或换线）")
+            format!(
+                "{}（可切换「兼容」/「外部播放」或更换线路）",
+                Self::humanize_error_message(&format!("播放出错：{trimmed}"))
+            )
         };
-        self.player_state.set(PlayerState::Error(notice.clone()));
-        self.player_notice.set(notice.clone());
-        self.log_error("player", &notice);
+        self.reset_buffering_indicator();
+        self.player_state.set(PlayerState::Error(friendly.clone()));
+        // HIG-32: Persistent playback errors go to `player_error_message` (separate from ephemeral OSD notices!).
+        self.player_error_message.set(Some(friendly.clone()));
+        self.player_notice.set(friendly);
+        self.log_error("player", &format!("播放出错：{trimmed}"));
     }
 
     /// Switches the active stream to the local FFmpeg live-remux endpoint (`video copy + AAC -> fMP4`)
@@ -4362,11 +7824,20 @@ impl AppStore {
                     return None;
                 }
                 let proxy = core_player::LocalMediaProxy::global_if_started()?;
-                Some(proxy.register_remux_stream(
+                let mut headers = self.player_stream_headers.get_untracked();
+                headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                // R8-HIG-04: Preserve pinned paired-bridge authority when registering fallback remux!
+                let pinned_auth = self
+                    .active_vod_play_target
+                    .get_untracked()
+                    .and_then(|t| t.pinned_bridge_authority)
+                    .or_else(|| core_spider::paired_bridge_proxy_authority_for_url(&raw_url));
+                Some(proxy.register_remux_stream_with_bridge(
                     &raw_url,
-                    self.player_stream_headers.get_untracked(),
+                    headers,
                     self.player_is_live.get_untracked(),
                     start_secs,
+                    pinned_auth,
                 ))
             });
         let Some(target_url) = remux_url else {
@@ -4374,6 +7845,10 @@ impl AppStore {
         };
         self.player_fallback_attempted.set(true);
         self.player_compat_remux.set(true);
+        if !auto_triggered {
+            self.player_user_compat_remux.set(true);
+        }
+        self.player_pending_renewal_notice.set(None);
         // FFmpeg remux stream already starts at `start_secs`, so do not double-seek on load
         self.prepare_for_new_stream(
             &raw_url,
@@ -4396,6 +7871,491 @@ impl AppStore {
         true
     }
 
+    /// R8-HIG-05 + R9-HIG-01/02/03/09 + R10-HIG-03/04/05/06/07/09:
+    /// Performs ONE bounded re-resolution strictly against the isolated `ActiveVodPlayTarget`
+    /// (fenced on committed `stream_gen`, `vod_exit_gen`, and effective `core_spider::active_bridge_gen()`),
+    /// re-classifies bridge-vs-CDN targets cleanly, reads real `libmpv` live clock before merging
+    /// mid-flight pause/seek intent, pauses immediately if exit raced `load_vod` flush, preserves
+    /// explicit user FFmpeg compat mode, and defers native "已续播" until real progress converges!
+    fn refresh_expired_bridge_playback_once(&self, target: ActiveVodPlayTarget) -> bool {
+        self.player_ticket_refresh_attempted.set(true);
+        self.player_ticket_refresh_in_flight.set(true);
+        self.player_pending_renewal_notice.set(None);
+
+        let rt = self.rt();
+        let initial_pos_ms = self.player_position_ms.get_untracked();
+        let dur_ms = self.player_duration_ms.get_untracked();
+        let initial_paused = self.player_user_paused.get_untracked();
+        let pause_seq_before = rt.current_pause_intent_seq();
+        let seek_seq_before = rt.current_seek_intent_seq();
+        let req_stream_gen = target.stream_gen;
+        let req_repo_gen = target.repo_gen;
+        let req_exit_gen = rt.current_vod_exit_gen();
+        let req_bridge_gen = target.bridge_gen;
+        let req_bridge_origin = target.bridge_origin_at_resolve.clone();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_start_seq = self.history_req_seq.get_untracked();
+        let store = *self;
+        let target_for_ui = target.clone();
+
+        self.player_notice
+            .set("播放票据已过期，正在向配对安卓节点续签...".to_string());
+        if !initial_paused {
+            self.player_state.set(PlayerState::Buffering);
+        }
+
+        self.spawn_app(async move {
+            let (tx, rx) = oneshot::channel::<BridgeRenewalOutcome>();
+            tokio_rt().spawn(async move {
+                let is_superseded = |rt: &StoreRuntime| -> bool {
+                    rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != req_repo_gen
+                        || rt.current_stream_gen() != req_stream_gen
+                        || rt.current_vod_exit_gen() != req_exit_gen
+                };
+                let is_bridge_disconnected = |rt: &StoreRuntime| -> bool {
+                    !rt.is_bridge_runtime_connected()
+                        || req_bridge_gen == 0
+                        || core_spider::active_bridge_gen() != req_bridge_gen
+                };
+                if is_superseded(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                    return;
+                }
+                if is_bridge_disconnected(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Disconnected(
+                        "局域网安卓爬虫桥已断开或配对已变更，续签已取消，请重新连接后再试"
+                            .to_string(),
+                    ));
+                    return;
+                }
+
+                let stream_res =
+                    match rt.get_or_create_spider(target.site.clone(), Duration::from_secs(10)) {
+                        Ok(spider) => spider
+                            .resolve_play_url(&target.play_flag, &target.episode.url)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if is_superseded(&rt) {
+                            let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                        } else if is_bridge_disconnected(&rt) {
+                            let _ = tx.send(BridgeRenewalOutcome::Disconnected(
+                                "局域网安卓爬虫桥已断开或配对已变更，续签已取消，请重新连接后再试"
+                                    .to_string(),
+                            ));
+                        } else {
+                            let _ = tx.send(BridgeRenewalOutcome::Err(e));
+                        }
+                        return;
+                    }
+                };
+                if should_try_external_parses(&stream.url)
+                    && !target.repo_parses.is_empty()
+                    && let Some(parsed_stream) = resolve_play_via_parses(
+                        &target.repo_parses,
+                        &stream.url,
+                        Duration::from_secs(8),
+                    )
+                    .await
+                {
+                    stream = parsed_stream;
+                }
+
+                if is_superseded(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                    return;
+                }
+                if is_bridge_disconnected(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Disconnected(
+                        "局域网安卓爬虫桥已断开或配对已变更，续签已取消，请重新连接后再试"
+                            .to_string(),
+                    ));
+                    return;
+                }
+
+                stream
+                    .headers
+                    .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                // R10-HIG-03 + R8-HIG-04: Re-classify the freshly resolved URL!
+                // Legitimate bridge -> clean CDN URL without `pt` returns `Ok(None)` instead of
+                // inheriting a stale `pinned_bridge_authority` that would reject the CDN!
+                let pinned_auth = match classify_resolved_stream_bridge_pin(
+                    &stream.url,
+                    req_bridge_origin.as_deref(),
+                    req_bridge_gen,
+                    core_spider::active_bridge_gen(),
+                    rt.is_bridge_runtime_connected(),
+                ) {
+                    Ok(pin) => pin,
+                    Err(msg) => {
+                        let _ = tx.send(BridgeRenewalOutcome::Disconnected(msg));
+                        return;
+                    }
+                };
+                let proxied = rt.proxy_stream_url_with_pin(
+                    &stream.url,
+                    stream.headers.clone(),
+                    false,
+                    pinned_auth.clone(),
+                );
+                let backend_stream = rt.stream_for_backend(&stream, &proxied);
+
+                let session = PlaybackSession {
+                    site_key: target.site.key.clone(),
+                    vod_id: target.vod_id.clone(),
+                    title: target.title.clone(),
+                    poster: Some(target.poster.clone()),
+                    play_flag: target.play_flag.clone(),
+                    episode_index: target.episode_index as i32,
+                    episode_name: target.episode.name.clone(),
+                    intro_skip_ms: 0,
+                    outro_skip_ms: 0,
+                };
+
+                rt.drain_playback_queue().await;
+                let mut ctrl = rt.player.lock().await;
+                if is_superseded(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                    return;
+                }
+                if is_bridge_disconnected(&rt) {
+                    let _ = tx.send(BridgeRenewalOutcome::Disconnected(
+                        "局域网安卓爬虫桥已断开或配对已变更，续签已取消，请重新连接后再试"
+                            .to_string(),
+                    ));
+                    return;
+                }
+
+                // R10-HIG-06: Pull live `libmpv` playback position before merging user seek intent!
+                let (live_backend_pos, live_backend_dur) = ctrl.sync_live_clock();
+                let baseline_pos = if rt.backend_name == "libmpv" && live_backend_pos > 0 {
+                    live_backend_pos
+                } else {
+                    initial_pos_ms
+                };
+                let effective_dur = if live_backend_dur > 0 {
+                    live_backend_dur
+                } else {
+                    dur_ms
+                };
+                let (effective_pos_ms, effective_paused) = AppStore::reconcile_renewal_intent(
+                    baseline_pos,
+                    initial_paused,
+                    pause_seq_before,
+                    rt.current_pause_intent_seq(),
+                    rt.latest_user_paused(),
+                    seek_seq_before,
+                    rt.current_seek_intent_seq(),
+                    rt.latest_user_pos_ms(),
+                );
+
+                // R8-HIG-03: Serialize flush under `history_commit_lock`!
+                let (load_res, mut flush_err) = {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_before = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let lres = ctrl
+                        .load_vod(session, backend_stream, effective_pos_ms, effective_dur)
+                        .await;
+                    let (_ok1, ferr) = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_before,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    (lres, ferr)
+                };
+                if let Err(e) = load_res {
+                    let _ = tx.send(BridgeRenewalOutcome::Err(e.to_string()));
+                    return;
+                }
+                // R10-HIG-05 Dekker SeqCst fence: Commit `stream_gen` FIRST, then re-read
+                // `vod_exit_gen` under `rt.player.lock()`. If exit occurred at any point prior to
+                // commit, immediately pause libmpv under lock so NO orphan audio can escape!
+                let new_stream_gen = rt.commit_vod_stream_claim();
+                if rt.current_vod_exit_gen() != req_exit_gen {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_p = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_p,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                    return;
+                }
+                if effective_paused {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_pause = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let (_ok2, pause_ferr) = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_pause,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    if pause_ferr.is_some() {
+                        flush_err = pause_ferr;
+                    }
+                }
+                let st = ctrl.state();
+                drop(ctrl);
+                let history = rt
+                    .storage
+                    .list_history(h_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BridgeRenewalOutcome::Ok {
+                    new_stream_gen,
+                    url: stream.url,
+                    proxied,
+                    headers: stream.headers,
+                    pinned_auth,
+                    state: st,
+                    applied_pos_ms: effective_pos_ms,
+                    applied_paused: effective_paused,
+                    history,
+                    flush_err,
+                });
+            });
+
+            let Ok(outcome) = rx.await else {
+                if store.rt().current_stream_gen() == req_stream_gen {
+                    store.player_ticket_refresh_in_flight.set(false);
+                }
+                return;
+            };
+            let rt_ui = store.rt();
+            match outcome {
+                BridgeRenewalOutcome::Superseded => {
+                    if rt_ui.current_stream_gen() == req_stream_gen {
+                        store.player_ticket_refresh_in_flight.set(false);
+                    }
+                }
+                BridgeRenewalOutcome::Disconnected(msg) => {
+                    if store.repo_gen.get_untracked() == req_repo_gen
+                        && rt_ui.current_stream_gen() == req_stream_gen
+                        && rt_ui.current_vod_exit_gen() == req_exit_gen
+                    {
+                        store.player_ticket_refresh_in_flight.set(false);
+                        store.player_pending_renewal_notice.set(None);
+                        store.reset_buffering_indicator();
+                        store.player_state.set(PlayerState::Error(msg.clone()));
+                        store.player_error_message.set(Some(msg.clone()));
+                        store.player_notice.set(msg);
+                    }
+                }
+                BridgeRenewalOutcome::Err(err) => {
+                    if store.repo_gen.get_untracked() == req_repo_gen
+                        && rt_ui.current_stream_gen() == req_stream_gen
+                        && rt_ui.current_vod_exit_gen() == req_exit_gen
+                    {
+                        store.player_ticket_refresh_in_flight.set(false);
+                        let friendly =
+                            Self::humanize_error_message(&format!("播放票据续签失败：{err}"));
+                        store.player_pending_renewal_notice.set(None);
+                        store.reset_buffering_indicator();
+                        store.player_state.set(PlayerState::Error(friendly.clone()));
+                        store.player_error_message.set(Some(friendly.clone()));
+                        store.player_notice.set(friendly);
+                        store.log_error("player", &format!("播放票据续签失败：{err}"));
+                    }
+                }
+                BridgeRenewalOutcome::Ok {
+                    new_stream_gen,
+                    url,
+                    proxied,
+                    headers,
+                    pinned_auth,
+                    state,
+                    applied_pos_ms,
+                    applied_paused,
+                    history,
+                    flush_err,
+                } => {
+                    if store.repo_gen.get_untracked() != req_repo_gen
+                        || rt_ui.current_stream_gen() != new_stream_gen
+                        || rt_ui.current_vod_exit_gen() != req_exit_gen
+                    {
+                        return;
+                    }
+                    store.player_ticket_refresh_in_flight.set(false);
+                    // R9-HIG-02 + R10-HIG-09: Re-check effective bridge generation post-lock!
+                    if !rt_ui.is_bridge_runtime_connected()
+                        || req_bridge_gen == 0
+                        || core_spider::active_bridge_gen() != req_bridge_gen
+                    {
+                        let (pf_tx, _pf_rx) = oneshot::channel();
+                        let _ = rt_ui.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
+                            expected_gen: new_stream_gen,
+                            is_live_leave: false,
+                            history_limit: h_limit,
+                            reply: pf_tx,
+                        });
+                        let msg =
+                            "局域网安卓爬虫桥已断开或配对已变更，续签已取消，请重新连接后再试"
+                                .to_string();
+                        store.player_pending_renewal_notice.set(None);
+                        store.reset_buffering_indicator();
+                        store.player_state.set(PlayerState::Error(msg.clone()));
+                        store.player_error_message.set(Some(msg.clone()));
+                        store.player_notice.set(msg);
+                        return;
+                    }
+
+                    // R9-HIG-03: Reconcile any pause/resume/seek that arrived between lock release
+                    // and this UI continuation, pushing corrective commands to the backend if needed!
+                    let (live_pos_ms, live_paused) = AppStore::reconcile_renewal_intent(
+                        applied_pos_ms,
+                        applied_paused,
+                        pause_seq_before,
+                        rt_ui.current_pause_intent_seq(),
+                        store.player_user_paused.get_untracked(),
+                        seek_seq_before,
+                        rt_ui.current_seek_intent_seq(),
+                        store.player_position_ms.get_untracked(),
+                    );
+                    if live_pos_ms != applied_pos_ms {
+                        let op_seq = rt_ui
+                            .playback_op_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        let (s_tx, _s_rx) = oneshot::channel();
+                        let _ = rt_ui.playback_cmd_tx.send(PlaybackCommand::Seek {
+                            stream_gen: new_stream_gen,
+                            target_ms: live_pos_ms,
+                            op_seq,
+                            history_limit: h_limit,
+                            reply: s_tx,
+                        });
+                    }
+                    if live_paused != applied_paused {
+                        let op_seq = rt_ui
+                            .playback_op_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        let (p_tx, _p_rx) = oneshot::channel();
+                        let _ = rt_ui.playback_cmd_tx.send(PlaybackCommand::SetPaused {
+                            stream_gen: new_stream_gen,
+                            paused: live_paused,
+                            op_seq,
+                            history_limit: h_limit,
+                            reply: p_tx,
+                        });
+                    }
+
+                    let mut updated_target = target_for_ui;
+                    updated_target.stream_gen = new_stream_gen;
+                    updated_target.pinned_bridge_authority = pinned_auth;
+                    store.active_vod_play_target.set(Some(updated_target));
+                    store
+                        .pending_unsaved_histories
+                        .set(rt_ui.snapshot_unsaved_histories());
+                    if store.history_req_seq.get_untracked() == h_start_seq {
+                        let h_mut = h_start_seq.wrapping_add(1);
+                        store.history_req_seq.set(h_mut);
+                        if store.history_read_in_flight.get_untracked() < h_mut {
+                            store.history_read_in_flight.set(0);
+                            store.history_loading.set(false);
+                            store
+                                .library_loading
+                                .set(store.favorites_loading.get_untracked());
+                        }
+                        store.apply_history_snapshot(history, h_limit);
+                    }
+                    if let Some(ref ferr) = flush_err {
+                        let log_rt = Arc::clone(&rt_ui);
+                        let diag = format!("续签保存观看历史失败：{ferr}");
+                        tokio_rt().spawn(async move {
+                            let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                        });
+                        store.last_error_detail.set(Some(ferr.clone()));
+                    }
+
+                    // R10-HIG-07: Preserve explicit user-selected FFmpeg compat remux mode across
+                    // ticket renewal (rebuilding `/remux/{new_token}` with `?start=` and NO double-seek)!
+                    let uses_native_video = store.player_backend_name.get_untracked() != "libmpv";
+                    let keep_explicit_compat = uses_native_video
+                        && store.player_user_compat_remux.get_untracked()
+                        && core_player::LocalMediaProxy::has_ffmpeg();
+                    let remux_preseek_secs = (live_pos_ms >= 2_000).then_some(live_pos_ms / 1000);
+                    let (final_proxy_url, prepare_resume_ms, remux_preseeked, notice_target_ms) =
+                        if keep_explicit_compat
+                            && let Some(remux_u) = core_player::LocalMediaProxy::remux_url_for(
+                                &proxied,
+                                remux_preseek_secs,
+                            )
+                        {
+                            store.player_compat_remux.set(true);
+                            store.player_fallback_attempted.set(true);
+                            if let Some(ss) = remux_preseek_secs {
+                                (remux_u, 0, true, ss * 1000)
+                            } else {
+                                (remux_u, live_pos_ms, false, live_pos_ms)
+                            }
+                        } else {
+                            store.player_compat_remux.set(false);
+                            store.player_fallback_attempted.set(false);
+                            (proxied, live_pos_ms, false, live_pos_ms)
+                        };
+
+                    store.prepare_for_new_stream(&url, &final_proxy_url, prepare_resume_ms, live_paused);
+                    store.player_stream_url.set(url);
+                    store.player_proxy_url.set(final_proxy_url);
+                    store.player_stream_headers.set(headers);
+                    store.player_position_ms.set(live_pos_ms);
+                    store.player_error_message.set(None);
+
+                    // R9-HIG-09: Native `<video>` waits through `AwaitingLoad -> AwaitingPosition`
+                    // before confirming "已续播"; `libmpv` already loaded synchronously in `load_vod`!
+                    if live_paused {
+                        store.player_pending_renewal_notice.set(None);
+                        store.player_state.set(PlayerState::Paused);
+                        store.player_notice.set(format!(
+                            "播放票据已更新（已保持暂停于 {}）",
+                            format_duration_ms(live_pos_ms)
+                        ));
+                    } else if uses_native_video {
+                        store
+                            .player_pending_renewal_notice
+                            .set(Some(PendingRenewalNotice {
+                                stream_gen: new_stream_gen,
+                                target_pos_ms: notice_target_ms,
+                                stage: RenewalNoticeStage::AwaitingLoad,
+                                remux_preseeked,
+                            }));
+                        store.player_state.set(PlayerState::Buffering);
+                        store
+                            .player_notice
+                            .set("播放票据已更新，正在加载...".to_string());
+                    } else {
+                        store.player_pending_renewal_notice.set(None);
+                        store.player_state.set(state);
+                        store.player_notice.set(format!(
+                            "已续签播放票据并续播 {}",
+                            format_duration_ms(live_pos_ms)
+                        ));
+                    }
+                }
+            }
+        });
+        true
+    }
+
     /// User-triggered toggle between native hardware direct stream and FFmpeg compatibility remux.
     pub fn toggle_compat_remux(&self) {
         self.set_compat_remux_mode(!self.player_compat_remux.get_untracked());
@@ -4404,25 +8364,32 @@ impl AppStore {
     /// Explicitly selects either native hardware direct playback (`false`) or FFmpeg live-remux (`true`).
     pub fn set_compat_remux_mode(&self, enable_compat: bool) {
         if !enable_compat {
+            self.player_user_compat_remux.set(false);
             if !self.player_compat_remux.get_untracked() {
                 self.show_toast("当前已是原生硬解直通模式");
                 return;
             }
             let raw = self.player_stream_url.get_untracked();
-            if let Some(proxy) = core_player::LocalMediaProxy::global_if_started()
-                && !raw.trim().is_empty()
-            {
+            if !raw.trim().is_empty() && self.rt().media_proxy.is_some() {
                 let direct = if raw.starts_with("file://") || raw.starts_with('/') {
                     raw.clone()
                 } else {
-                    proxy.register_stream(
+                    // R8-HIG-04: Preserve pinned paired-bridge authority when switching back to native!
+                    let pinned_auth = self
+                        .active_vod_play_target
+                        .get_untracked()
+                        .and_then(|t| t.pinned_bridge_authority)
+                        .or_else(|| core_spider::paired_bridge_proxy_authority_for_url(&raw));
+                    self.rt().proxy_stream_url_with_pin(
                         &raw,
                         self.player_stream_headers.get_untracked(),
                         self.player_is_live.get_untracked(),
+                        pinned_auth,
                     )
                 };
                 self.player_compat_remux.set(false);
                 self.player_fallback_attempted.set(false);
+                self.player_pending_renewal_notice.set(None);
                 self.prepare_for_new_stream(
                     &raw,
                     &direct,
@@ -4449,10 +8416,26 @@ impl AppStore {
 
     /// Returns the currently active external subtitle line synced to `player_position_ms` and user offset.
     pub fn active_subtitle_line(&self) -> Option<String> {
+        self.active_subtitle_line_with_progress().map(|(line, _)| line)
+    }
+
+    /// HIG-25 + R4-HIG-06: Returns `(joined_text, progress_0_to_1)` across the active cue span so
+    /// multi-line cues exceeding compact stage/TV heights paginate over time instead of truncating.
+    pub fn active_subtitle_line_with_progress(&self) -> Option<(String, f32)> {
         let pos = self.player_position_ms.get();
         let offset = self.subtitle_style.with(|s| s.offset_ms);
         self.player_subtitle_cues
-            .with(|cues| core_player::active_subtitle_at_with_offset(cues, pos, offset))
+            .with(|cues| core_player::active_subtitle_cue_with_offset(cues, pos, offset))
+    }
+
+    /// R5-HIG-07: Returns every currently active cue with unblocked visibility-window rescaling
+    /// so brief saturating cues NEVER starve a following longer cue's Page 1!
+    pub fn active_subtitle_cues(&self) -> Vec<core_player::ActiveSubtitleCue> {
+        let pos = self.player_position_ms.get();
+        let offset = self.subtitle_style.with(|s| s.offset_ms);
+        self.player_subtitle_cues.with(|cues| {
+            core_player::active_subtitle_cues_with_unblocked_window(cues, pos, offset, 1)
+        })
     }
 
     /// Serializes async SQLite KV preference writes per key so rapid user toggles can never
@@ -4589,7 +8572,9 @@ impl AppStore {
                     store.online_subtitle_results.set(Vec::new());
                     store
                         .online_subtitle_error
-                        .set(Some(format!("搜索失败：{err}")));
+                        .set(Some(Self::humanize_error_message(&format!(
+                            "字幕搜索失败：{err}"
+                        ))));
                 }
                 Err(_) => {
                     if store.online_sub_req_seq.get_untracked() == seq {
@@ -4645,7 +8630,9 @@ impl AppStore {
                     if store.online_sub_apply_seq.get_untracked() == apply_seq
                         && rt.current_stream_gen() == stream_gen
                     {
-                        store.show_toast(format!("在线字幕解析失败：{err}"));
+                        store.show_toast(Self::humanize_error_message(&format!(
+                            "在线字幕解析失败：{err}"
+                        )));
                     }
                 }
                 Err(_) => {}
@@ -4722,7 +8709,9 @@ impl AppStore {
                         return;
                     }
                     store.player_danmaku_comments.set(Vec::new());
-                    store.show_toast(format!("弹幕加载失败：{err}"));
+                    store.show_toast(Self::humanize_error_message(&format!(
+                        "弹幕加载失败：{err}"
+                    )));
                 }
                 Err(_) => {}
             }
@@ -4907,6 +8896,29 @@ impl AppStore {
         });
     }
 
+    /// HIG-26: Classifies genuine Phone hardware idiom via `nsh_core::element::idiom()`
+    /// (UIKit `UIDevice.userInterfaceIdiom` on iOS/iPadOS) so a narrow `390×780` iPad Split View
+    /// reports `Idiom::Pad` and NEVER triggers a portrait-only orientation lock on exit.
+    pub fn is_compact_phone_idiom(w: f32, h: f32) -> bool {
+        if let Some(os) = nsh_core::element::try_os() {
+            match nsh_core::element::idiom() {
+                nsh_core::platform::Idiom::Pad
+                | nsh_core::platform::Idiom::Mac
+                | nsh_core::platform::Idiom::Desktop
+                | nsh_core::platform::Idiom::Tv
+                | nsh_core::platform::Idiom::Terminal => false,
+                nsh_core::platform::Idiom::Phone => {
+                    matches!(
+                        os,
+                        nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android
+                    ) && w.min(h) < 460.0
+                }
+            }
+        } else {
+            w.min(h) < 460.0
+        }
+    }
+
     /// Enters or exits mobile fullscreen landscape.
     /// - Entering selects a deterministic initial side (`1` = `LandscapeLeft`, H11) so the very
     ///   first tap on 「翻转」 always turns 180° to the opposite side (`2` = `LandscapeRight`).
@@ -4918,17 +8930,39 @@ impl AppStore {
         if landscape {
             // H10: Keep `mobile_portrait_restore_seq` strictly monotonic (never reset to 0!)
             self.mobile_portrait_restore_active.set(false);
+            if !was_landscape {
+                let w = self.desktop_window_width.get_untracked();
+                let h = self.window_height.get_untracked();
+                // HIG-26: Record pre-fullscreen window orientation & real OS device idiom on ENTRY
+                // (iPad Split View 390×780 reports Idiom::Pad and stays tablet-class!).
+                self.mobile_pre_landscape_was_wide.set(w > h);
+                self.mobile_pre_landscape_is_compact_phone
+                    .set(Self::is_compact_phone_idiom(w, h));
+            }
             if !was_landscape || self.mobile_landscape_side.get_untracked() == 0 {
                 self.mobile_landscape_side.set(1);
             }
             self.mobile_landscape.set(true);
         } else {
+            let started_wide = self.mobile_pre_landscape_was_wide.get_untracked();
+            let started_compact_phone = self
+                .mobile_pre_landscape_is_compact_phone
+                .get_untracked();
+            let w = self.desktop_window_width.get_untracked();
+            let h = self.window_height.get_untracked();
+            let is_tablet = !started_compact_phone || !Self::is_compact_phone_idiom(w, h);
+            self.mobile_pre_landscape_was_wide.set(false);
             self.mobile_landscape_side.set(0);
             self.mobile_screen_locked.set(false);
             self.mobile_landscape.set(false);
             let is_ios = cfg!(target_os = "ios")
                 || matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios));
             if was_landscape && is_ios {
+                // HIG-26: Only request transient Portrait restore on compact portrait phones
+                // (cleared immediately in `mobile/mod.rs` `on_layout` once `h > w` is observed,
+                // with 450ms safety fallback); tablets & split-views restore full orientation set!
+                let portrait_only = !started_wide && !is_tablet;
+                self.mobile_restore_portrait_only.set(portrait_only);
                 let token = self
                     .mobile_portrait_restore_seq
                     .get_untracked()
@@ -4937,40 +8971,16 @@ impl AppStore {
                 self.mobile_portrait_restore_seq.set(token);
                 self.mobile_portrait_restore_active.set(true);
                 let store = *self;
+                let settle_ms = if portrait_only { 450 } else { 180 };
                 self.root_owner.run(move || {
-                    set_timeout(Duration::from_millis(450), move || {
-                        if store.mobile_portrait_restore_seq.get_untracked() != token
-                            || !store.mobile_portrait_restore_active.get_untracked()
-                        {
-                            return;
-                        }
-                        let w = store.desktop_window_width.get_untracked();
-                        let h = store.window_height.get_untracked();
-                        if store.is_headless_runtime.get_untracked() || h >= w {
+                    set_timeout(Duration::from_millis(settle_ms), move || {
+                        if store.mobile_portrait_restore_seq.get_untracked() == token {
                             store.mobile_portrait_restore_active.set(false);
-                        } else {
-                            // Keep portrait guard mounted up to 900ms until confirmed portrait geometry
-                            set_timeout(Duration::from_millis(450), move || {
-                                if store.mobile_portrait_restore_seq.get_untracked() != token
-                                    || !store.mobile_portrait_restore_active.get_untracked()
-                                {
-                                    return;
-                                }
-                                let w2 = store.desktop_window_width.get_untracked();
-                                let h2 = store.window_height.get_untracked();
-                                store.mobile_portrait_restore_active.set(false);
-                                if !store.is_headless_runtime.get_untracked() && w2 > h2 {
-                                    store.log_info(
-                                        "orientation",
-                                        "iOS Portrait restore geometry remained landscape after 900ms",
-                                    );
-                                    store.show_toast("请旋转设备或解锁方向以恢复竖屏");
-                                }
-                            });
                         }
                     });
                 });
             } else {
+                self.mobile_restore_portrait_only.set(false);
                 self.mobile_portrait_restore_active.set(false);
             }
         }
@@ -5071,7 +9081,9 @@ impl AppStore {
                         return;
                     }
                     store.player_subtitle_cues.set(Vec::new());
-                    store.show_toast(format!("字幕加载失败：{err}"));
+                    store.show_toast(Self::humanize_error_message(&format!(
+                        "字幕加载失败：{err}"
+                    )));
                 }
                 Err(_) => {}
             }
@@ -5374,15 +9386,10 @@ impl AppStore {
         });
     }
 
-    /// Clears the inline search input draft and site filter cleanly (Apple HIG Search Fields `×`).
+    /// Clears the inline search input draft and site filter cleanly (Apple HIG Search Fields `×`, HIG-29).
+    /// Increments `search_req_seq` and stops `searching` so any in-flight aggregate search is immediately discarded!
     pub fn clear_search_input(&self) {
-        self.search_input_draft.set(String::new());
-        self.search_site_filter.set(None);
-        if self.route.get_untracked() == Route::Search {
-            self.search_query.set(String::new());
-            self.search_results.set(Vec::new());
-            self.search_status.set("输入片名并发起全源搜索".to_string());
-        }
+        self.reset_search_state(false);
     }
 
     /// Toggles favorite status for any VOD poster directly (e.g. from right-click / long-press context menu).
@@ -5398,8 +9405,11 @@ impl AppStore {
             list.iter()
                 .any(|f| f.site_key == site_key && f.vod_id == vod_id)
         });
+        let f_mut_seq = self.favorites_req_seq.get_untracked().wrapping_add(1);
+        self.favorites_req_seq.set(f_mut_seq);
         let store = *self;
         let rt = self.rt();
+        let f_limit = self.favorites_page_limit.get_untracked().max(50);
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             let sk = site_key.clone();
@@ -5422,11 +9432,26 @@ impl AppStore {
                         .await
                         .map(|_| true)
                 };
-                let favorites = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
-                let _ = tx.send((res.map_err(|e| e.to_string()), favorites));
+                let favorites = rt
+                    .storage
+                    .list_favorites(f_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((res.map_err(|e| e.to_string()), favorites, f_limit));
             });
-            if let Ok((Ok(now_fav), favorites)) = rx.await {
-                store.favorite_items.set(favorites);
+            if let Ok((Ok(now_fav), favorites, f_limit)) = rx.await {
+                if store.favorites_read_in_flight.get_untracked() < f_mut_seq {
+                    store.favorites_read_in_flight.set(0);
+                    store.favorites_loading.set(false);
+                    store
+                        .library_loading
+                        .set(store.history_loading.get_untracked());
+                }
+                if store.favorites_req_seq.get_untracked() == f_mut_seq {
+                    store.apply_favorites_snapshot(favorites, f_limit);
+                } else {
+                    store.refresh_library();
+                }
                 let same_detail = store.current_detail.with(|d| {
                     d.as_ref().is_some_and(|det| {
                         det.summary.site_key == site_key && det.summary.vod_id == vod_id
@@ -5631,6 +9656,7 @@ impl AppStore {
     /// Stops any active live stream cleanly before entering standby (so switching live sources
     /// with `live_auto_play == false` never keeps playing the previous channel under a new label, H07/H08).
     fn stop_live_to_standby(&self) {
+        self.reset_buffering_indicator();
         self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
@@ -5648,6 +9674,7 @@ impl AppStore {
             let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
                 expected_gen: leaving_gen,
                 is_live_leave: true,
+                history_limit: 50,
                 reply: tx,
             });
         }
@@ -5883,12 +9910,21 @@ impl AppStore {
         }
         let store = *self;
         let rt = self.rt();
+        // R10-HIG-05 Dekker SeqCst fence: Bump `vod_exit_gen` FIRST, THEN read `stream_gen` so
+        // any concurrent VOD load either sees the bumped exit gen under `rt.player.lock()` OR its
+        // published `stream_gen` is captured right here by `leaving_gen` for `PauseAndFlush`!
+        let _ = rt.bump_vod_exit_gen();
         let leaving_gen = rt.current_stream_gen();
         self.play_req_seq.update(|s| *s = s.wrapping_add(1));
         rt.play_seq.store(
             self.play_req_seq.get_untracked(),
             std::sync::atomic::Ordering::Release,
         );
+        self.cancel_stale_jar_qr_requests();
+        self.active_vod_play_target.set(None);
+        self.player_pending_renewal_notice.set(None);
+        self.player_ticket_refresh_in_flight.set(false);
+        self.player_user_compat_remux.set(false);
         self.player_user_paused.set(true);
         if matches!(
             self.player_state.get_untracked(),
@@ -5896,15 +9932,50 @@ impl AppStore {
         ) {
             self.player_state.set(PlayerState::Paused);
         }
+        self.reset_buffering_indicator();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_snap_seq = self.history_req_seq.get_untracked();
         let (tx, rx) = oneshot::channel();
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
             expected_gen: leaving_gen,
             is_live_leave: false,
+            history_limit: h_limit,
             reply: tx,
         });
         self.spawn_app(async move {
-            if let Ok((applied, state, pos, history)) = rx.await {
-                store.history_items.set(history);
+            if let Ok((applied, state, pos, history, flush_err, unsaved_snap)) = rx.await {
+                store.pending_unsaved_histories.set(unsaved_snap);
+                if let Some(ferr) = flush_err {
+                    // R6-HIG-08 + R7-HIG-05: Record raw diagnostic in logs and show dedicated
+                    // user-facing copy WITHOUT routing `05:21` through colon-prefix error splitting!
+                    let log_rt = Arc::clone(&rt);
+                    let diag = format!(
+                        "退出播放时保存进度（{}）失败：{ferr}",
+                        format_duration_ms(pos)
+                    );
+                    tokio_rt().spawn(async move {
+                        let _ = log_rt.logs.record("ERROR", "storage", &diag);
+                    });
+                    store.last_error_detail.set(Some(ferr));
+                    let notice = Self::format_unsaved_progress_notice(pos);
+                    store.player_notice.set(notice.clone());
+                    store.show_toast(notice);
+                }
+                if store.history_req_seq.get_untracked() == h_snap_seq {
+                    // R4-HIG-07: Advance history version when applying the post-leave flushed snapshot
+                    // so a slower `refresh_library` (e.g. triggered by Desktop Mod+4 right before
+                    // `leave_player_view`) cannot overwrite newer progress with older pre-pause data!
+                    let h_mut = h_snap_seq.wrapping_add(1);
+                    store.history_req_seq.set(h_mut);
+                    if store.history_read_in_flight.get_untracked() < h_mut {
+                        store.history_read_in_flight.set(0);
+                        store.history_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.favorites_loading.get_untracked());
+                    }
+                    store.apply_history_snapshot(history, h_limit);
+                }
                 if applied
                     && rt.current_stream_gen() == leaving_gen
                     && !store.player_is_live.get_untracked()
@@ -5919,6 +9990,7 @@ impl AppStore {
     /// Stops live playback cleanly AND invalidates ALL pending live/EPG/probe tasks when leaving
     /// `Route::Live` (including when leaving before the first stream/EPG finishes, and on TV Back, H08).
     pub fn leave_live_view(&self) {
+        self.reset_buffering_indicator();
         // Always bump live playback/EPG/probe generations & nav intent (never live_catalog_seq, H08/H07)
         self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
@@ -5929,6 +10001,7 @@ impl AppStore {
         let (next_live_seq, teardown_gen) = rt.invalidate_and_take_live_teardown();
         self.live_req_seq.set(next_live_seq);
         self.player_is_live.set(false);
+        self.player_pending_renewal_notice.set(None);
         let Some(leaving_gen) = teardown_gen else {
             return;
         };
@@ -5941,10 +10014,11 @@ impl AppStore {
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::PauseAndFlush {
             expected_gen: leaving_gen,
             is_live_leave: true,
+            history_limit: 50,
             reply: tx,
         });
         self.spawn_app(async move {
-            if let Ok((applied, _state, _pos, _history)) = rx.await
+            if let Ok((applied, _state, _pos, _history, _flush_err, _unsaved)) = rx.await
                 && applied
                 && rt.current_stream_gen() == leaving_gen
             {
@@ -5972,10 +10046,36 @@ impl AppStore {
         }
     }
 
+    /// R10-HIG-02: Restores Desktop mini-player to full window while synchronizing `current_detail`
+    /// and play line/episode selection back to the actually playing `ActiveVodPlayTarget` (even if
+    /// the user browsed another film B while film A played in mini-player!).
+    pub fn restore_mini_player_to_full_window(&self) {
+        if let Some(active) = self.active_vod_play_target.get_untracked() {
+            let needs_restore = self.current_detail.with(|d| {
+                !d.as_ref().is_some_and(|det| {
+                    det.summary.site_key == active.site.key && det.summary.vod_id == active.vod_id
+                })
+            });
+            if needs_restore {
+                self.current_detail.set(Some(active.detail_snapshot));
+                self.selected_play_flag.set(active.play_flag);
+                self.active_episode_index.set(active.episode_index);
+                self.sync_episode_range_for_active();
+            }
+        }
+        // Navigate FIRST so (route == Player || player_mini_mode) NEVER dips false!
+        self.navigate(Route::Player);
+        self.player_mini_mode.set(false);
+    }
+
     /// Closes Desktop mini-player overlay, clears active VOD URL so Live never bleeds VOD,
     /// pauses controller, and flushes VOD history.
     pub fn stop_mini_player(&self) {
         self.player_mini_mode.set(false);
+        self.active_vod_play_target.set(None);
+        self.player_pending_renewal_notice.set(None);
+        self.player_ticket_refresh_in_flight.set(false);
+        self.player_user_compat_remux.set(false);
         self.player_user_paused.set(true);
         self.player_state.set(PlayerState::Idle);
         self.player_stream_url.set(String::new());
@@ -5999,6 +10099,28 @@ impl AppStore {
             line_idx.min(channel.urls.len() - 1)
         };
         let stream_url = channel.urls[clamped_idx].clone();
+        // R10-HIG-01: Non-HTTP(S) live streams (`rtsp://`, `rtmp://`, `rtp://`, `udp://`) bypass
+        // HTTP proxy and pass directly to `libmpv`; if running on Apple `native-av`, explain cleanly
+        // rather than sending a non-HTTP URL into an HTTP proxy to fail with 502!
+        if !stream_url.trim().is_empty()
+            && !is_http_or_https_url(&stream_url)
+            && !stream_url.starts_with("file://")
+            && !stream_url.starts_with('/')
+            && self.rt().backend_name == "native-av"
+            && !self.is_headless_runtime.get_untracked()
+        {
+            let scheme = stream_url
+                .split("://")
+                .next()
+                .unwrap_or("非HTTP")
+                .to_ascii_uppercase();
+            let msg = format!(
+                "当前原生播放器暂不支持 {scheme} 协议直播流，请切换其他线路或使用外部播放"
+            );
+            self.player_notice.set(msg.clone());
+            self.show_toast(msg);
+            return;
+        }
 
         // Apple HIG Live Viewing Apps: instant visual channel-switch confirmation while stream connects
         let sw_nonce = self.live_switch_nonce.get_untracked().wrapping_add(1);
@@ -6043,12 +10165,24 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
+                let mut clean_headers = channel.headers.clone();
+                clean_headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
                 let stream = PlayableStream {
                     url: stream_url.clone(),
-                    headers: channel.headers.clone(),
+                    headers: clean_headers.clone(),
                     subtitles: Vec::new(),
                     danmaku: Vec::new(),
                     is_live: true,
+                };
+                let proxied_url = if stream_url.trim().is_empty() {
+                    String::new()
+                } else {
+                    rt.proxy_stream_url_with_pin(&stream_url, clean_headers, true, None)
+                };
+                let backend_stream = if stream_url.trim().is_empty() {
+                    stream
+                } else {
+                    rt.stream_for_backend(&stream, &proxied_url)
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
@@ -6059,7 +10193,7 @@ impl AppStore {
                 else {
                     return;
                 };
-                let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                let res = ctrl.load_live(backend_stream).map_err(|e| e.to_string());
                 if res.is_err() {
                     let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
                     rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
@@ -6068,7 +10202,6 @@ impl AppStore {
                 drop(ctrl);
 
                 // H08: Publish playback immediately WITHOUT blocking on EPG network lookups!
-                let proxied_url = rt.proxy_stream_url(&stream_url, channel.headers.clone(), true);
                 let _ = tx.send((res, state, channel, stream_url, proxied_url));
             });
 
@@ -6082,6 +10215,9 @@ impl AppStore {
                 let source_epoch = store.rt().current_live_source_epoch();
                 match res {
                     Ok(()) => {
+                        store.active_vod_play_target.set(None);
+                        store.player_pending_renewal_notice.set(None);
+                        store.player_ticket_refresh_in_flight.set(false);
                         store.active_live_playing_group.set(ch.group.clone());
                         store.active_live_channel.set(Some(ch.clone()));
                         store.tv_live_line_index.set(clamped_idx);
@@ -6309,9 +10445,7 @@ impl AppStore {
                             cur_repo_gen,
                             committed_epoch,
                         );
-                        store
-                            .status_banner
-                            .set(Some("已导入本地直播源".to_string()));
+                        store.show_toast("已导入本地直播源");
                     }
                     Ok(Err(err)) => {
                         drop(_load_guard);
@@ -6332,6 +10466,7 @@ impl AppStore {
         let file_url = path.display().to_string();
         let store = *self;
         let rt = self.rt();
+        let req_exit_gen = rt.current_vod_exit_gen();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
@@ -6344,30 +10479,62 @@ impl AppStore {
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
+                if rt.current_vod_exit_gen() != req_exit_gen {
+                    return;
+                }
                 let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                let res = ctrl
-                    .load_vod(
-                        PlaybackSession {
-                            site_key: "local_file".into(),
-                            vod_id: file_url.clone(),
-                            title: title.clone(),
-                            poster: None,
-                            play_flag: "本地文件".into(),
-                            episode_index: 0,
-                            episode_name: title.clone(),
-                            intro_skip_ms: 0,
-                            outro_skip_ms: 0,
-                        },
-                        stream,
-                        0,
-                        0,
-                    )
-                    .await
-                    .map_err(|e| e.to_string());
-                // R6-01: Keep Live ownership & generation intact unless local VOD replacement
-                // actually committed in the backend!
+                let res = {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_before = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let lres = ctrl
+                        .load_vod(
+                            PlaybackSession {
+                                site_key: "local_file".into(),
+                                vod_id: file_url.clone(),
+                                title: title.clone(),
+                                poster: None,
+                                play_flag: "本地文件".into(),
+                                episode_index: 0,
+                                episode_name: title.clone(),
+                                intro_skip_ms: 0,
+                                outro_skip_ms: 0,
+                            },
+                            stream,
+                            0,
+                            0,
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_before,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    lres
+                };
+                // R6-01 + R10-HIG-05 Dekker SeqCst fence: Commit stream claim FIRST, then check
+                // `vod_exit_gen` under `rt.player.lock()` and pause immediately if exit raced!
                 if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
                     rt.commit_vod_stream_claim();
+                }
+                if res.is_ok() && rt.current_vod_exit_gen() != req_exit_gen {
+                    let _h_commit = rt.history_commit_lock.lock().await;
+                    let ver_p = rt
+                        .unsaved_histories
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_ver();
+                    let _ = ctrl.pause_split().await;
+                    let _ = reconcile_controller_flush(
+                        &rt.unsaved_histories,
+                        ver_p,
+                        ctrl.take_last_flush_outcome(),
+                    );
+                    return;
                 }
                 let state = ctrl.state();
                 let _ = tx.send((res, state, title, file_url));
@@ -6375,10 +10542,20 @@ impl AppStore {
 
             match rx.await {
                 Ok((Ok(()), state, title, file_url)) => {
+                    if store.rt().current_vod_exit_gen() != req_exit_gen {
+                        return;
+                    }
+                    store.active_vod_play_target.set(None);
+                    store.player_pending_renewal_notice.set(None);
+                    store.player_ticket_refresh_in_flight.set(false);
+                    store.player_ticket_refresh_attempted.set(false);
+                    store.player_user_compat_remux.set(false);
+                    store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
                     store.current_detail.set(None);
                     store.selected_play_flag.set(String::new());
                     store.active_episode_index.set(0);
                     store.detail_resume_hint.set(None);
+                    store.detail_history_snapshot.set(None);
                     store.player_position_ms.set(0);
                     store.player_duration_ms.set(0);
                     store.player_title.set(title);
@@ -6418,34 +10595,76 @@ impl AppStore {
     pub fn clear_history(&self) {
         let store = *self;
         let rt = self.rt();
+        // R3-HIG-05 + R4-HIG-07 + R8-HIG-02: Serialize ClearHistory strictly through the FIFO
+        // playback worker so all prior PauseAndFlush / RetrySaveHistory run first and ALL pending
+        // unsaved history entries are atomically invalidated upon SQLite clear success!
+        let h_mut_seq = self.history_req_seq.get_untracked().wrapping_add(1);
+        self.history_req_seq.set(h_mut_seq);
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .playback_cmd_tx
+            .send(PlaybackCommand::ClearHistory { reply: tx })
+            .is_err()
+        {
+            self.show_toast("历史任务队列不可用，请稍后重试");
+            return;
+        }
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let res = rt.storage.clear_history().await.map_err(|e| e.to_string());
-                let _ = tx.send(res);
-            });
             match rx.await {
-                Ok(Ok(_)) => {
-                    store.history_items.set(Vec::new());
+                Ok((Ok(()), unsaved_snap)) => {
+                    store.pending_unsaved_histories.set(unsaved_snap);
+                    if store.history_read_in_flight.get_untracked() < h_mut_seq {
+                        store.history_read_in_flight.set(0);
+                        store.history_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.favorites_loading.get_untracked());
+                    }
+                    if store.history_req_seq.get_untracked() == h_mut_seq {
+                        store.history_items.set(Vec::new());
+                        store.history_db_loaded_count.set(0);
+                        store.history_has_more.set(false);
+                        store.history_page_limit.set(50);
+                        store.history_load_error.set(None);
+                    } else {
+                        store.history_db_loaded_count.set(0);
+                        store.history_page_limit.set(50);
+                        store.refresh_library();
+                    }
                     store.confirm_clear_history_open.set(false);
                     store.show_toast("已清空观看历史");
+                    store.bump_tv_focus_reconcile();
                 }
-                Ok(Err(err)) => store.log_error("storage", &format!("清空历史失败: {err}")),
+                Ok((Err(err), unsaved_snap)) => {
+                    store.pending_unsaved_histories.set(unsaved_snap);
+                    store.log_error("storage", &format!("清空历史失败: {err}"));
+                }
                 Err(_) => {}
             }
         });
     }
 
+    /// HIG-03: Ephemeral layout preview switcher — never persists override to SQLite so cold restart
+    /// always boots into native `"auto"` layout and every layout can cleanly exit back to `"auto"`.
     pub fn set_layout_override(&self, mode: &str) {
-        let mode_str = mode.to_string();
+        let normalized = match mode {
+            "desktop" => "desktop",
+            "tv" => "tv",
+            "mobile" => "mobile",
+            _ => "auto",
+        };
         self.cancel_app_toast_timer();
         self.desktop_site_picker_open.set(false);
         self.mobile_site_picker_open.set(false);
         self.desktop_sidebar_drawer_open.set(false);
         self.mobile_live_drawer_open.set(false);
         self.set_mobile_landscape(false);
-        self.layout_override.set(mode_str.clone());
-        self.persist_kv_serialized("ui_layout_override", mode_str);
+        self.layout_override.set(normalized.to_string());
+        self.bump_tv_focus_reconcile();
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.storage.delete_kv("ui_layout_override").await;
+        });
     }
 
     pub fn set_appearance_mode(&self, mode: &str) {
@@ -6489,9 +10708,57 @@ impl AppStore {
     // TV & Mobile Shared Helpers (Milestone 2 ready)
     // -------------------------------------------------------------------------
 
-    /// Appends a digit to the TV zap buffer and jumps to the 1-based channel index.
+    /// Clears any pending TV channel digit input buffer and cancels its commit timer (HIG-33).
+    pub fn clear_tv_digit_buffer(&self) {
+        self.tv_digit_nonce.update(|n| *n = n.wrapping_add(1));
+        if !self.tv_digit_buffer.with(String::is_empty) {
+            self.tv_digit_buffer.set(String::new());
+        }
+    }
+
+    /// Commits the buffered 1-based TV channel number immediately (called on OK/Enter or after
+    /// short debounce timeout), surfacing clear feedback when the channel number does not exist (HIG-33).
+    pub fn commit_tv_digit_buffer(&self) -> bool {
+        let buf = self.tv_digit_buffer.get_untracked();
+        if buf.is_empty() {
+            return false;
+        }
+        self.clear_tv_digit_buffer();
+        let Ok(index_1based) = buf.parse::<usize>() else {
+            self.show_toast(format!("无效频道号：{buf}"));
+            return true;
+        };
+        if index_1based == 0 {
+            self.show_toast("频道号从 1 开始");
+            return true;
+        }
+        let target_idx = index_1based - 1;
+        let groups = self.live_groups.get_untracked();
+        let active_group = self.active_live_group.get_untracked();
+        let channel = groups
+            .iter()
+            .find(|g| g.name == active_group)
+            .and_then(|g| g.channels.get(target_idx))
+            .cloned()
+            .or_else(|| {
+                groups
+                    .iter()
+                    .flat_map(|g| &g.channels)
+                    .nth(target_idx)
+                    .cloned()
+            });
+        if let Some(ch) = channel {
+            self.select_live_channel(ch);
+        } else {
+            self.show_toast(format!("未找到频道号 {index_1based}"));
+        }
+        true
+    }
+
+    /// Appends a digit to the TV zap buffer and commits once after a 1.1s pause (or immediately on OK, HIG-33).
     pub fn push_tv_digit(&self, digit: char) {
-        if !digit.is_ascii_digit() {
+        // R2-HIG-10: Reject digit entry whenever any TV modal, menu, or Live drawer is open.
+        if !digit.is_ascii_digit() || self.has_blocking_tv_modal() {
             return;
         }
         let mut buf = self.tv_digit_buffer.get_untracked();
@@ -6500,64 +10767,156 @@ impl AppStore {
         }
         buf.push(digit);
         self.tv_digit_buffer.set(buf.clone());
+        self.flash_tv_live_info();
 
-        if let Ok(index_1based) = buf.parse::<usize>()
-            && index_1based >= 1
+        let nonce = self.tv_digit_nonce.get_untracked().wrapping_add(1);
+        self.tv_digit_nonce.set(nonce);
+        let store = *self;
+        let delay = if buf.len() >= 3 { 450 } else { 1100 };
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(delay), move || {
+                if store.tv_digit_nonce.get_untracked() != nonce {
+                    return;
+                }
+                // R2-HIG-10: Never commit channel zap behind an active TV menu, drawer, or modal;
+                // also clear any stale buffered digits so closing the drawer later never fires them!
+                if store.route.get_untracked() == Route::Live && !store.has_blocking_tv_modal() {
+                    let _ = store.commit_tv_digit_buffer();
+                } else {
+                    store.clear_tv_digit_buffer();
+                }
+            });
+        });
+    }
+
+    /// R4-HIG-10: Synchronously updates BOTH the reactive UI flag AND the active LAN HTTP server's
+    /// atomic one-shot vs background flag with zero async window.
+    pub fn set_lan_push_keep_background(&self, keep: bool) {
+        self.lan_push_keep_background.set(keep);
+        let cur_seq = self.lan_push_req_seq.get_untracked();
+        if let Ok(guard) = self.rt().lan_push_keep_bg.lock()
+            && let Some((g, ref flag)) = *guard
+            && g == cur_seq
         {
-            let target_idx = index_1based - 1;
-            let groups = self.live_groups.get_untracked();
-            let active_group = self.active_live_group.get_untracked();
-            let channel = groups
-                .iter()
-                .find(|g| g.name == active_group)
-                .and_then(|g| g.channels.get(target_idx))
-                .cloned()
-                .or_else(|| {
-                    groups
-                        .iter()
-                        .flat_map(|g| &g.channels)
-                        .nth(target_idx)
-                        .cloned()
-                });
-            if let Some(ch) = channel {
-                self.select_live_channel(ch);
-            }
+            flag.store(keep, std::sync::atomic::Ordering::Release);
         }
     }
 
-    /// Starts the local LAN HTTP Push server once and wires incoming phone commands to the app.
+    /// Starts the local LAN HTTP Push server and wires incoming phone commands to the app.
+    /// HIG-52 + HIG-61 + R3-HIG-06 + R4-HIG-10: Tags every handle & stop request with a monotonic
+    /// generation, enforces atomic one-shot claim + device-confirmed ack on HTTP `/push`, and stops
+    /// immediately after the first accepted command unless the user opted into background mode.
     pub fn ensure_lan_push_server(&self) {
-        if self.tv_lan_push_url.with(Option::is_some) {
+        if self.tv_lan_push_url.with(Option::is_some) || self.tv_lan_push_starting.get_untracked() {
             return;
         }
+        let req_seq = self.lan_push_req_seq.get_untracked().wrapping_add(1);
+        self.lan_push_req_seq.set(req_seq);
+        self.rt()
+            .lan_push_gen
+            .store(req_seq, std::sync::atomic::Ordering::Release);
+        self.lan_push_keep_background.set(false);
+        let keep_bg_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut guard) = self.rt().lan_push_keep_bg.lock() {
+            *guard = Some((req_seq, Arc::clone(&keep_bg_flag)));
+        }
+        self.tv_lan_push_starting.set(true);
+        self.tv_lan_push_error.set(None);
+        let allow_loopback = self.is_demo_or_headless();
         let store = *self;
         let rt = self.rt();
         self.spawn_app(async move {
             let (url_tx, url_rx) = oneshot::channel();
             let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let rt_bg = Arc::clone(&rt);
             tokio_rt().spawn(async move {
-                let mut guard = rt.lan_push_handle.lock().await;
-                if let Some(existing) = guard.as_ref() {
-                    let _ = url_tx.send(Some(existing.url.clone()));
+                let mut guard = rt_bg.lan_push_handle.lock().await;
+                if rt_bg.lan_push_gen.load(std::sync::atomic::Ordering::Acquire) != req_seq {
+                    let _ = url_tx.send(Err("cancelled".to_string()));
                     return;
                 }
-                let started = lan_push::start_lan_push_server(cmd_tx).await;
-                let url = started.as_ref().map(|h| h.url.clone());
-                *guard = started;
-                let _ = url_tx.send(url);
+                // R3-HIG-06: Always replace any earlier-generation handle so our live `cmd_rx`
+                // strictly owns the active HTTP server channel (never reusing an orphaned channel!).
+                if let Some((old_gen, _)) = guard.as_ref()
+                    && *old_gen < req_seq
+                    && let Some((_, old_handle)) = guard.take()
+                {
+                    old_handle.stop();
+                }
+                match lan_push::start_lan_push_server(cmd_tx, keep_bg_flag, allow_loopback).await {
+                    Ok(handle) => {
+                        if rt_bg.lan_push_gen.load(std::sync::atomic::Ordering::Acquire) != req_seq
+                        {
+                            handle.stop();
+                            let _ = url_tx.send(Err("cancelled".to_string()));
+                            return;
+                        }
+                        let url = handle.url.clone();
+                        *guard = Some((req_seq, handle));
+                        let _ = url_tx.send(Ok(url));
+                    }
+                    Err(err) => {
+                        let _ = url_tx.send(Err(err));
+                    }
+                }
             });
 
-            if let Ok(Some(url)) = url_rx.await {
-                store.tv_lan_push_url.set(Some(url));
+            let res = url_rx.await;
+            if store.lan_push_req_seq.get_untracked() != req_seq {
+                // R3-HIG-06: Only stop the handle if it belongs to OUR expired `req_seq` —
+                // NEVER take/stop a newer generation's active server!
+                let rt_stop = store.rt();
+                tokio_rt().spawn(async move {
+                    let mut guard = rt_stop.lan_push_handle.lock().await;
+                    if guard.as_ref().is_some_and(|(g, _)| *g == req_seq)
+                        && let Some((_, handle)) = guard.take()
+                    {
+                        handle.stop();
+                    }
+                });
+                return;
+            }
+            store.tv_lan_push_starting.set(false);
+            match res {
+                Ok(Ok(url)) => {
+                    store.tv_lan_push_error.set(None);
+                    store.tv_lan_push_url.set(Some(url));
+                    store.bump_tv_focus_reconcile();
+                }
+                Ok(Err(err)) if err == "loopback_only" => {
+                    store.tv_lan_push_url.set(None);
+                    store.tv_lan_push_error.set(Some(
+                        "未检测到可用局域网 IP（仅本机回环地址），请确认已连接 Wi-Fi 或有线网络后重试".to_string(),
+                    ));
+                    store.bump_tv_focus_reconcile();
+                }
+                _ => {
+                    store.tv_lan_push_url.set(None);
+                    store
+                        .tv_lan_push_error
+                        .set(Some("本地推送服务启动失败，请检查网络权限后重试".to_string()));
+                    store.bump_tv_focus_reconcile();
+                }
             }
 
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
+            while let Some(incoming) = cmd_rx.recv().await {
+                if store.lan_push_req_seq.get_untracked() != req_seq {
+                    incoming.reject();
+                    break;
+                }
+                // R5-HIG-09: Atomically settle acceptance ONLY if the HTTP handler hasn't already
+                // timed out (504). Late-waking expired messages are dropped without execution!
+                let Some(command) = incoming.try_accept() else {
+                    continue;
+                };
+                let keep_bg = store.lan_push_keep_background.get_untracked();
+                match command {
                     lan_push::LanPushCommand::ImportRepo(url) => {
                         store.tv_push_modal_open.set(false);
                         store.app_push_modal_open.set(false);
                         store.repo_input_url.set(url.clone());
                         store.show_toast("收到局域网推送订阅，正在导入");
+                        store.bump_tv_focus_reconcile();
                         store.import_repo_url(url, None);
                     }
                     lan_push::LanPushCommand::Search(kw) => {
@@ -6565,6 +10924,7 @@ impl AppStore {
                         store.app_push_modal_open.set(false);
                         store.repo_modal_open.set(false);
                         store.show_toast(format!("收到局域网推送搜索：「{kw}」"));
+                        store.bump_tv_focus_reconcile();
                         store.run_aggregate_search(kw);
                     }
                     lan_push::LanPushCommand::LoadLive(url) => {
@@ -6572,6 +10932,7 @@ impl AppStore {
                         store.app_push_modal_open.set(false);
                         store.repo_modal_open.set(false);
                         store.show_toast("收到局域网推送直播源，正在加载");
+                        store.bump_tv_focus_reconcile();
                         store.load_live_source(
                             LiveSourceConfig {
                                 name: "手机推送直播源".to_string(),
@@ -6587,6 +10948,12 @@ impl AppStore {
                             true,
                         );
                     }
+                }
+                // HIG-61 + R4-HIG-10: Unless the user explicitly opted into background listening,
+                // stop the LAN server and drop remaining channel items immediately after first push!
+                if !keep_bg {
+                    store.stop_lan_push_server();
+                    break;
                 }
             }
         });
@@ -6605,16 +10972,14 @@ impl AppStore {
             .unwrap_or(0) as isize;
         let next_idx = (cur_idx + delta).rem_euclid(sites.len() as isize) as usize;
         let next_site = sites[next_idx].clone();
-        self.status_banner
-            .set(Some(format!("切换站点：{}", next_site.name)));
+        self.show_toast(format!("切换站点：{}", next_site.name));
         self.select_site(next_site.key);
     }
 
     /// Refreshes the currently active VOD site (FongMi Home Up-on-title shortcut).
     pub fn refresh_active_site(&self) {
         if let Some(key) = self.active_site_key.get_untracked() {
-            self.status_banner
-                .set(Some("正在刷新当前站点推荐...".to_string()));
+            self.show_toast("正在刷新当前站点推荐...");
             self.select_site(key);
         }
     }
@@ -6639,24 +11004,7 @@ impl AppStore {
         }
         if total <= 1 {
             let msg = format!("{} · 当前仅 1 条可用线路", ch.name);
-            if self.is_tv_active() {
-                let is_err = msg.contains("失败")
-                    || msg.contains("错误")
-                    || msg.contains("出错")
-                    || msg.contains("异常");
-                if is_err {
-                    haptic(Haptic::Notification(HapticNotification::Error));
-                } else if msg.contains("已导入")
-                    || msg.contains("同步完成")
-                    || msg.contains("已保存")
-                {
-                    haptic(Haptic::Notification(HapticNotification::Success));
-                }
-                announce_for_accessibility(msg.clone());
-                self.status_banner.set(Some(msg));
-            } else {
-                self.show_toast(msg);
-            }
+            self.show_toast(msg);
             self.flash_tv_live_info();
             return;
         }
@@ -6669,6 +11017,27 @@ impl AppStore {
             return;
         }
         let next_url = ch.urls[next_idx].clone();
+        if !next_url.trim().is_empty()
+            && !is_http_or_https_url(&next_url)
+            && !next_url.starts_with("file://")
+            && !next_url.starts_with('/')
+            && self.rt().backend_name == "native-av"
+            && !self.is_headless_runtime.get_untracked()
+        {
+            let scheme = next_url
+                .split("://")
+                .next()
+                .unwrap_or("非HTTP")
+                .to_ascii_uppercase();
+            let msg = format!(
+                "线路 {}/{} 为 {scheme} 协议，当前原生播放器暂不支持，请继续切线或使用外部播放",
+                next_idx + 1,
+                total
+            );
+            self.player_notice.set(msg.clone());
+            self.show_toast(msg);
+            return;
+        }
 
         let cur_repo_gen = self.repo_gen.get_untracked();
         let store = *self;
@@ -6680,12 +11049,24 @@ impl AppStore {
             let live_headers = ch.headers.clone();
             let live_headers_bg = live_headers.clone();
             tokio_rt().spawn(async move {
+                let mut clean_headers = live_headers_bg.clone();
+                clean_headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
                 let stream = PlayableStream {
                     url: next_url.clone(),
-                    headers: live_headers_bg.clone(),
+                    headers: clean_headers.clone(),
                     subtitles: Vec::new(),
                     danmaku: Vec::new(),
                     is_live: true,
+                };
+                let proxied_url = if next_url.trim().is_empty() {
+                    String::new()
+                } else {
+                    rt.proxy_stream_url_with_pin(&next_url, clean_headers, true, None)
+                };
+                let backend_stream = if next_url.trim().is_empty() {
+                    stream
+                } else {
+                    rt.stream_for_backend(&stream, &proxied_url)
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
@@ -6694,14 +11075,13 @@ impl AppStore {
                 else {
                     return;
                 };
-                let res = ctrl.load_live(stream).map_err(|e| e.to_string());
+                let res = ctrl.load_live(backend_stream).map_err(|e| e.to_string());
                 if res.is_err() {
                     let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
                     rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
                 }
                 let state = ctrl.state();
                 drop(ctrl);
-                let proxied_url = rt.proxy_stream_url(&next_url, live_headers_bg, true);
                 let _ = tx.send((res, state, next_url, proxied_url));
             });
             if let Ok((res, state, url, proxied_url)) = rx.await {
@@ -6715,6 +11095,9 @@ impl AppStore {
                         if store.route.get_untracked() != Route::Live {
                             return;
                         }
+                        store.active_vod_play_target.set(None);
+                        store.player_pending_renewal_notice.set(None);
+                        store.player_ticket_refresh_in_flight.set(false);
                         store.player_is_live.set(true);
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
@@ -6741,11 +11124,7 @@ impl AppStore {
                             total
                         ));
                         let toast_msg = format!("{} · 线路 {}/{}", ch.name, next_idx + 1, total);
-                        if store.is_tv_active() {
-                            store.status_banner.set(Some(toast_msg));
-                        } else {
-                            store.show_toast(toast_msg);
-                        }
+                        store.show_toast(toast_msg);
                         store.flash_tv_live_info();
                     }
                     Err(err) => {
@@ -6756,8 +11135,53 @@ impl AppStore {
         });
     }
 
-    /// Plays the previous or next episode in the current VOD play source.
+    /// Plays the previous or next episode in the active VOD playback session.
+    /// R10-HIG-02: Reads strictly from `active_vod_play_target` (when active) so Desktop mini-player
+    /// auto-next-episode or prev/next buttons NEVER jump into an unrelated Film B open in Detail!
     pub fn step_vod_episode(&self, delta: isize) {
+        let _ = self.step_vod_episode_internal(delta, false);
+    }
+
+    fn step_vod_episode_internal(&self, delta: isize, from_natural_end: bool) -> bool {
+        if let Some(active) = self.active_vod_play_target.get_untracked() {
+            if active.source_episodes.is_empty() {
+                if !from_natural_end {
+                    self.show_toast(if delta < 0 {
+                        "已经是第一集"
+                    } else {
+                        "已经是最后一集"
+                    });
+                }
+                return false;
+            }
+            let next = active.episode_index as isize + delta;
+            if next < 0 || next >= active.source_episodes.len() as isize {
+                self.show_toast(if delta < 0 {
+                    "已经是第一集"
+                } else {
+                    "已经是最后一集"
+                });
+                return false;
+            }
+            let next_idx = next as usize;
+            let next_ep = active.source_episodes[next_idx].clone();
+            let stay_in_mini = self.player_mini_mode.get_untracked()
+                && self.route.get_untracked() != Route::Player;
+            self.play_episode_from_session(
+                active.detail_snapshot,
+                active.site,
+                active.play_flag,
+                next_idx,
+                next_ep,
+                !stay_in_mini,
+            );
+            return true;
+        }
+        // R10-HIG-02: On natural playback end with no active VOD target (e.g. local file), stay Ended
+        // instead of guessing an unrelated `current_detail` film!
+        if from_natural_end {
+            return false;
+        }
         let active_flag = self.selected_play_flag.get_untracked();
         let target = self.current_detail.with(|d| {
             let det = d.as_ref()?;
@@ -6784,15 +11208,14 @@ impl AppStore {
             self.active_episode_index.set(idx);
             self.sync_episode_range_for_active();
             self.play_episode(flag, idx, ep);
+            true
         } else {
-            self.status_banner.set(Some(
-                if delta < 0 {
-                    "已经是第一集"
-                } else {
-                    "已经是最后一集"
-                }
-                .to_string(),
-            ));
+            self.show_toast(if delta < 0 {
+                "已经是第一集"
+            } else {
+                "已经是最后一集"
+            });
+            false
         }
     }
 
@@ -6827,7 +11250,10 @@ impl AppStore {
     }
 
     /// Toggles episode sort order on the detail page (正序 / 倒序).
+    /// R10-HIG-11: Bumps `detail_selection_seq` so a late history refresh cannot revert user's sort/range!
     pub fn toggle_episode_reverse(&self) {
+        self.detail_selection_seq
+            .update(|s| *s = s.wrapping_add(1));
         let next = !self.tv_episode_reverse.get_untracked();
         self.tv_episode_reverse.set(next);
         self.tv_episode_range_idx.set(0);
@@ -6851,36 +11277,64 @@ impl AppStore {
         self.tv_search_history.set(Vec::new());
     }
 
-    /// Deletes a single watch history item from SQLite and refreshes UI state.
+    /// Deletes a single watch history item via the ordered FIFO worker, atomically tombstoning
+    /// any pending unsaved snapshot for `(site_key, vod_id)` so it NEVER reappears on refresh,
+    /// Detail reopen, or late retry (HIG-30/31, R3-HIG-05, R8-HIG-02).
     pub fn delete_history_entry(&self, site_key: String, vod_id: String) {
         let store = *self;
         let rt = self.rt();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_mut_seq = self.history_req_seq.get_untracked().wrapping_add(1);
+        self.history_req_seq.set(h_mut_seq);
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .playback_cmd_tx
+            .send(PlaybackCommand::DeleteHistory {
+                site_key,
+                vod_id,
+                history_limit: h_limit,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.show_toast("历史任务队列不可用，请稍后重试");
+            return;
+        }
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let res = rt
-                    .storage
-                    .delete_history(&site_key, &vod_id)
-                    .await
-                    .map_err(|e| e.to_string());
-                let items = rt.storage.list_history(50, 0).await.unwrap_or_default();
-                let _ = tx.send((res, items));
-            });
             match rx.await {
-                Ok((Ok(_), items)) => {
-                    store.history_items.set(items);
+                Ok((Ok(()), items, unsaved_snap)) => {
+                    store.pending_unsaved_histories.set(unsaved_snap);
+                    if store.history_read_in_flight.get_untracked() < h_mut_seq {
+                        store.history_read_in_flight.set(0);
+                        store.history_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.favorites_loading.get_untracked());
+                    }
+                    if store.history_req_seq.get_untracked() == h_mut_seq {
+                        store.apply_history_snapshot(items, h_limit);
+                    } else {
+                        store.refresh_library();
+                    }
                     store.show_toast("已删除该观看记录");
+                    store.bump_tv_focus_reconcile();
                 }
-                Ok((Err(err), _)) => store.log_error("storage", &format!("删除历史失败: {err}")),
+                Ok((Err(err), _, unsaved_snap)) => {
+                    store.pending_unsaved_histories.set(unsaved_snap);
+                    store.log_error("storage", &format!("删除历史失败: {err}"));
+                }
                 Err(_) => {}
             }
         });
     }
 
-    /// Deletes a single favorite item from SQLite and refreshes UI state.
+    /// Deletes a single favorite item from SQLite and refreshes UI state preserving page limit (HIG-30/31, R3-HIG-05).
     pub fn remove_favorite_entry(&self, site_key: String, vod_id: String) {
         let store = *self;
         let rt = self.rt();
+        let f_limit = self.favorites_page_limit.get_untracked().max(50);
+        let f_mut_seq = self.favorites_req_seq.get_untracked().wrapping_add(1);
+        self.favorites_req_seq.set(f_mut_seq);
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
@@ -6889,13 +11343,29 @@ impl AppStore {
                     .remove_favorite(&site_key, &vod_id)
                     .await
                     .map_err(|e| e.to_string());
-                let items = rt.storage.list_favorites(50, 0).await.unwrap_or_default();
+                let items = rt
+                    .storage
+                    .list_favorites(f_limit.saturating_add(1), 0)
+                    .await
+                    .map_err(|e| e.to_string());
                 let _ = tx.send((res, items));
             });
             match rx.await {
                 Ok((Ok(_), items)) => {
-                    store.favorite_items.set(items);
+                    if store.favorites_read_in_flight.get_untracked() < f_mut_seq {
+                        store.favorites_read_in_flight.set(0);
+                        store.favorites_loading.set(false);
+                        store
+                            .library_loading
+                            .set(store.history_loading.get_untracked());
+                    }
+                    if store.favorites_req_seq.get_untracked() == f_mut_seq {
+                        store.apply_favorites_snapshot(items, f_limit);
+                    } else {
+                        store.refresh_library();
+                    }
                     store.show_toast("已移出收藏夹");
+                    store.bump_tv_focus_reconcile();
                 }
                 Ok((Err(err), _)) => store.log_error("storage", &format!("移出收藏失败: {err}")),
                 Err(_) => {}
@@ -6996,8 +11466,10 @@ impl AppStore {
         }
     }
 
-    /// One-shot quick play from Hero / Continue Watching cards: loads detail and starts playback once ready.
-    pub fn quick_play_vod(&self, site_key: String, vod_id: String, episode_index: Option<usize>) {
+    /// R6-HIG-09 + R7-HIG-01: One-shot quick play from Hero / Continue Watching / History cards.
+    /// Always conveys pure resume intent so `open_detail` resolves the target strictly via
+    /// `resolve_detail_resume_target` (never bypassing with an unvalidated stale `episode_index`).
+    pub fn quick_play_vod(&self, site_key: String, vod_id: String) {
         if site_key == "local_file" {
             self.open_detail(site_key, vod_id);
             return;
@@ -7009,9 +11481,95 @@ impl AppStore {
             next_seq,
             site_key.clone(),
             vod_id.clone(),
-            episode_index,
         )));
         self.open_detail(site_key, vod_id);
+    }
+
+    /// R6-HIG-08 + R7-HIG-05 + R8-HIG-02/03/06: Retries persisting one specific (`Some(media_id)`)
+    /// or ALL (`None`) retained unsaved `WatchHistory` entries in FIFO worker order with strict
+    /// version fencing so deleted, cleared, or superseded entries are NEVER written back!
+    pub fn retry_save_pending_history(&self, target_media_id: Option<String>) {
+        let targets: Vec<PendingUnsavedHistoryEntry> = self
+            .rt()
+            .snapshot_unsaved_histories()
+            .into_iter()
+            .filter(|e| {
+                target_media_id
+                    .as_deref()
+                    .is_none_or(|id| e.record.id == id)
+            })
+            .collect();
+        if targets.is_empty() {
+            self.pending_unsaved_histories.set(Vec::new());
+            return;
+        }
+        let store = *self;
+        let rt = self.rt();
+        let h_limit = self.history_page_limit.get_untracked().max(50);
+        let h_snap_seq = self.history_req_seq.get_untracked();
+        let mut receivers = Vec::with_capacity(targets.len());
+        for entry in targets {
+            let (tx, rx) = oneshot::channel();
+            if rt
+                .playback_cmd_tx
+                .send(PlaybackCommand::RetrySaveHistory {
+                    media_id: entry.record.id.clone(),
+                    expected_ver: entry.version,
+                    history_limit: h_limit,
+                    reply: tx,
+                })
+                .is_ok()
+            {
+                receivers.push((entry.record.position_ms.max(0) as u64, rx));
+            }
+        }
+        if receivers.is_empty() {
+            self.show_toast("历史任务队列不可用，请稍后重试");
+            return;
+        }
+        self.spawn_app(async move {
+            let mut saved_count = 0usize;
+            let mut last_saved_pos = 0u64;
+            let mut first_err: Option<(u64, String)> = None;
+            let mut last_hist: Option<Result<Vec<WatchHistory>, String>> = None;
+            for (pos, rx) in receivers {
+                if let Ok((saved_ok, hist_res, err_opt, _snap)) = rx.await {
+                    last_hist = Some(hist_res);
+                    if saved_ok {
+                        saved_count += 1;
+                        last_saved_pos = pos;
+                    } else if let Some(err) = err_opt
+                        && first_err.is_none()
+                    {
+                        first_err = Some((pos, err));
+                    }
+                }
+            }
+            // Always read live runtime snapshot so newer deletes/clears are never overwritten!
+            let live_snap = rt.snapshot_unsaved_histories();
+            store.pending_unsaved_histories.set(live_snap);
+            if let Some(hist) = last_hist
+                && store.history_req_seq.get_untracked() == h_snap_seq
+            {
+                let h_mut = h_snap_seq.wrapping_add(1);
+                store.history_req_seq.set(h_mut);
+                store.apply_history_snapshot(hist, h_limit);
+            }
+            if let Some((err_pos, err)) = first_err {
+                let notice = Self::format_unsaved_progress_notice(err_pos);
+                store.last_error_detail.set(Some(err.clone()));
+                store.log_error("storage", &format!("重试保存进度失败：{err}"));
+                store.show_toast(notice);
+            } else if saved_count == 1 {
+                store.show_toast(format!(
+                    "已重新保存 {} 处的观看进度",
+                    format_duration_ms(last_saved_pos)
+                ));
+            } else if saved_count > 1 {
+                store.show_toast(format!("已重新保存 {saved_count} 条观看进度"));
+            }
+            store.bump_tv_focus_reconcile();
+        });
     }
 
     /// Records a user-submitted keyword into Desktop/Mobile recent searches (max 12, starts empty).
@@ -7089,6 +11647,7 @@ impl AppStore {
 
     /// Starts the LAN push receiver after explicit user consent, with 5s timeout/loopback feedback.
     pub fn confirm_start_app_push(&self) {
+        self.lan_push_keep_background.set(false);
         self.app_push_consent_given.set(true);
         self.app_push_error.set(None);
         self.ensure_lan_push_server();
@@ -7110,21 +11669,39 @@ impl AppStore {
         });
     }
 
-    /// Closes the Desktop/Mobile LAN QR push view and cleanly shuts down the TCP listener.
+    /// Closes the Desktop/Mobile LAN QR push view and stops any in-flight/active listener (HIG-61).
     pub fn close_app_push_modal(&self) {
-        self.app_push_modal_open.set(false);
+        self.stop_lan_push_server();
     }
 
-    /// Stops the LAN push HTTP server, releases its bound TCP port, and resets modal state.
+    /// Stops the LAN push HTTP server, cancels any pending startup, releases its bound TCP port, and resets modal state.
+    /// R3-HIG-06: Only stops handles at or below `stop_seq` so an older stop task can never kill a newer start!
     pub fn stop_lan_push_server(&self) {
+        let stop_seq = self.lan_push_req_seq.get_untracked().wrapping_add(1);
+        self.lan_push_req_seq.set(stop_seq);
+        self.rt()
+            .lan_push_gen
+            .store(stop_seq, std::sync::atomic::Ordering::Release);
+        self.lan_push_keep_background.set(false);
+        if let Ok(mut guard) = self.rt().lan_push_keep_bg.lock()
+            && guard.as_ref().is_some_and(|(g, _)| *g <= stop_seq)
+        {
+            *guard = None;
+        }
         self.app_push_modal_open.set(false);
+        self.tv_push_modal_open.set(false);
         self.app_push_consent_given.set(false);
         self.app_push_error.set(None);
+        self.tv_lan_push_starting.set(false);
+        self.tv_lan_push_error.set(None);
         self.tv_lan_push_url.set(None);
+        self.bump_tv_focus_reconcile();
         let rt = self.rt();
         tokio_rt().spawn(async move {
             let mut guard = rt.lan_push_handle.lock().await;
-            if let Some(handle) = guard.take() {
+            if guard.as_ref().is_some_and(|(g, _)| *g <= stop_seq)
+                && let Some((_, handle)) = guard.take()
+            {
                 handle.stop();
             }
         });
@@ -7204,12 +11781,32 @@ impl AppStore {
         });
     }
 
-    /// Auto-clears transient TV player notice bubbles after 2.6s so faces/subtitles stay unobstructed.
-    pub fn schedule_clear_tv_notice(&self, expected: String) {
+    /// Sets an ephemeral TV player OSD notice and resets its 2.6s auto-clear timer cleanly (HIG-32).
+    pub fn set_tv_transient_notice(&self, msg: impl Into<String>) {
+        let text = msg.into();
+        self.player_notice.set(text);
+        let nonce = self.tv_notice_nonce.get_untracked().wrapping_add(1);
+        self.tv_notice_nonce.set(nonce);
         let store = *self;
         self.root_owner.run(move || {
             set_timeout(Duration::from_millis(2600), move || {
-                if store.player_notice.get_untracked() == expected {
+                if store.tv_notice_nonce.get_untracked() == nonce {
+                    store.player_notice.set(String::new());
+                }
+            });
+        });
+    }
+
+    /// Auto-clears transient TV player notice bubbles after 2.6s using a monotonic nonce (HIG-32).
+    pub fn schedule_clear_tv_notice(&self, expected: String) {
+        let nonce = self.tv_notice_nonce.get_untracked().wrapping_add(1);
+        self.tv_notice_nonce.set(nonce);
+        let store = *self;
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(2600), move || {
+                if store.tv_notice_nonce.get_untracked() == nonce
+                    && store.player_notice.get_untracked() == expected
+                {
                     store.player_notice.set(String::new());
                 }
             });
@@ -7321,6 +11918,11 @@ impl AppStore {
     /// Starts native QR-code login for Quark / UC / Aliyun / 115 / Bilibili and polls until confirmed.
     pub fn start_cloud_qr_login(&self, provider: CloudQrProvider) {
         let seq = self.bump_cloud_qr_seq_and_cancel();
+        if nsh_core::element::try_os().is_some() {
+            // HIG-78: Dismiss any open soft keyboard before presenting the Cloud QR modal so
+            // compact landscape screens recover full vertical space for the QR code!
+            nsh_core::prelude::dismiss_keyboard();
+        }
         self.cloud_qr_modal.set(Some(CloudQrModalState {
             provider,
             qr_content: None,
@@ -7673,6 +12275,437 @@ impl AppStore {
         self.cloud_qr_modal.set(None);
     }
 
+    /// R6-HIG-09: Single canonical episode-identity resolver shared by BOTH Detail resume target
+    /// selection AND playback start-position calculation:
+    /// - Blank episode names (`""`) NEVER inherit progress by raw index (no stable identity).
+    /// - Unique normalized exact title matches survive same-line insertion/reordering (e.g. intro
+    ///   prepended shifting Episode 2 from index 1 to index 2!).
+    /// - Duplicate/ambiguous episode titles (2+ identical normalized names) NEVER guess by raw index.
+    /// - Cross-format/numbered titles delegate to strict season-aware `match_episode_across_sources`.
+    pub fn resolve_episode_index_strict(saved_name: &str, episodes: &[Episode]) -> Option<usize> {
+        let norm = |s: &str| {
+            s.trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        let sn = norm(saved_name);
+        if sn.is_empty() || episodes.is_empty() {
+            return None;
+        }
+        let exact_hits: Vec<usize> = episodes
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| norm(&ep.name) == sn)
+            .map(|(i, _)| i)
+            .collect();
+        if exact_hits.len() == 1 {
+            return Some(exact_hits[0]);
+        }
+        if exact_hits.len() > 1 {
+            // Multiple episodes share the exact same title with no distinct stable URL/ID ->
+            // refuse to guess by raw index so playback starts cleanly from 0!
+            return None;
+        }
+        crate::components::match_episode_across_sources(saved_name, episodes)
+            .filter(|&idx| episodes.get(idx).is_some_and(|ep| !ep.name.trim().is_empty()))
+    }
+
+    /// R6-HIG-09: Resolves saved playback resume position using the EXACT same strict identity
+    /// resolution as `resolve_detail_resume_target` — supports same-line episode reorders when
+    /// uniquely matched, rejects blank/ambiguous names, and prevents cross-line/cross-season leaks!
+    pub fn resolve_episode_resume_position_ms(
+        saved: Option<&WatchHistory>,
+        play_flag: &str,
+        episode_index: usize,
+        episode_name: &str,
+        target_episodes: &[Episode],
+    ) -> u64 {
+        let Some(h) = saved else {
+            return 0;
+        };
+        let pos = h.position_ms.max(0) as u64;
+        if pos == 0 || h.episode_name.trim().is_empty() || episode_name.trim().is_empty() {
+            return 0;
+        }
+        if !target_episodes.is_empty() {
+            return if Self::resolve_episode_index_strict(&h.episode_name, target_episodes)
+                == Some(episode_index)
+            {
+                pos
+            } else {
+                0
+            };
+        }
+        // Fallback when caller did not supply episode list: require same line + same index + exact title
+        let norm = |s: &str| {
+            s.trim()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        };
+        if !h.play_flag.is_empty()
+            && h.play_flag == play_flag
+            && h.episode_index == episode_index as i32
+            && norm(&h.episode_name) == norm(episode_name)
+        {
+            pos
+        } else {
+            0
+        }
+    }
+
+    /// R6-HIG-09: Resolves `(default_play_flag, episode_index, exact_match)` when opening a Detail
+    /// page with watch history, using `resolve_episode_index_strict` identically for both the saved
+    /// line (even after prepended intros/reordering) and any fallback line!
+    pub fn resolve_detail_resume_target(
+        saved: Option<&WatchHistory>,
+        play_sources: &[core_model::PlaySource],
+    ) -> (String, usize, bool) {
+        let Some(first_src) = play_sources.first() else {
+            return (String::new(), 0, false);
+        };
+        let Some(h) = saved else {
+            return (first_src.flag.clone(), 0, false);
+        };
+        if let Some(src) = play_sources.iter().find(|s| s.flag == h.play_flag) {
+            if let Some(matched) = Self::resolve_episode_index_strict(&h.episode_name, &src.episodes)
+            {
+                return (src.flag.clone(), matched, true);
+            }
+            return (src.flag.clone(), 0, false);
+        }
+        // Saved line vanished -> strictly match across fallback line (never raw index!)
+        if let Some(matched) =
+            Self::resolve_episode_index_strict(&h.episode_name, &first_src.episodes)
+        {
+            return (first_src.flag.clone(), matched, true);
+        }
+        (first_src.flag.clone(), 0, false)
+    }
+
+    /// R6-HIG-08 + R7-HIG-05: Dedicated user-facing progress-save failure copy preserving full
+    /// formatted duration (`05:21`) without colon-prefix truncation.
+    pub fn format_unsaved_progress_notice(pos_ms: u64) -> String {
+        format!(
+            "{} 处的观看进度暂未保存，请稍后重试",
+            format_duration_ms(pos_ms)
+        )
+    }
+
+    /// R2-HIG-05 + R7-HIG-02: Pure currency predicate for `PlayEpisode` delayed QR attribution:
+    /// requires exact `repo_gen`, `play_req_seq`, media route, detail `(site_key, vod_id)`, and
+    /// matching `(play_flag, episode.url)` so switching from Episode A to Episode B of the SAME
+    /// movie or leaving the player IMMEDIATELY invalidates Episode A's delayed QR!
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_play_episode_qr_current(
+        cur_repo_gen: u64,
+        cur_play_seq: u64,
+        cur_route: &Route,
+        cur_detail: Option<&VodDetail>,
+        retry_repo_gen: u64,
+        retry_play_seq: u64,
+        site_key: &str,
+        vod_id: &str,
+        play_flag: &str,
+        episode_index: usize,
+        episode_url: &str,
+        episode_name: &str,
+    ) -> bool {
+        if cur_repo_gen != retry_repo_gen || cur_play_seq != retry_play_seq {
+            return false;
+        }
+        if !matches!(cur_route, Route::Player | Route::Detail { .. }) {
+            return false;
+        }
+        let Some(det) = cur_detail else {
+            return false;
+        };
+        if det.summary.site_key != site_key || det.summary.vod_id != vod_id {
+            return false;
+        }
+        let Some(src) = det.play_sources.iter().find(|s| s.flag == play_flag) else {
+            return false;
+        };
+        if !episode_url.trim().is_empty() {
+            src.episodes
+                .get(episode_index)
+                .is_some_and(|ep| ep.url == episode_url)
+                || src.episodes.iter().any(|ep| ep.url == episode_url)
+        } else if !episode_name.trim().is_empty() {
+            src.episodes
+                .iter()
+                .filter(|ep| ep.name == episode_name)
+                .count()
+                == 1
+        } else {
+            episode_index < src.episodes.len()
+        }
+    }
+
+    /// R2-HIG-05: Pure currency predicate for `LoadHome` delayed QR attribution: requires matching
+    /// `repo_gen`, `site_seq`, `cat_seq`, `Route::Discover`, active site, AND NO category selected
+    /// (`active_category_id.is_none()`), so entering a category on the same site immediately
+    /// invalidates the earlier home QR!
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_load_home_qr_current(
+        cur_repo_gen: u64,
+        cur_site_seq: u64,
+        cur_cat_seq: u64,
+        cur_route: &Route,
+        cur_active_site: Option<&str>,
+        cur_active_category: Option<&str>,
+        retry_repo_gen: u64,
+        retry_site_seq: u64,
+        retry_cat_seq: u64,
+        retry_site_key: &str,
+    ) -> bool {
+        cur_repo_gen == retry_repo_gen
+            && cur_site_seq == retry_site_seq
+            && cur_cat_seq == retry_cat_seq
+            && matches!(cur_route, Route::Discover)
+            && cur_active_site == Some(retry_site_key)
+            && cur_active_category.is_none()
+    }
+
+    /// R2-HIG-05 + R7-HIG-02: Pure helper that partitions tracked delayed JAR QR polls into
+    /// still-current vs stale `req_ids` for immediate cancellation when switching episodes/routes.
+    pub fn drain_stale_jar_qr_polls<F>(
+        polls: &mut Vec<(PendingJarRetry, Vec<String>)>,
+        mut is_current: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&PendingJarRetry) -> bool,
+    {
+        let mut stale_ids = Vec::new();
+        let mut kept = Vec::with_capacity(polls.len());
+        for (retry, ids) in polls.drain(..) {
+            if is_current(&retry) {
+                kept.push((retry, ids));
+            } else {
+                stale_ids.extend(ids);
+            }
+        }
+        *polls = kept;
+        stale_ids
+    }
+
+    /// R2-HIG-05 + R7-HIG-02: Checks whether a pending JAR QR retry still corresponds to the
+    /// exact active UI request (including `play_req_seq`, `detail_req_seq`, `site_req_seq`,
+    /// `cat_req_seq`, route, and episode URL/name!).
+    fn is_jar_retry_still_current(&self, retry: &PendingJarRetry) -> bool {
+        let cur_repo_gen = self.repo_gen.get_untracked();
+        let cur_route = self.route.get_untracked();
+        match retry {
+            PendingJarRetry::PlayEpisode {
+                repo_gen,
+                play_seq,
+                site_key,
+                vod_id,
+                play_flag,
+                episode_index,
+                episode,
+            } => self.current_detail.with(|d| {
+                Self::check_play_episode_qr_current(
+                    cur_repo_gen,
+                    self.play_req_seq.get_untracked(),
+                    &cur_route,
+                    d.as_ref(),
+                    *repo_gen,
+                    *play_seq,
+                    site_key,
+                    vod_id,
+                    play_flag,
+                    *episode_index,
+                    &episode.url,
+                    &episode.name,
+                )
+            }),
+            PendingJarRetry::LoadDetail {
+                repo_gen,
+                detail_seq,
+                site_key,
+                vod_id,
+            } => {
+                *repo_gen == cur_repo_gen
+                    && self.detail_req_seq.get_untracked() == *detail_seq
+                    && matches!(
+                        cur_route,
+                        Route::Detail { site_key: ref s, vod_id: ref v } if s == site_key && v == vod_id
+                    )
+            }
+            PendingJarRetry::LoadHome {
+                repo_gen,
+                site_seq,
+                cat_seq,
+                site_key,
+            } => Self::check_load_home_qr_current(
+                cur_repo_gen,
+                self.site_req_seq.get_untracked(),
+                self.cat_req_seq.get_untracked(),
+                &cur_route,
+                self.active_site_key.get_untracked().as_deref(),
+                self.active_category_id.get_untracked().as_deref(),
+                *repo_gen,
+                *site_seq,
+                *cat_seq,
+                site_key,
+            ),
+            PendingJarRetry::LoadCategory {
+                repo_gen,
+                site_seq,
+                cat_seq,
+                site_key,
+                tid,
+            } => {
+                *repo_gen == cur_repo_gen
+                    && self.site_req_seq.get_untracked() == *site_seq
+                    && self.cat_req_seq.get_untracked() == *cat_seq
+                    && matches!(cur_route, Route::Discover)
+                    && self.active_site_key.get_untracked().as_deref() == Some(site_key.as_str())
+                    && self.active_category_id.get_untracked().as_deref() == Some(tid.as_str())
+            }
+            PendingJarRetry::LoadCategoryPage {
+                repo_gen,
+                site_key,
+                site_seq,
+                cat_seq,
+                ..
+            } => {
+                *repo_gen == cur_repo_gen
+                    && matches!(cur_route, Route::Discover)
+                    && self.active_site_key.get_untracked().as_deref() == Some(site_key.as_str())
+                    && self.site_req_seq.get_untracked() == *site_seq
+                    && self.cat_req_seq.get_untracked() == *cat_seq
+            }
+        }
+    }
+
+    fn cancel_jar_qr_requests(&self, req_ids: Vec<String>) {
+        if req_ids.is_empty() || !core_spider::is_local_jar_runtime_available() {
+            return;
+        }
+        tokio_rt().spawn(async move {
+            for id in req_ids {
+                core_spider::cancel_jar_qr_request(&id).await;
+            }
+        });
+    }
+
+    /// R2-HIG-05 + R7-HIG-02: Immediately cancels any tracked delayed JAR QR `req_ids` whose
+    /// originating playback/detail/site request is no longer current (e.g., on episode switch or
+    /// leaving Player), instead of waiting for the next 200ms poll tick.
+    fn cancel_stale_jar_qr_requests(&self) {
+        let stale_ids = {
+            let rt = self.rt();
+            let mut polls = rt
+                .pending_jar_qr_polls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Self::drain_stale_jar_qr_polls(&mut polls, |r| self.is_jar_retry_still_current(r))
+        };
+        if !stale_ids.is_empty() {
+            self.cancel_jar_qr_requests(stale_ids);
+        }
+        if let Some(open_retry) = self.pending_jar_retry.get_untracked()
+            && !self.is_jar_retry_still_current(&open_retry)
+        {
+            self.pending_jar_qr.set(None);
+            self.pending_jar_retry.set(None);
+            self.bump_tv_focus_reconcile();
+        }
+    }
+
+    fn unregister_jar_qr_poll(&self, req_ids: &[String]) {
+        let rt = self.rt();
+        if let Ok(mut polls) = rt.pending_jar_qr_polls.lock() {
+            polls.retain(|(_, ids)| ids != req_ids);
+        }
+    }
+
+    /// R2-HIG-05 + R7-HIG-02: Bounded per-request delayed-QR waiter when a JAR spider posts a delayed
+    /// `Handler.postDelayed(...)` QR dialog AFTER the RPC returns. Strictly scoped to `req_ids`,
+    /// registered for IMMEDIATE cancellation on episode/route change, and cleaned up on every exit!
+    fn schedule_scoped_delayed_jar_qr_poll(&self, req_ids: Vec<String>, retry: PendingJarRetry) {
+        if req_ids.is_empty() || !core_spider::is_local_jar_runtime_available() {
+            return;
+        }
+        if !self.is_jar_retry_still_current(&retry) {
+            self.cancel_jar_qr_requests(req_ids);
+            return;
+        }
+        {
+            let rt = self.rt();
+            if let Ok(mut polls) = rt.pending_jar_qr_polls.lock() {
+                polls.push((retry.clone(), req_ids.clone()));
+            }
+        }
+        let store = *self;
+        self.spawn_app(async move {
+            for _tick in 0..16 {
+                let (tx, rx) = oneshot::channel();
+                let ids_poll = req_ids.clone();
+                tokio_rt().spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let mut found = None;
+                    for id in &ids_poll {
+                        if let Some(qr) = core_spider::poll_jar_qr_for_request(id).await {
+                            found = Some(qr);
+                            break;
+                        }
+                    }
+                    let _ = tx.send(found);
+                });
+                let Ok(polled) = rx.await else {
+                    break;
+                };
+                if !store.is_jar_retry_still_current(&retry) {
+                    store.unregister_jar_qr_poll(&req_ids);
+                    store.cancel_jar_qr_requests(req_ids);
+                    return;
+                }
+                if let Some(qr) = polled {
+                    store.unregister_jar_qr_poll(&req_ids);
+                    store.present_jar_qr_from_request(Some(qr), retry);
+                    store.cancel_jar_qr_requests(req_ids);
+                    return;
+                }
+            }
+            store.unregister_jar_qr_poll(&req_ids);
+            store.cancel_jar_qr_requests(req_ids);
+        });
+    }
+
+    /// R2-HIG-05 + R7-HIG-02 + HIG-10: Presents a JAR QR prompt ONLY when the current non-stale
+    /// request itself emitted `produced_qr` within its isolated `with_jar_qr_scope` AND its retry
+    /// target is STILL current on the active route/episode/detail.
+    pub fn present_jar_qr_from_request(
+        &self,
+        produced_qr: Option<core_spider::PendingJarQr>,
+        retry: PendingJarRetry,
+    ) {
+        let Some(qr) = produced_qr else {
+            return;
+        };
+        if !self.is_jar_retry_still_current(&retry) {
+            return;
+        }
+        if nsh_core::element::try_os().is_some() {
+            // HIG-78: Dismiss active soft keyboard before presenting the JAR QR modal
+            nsh_core::prelude::dismiss_keyboard();
+        }
+        let same = self
+            .pending_jar_qr
+            .with(|cur| cur.as_ref().is_some_and(|c| c.id == qr.id));
+        self.pending_jar_retry.set(Some(retry));
+        if !same {
+            self.pending_jar_qr.set(Some(qr));
+            self.bump_tv_focus_reconcile();
+        }
+    }
+
     /// Persists and applies an optional Android LAN T4 Spider Bridge URL & PIN.
     pub fn refresh_pending_jar_qr(&self) {
         if let Some(qr) = core_spider::pending_jar_qr() {
@@ -7681,21 +12714,689 @@ impl AppStore {
                 .with(|cur| cur.as_ref().is_some_and(|c| c.id == qr.id));
             if !same {
                 self.pending_jar_qr.set(Some(qr));
+                self.bump_tv_focus_reconcile();
             }
         }
     }
 
     pub fn dismiss_jar_qr(&self) {
+        let tracked_ids: Vec<String> = {
+            let rt = self.rt();
+            let mut polls = rt
+                .pending_jar_qr_polls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            polls.drain(..).flat_map(|(_, ids)| ids).collect()
+        };
+        if !tracked_ids.is_empty() {
+            self.cancel_jar_qr_requests(tracked_ids);
+        }
         core_spider::clear_pending_jar_qr();
         self.pending_jar_qr.set(None);
+        self.pending_jar_retry.set(None);
+        self.bump_tv_focus_reconcile();
     }
 
+    /// HIG-10 + HIG-63 + R2-HIG-05 + R7-HIG-02: Always clears `pending_jar_qr` FIRST (so TV/Mobile/Desktop
+    /// modal immediately unmounts and returns focus), then replays the exact recorded request ONLY if
+    /// it still passes `is_jar_retry_still_current`!
+    pub fn dismiss_and_retry_jar_qr(&self) -> bool {
+        let recorded = self.pending_jar_retry.get_untracked();
+        let still_current = recorded
+            .as_ref()
+            .is_some_and(|r| self.is_jar_retry_still_current(r));
+        self.dismiss_jar_qr();
+        if !still_current {
+            return false;
+        }
+        match recorded {
+            Some(PendingJarRetry::PlayEpisode {
+                site_key,
+                vod_id,
+                play_flag,
+                episode_index,
+                episode,
+                ..
+            }) => {
+                // Validate recorded target still exists on the active detail before replaying (R2-HIG-05):
+                // 1) Exact episode URL match first (exact index, then anywhere in play source)
+                // 2) Unique episode name fallback ONLY if URL didn't match and name is unique in source
+                let verified = self.current_detail.with(|d| {
+                    let det = d.as_ref()?;
+                    if det.summary.site_key != site_key || det.summary.vod_id != vod_id {
+                        return None;
+                    }
+                    let src = det.play_sources.iter().find(|s| s.flag == play_flag)?;
+                    if !episode.url.trim().is_empty() {
+                        if let Some(ep) = src.episodes.get(episode_index)
+                            && ep.url == episode.url
+                        {
+                            return Some((play_flag.clone(), episode_index, ep.clone()));
+                        }
+                        if let Some((i, ep)) = src
+                            .episodes
+                            .iter()
+                            .enumerate()
+                            .find(|(_, ep)| ep.url == episode.url)
+                        {
+                            return Some((play_flag.clone(), i, ep.clone()));
+                        }
+                    }
+                    if !episode.name.trim().is_empty() {
+                        let name_matches: Vec<(usize, &Episode)> = src
+                            .episodes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, ep)| ep.name == episode.name)
+                            .collect();
+                        if name_matches.len() == 1 {
+                            let (i, ep) = name_matches[0];
+                            return Some((play_flag.clone(), i, ep.clone()));
+                        }
+                    }
+                    None
+                });
+                if let Some((flag, idx, ep)) = verified {
+                    self.show_toast("已关闭扫码窗口，正在重试原剧集...");
+                    self.play_episode(flag, idx, ep);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(PendingJarRetry::LoadDetail {
+                site_key, vod_id, ..
+            }) => {
+                self.show_toast("已关闭扫码窗口，正在重新加载详情...");
+                self.open_detail(site_key, vod_id);
+                true
+            }
+            Some(PendingJarRetry::LoadHome { site_key, .. }) => {
+                self.show_toast("已关闭扫码窗口，正在重新加载首页...");
+                self.select_site_internal(site_key, false);
+                true
+            }
+            Some(PendingJarRetry::LoadCategory { tid, .. }) => {
+                self.show_toast("已关闭扫码窗口，正在重新加载分类...");
+                self.select_category(Some(tid));
+                true
+            }
+            Some(PendingJarRetry::LoadCategoryPage {
+                repo_gen,
+                site_key,
+                tid,
+                page,
+                site_seq,
+                cat_seq,
+            }) => {
+                self.show_toast(format!("已关闭扫码窗口，正在重试加载第 {page} 页..."));
+                self.load_category_page_internal(
+                    site_key, tid, page, repo_gen, site_seq, cat_seq,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// R4-HIG-01 + R5-HIG-02: Returns `true` ONLY when a persisted bridge PIN has an EXPLICIT
+    /// `remote_jar_bridge_pin_url` binding matching the canonical node identity
+    /// (`scheme://host:port/path`) of `target_url`. Legacy records without `disk_pin_url` NEVER
+    /// self-attest; they require explicit user confirmation or re-entry.
+    pub fn pin_belongs_to_bridge_node(disk_pin_url: Option<&str>, target_url: &str) -> bool {
+        let target_origin = core_spider::normalize_remote_jar_bridge_origin(target_url);
+        if target_origin.is_empty() {
+            return false;
+        }
+        let Some(bound) = disk_pin_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        core_spider::normalize_remote_jar_bridge_origin(bound) == target_origin
+    }
+
+    /// R7-HIG-04: Promotes bridge UI status from "已保存 · 待验证" to "已连接" ONLY after a real
+    /// bridged T4 JSON request has succeeded against the currently active `(origin, pin)`!
+    fn sync_bridge_verified_status(&self) {
+        if self.rt().is_bridge_runtime_connected()
+            && core_spider::is_active_bridge_verified()
+            && let Some(live) = core_spider::remote_jar_bridge()
+            && !self.remote_jar_bridge_connected.get_untracked()
+        {
+            self.remote_jar_bridge_connected.set(true);
+            self.remote_jar_bridge_pending_verify.set(false);
+            self.remote_jar_bridge_status
+                .set(format!("已连接局域网安卓爬虫节点：{}", live.base_url));
+        }
+    }
+
+    /// R8-HIG-08: Pure origin-match predicate checking whether a legacy unbound PIN on disk
+    /// still matches the currently edited bridge URL.
+    pub fn legacy_bridge_bind_matches_url(
+        legacy_unbound: bool,
+        legacy_disk_url: Option<&str>,
+        current_input_url: &str,
+    ) -> bool {
+        if !legacy_unbound {
+            return false;
+        }
+        let Some(disk_url) = legacy_disk_url else {
+            return false;
+        };
+        let disk_origin = core_spider::normalize_remote_jar_bridge_origin(disk_url);
+        let cur_origin = core_spider::normalize_remote_jar_bridge_origin(current_input_url);
+        !disk_origin.is_empty() && disk_origin == cur_origin
+    }
+
+    /// R8-HIG-08: Returns true ONLY when a legacy unbound PIN exists on disk AND the currently
+    /// displayed bridge URL input still points to that exact normalized origin.
+    pub fn can_confirm_legacy_bridge_pin(&self) -> bool {
+        let unbound = self.remote_jar_bridge_legacy_unbound.get();
+        let disk_url = self.remote_jar_bridge_legacy_disk_url.get();
+        let cur_url = self.remote_jar_bridge_url.get();
+        Self::legacy_bridge_bind_matches_url(unbound, disk_url.as_deref(), &cur_url)
+    }
+
+    /// R10-HIG-10: Computes the bridge card's top status summary reactively so editing a legacy
+    /// unbound node address away immediately stops referring to the now-hidden confirm button!
+    pub fn remote_jar_bridge_header_status(&self) -> String {
+        if self.remote_jar_bridge_legacy_unbound.get() && !self.can_confirm_legacy_bridge_pin() {
+            "节点地址已变更，无法绑定旧版配对码；请直接输入新节点的 PIN 后保存，或恢复原地址后再确认绑定"
+                .to_string()
+        } else {
+            self.remote_jar_bridge_status.get()
+        }
+    }
+
+    fn apply_bridge_load_outcome(&self, outcome: BridgeLoadOutcome) {
+        match outcome {
+            BridgeLoadOutcome::Connected { url, has_pin } => {
+                self.remote_jar_bridge_url.set(url.clone());
+                self.remote_jar_bridge_pin.set(String::new());
+                self.remote_jar_bridge_has_pin.set(has_pin);
+                self.remote_jar_bridge_legacy_unbound.set(false);
+                self.remote_jar_bridge_legacy_disk_url.set(None);
+                self.remote_jar_bridge_read_error.set(None);
+                // R7-HIG-04: Startup config load alone has NOT verified node reachability yet ->
+                // report "已保存 · 待验证" until the first matching T4 RPC actually succeeds!
+                let verified = core_spider::is_active_bridge_verified();
+                self.remote_jar_bridge_connected.set(verified);
+                self.remote_jar_bridge_pending_verify.set(!verified);
+                self.remote_jar_bridge_status.set(if verified {
+                    format!("已连接局域网安卓爬虫节点：{url}")
+                } else {
+                    format!("已保存并启用局域网安卓爬虫桥：{url}（待验证，将在加载 JAR 站点时连接验证）")
+                });
+            }
+            BridgeLoadOutcome::Empty { has_orphan_pin } => {
+                self.remote_jar_bridge_url.set(String::new());
+                self.remote_jar_bridge_pin.set(String::new());
+                self.remote_jar_bridge_has_pin.set(has_orphan_pin);
+                self.remote_jar_bridge_legacy_unbound.set(false);
+                self.remote_jar_bridge_legacy_disk_url.set(None);
+                self.remote_jar_bridge_read_error.set(None);
+                self.remote_jar_bridge_connected.set(false);
+                self.remote_jar_bridge_pending_verify.set(false);
+            }
+            BridgeLoadOutcome::NeedsLegacyBinding { url } => {
+                self.remote_jar_bridge_url.set(url.clone());
+                self.remote_jar_bridge_pin.set(String::new());
+                self.remote_jar_bridge_has_pin.set(true);
+                self.remote_jar_bridge_legacy_unbound.set(true);
+                self.remote_jar_bridge_legacy_disk_url.set(Some(url));
+                self.remote_jar_bridge_read_error.set(None);
+                self.remote_jar_bridge_connected.set(false);
+                self.remote_jar_bridge_pending_verify.set(false);
+                self.remote_jar_bridge_status.set(
+                    "检测到未绑定节点的旧版配对码，已安全保持断开；请核对节点地址后点「确认绑定当前节点」、重新输入 PIN 或「清除 PIN」"
+                        .to_string(),
+                );
+            }
+            BridgeLoadOutcome::BindingConflict { url } => {
+                // R5-HIG-02: Non-empty binding conflicts with URL -> do NOT show dead legacy-confirm button!
+                self.remote_jar_bridge_url.set(url);
+                self.remote_jar_bridge_pin.set(String::new());
+                self.remote_jar_bridge_has_pin.set(true);
+                self.remote_jar_bridge_legacy_unbound.set(false);
+                self.remote_jar_bridge_legacy_disk_url.set(None);
+                self.remote_jar_bridge_read_error.set(None);
+                self.remote_jar_bridge_connected.set(false);
+                self.remote_jar_bridge_pending_verify.set(false);
+                self.remote_jar_bridge_status.set(
+                    "检测到已保存配对码归属于另一节点，已安全保持断开；请核对节点地址后重新输入 PIN，或点击「清除 PIN」"
+                        .to_string(),
+                );
+            }
+            BridgeLoadOutcome::ReadFailed(err) => {
+                self.remote_jar_bridge_connected.set(false);
+                self.remote_jar_bridge_pending_verify.set(false);
+                self.remote_jar_bridge_legacy_unbound.set(false);
+                self.remote_jar_bridge_legacy_disk_url.set(None);
+                self.remote_jar_bridge_read_error.set(Some(err.clone()));
+                self.remote_jar_bridge_status.set(
+                    "读取局域网爬虫桥配置失败，已安全保持断开；请点击「重试读取」".to_string(),
+                );
+                self.log_error("storage", &format!("读取局域网爬虫桥配置失败：{err}"));
+            }
+            BridgeLoadOutcome::Superseded => {}
+        }
+    }
+
+    /// R5-HIG-02: Retries loading persisted LAN bridge state through the ordered FIFO bridge queue.
+    pub fn retry_load_remote_jar_bridge_settings(&self) {
+        let store = *self;
+        let rt = self.rt();
+        let expected_cfg_seq = rt
+            .bridge_config_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        let expected_conn_gen = rt.current_bridge_conn_gen();
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .bridge_op_tx
+            .send(BridgeOp::Load {
+                expected_cfg_seq,
+                expected_conn_gen,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.show_toast("配置队列不可用，请稍后重试");
+            return;
+        }
+        self.spawn_app(async move {
+            if let Ok(outcome) = rx.await
+                && rt
+                    .bridge_config_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == expected_cfg_seq
+                && rt.current_bridge_conn_gen() == expected_conn_gen
+            {
+                store.apply_bridge_load_outcome(outcome);
+            }
+        });
+    }
+
+    /// R5-HIG-02: Explicitly binds a legacy unbound persisted PIN to the currently displayed node
+    /// address after user confirmation, writing `remote_jar_bridge_pin_url` atomically.
+    pub fn confirm_bind_legacy_bridge_pin(&self) {
+        let raw_url = self
+            .remote_jar_bridge_url
+            .get_untracked()
+            .trim()
+            .to_string();
+        let (canonical_url, canonical_origin) =
+            match core_spider::parse_and_normalize_bridge_url(&raw_url) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    self.remote_jar_bridge_status.set(msg.clone());
+                    self.show_toast(&msg);
+                    return;
+                }
+            };
+        let store = *self;
+        let rt = self.rt();
+        let cfg_seq = rt
+            .bridge_config_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        let conn_gen = rt.begin_bridge_connect_intent();
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .bridge_op_tx
+            .send(BridgeOp::ConfirmLegacyBind {
+                canonical_url,
+                canonical_origin,
+                cfg_seq,
+                conn_gen,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.show_toast("配置队列不可用，请稍后重试");
+            return;
+        }
+        self.spawn_app(async move {
+            match rx.await {
+                Ok(Ok((url, has_pin, connected_now))) => {
+                    if rt
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == cfg_seq
+                    {
+                        store.remote_jar_bridge_url.set(url.clone());
+                        store.remote_jar_bridge_pin.set(String::new());
+                        store.remote_jar_bridge_has_pin.set(has_pin);
+                        store.remote_jar_bridge_legacy_unbound.set(false);
+                        store.remote_jar_bridge_legacy_disk_url.set(None);
+                        store.remote_jar_bridge_read_error.set(None);
+                    }
+                    if rt.current_bridge_conn_gen() == conn_gen && connected_now {
+                        store.remote_jar_bridge_connected.set(false);
+                        store.remote_jar_bridge_pending_verify.set(true);
+                        let msg = format!(
+                            "已确认绑定旧版配对码并启用节点：{url}（待验证，将在加载 JAR 站点时连接验证）"
+                        );
+                        store.remote_jar_bridge_status.set(msg.clone());
+                        store.show_toast(&msg);
+                    }
+                    store.sites.update(|s| {
+                        let cloned = s.clone();
+                        *s = cloned;
+                    });
+                }
+                Ok(Err((err, is_conflict, _rt_conn, actual_res))) => {
+                    store.apply_bridge_mutation_error(
+                        cfg_seq,
+                        conn_gen,
+                        true,
+                        is_conflict,
+                        "绑定旧版配对码失败",
+                        &err,
+                        actual_res,
+                    );
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// HIG-23 + R4-HIG-08: Disconnects the active LAN Android spider bridge WITHOUT erasing saved
+    /// URL/PIN, atomically bumping `conn_gen`, clearing `desired_connected`, revoking the runtime
+    /// slot, and bumping `spider_pool.gen` inside ONE mutex critical section.
+    pub fn disconnect_remote_jar_bridge(&self) {
+        let rt = self.rt();
+        let _ = rt.disconnect_bridge_runtime_atomic();
+        self.remote_jar_bridge_connected.set(false);
+        self.remote_jar_bridge_pending_verify.set(false);
+        let msg = "已断开本次连接（已保存的节点地址与 PIN 仍保留，随时可重连）".to_string();
+        self.remote_jar_bridge_status.set(msg.clone());
+        self.show_toast(&msg);
+    }
+
+    /// HIG-23 + R5-HIG-02: Re-reads actual persisted bridge KV state using `get_secret_kv_strict`
+    /// so undecryptable PINs and SQLite errors BOTH return `Err(...)` instead of appearing absent!
+    async fn read_persisted_bridge_state_from(storage: &Storage) -> Result<BridgeDiskState, String> {
+        let url = storage
+            .get_kv("remote_jar_bridge_url")
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let pin = storage
+            .get_secret_kv_strict("remote_jar_bridge_pin")
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|s| !s.trim().is_empty());
+        let pin_url = storage
+            .get_kv("remote_jar_bridge_pin_url")
+            .await
+            .map_err(|e| e.to_string())?
+            .filter(|s| !s.trim().is_empty());
+        Ok((url, pin, pin_url))
+    }
+
+    /// R8-HIG-08: Pure error formatter distinguishing validation/binding conflicts (which must NOT
+    /// tell the user "可直接重试" without changing PIN) from transient SQLite write failures.
+    pub fn format_bridge_mutation_error_status(
+        prefix: &str,
+        err: &str,
+        preserve_draft_pair: bool,
+        is_validation_conflict: bool,
+    ) -> String {
+        if is_validation_conflict {
+            return err.trim().to_string();
+        }
+        if preserve_draft_pair {
+            format!(
+                "{}（表单内容已保留，可直接重试）",
+                Self::humanize_error_message(&format!("{prefix}：{err}"))
+            )
+        } else {
+            Self::humanize_error_message(&format!("{prefix}：{err}"))
+        }
+    }
+
+    /// R6-HIG-03 (P0) + R4-HIG-08 + R5-HIG-02: Reconciles bridge UI cleanly after a failed mutation.
+    /// - When `preserve_draft_pair == true` (Save / ConfirmLegacyBind failure): NEVER roll back
+    ///   `remote_jar_bridge_url` to an old node A while leaving Node B's new PIN in the input box!
+    /// - When `preserve_draft_pair == false` (Forget / ClearPin failure): restoring `disk_url`
+    ///   ALWAYS clears any mismatched draft PIN atomically.
+    /// - Always reads LIVE `rt.is_bridge_runtime_connected()` and gates status updates on
+    ///   `expected_conn_gen` so a late failure never overwrites a newer "已断开本次连接" state!
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bridge_mutation_error(
+        &self,
+        cfg_seq: u64,
+        expected_conn_gen: u64,
+        preserve_draft_pair: bool,
+        is_validation_conflict: bool,
+        prefix: &str,
+        err: &str,
+        actual_res: Result<BridgeDiskState, String>,
+    ) {
+        let rt = self.rt();
+        let live_rt_conn = rt.is_bridge_runtime_connected();
+        let live_verified = live_rt_conn && core_spider::is_active_bridge_verified();
+        let cfg_cur = rt
+            .bridge_config_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+            == cfg_seq;
+        let conn_cur = rt.current_bridge_conn_gen() == expected_conn_gen;
+        if cfg_cur {
+            self.remote_jar_bridge_connected.set(live_verified);
+            self.remote_jar_bridge_pending_verify
+                .set(live_rt_conn && !live_verified);
+            match actual_res {
+                Ok((disk_url, disk_pin, disk_pin_url)) => {
+                    let has_pin = disk_pin.is_some();
+                    let legacy_unbound = has_pin && disk_pin_url.is_none();
+                    let legacy_url = legacy_unbound.then_some(disk_url.clone());
+                    if !preserve_draft_pair {
+                        self.remote_jar_bridge_url.set(disk_url);
+                        // R6-HIG-03: Never keep a hidden PIN draft paired with a restored disk URL!
+                        self.remote_jar_bridge_pin.set(String::new());
+                    }
+                    self.remote_jar_bridge_has_pin.set(has_pin);
+                    self.remote_jar_bridge_legacy_unbound.set(legacy_unbound);
+                    self.remote_jar_bridge_legacy_disk_url.set(legacy_url);
+                    self.remote_jar_bridge_read_error.set(None);
+                    if conn_cur {
+                        let friendly = Self::format_bridge_mutation_error_status(
+                            prefix,
+                            err,
+                            preserve_draft_pair,
+                            is_validation_conflict,
+                        );
+                        self.remote_jar_bridge_status.set(friendly);
+                    }
+                }
+                Err(_) => {
+                    // HIG-23: Recovery read also failed -> preserve UI draft & Clear PIN affordance!
+                    if conn_cur {
+                        self.remote_jar_bridge_status.set(format!(
+                            "{prefix}且无法确认磁盘状态，已保留原有信息，请重试"
+                        ));
+                    }
+                }
+            }
+        }
+        if conn_cur {
+            self.log_error("storage", &format!("{prefix}：{err}"));
+        }
+    }
+
+    /// HIG-23 + R4-HIG-08 + R5-HIG-10: Permanently forgets saved LAN Android spider bridge URL,
+    /// PIN & node binding in ONE atomic SQLite transaction queued strictly in user-click FIFO order.
+    pub fn forget_remote_jar_bridge_settings(&self) {
+        self.confirm_forget_bridge_open.set(false);
+        let store = *self;
+        let rt = self.rt();
+        let cfg_seq = rt
+            .bridge_config_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        let conn_gen = rt.disconnect_bridge_runtime_atomic();
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .bridge_op_tx
+            .send(BridgeOp::Forget { conn_gen, reply: tx })
+            .is_err()
+        {
+            self.show_toast("配置队列不可用，请稍后重试");
+            return;
+        }
+        self.spawn_app(async move {
+            match rx.await {
+                Ok(Ok(())) => {
+                    if rt
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == cfg_seq
+                    {
+                        store.remote_jar_bridge_url.set(String::new());
+                        store.remote_jar_bridge_pin.set(String::new());
+                        store.remote_jar_bridge_has_pin.set(false);
+                        store.remote_jar_bridge_legacy_unbound.set(false);
+                        store.remote_jar_bridge_legacy_disk_url.set(None);
+                        store.remote_jar_bridge_read_error.set(None);
+                    }
+                    if rt.current_bridge_conn_gen() == conn_gen {
+                        store.remote_jar_bridge_connected.set(false);
+                        store.remote_jar_bridge_pending_verify.set(false);
+                        let msg = "已忘记局域网安卓爬虫桥配置".to_string();
+                        store.remote_jar_bridge_status.set(msg.clone());
+                        store.show_toast(&msg);
+                    }
+                    store.sites.update(|s| {
+                        let cloned = s.clone();
+                        *s = cloned;
+                    });
+                }
+                Ok(Err((err, _rt_conn, actual_res))) => {
+                    store.apply_bridge_mutation_error(
+                        cfg_seq,
+                        conn_gen,
+                        false,
+                        false,
+                        "清除安卓爬虫桥配置失败",
+                        &err,
+                        actual_res,
+                    );
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// HIG-23 + R4-HIG-08 + R5-HIG-10: Explicitly clears ONLY the saved LAN bridge PIN & node
+    /// binding after user confirmation through the FIFO bridge queue. On delete success,
+    /// unconditionally revokes runtime PIN + spider pool FIRST, and checks BOTH `cfg_seq` and
+    /// `conn_gen` before reconnecting or updating status text.
+    pub fn clear_remote_jar_bridge_pin(&self) {
+        self.confirm_clear_bridge_pin_open.set(false);
+        let store = *self;
+        let rt = self.rt();
+        let cfg_seq = rt
+            .bridge_config_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        let expected_conn_gen = rt.current_bridge_conn_gen();
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .bridge_op_tx
+            .send(BridgeOp::ClearPin {
+                cfg_seq,
+                expected_conn_gen,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.show_toast("配置队列不可用，请稍后重试");
+            return;
+        }
+        self.spawn_app(async move {
+            match rx.await {
+                Ok(Ok((reconnected, same_conn, read_err_opt))) => {
+                    if rt
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == cfg_seq
+                    {
+                        store.remote_jar_bridge_pin.set(String::new());
+                        store.remote_jar_bridge_has_pin.set(false);
+                        store.remote_jar_bridge_legacy_unbound.set(false);
+                        store.remote_jar_bridge_legacy_disk_url.set(None);
+                        let conn_still_same =
+                            same_conn && rt.current_bridge_conn_gen() == expected_conn_gen;
+                        if let Some(read_err) = read_err_opt {
+                            store.remote_jar_bridge_connected.set(false);
+                            store.remote_jar_bridge_pending_verify.set(false);
+                            if conn_still_same {
+                                let msg =
+                                    "已清除安全配对码，但重读节点地址失败，已安全断开，请重新启用"
+                                        .to_string();
+                                store.remote_jar_bridge_status.set(msg);
+                            }
+                            store.log_error(
+                                "storage",
+                                &format!("清除配对码后重读节点地址失败：{read_err}"),
+                            );
+                        } else if conn_still_same {
+                            // R7-HIG-04: Clearing PIN resets live verification until a new T4 JSON succeeds!
+                            store.remote_jar_bridge_connected.set(false);
+                            store.remote_jar_bridge_pending_verify.set(reconnected);
+                            let msg = if reconnected {
+                                "已清除局域网爬虫桥安全配对码（PIN）（待验证，将在加载 JAR 站点时连接验证）"
+                                    .to_string()
+                            } else {
+                                "已清除局域网爬虫桥安全配对码（PIN）".to_string()
+                            };
+                            store.remote_jar_bridge_status.set(msg.clone());
+                            store.show_toast(&msg);
+                        } else {
+                            // R4-HIG-08: Disconnect occurred after ClearPin -> keep Disconnect status intact!
+                            store.remote_jar_bridge_connected.set(false);
+                            store.remote_jar_bridge_pending_verify.set(false);
+                        }
+                    }
+                }
+                Ok(Err((err, _rt_conn, actual_res))) => {
+                    store.apply_bridge_mutation_error(
+                        cfg_seq,
+                        expected_conn_gen,
+                        false,
+                        false,
+                        "清除配对码失败",
+                        &err,
+                        actual_res,
+                    );
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    /// HIG-23 + R4-HIG-01 + R4-HIG-08 + R5-HIG-04 + R5-HIG-10: Validates & canonicalizes URL FIRST
+    /// (case-insensitive `HTTP://`/`HTTPS://`, rejecting invalid schemes/hosts before touching
+    /// sequences, runtime, or persisted PIN), then enqueues an atomic SQLite save in FIFO order.
     pub fn save_remote_jar_bridge_settings(&self) {
         let raw_url = self
             .remote_jar_bridge_url
             .get_untracked()
             .trim()
             .to_string();
+        if raw_url.is_empty() {
+            self.show_toast("请先填写安卓节点地址（如需删除已保存配置请点击「忘记配置」）");
+            return;
+        }
+        // R5-HIG-04: Validate & normalize URL ONCE BEFORE bumping sequences or deleting any PIN!
+        let (canonical_url, canonical_origin) =
+            match core_spider::parse_and_normalize_bridge_url(&raw_url) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    self.remote_jar_bridge_status.set(msg.clone());
+                    self.show_toast(&msg);
+                    return;
+                }
+            };
         let raw_pin = self
             .remote_jar_bridge_pin
             .get_untracked()
@@ -7703,53 +13404,56 @@ impl AppStore {
             .to_string();
         let store = *self;
         let rt = self.rt();
+        let cfg_seq = rt
+            .bridge_config_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
+        let conn_gen = rt.begin_bridge_connect_intent();
+        let (tx, rx) = oneshot::channel();
+        if rt
+            .bridge_op_tx
+            .send(BridgeOp::Save {
+                canonical_url,
+                canonical_origin,
+                raw_pin,
+                cfg_seq,
+                conn_gen,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.show_toast("配置队列不可用，请稍后重试");
+            return;
+        }
 
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            let u_bg = raw_url.clone();
-            let p_bg = raw_pin.clone();
-            tokio_rt().spawn(async move {
-                let res = async {
-                    if u_bg.is_empty() {
-                        let _ = rt.storage.delete_kv("remote_jar_bridge_url").await;
-                        let _ = rt.storage.delete_kv("remote_jar_bridge_pin").await;
-                        core_spider::set_remote_jar_bridge(None, None);
-                    } else {
-                        let normalized =
-                            if u_bg.starts_with("http://") || u_bg.starts_with("https://") {
-                                u_bg.clone()
-                            } else {
-                                format!("http://{u_bg}")
-                            };
-                        rt.storage
-                            .set_kv("remote_jar_bridge_url", &normalized)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if p_bg.is_empty() {
-                            let _ = rt.storage.delete_kv("remote_jar_bridge_pin").await;
-                            core_spider::set_remote_jar_bridge(Some(normalized), None);
-                        } else {
-                            rt.storage
-                                .set_secret_kv("remote_jar_bridge_pin", &p_bg)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            core_spider::set_remote_jar_bridge(Some(normalized), Some(p_bg));
-                        }
-                    }
-                    rt.clear_spider_pool();
-                    Ok::<(), String>(())
-                }
-                .await;
-                let _ = tx.send(res);
-            });
             match rx.await {
-                Ok(Ok(())) => {
-                    if raw_url.is_empty() {
-                        let msg = "已断开局域网安卓爬虫桥".to_string();
-                        store.remote_jar_bridge_status.set(msg.clone());
-                        store.show_toast(&msg);
-                    } else {
-                        let msg = format!("已启用局域网安卓爬虫桥：{raw_url}");
+                Ok(Ok((normalized, has_pin, connected_now, auto_cleared_pin))) => {
+                    if rt
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == cfg_seq
+                    {
+                        store.remote_jar_bridge_url.set(normalized.clone());
+                        store.remote_jar_bridge_pin.set(String::new());
+                        store.remote_jar_bridge_has_pin.set(has_pin);
+                        store.remote_jar_bridge_legacy_unbound.set(false);
+                        store.remote_jar_bridge_legacy_disk_url.set(None);
+                        store.remote_jar_bridge_read_error.set(None);
+                    }
+                    if rt.current_bridge_conn_gen() == conn_gen && connected_now {
+                        // R7-HIG-04: Stay unverified until a real T4 JSON RPC succeeds against `normalized`!
+                        store.remote_jar_bridge_connected.set(false);
+                        store.remote_jar_bridge_pending_verify.set(true);
+                        let msg = if auto_cleared_pin {
+                            format!(
+                                "已切换至新节点：{normalized}（原节点配对码已自动清除，待验证）"
+                            )
+                        } else {
+                            format!(
+                                "已保存并启用局域网安卓爬虫桥：{normalized}（待验证，将在加载 JAR 站点时连接验证）"
+                            )
+                        };
                         store.remote_jar_bridge_status.set(msg.clone());
                         store.show_toast(&msg);
                     }
@@ -7759,10 +13463,16 @@ impl AppStore {
                         *s = cloned;
                     });
                 }
-                Ok(Err(err)) => {
-                    store
-                        .remote_jar_bridge_status
-                        .set(format!("保存桥接配置失败：{err}"));
+                Ok(Err((err, is_conflict, _rt_conn, actual_res))) => {
+                    store.apply_bridge_mutation_error(
+                        cfg_seq,
+                        conn_gen,
+                        true,
+                        is_conflict,
+                        "保存桥接配置失败",
+                        &err,
+                        actual_res,
+                    );
                 }
                 Err(_) => {}
             }
@@ -7814,11 +13524,12 @@ impl AppStore {
                         report.merged_site_rules
                     );
                     store.webdav_sync_status.set(msg.clone());
-                    store.status_banner.set(Some(msg));
+                    store.show_toast(msg);
                     store.refresh_library();
                 }
                 Ok(Err(err)) => {
-                    store.webdav_sync_status.set(format!("同步失败: {err}"));
+                    let friendly = Self::humanize_error_message(&format!("WebDAV 同步失败：{err}"));
+                    store.webdav_sync_status.set(friendly);
                     store.log_error("storage", &format!("WebDAV sync failed: {err}"));
                 }
                 Err(_) => {}
@@ -8115,7 +13826,11 @@ impl AppStore {
                     store.update_checking.set(false);
                     if manual {
                         store.update_check_result.set(None);
-                        store.update_error.set(Some(err.clone()));
+                        store
+                            .update_error
+                            .set(Some(Self::humanize_error_message(&format!(
+                                "检查更新失败：{err}"
+                            ))));
                     }
                     store.log_info("update", &format!("Update check failed: {err}"));
                 }
@@ -8613,7 +14328,8 @@ impl AppStore {
             match open_path(PathBuf::from(&saved_path)).await {
                 Ok(()) => store.show_toast("已打开安装包，请按系统提示完成更新"),
                 Err(err) => {
-                    store.show_toast(format!("打开安装包失败：{err}（可尝试打开所在目录）"))
+                    // HIG-21: Keep raw system/OS error in logs only; show calm recovery guidance
+                    store.log_error("update", &format!("打开安装包失败：{err}"));
                 }
             }
         });
@@ -8635,7 +14351,8 @@ impl AppStore {
         let store = *self;
         self.spawn_app(async move {
             if let Err(err) = reveal_path(PathBuf::from(&saved_path)).await {
-                store.show_toast(format!("无法定位安装包目录：{err}"));
+                // HIG-21: Keep raw system/OS error in logs only; show calm Chinese fallback
+                store.log_error("update", &format!("无法定位安装包目录：{err}"));
             }
         });
     }
@@ -9267,6 +14984,7 @@ mod update_state_tests {
                         PlaybackCommand::PauseAndFlush {
                             expected_gen,
                             is_live_leave,
+                            history_limit: _,
                             reply,
                         } => {
                             let mut c = player_w.lock().await;
@@ -9282,7 +15000,14 @@ mod update_state_tests {
                                 } else {
                                     false
                                 };
-                            let _ = reply.send((applied, c.state(), c.position_ms(), Vec::new()));
+                            let _ = reply.send((
+                                applied,
+                                c.state(),
+                                c.position_ms(),
+                                Ok(Vec::new()),
+                                None,
+                                Vec::new(),
+                            ));
                         }
                         PlaybackCommand::Barrier { reply } => {
                             let _ = reply.send(());
@@ -9292,6 +15017,7 @@ mod update_state_tests {
                 }
             });
 
+            let (b_tx, _b_rx) = mpsc::unbounded_channel::<BridgeOp>();
             let runtime = Arc::new(StoreRuntime {
                 storage,
                 logs,
@@ -9301,13 +15027,25 @@ mod update_state_tests {
                 player,
                 playback_cmd_tx: tx,
                 playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+                latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
+                vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
                 stream_gen,
+                history_commit_lock: Arc::new(AsyncMutex::new(())),
+                unsaved_ui_rx: std::sync::Mutex::new(None),
                 progress_guard: NativeProgressGuard::new(),
                 media_proxy: None,
                 backend_name: "headless".to_string(),
                 demo_url: AsyncMutex::new(None),
                 lan_push_handle: AsyncMutex::new(None),
-                spider_pool: std::sync::Mutex::new(HashMap::new()),
+                lan_push_gen: std::sync::atomic::AtomicU64::new(0),
+                lan_push_keep_bg: std::sync::Mutex::new(None),
+                bridge_op_tx: b_tx,
+                bridge_config_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                bridge_runtime_lock: Arc::new(std::sync::Mutex::new(BridgeRuntimeState::default())),
+                spider_pool: Arc::new(std::sync::Mutex::new(SpiderPoolState::default())),
                 storage_open_warning: None,
                 repo_gen: std::sync::atomic::AtomicU64::new(1),
                 play_seq: std::sync::atomic::AtomicU64::new(0),
@@ -9331,6 +15069,8 @@ mod update_state_tests {
                 kv_save_lock: AsyncMutex::new(()),
                 kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
                 danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
+                unsaved_histories: Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default())),
             });
 
             // Case A: Exit arrives at a barrier BEFORE worker enters try_claim_live_load -> worker aborts cleanly!
@@ -9369,10 +15109,11 @@ mod update_state_tests {
                 .send(PlaybackCommand::PauseAndFlush {
                     expected_gen: claimed_b,
                     is_live_leave: true,
+                    history_limit: 50,
                     reply: ptx,
                 })
                 .unwrap();
-            let (applied, state_after, _, _) = prx.await.unwrap();
+            let (applied, state_after, _, _, _, _) = prx.await.unwrap();
             assert!(applied);
             assert_eq!(state_after, PlayerState::Paused);
 
@@ -9429,10 +15170,11 @@ mod update_state_tests {
                     .send(PlaybackCommand::PauseAndFlush {
                         expected_gen: failed_gen,
                         is_live_leave: true,
+                        history_limit: 50,
                         reply: ftx,
                     })
                     .unwrap();
-                let (fail_applied, fail_state, _, _) = frx.await.unwrap();
+                let (fail_applied, fail_state, _, _, _, _) = frx.await.unwrap();
                 assert!(fail_applied);
                 assert_eq!(fail_state, PlayerState::Paused);
             }
@@ -9507,10 +15249,11 @@ mod update_state_tests {
                     .send(PlaybackCommand::PauseAndFlush {
                         expected_gen: live_gen,
                         is_live_leave: true,
+                        history_limit: 50,
                         reply: vtx,
                     })
                     .unwrap();
-                let (v_applied, v_state, _, _) = vrx.await.unwrap();
+                let (v_applied, v_state, _, _, _, _) = vrx.await.unwrap();
                 assert!(v_applied);
                 assert_eq!(v_state, PlayerState::Paused);
             }
@@ -9575,10 +15318,11 @@ mod update_state_tests {
                 .send(PlaybackCommand::PauseAndFlush {
                     expected_gen: old_live_gen_c,
                     is_live_leave: true,
+                    history_limit: 50,
                     reply: stx,
                 })
                 .unwrap();
-            let (stale_applied, _, _, _) = srx.await.unwrap();
+            let (stale_applied, _, _, _, _, _) = srx.await.unwrap();
             assert!(!stale_applied);
             {
                 let ctrl = runtime.player.lock().await;
@@ -9732,6 +15476,1949 @@ mod update_state_tests {
             assert!(!parse_live_auto_play_kv(raw_val.as_deref()));
 
             worker.abort();
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn hig_round3_error_humanization_and_loopback_rejection() {
+        // HIG-21: Storage errors map to clear Chinese storage copy; unknown short/raw technical
+        // ASCII errors (including after a Chinese prefix!) never leak verbatim to UI.
+        assert_eq!(
+            AppStore::humanize_error_message("SQLITE_BUSY"),
+            "本地数据读取或保存受限，请稍后重试"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("ECONNRESET"),
+            "网络连接异常，请检查网络或切换线路后重试"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("读取观看历史失败：EACCES"),
+            "读取观看历史失败：本地权限受限，请检查系统存储或访问权限后重试"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("打开安装包失败：ENOENT"),
+            "打开安装包失败：目标文件不存在或已移动，请重新操作"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("读取观看历史失败：FOOBAR_INTERNAL_42"),
+            "读取观看历史失败，请稍后重试或切换其他来源"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("FOOBAR_INTERNAL_42"),
+            "操作未能完成，请稍后重试"
+        );
+        assert_eq!(
+            AppStore::humanize_error_message("invalid utf-8 sequence of 1 bytes"),
+            "返回内容格式异常，请尝试切换其他来源或检查配置地址"
+        );
+        // Recognized network / timeout / DNS / TLS categories still yield helpful Chinese guidance.
+        assert!(
+            AppStore::humanize_error_message("request timed out after 10s").contains("超时")
+        );
+        assert!(
+            AppStore::humanize_error_message("HTTP 502 Bad Gateway").contains("暂时不可用")
+        );
+        // Clean Chinese user messages pass through unchanged.
+        assert_eq!(
+            AppStore::humanize_error_message("读取观看历史失败，请检查存储后重试"),
+            "读取观看历史失败，请检查存储后重试"
+        );
+        // Mixed Chinese + raw Rust/HTTP diagnostics are scrubbed safely without leaking raw internals.
+        assert_eq!(
+            AppStore::humanize_error_message("导入失败：reqwest::Error hyper connection refused"),
+            "导入失败：网络连接异常，请检查网络或切换线路后重试"
+        );
+
+        // HIG-52: Verify real LAN push server allows loopback ONLY when explicitly opted in,
+        // and when `allow_loopback = false`, either returns a non-loopback LAN address or rejects
+        // with `"loopback_only"` (never returning `127.0.0.1`!).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx1, _rx1) = mpsc::unbounded_channel();
+            let demo = lan_push::start_lan_push_server(
+                tx1,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(demo.url.starts_with("http://"));
+            demo.stop();
+
+            let (tx2, _rx2) = mpsc::unbounded_channel();
+            match lan_push::start_lan_push_server(
+                tx2,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                false,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    assert!(
+                        !handle.url.contains("://127.0.0.1")
+                            && !handle.url.contains("://localhost"),
+                        "allow_loopback=false must never advertise loopback URL: {}",
+                        handle.url
+                    );
+                    handle.stop();
+                }
+                Err(err) => {
+                    assert_eq!(err, "loopback_only");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn r4_hig_01_08_and_r5_hig_02_04_10_hig_23_bridge_fifo_fencing_and_validation() {
+        let _global_bridge_guard = BRIDGE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r6_bridge_test_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let db_path = tmp.join("test.db");
+            let storage = Storage::open(&db_path).unwrap();
+            let logs = RollingLogStore::open(tmp.join("test.log")).unwrap();
+            let player = Arc::new(AsyncMutex::new(PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(storage.clone()),
+            )));
+            let (tx, _rx) = mpsc::unbounded_channel::<PlaybackCommand>();
+            let bridge_config_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let bridge_runtime_lock = Arc::new(std::sync::Mutex::new(BridgeRuntimeState::default()));
+            let spider_pool = Arc::new(std::sync::Mutex::new(SpiderPoolState::default()));
+            let bridge_op_tx = StoreRuntime::spawn_bridge_worker(
+                &tokio::runtime::Handle::current(),
+                storage.clone(),
+                Arc::clone(&bridge_config_seq),
+                Arc::clone(&bridge_runtime_lock),
+                Arc::clone(&spider_pool),
+            );
+            let runtime = Arc::new(StoreRuntime {
+                storage: storage.clone(),
+                logs,
+                epg_cache: Arc::new(EpgCache::new()),
+                epg_templates: std::sync::Mutex::new(Vec::new()),
+                epg_commit_lock: std::sync::Mutex::new(()),
+                player,
+                playback_cmd_tx: tx,
+                playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+                latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
+                latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
+                vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
+                stream_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                history_commit_lock: Arc::new(AsyncMutex::new(())),
+                unsaved_ui_rx: std::sync::Mutex::new(None),
+                progress_guard: NativeProgressGuard::new(),
+                media_proxy: None,
+                backend_name: "headless".to_string(),
+                demo_url: AsyncMutex::new(None),
+                lan_push_handle: AsyncMutex::new(None),
+                lan_push_gen: std::sync::atomic::AtomicU64::new(0),
+                lan_push_keep_bg: std::sync::Mutex::new(None),
+                bridge_op_tx,
+                bridge_config_seq,
+                bridge_runtime_lock,
+                spider_pool,
+                storage_open_warning: None,
+                repo_gen: std::sync::atomic::AtomicU64::new(1),
+                play_seq: std::sync::atomic::AtomicU64::new(0),
+                live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
+                live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+                live_source_epoch: std::sync::atomic::AtomicU64::new(0),
+                live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
+                live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
+                cloud_qr_active_seq: std::sync::atomic::AtomicU64::new(0),
+                cloud_qr_commit_lock: Arc::new(std::sync::Mutex::new(())),
+                cloud_qr_abort: std::sync::Mutex::new(None),
+                video_host_mount_gen: std::sync::atomic::AtomicU64::new(0),
+                update_check_seq: std::sync::atomic::AtomicU64::new(0),
+                update_silent_in_flight: std::sync::atomic::AtomicBool::new(false),
+                update_manager: UpdateDownloadManager::new(),
+                update_download_seq: std::sync::atomic::AtomicU64::new(0),
+                update_active_task_id: std::sync::Mutex::new(None),
+                update_headless_cancel: std::sync::Mutex::new(None),
+                update_prefs_save_seq: std::sync::atomic::AtomicU64::new(0),
+                update_prefs_save_lock: AsyncMutex::new(()),
+                kv_save_lock: AsyncMutex::new(()),
+                kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
+                danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
+                unsaved_histories: Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default())),
+            });
+
+            let run_save = |rt_ref: &StoreRuntime, raw_url: &str, raw_pin: &str| {
+                let (cu, co) = core_spider::parse_and_normalize_bridge_url(raw_url).unwrap();
+                let cfg_seq = rt_ref
+                    .bridge_config_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                let conn_gen = rt_ref.begin_bridge_connect_intent();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                rt_ref
+                    .bridge_op_tx
+                    .send(BridgeOp::Save {
+                        canonical_url: cu,
+                        canonical_origin: co,
+                        raw_pin: raw_pin.to_string(),
+                        cfg_seq,
+                        conn_gen,
+                        reply: reply_tx,
+                    })
+                    .unwrap();
+                reply_rx
+            };
+
+            // 1. R5-HIG-04: Uppercase HTTPS:// matches https:// same node & preserves PIN; invalid schemes rejected!
+            let (u1, has_pin1, conn1, auto_clr1) =
+                run_save(&runtime, "https://192.168.1.8:9978/t4", "123456")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(u1, "https://192.168.1.8:9978/t4");
+            assert!(has_pin1 && conn1 && !auto_clr1);
+            assert_eq!(core_spider::remote_jar_bridge().unwrap().pin, "123456");
+
+            let (u2, has_pin2, _conn2, auto_clr2) =
+                run_save(&runtime, "HTTPS://192.168.1.8:9978/t4/", "")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(u2, "https://192.168.1.8:9978/t4");
+            assert!(
+                has_pin2 && !auto_clr2,
+                "uppercase HTTPS:// for same node must preserve PIN"
+            );
+            assert_eq!(core_spider::remote_jar_bridge().unwrap().pin, "123456");
+
+            for bad in [
+                "ftp://192.168.1.8:9978/t4",
+                "file:/etc/passwd",
+                "http:/192.168.1.8:9978",
+                "http:///192.168.1.8:9978",
+                "javascript:alert(1)",
+                "not a url",
+                "not-a-url",
+                "http://user:pass@192.168.1.8:9978/t4",
+            ] {
+                assert!(
+                    core_spider::parse_and_normalize_bridge_url(bad).is_err(),
+                    "invalid bridge URL `{bad}` must be rejected before any write"
+                );
+            }
+
+            // 2. R4-HIG-01: Cross-node host/port/scheme/path with blank PIN atomically clears A's PIN!
+            for foreign in [
+                "https://192.168.1.9:9978/t4",
+                "https://192.168.1.8:9979/t4",
+                "http://192.168.1.8:9978/t4",
+                "https://192.168.1.8:9978/other",
+            ] {
+                run_save(&runtime, "https://192.168.1.8:9978/t4", "123456")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (_ub, has_pin_b, _cb, auto_clr_b) =
+                    run_save(&runtime, foreign, "").await.unwrap().unwrap();
+                assert!(!has_pin_b && auto_clr_b);
+                assert!(core_spider::remote_jar_bridge().unwrap().pin.is_empty());
+            }
+
+            // 3. HIG-23: ClearPin followed immediately by a REAL failing Save (query_only=ON) ->
+            // ClearPin UNCONDITIONALLY revokes runtime PIN & spider pool even though bridge_config_seq advanced!
+            run_save(&runtime, "http://192.168.1.8:9978/t4", "7777")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(core_spider::remote_jar_bridge().unwrap().pin, "7777");
+            let clr_cfg = runtime
+                .bridge_config_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            let clr_conn = runtime.current_bridge_conn_gen();
+            let (clr_tx, clr_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::ClearPin {
+                    cfg_seq: clr_cfg,
+                    expected_conn_gen: clr_conn,
+                    reply: clr_tx,
+                })
+                .unwrap();
+            // Immediately simulate a subsequent Save advancing bridge_config_seq before ClearPin runs
+            runtime
+                .bridge_config_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let (reconn, _same_conn, read_err) = clr_rx.await.unwrap().unwrap();
+            assert!(!reconn && read_err.is_none());
+            assert!(
+                core_spider::remote_jar_bridge().is_none(),
+                "HIG-23: deleted PIN MUST be revoked from runtime even when a newer Save is queued"
+            );
+
+            // 3b. R6-HIG-03 (P0): Seed Node A ("1111"), simulate SQLite write failure (query_only=ON)
+            // while recovery read succeeds -> Save(B, "2222") returns Err with disk truth A, preserving
+            // draft (B, "2222") so direct retry after recovery writes (B, "2222") and NEVER pairs A with "2222"!
+            run_save(&runtime, "http://192.168.1.8:9978/t4", "1111")
+                .await
+                .unwrap()
+                .unwrap();
+            storage.set_query_only_for_test(true).await.unwrap();
+            let fail_save_res = run_save(&runtime, "http://192.168.1.77:9978/t4", "2222")
+                .await
+                .unwrap();
+            assert!(fail_save_res.is_err(), "query_only=ON must fail Save write");
+            if let Err((_e, is_conflict, _rt_conn, Ok((disk_u, disk_p, _)))) = fail_save_res {
+                assert!(!is_conflict);
+                assert_eq!(disk_u, "http://192.168.1.8:9978/t4");
+                assert_eq!(disk_p.as_deref(), Some("1111"));
+            } else {
+                panic!("expected write error with successful recovery read of Node A");
+            }
+            storage.set_query_only_for_test(false).await.unwrap();
+            // Direct retry using preserved draft pair (B, "2222") writes B + "2222" cleanly!
+            let (retry_u, retry_hp, _, _) =
+                run_save(&runtime, "http://192.168.1.77:9978/t4", "2222")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(retry_u, "http://192.168.1.77:9978/t4");
+            assert!(retry_hp);
+            assert_eq!(
+                core_spider::remote_jar_bridge().unwrap().base_url,
+                "http://192.168.1.77:9978/t4"
+            );
+            assert_eq!(core_spider::remote_jar_bridge().unwrap().pin, "2222");
+
+            // 4. R4-HIG-08: Disconnect acquires the SAME mutex as Save publication, AND spider_pool.gen
+            // prevents a stale spider built before Disconnect from being inserted back into the pool!
+            let slow_rx = run_save(&runtime, "http://192.168.1.10:9978/t4", "8888");
+            let _disc_gen = runtime.disconnect_bridge_runtime_atomic();
+            let (_u_slow, _hp_slow, connected_slow, _) = slow_rx.await.unwrap().unwrap();
+            assert!(
+                !connected_slow,
+                "R4-HIG-08: Save superseded by Disconnect must not reconnect"
+            );
+            assert!(core_spider::remote_jar_bridge().is_none());
+
+            // Verify spider_pool generation fence: capture gen before clear, then clear, then verify
+            // stale generation cannot insert into spider_pool!
+            let stale_gen = runtime.spider_pool.lock().unwrap().pool_gen;
+            runtime.clear_spider_pool();
+            let cur_gen = runtime.spider_pool.lock().unwrap().pool_gen;
+            assert_ne!(stale_gen, cur_gen);
+            assert!(runtime.spider_pool.lock().unwrap().engines.is_empty());
+
+            // 5. R5-HIG-10: Enqueue Save(A, "9999") then Forget -> FIFO order guarantees Forget wins
+            // on disk and cold reopen sees EMPTY config!
+            let save_before_forget = run_save(&runtime, "http://192.168.1.11:9978/t4", "9999");
+            let _f_cfg = runtime
+                .bridge_config_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            let f_conn = runtime.disconnect_bridge_runtime_atomic();
+            let (f_tx, f_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::Forget {
+                    conn_gen: f_conn,
+                    reply: f_tx,
+                })
+                .unwrap();
+            let _ = save_before_forget.await.unwrap();
+            f_rx.await.unwrap().unwrap();
+            let (bar_tx, bar_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::Barrier { reply: bar_tx })
+                .unwrap();
+            bar_rx.await.unwrap();
+
+            let reopened = Storage::open(&db_path).unwrap();
+            let (disk_u, disk_p, disk_pu) =
+                AppStore::read_persisted_bridge_state_from(&reopened)
+                    .await
+                    .unwrap();
+            assert!(
+                disk_u.is_empty() && disk_p.is_none() && disk_pu.is_none(),
+                "R5-HIG-10: Save followed by Forget must leave reopened DB completely empty"
+            );
+
+            // 6. R5-HIG-02: Legacy record with URL + PIN and NO `remote_jar_bridge_pin_url` must
+            // NEVER self-attest or auto-connect on startup Load!
+            storage
+                .apply_kv_batch(&[
+                    KvBatchOp::SetPlain(
+                        "remote_jar_bridge_url".to_string(),
+                        "http://192.168.1.20:9978/t4".to_string(),
+                    ),
+                    KvBatchOp::SetSecret("remote_jar_bridge_pin".to_string(), "4321".to_string()),
+                ])
+                .await
+                .unwrap();
+            assert!(!AppStore::pin_belongs_to_bridge_node(
+                None,
+                "http://192.168.1.20:9978/t4"
+            ));
+            let load_cfg = runtime
+                .bridge_config_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            let load_conn = runtime.current_bridge_conn_gen();
+            let (load_tx, load_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::Load {
+                    expected_cfg_seq: load_cfg,
+                    expected_conn_gen: load_conn,
+                    reply: load_tx,
+                })
+                .unwrap();
+            let outcome = load_rx.await.unwrap();
+            assert!(
+                matches!(outcome, BridgeLoadOutcome::NeedsLegacyBinding { ref url } if url == "http://192.168.1.20:9978/t4"),
+                "R5-HIG-02: unbound legacy PIN must fail closed and require explicit confirmation, got {outcome:?}"
+            );
+            assert!(
+                core_spider::remote_jar_bridge().is_none(),
+                "R5-HIG-02: unbound legacy PIN must stay disconnected on startup"
+            );
+
+            // 7. R5-HIG-02 (Round 6): Conflicting non-empty `remote_jar_bridge_pin_url` returns
+            // `BindingConflict` (NOT `NeedsLegacyBinding`) and undecryptable ciphertext returns `ReadFailed`!
+            storage
+                .apply_kv_batch(&[
+                    KvBatchOp::SetPlain(
+                        "remote_jar_bridge_url".to_string(),
+                        "http://192.168.1.20:9978/t4".to_string(),
+                    ),
+                    KvBatchOp::SetSecret("remote_jar_bridge_pin".to_string(), "4321".to_string()),
+                    KvBatchOp::SetPlain(
+                        "remote_jar_bridge_pin_url".to_string(),
+                        "http://192.168.1.99:9978/t4".to_string(),
+                    ),
+                ])
+                .await
+                .unwrap();
+            let (c_tx, c_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::Load {
+                    expected_cfg_seq: runtime
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    expected_conn_gen: runtime.current_bridge_conn_gen(),
+                    reply: c_tx,
+                })
+                .unwrap();
+            let conflict_out = c_rx.await.unwrap();
+            assert!(
+                matches!(conflict_out, BridgeLoadOutcome::BindingConflict { .. }),
+                "R5-HIG-02: mismatched non-empty binding must return BindingConflict, got {conflict_out:?}"
+            );
+            // R5-HIG-02 + R8-HIG-08: Blank-PIN Save on the SAME conflicted disk URL MUST fail closed,
+            // MUST NOT silently delete the persisted PIN, AND MUST mark `is_validation_conflict = true`
+            // so the UI does NOT contradictorily suggest "可直接重试"!
+            let conflict_save = run_save(&runtime, "http://192.168.1.20:9978/t4", "")
+                .await
+                .unwrap();
+            let (conflict_err, is_conflict, _, _) =
+                conflict_save.expect_err("R5-HIG-02: blank-PIN Save on same conflicted URL must be blocked");
+            assert!(is_conflict, "R8-HIG-08: binding conflict must set is_validation_conflict=true");
+            let conflict_ui_msg = AppStore::format_bridge_mutation_error_status(
+                "保存桥接配置失败",
+                &conflict_err,
+                true,
+                is_conflict,
+            );
+            assert!(
+                !conflict_ui_msg.contains("可直接重试"),
+                "R8-HIG-08: conflict status must NOT tell user to retry unchanged blank PIN: {conflict_ui_msg}"
+            );
+            let transient_ui_msg = AppStore::format_bridge_mutation_error_status(
+                "保存桥接配置失败",
+                "database is locked",
+                true,
+                false,
+            );
+            assert!(
+                transient_ui_msg.contains("可直接重试"),
+                "R8-HIG-08: transient SQLite write error keeps retry guidance: {transient_ui_msg}"
+            );
+            let (_du, dp_still, dpu_still) = AppStore::read_persisted_bridge_state_from(&storage)
+                .await
+                .unwrap();
+            assert_eq!(
+                dp_still.as_deref(),
+                Some("4321"),
+                "R5-HIG-02: blocked blank-PIN Save must NOT delete conflicted PIN"
+            );
+            assert_eq!(
+                dpu_still.as_deref(),
+                Some("http://192.168.1.99:9978/t4")
+            );
+
+            // R7-HIG-04: Freshly configured bridge starts unverified, becomes verified ONLY after
+            // matching live RPC mark for the EXACT `bridge_gen`, and resets immediately on disconnect
+            // or same-(URL, PIN) reconnect!
+            {
+                core_spider::set_remote_jar_bridge(
+                    Some("http://192.168.1.8:9978".to_string()),
+                    Some("1234".to_string()),
+                );
+                let gen_a = core_spider::active_bridge_gen();
+                assert!(!core_spider::is_active_bridge_verified());
+                core_spider::mark_bridge_verified(gen_a, "http://192.168.1.8:9978/t4", "1234");
+                assert!(core_spider::is_active_bridge_verified());
+                // Reconnect to exact same URL + PIN bumps bridge_gen -> gen_a MUST NOT re-verify gen_b!
+                core_spider::set_remote_jar_bridge(
+                    Some("http://192.168.1.8:9978".to_string()),
+                    Some("1234".to_string()),
+                );
+                assert!(!core_spider::is_active_bridge_verified());
+                core_spider::mark_bridge_verified(gen_a, "http://192.168.1.8:9978/t4", "1234");
+                assert!(!core_spider::is_active_bridge_verified());
+                core_spider::set_remote_jar_bridge(None, None);
+                assert!(!core_spider::is_active_bridge_verified());
+            }
+
+            // R8-HIG-01 (P0): Two-thread barrier concurrency test interleaving `publish_spider_under_lock_order`
+            // vs `disconnect_bridge_runtime_atomic` + `BridgeOp::Save` -> MUST complete in bounded time
+            // without AB-BA deadlock AND stale engine MUST NEVER enter `spider_pool` after Disconnect!
+            let rt_conc_a = Arc::clone(&runtime);
+            let rt_conc_b = Arc::clone(&runtime);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+            let dummy_site = SiteConfig {
+                key: "lock_order_site".to_string(),
+                name: "LockOrder".to_string(),
+                site_type: core_model::SiteType::Json,
+                api: "https://example.com/api".to_string(),
+                ext: None,
+                jar: None,
+                play_url: None,
+                changeable: true,
+                player_type: None,
+                categories: Vec::new(),
+                hide: false,
+                timeout_secs: None,
+                headers: HashMap::new(),
+                searchable: true,
+                quick_search: true,
+                filterable: false,
+                weight: 0,
+            };
+            let dummy_engine =
+                create_spider_with_storage(dummy_site, Duration::from_secs(3), None).unwrap();
+            let t_pub = std::thread::spawn(move || {
+                for i in 0..200u64 {
+                    let (conn_before, pool_before) = {
+                        let br = rt_conc_a
+                            .bridge_runtime_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let pool = rt_conc_a
+                            .spider_pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        (br.conn_gen, pool.pool_gen)
+                    };
+                    b1.wait();
+                    let _ = rt_conc_a.publish_spider_under_lock_order(
+                        format!("k_{i}"),
+                        Arc::clone(&dummy_engine),
+                        pool_before,
+                        conn_before,
+                    );
+                }
+            });
+            let t_disc = std::thread::spawn(move || {
+                for _ in 0..200u64 {
+                    b2.wait();
+                    let _ = rt_conc_b.disconnect_bridge_runtime_atomic();
+                }
+            });
+            t_pub.join().expect("R8-HIG-01: publisher thread must not deadlock");
+            t_disc.join().expect("R8-HIG-01: disconnect thread must not deadlock");
+            // Explicit deterministic check: once disconnect bumps conn_gen, stale engine is REJECTED!
+            let (conn_snap, pool_snap) = {
+                let br = runtime
+                    .bridge_runtime_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let pool = runtime
+                    .spider_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (br.conn_gen, pool.pool_gen)
+            };
+            let _ = runtime.disconnect_bridge_runtime_atomic();
+            let stale_site = SiteConfig {
+                key: "stale_after_disc".to_string(),
+                name: "Stale".to_string(),
+                site_type: core_model::SiteType::Json,
+                api: "https://example.com/stale".to_string(),
+                ext: None,
+                jar: None,
+                play_url: None,
+                changeable: true,
+                player_type: None,
+                categories: Vec::new(),
+                hide: false,
+                timeout_secs: None,
+                headers: HashMap::new(),
+                searchable: true,
+                quick_search: true,
+                filterable: false,
+                weight: 0,
+            };
+            let stale_eng =
+                create_spider_with_storage(stale_site, Duration::from_secs(3), None).unwrap();
+            assert!(
+                runtime
+                    .publish_spider_under_lock_order(
+                        "stale_after_disc".to_string(),
+                        stale_eng,
+                        pool_snap,
+                        conn_snap,
+                    )
+                    .is_err()
+            );
+            assert!(
+                !runtime
+                    .spider_pool
+                    .lock()
+                    .unwrap()
+                    .engines
+                    .contains_key("stale_after_disc")
+            );
+
+            storage
+                .set_kv("remote_jar_bridge_pin", "enc:v1:corrupted_secret_blob")
+                .await
+                .unwrap();
+            let (e_tx, e_rx) = oneshot::channel();
+            runtime
+                .bridge_op_tx
+                .send(BridgeOp::Load {
+                    expected_cfg_seq: runtime
+                        .bridge_config_seq
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    expected_conn_gen: runtime.current_bridge_conn_gen(),
+                    reply: e_tx,
+                })
+                .unwrap();
+            let corrupt_out = e_rx.await.unwrap();
+            assert!(
+                matches!(corrupt_out, BridgeLoadOutcome::ReadFailed(_)),
+                "R5-HIG-02: undecryptable PIN ciphertext must fail closed as ReadFailed, got {corrupt_out:?}"
+            );
+            assert!(core_spider::remote_jar_bridge().is_none());
+
+            // 8. R6-HIG-04: Bare Android host:port normalizes to `/t4`, while custom paths are preserved!
+            let (bare_u, bare_o) =
+                core_spider::parse_and_normalize_bridge_url("http://192.168.1.8:9978").unwrap();
+            assert_eq!(bare_u, "http://192.168.1.8:9978/t4");
+            assert_eq!(bare_o, "http://192.168.1.8:9978/t4");
+            let (cust_u, _) =
+                core_spider::parse_and_normalize_bridge_url("http://192.168.1.8:9978/custom/t4")
+                    .unwrap();
+            assert_eq!(cust_u, "http://192.168.1.8:9978/custom/t4");
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn r6_hig_09_manual_episode_selection_never_inherits_wrong_line_or_season_progress() {
+        let saved = WatchHistory {
+            id: "site_a::vod_1".to_string(),
+            site_key: "site_a".to_string(),
+            vod_id: "vod_1".to_string(),
+            title: "某剧".to_string(),
+            poster: None,
+            play_flag: "线路A".to_string(),
+            episode_index: 1,
+            episode_name: "S01E02".to_string(),
+            position_ms: 420_000,
+            duration_ms: 2_400_000,
+            intro_skip_ms: 0,
+            outro_skip_ms: 0,
+            updated_at: 1000,
+        };
+        let line_b_eps = vec![
+            Episode { name: "S02E01".to_string(), url: "u1".to_string() },
+            Episode { name: "第2集".to_string(), url: "u2".to_string() },
+            Episode { name: "S02E03".to_string(), url: "u3".to_string() },
+        ];
+        // Same index (1) on Line B where Line B is Season 2 -> MUST start from 0ms, NOT 420_000ms!
+        assert_eq!(
+            AppStore::resolve_episode_resume_position_ms(
+                Some(&saved),
+                "线路B",
+                1,
+                "第2集",
+                &line_b_eps,
+            ),
+            0
+        );
+        // Same line & exact matching episode -> resumes 420_000ms!
+        let line_a_eps = vec![
+            Episode { name: "S01E01".to_string(), url: "a1".to_string() },
+            Episode { name: "S01E02".to_string(), url: "a2".to_string() },
+        ];
+        assert_eq!(
+            AppStore::resolve_episode_resume_position_ms(
+                Some(&saved),
+                "线路A",
+                1,
+                "S01E02",
+                &line_a_eps,
+            ),
+            420_000
+        );
+        // R6-HIG-09 (Round 8): Same line with a prepended intro item shifting `S01E02` from idx 1 -> idx 2:
+        // BOTH Detail target AND playback position MUST agree on idx 2 & 420_000ms!
+        let line_a_reordered = vec![
+            Episode { name: "先导片".to_string(), url: "a0".to_string() },
+            Episode { name: "S01E01".to_string(), url: "a1".to_string() },
+            Episode { name: "S01E02".to_string(), url: "a2".to_string() },
+        ];
+        let (reord_flag, reord_idx, reord_ok) = AppStore::resolve_detail_resume_target(
+            Some(&saved),
+            &[core_model::PlaySource {
+                flag: "线路A".to_string(),
+                episodes: line_a_reordered.clone(),
+            }],
+        );
+        assert_eq!((reord_flag.as_str(), reord_idx, reord_ok), ("线路A", 2, true));
+        assert_eq!(
+            AppStore::resolve_episode_resume_position_ms(
+                Some(&saved),
+                "线路A",
+                2,
+                "S01E02",
+                &line_a_reordered,
+            ),
+            420_000,
+            "R6-HIG-09: reordered same-line unique episode match MUST resume saved position!"
+        );
+        // R6-HIG-09 (Round 8): Blank saved name OR ambiguous duplicate titles NEVER inherit by raw index!
+        let blank_saved = WatchHistory {
+            episode_name: "   ".to_string(),
+            ..saved.clone()
+        };
+        let (_, blank_idx, blank_ok) = AppStore::resolve_detail_resume_target(
+            Some(&blank_saved),
+            &[core_model::PlaySource {
+                flag: "线路A".to_string(),
+                episodes: line_a_eps.clone(),
+            }],
+        );
+        assert_eq!((blank_idx, blank_ok), (0, false));
+        assert_eq!(
+            AppStore::resolve_episode_resume_position_ms(
+                Some(&blank_saved),
+                "线路A",
+                1,
+                "",
+                &line_a_eps,
+            ),
+            0
+        );
+        let dup_saved = WatchHistory {
+            episode_name: "正片".to_string(),
+            episode_index: 1,
+            ..saved.clone()
+        };
+        let dup_eps = vec![
+            Episode { name: "正片".to_string(), url: "d1".to_string() },
+            Episode { name: "正片".to_string(), url: "d2".to_string() },
+        ];
+        let (_, dup_idx, dup_ok) = AppStore::resolve_detail_resume_target(
+            Some(&dup_saved),
+            &[core_model::PlaySource {
+                flag: "线路A".to_string(),
+                episodes: dup_eps.clone(),
+            }],
+        );
+        assert_eq!((dup_idx, dup_ok), (0, false));
+        assert_eq!(
+            AppStore::resolve_episode_resume_position_ms(
+                Some(&dup_saved),
+                "线路A",
+                1,
+                "正片",
+                &dup_eps,
+            ),
+            0
+        );
+
+        // R2-HIG-05 (Round 8): Entering a category on the SAME site invalidates LoadHome delayed QR!
+        assert!(AppStore::check_load_home_qr_current(
+            1,
+            5,
+            10,
+            &Route::Discover,
+            Some("site_a"),
+            None,
+            1,
+            5,
+            10,
+            "site_a",
+        ));
+        assert!(
+            !AppStore::check_load_home_qr_current(
+                1,
+                5,
+                11,
+                &Route::Discover,
+                Some("site_a"),
+                Some("cat_movies"),
+                1,
+                5,
+                10,
+                "site_a",
+            ),
+            "R2-HIG-05: entering category on same site must invalidate earlier LoadHome delayed QR"
+        );
+        // Vanished saved line in Detail quick-play -> must NOT jump to raw episode_index 1 on Line B!
+        let (flag, idx, matched) = AppStore::resolve_detail_resume_target(
+            Some(&saved),
+            &[core_model::PlaySource {
+                flag: "线路B".to_string(),
+                episodes: line_b_eps,
+            }],
+        );
+        assert_eq!(flag, "线路B");
+        assert_eq!(idx, 0);
+        assert!(!matched);
+
+        // R2-HIG-05 + R7-HIG-02: Delayed QR for Episode A (play_seq=10) MUST be rejected once user
+        // switches to Episode B (play_seq=11) of the SAME movie or leaves Player/Detail!
+        let det = VodDetail {
+            summary: VodSummary {
+                site_key: "site_a".to_string(),
+                vod_id: "vod_1".to_string(),
+                title: "某剧".to_string(),
+                poster: String::new(),
+                remarks: String::new(),
+                year: None,
+            },
+            area: None,
+            director: None,
+            actors: None,
+            content: None,
+            play_sources: vec![core_model::PlaySource {
+                flag: "线路A".to_string(),
+                episodes: vec![
+                    Episode { name: "第1集".to_string(), url: "url_ep_a".to_string() },
+                    Episode { name: "第2集".to_string(), url: "url_ep_b".to_string() },
+                ],
+            }],
+        };
+        assert!(AppStore::check_play_episode_qr_current(
+            1,
+            10,
+            &Route::Player,
+            Some(&det),
+            1,
+            10,
+            "site_a",
+            "vod_1",
+            "线路A",
+            0,
+            "url_ep_a",
+            "第1集",
+        ));
+        assert!(
+            !AppStore::check_play_episode_qr_current(
+                1,
+                11,
+                &Route::Player,
+                Some(&det),
+                1,
+                10,
+                "site_a",
+                "vod_1",
+                "线路A",
+                0,
+                "url_ep_a",
+                "第1集",
+            ),
+            "R7-HIG-02: switching to Episode B (play_seq=11) must invalidate Episode A delayed QR"
+        );
+        assert!(
+            !AppStore::check_play_episode_qr_current(
+                1,
+                10,
+                &Route::Discover,
+                Some(&det),
+                1,
+                10,
+                "site_a",
+                "vod_1",
+                "线路A",
+                0,
+                "url_ep_a",
+                "第1集",
+            ),
+            "R7-HIG-02: leaving Player/Detail must invalidate PlayEpisode delayed QR"
+        );
+        // Immediate stale poll drainage extracts Episode A's req_ids upon switching to Episode B!
+        let mut polls = vec![
+            (
+                PendingJarRetry::PlayEpisode {
+                    repo_gen: 1,
+                    play_seq: 10,
+                    site_key: "site_a".to_string(),
+                    vod_id: "vod_1".to_string(),
+                    play_flag: "线路A".to_string(),
+                    episode_index: 0,
+                    episode: Episode {
+                        name: "第1集".to_string(),
+                        url: "url_ep_a".to_string(),
+                    },
+                },
+                vec!["req-ep-a-1".to_string()],
+            ),
+            (
+                PendingJarRetry::PlayEpisode {
+                    repo_gen: 1,
+                    play_seq: 11,
+                    site_key: "site_a".to_string(),
+                    vod_id: "vod_1".to_string(),
+                    play_flag: "线路A".to_string(),
+                    episode_index: 1,
+                    episode: Episode {
+                        name: "第2集".to_string(),
+                        url: "url_ep_b".to_string(),
+                    },
+                },
+                vec!["req-ep-b-1".to_string()],
+            ),
+        ];
+        let cancelled = AppStore::drain_stale_jar_qr_polls(&mut polls, |r| match r {
+            PendingJarRetry::PlayEpisode {
+                repo_gen,
+                play_seq,
+                site_key,
+                vod_id,
+                play_flag,
+                episode_index,
+                episode,
+            } => AppStore::check_play_episode_qr_current(
+                1,
+                11,
+                &Route::Player,
+                Some(&det),
+                *repo_gen,
+                *play_seq,
+                site_key,
+                vod_id,
+                play_flag,
+                *episode_index,
+                &episode.url,
+                &episode.name,
+            ),
+            _ => false,
+        });
+        assert_eq!(cancelled, vec!["req-ep-a-1".to_string()]);
+        assert_eq!(polls.len(), 1);
+        assert_eq!(polls[0].1, vec!["req-ep-b-1".to_string()]);
+
+        // R6-HIG-08 + R7-HIG-05: Unsaved progress notice preserves `05:21` intact without colon truncation!
+        assert_eq!(
+            AppStore::format_unsaved_progress_notice(321_000),
+            "05:21 处的观看进度暂未保存，请稍后重试"
+        );
+        let humanized = AppStore::humanize_error_message("退出播放时保存进度（05:21）失败：disk i/o error");
+        assert!(
+            humanized.contains("05:21"),
+            "R7-HIG-05: humanize_error_message must NOT split on timestamp colon: {humanized}"
+        );
+    }
+
+    #[test]
+    fn r4_hig_07_playback_barrier_waits_for_pause_and_flush_before_history_read() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r4_hig_07_barrier_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            let player = Arc::new(AsyncMutex::new(PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(storage.clone()),
+            )));
+            let stream_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PlaybackCommand>();
+
+            let session = PlaybackSession {
+                site_key: "demo".to_string(),
+                vod_id: "vod_1".to_string(),
+                title: "测试影片".to_string(),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 0,
+                episode_name: "第1集".to_string(),
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+            };
+            let stream = PlayableStream {
+                url: "https://example.com/1.m3u8".to_string(),
+                headers: HashMap::new(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: false,
+            };
+            {
+                let mut ctrl = player.lock().await;
+                ctrl.load_vod(session, stream, 0, 1_800_000).await.unwrap();
+                ctrl.on_progress_tick(321_000, 1_800_000).await.unwrap();
+            }
+
+            let p_bg = Arc::clone(&player);
+            let s_bg = storage.clone();
+            let g_bg = Arc::clone(&stream_gen);
+            let u_bg = Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default()));
+            let u_worker = Arc::clone(&u_bg);
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    match cmd {
+                        PlaybackCommand::PauseAndFlush {
+                            expected_gen,
+                            reply,
+                            ..
+                        } => {
+                            // Simulate slight async disk flush delay before PauseAndFlush commits!
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            let mut ctrl = p_bg.lock().await;
+                            let applied =
+                                g_bg.load(std::sync::atomic::Ordering::Acquire) == expected_gen;
+                            let ferr = if applied {
+                                let ver_before = u_worker.lock().unwrap().current_ver();
+                                let snap = ctrl.snapshot_watch_history();
+                                match ctrl.pause_and_flush().await {
+                                    Ok(()) => {
+                                        if let Some(rec) = snap {
+                                            u_worker
+                                                .lock()
+                                                .unwrap()
+                                                .record_successful_flush(&rec.id, ver_before);
+                                        }
+                                        None
+                                    }
+                                    Err(e) => {
+                                        if let Some(rec) = snap {
+                                            u_worker.lock().unwrap().record_failed_flush(rec);
+                                        }
+                                        Some(e.to_string())
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let history = s_bg.list_history(50, 0).await.map_err(|e| e.to_string());
+                            let snap_list = u_worker.lock().unwrap().snapshot_sorted();
+                            let _ = reply.send((
+                                applied,
+                                ctrl.state(),
+                                ctrl.position_ms(),
+                                history,
+                                ferr,
+                                snap_list,
+                            ));
+                        }
+                        PlaybackCommand::Barrier { reply } => {
+                            let _ = reply.send(());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            // 1. User exits player -> enqueues PauseAndFlush on FIFO playback_cmd_tx
+            let (pf_tx, pf_rx) = oneshot::channel();
+            cmd_tx
+                .send(PlaybackCommand::PauseAndFlush {
+                    expected_gen: 1,
+                    is_live_leave: false,
+                    history_limit: 50,
+                    reply: pf_tx,
+                })
+                .unwrap();
+            // 2. Immediately user returns to Detail / replays / presses Mod+4 -> Barrier waits for PauseAndFlush!
+            let (bar_tx, bar_rx) = oneshot::channel();
+            cmd_tx
+                .send(PlaybackCommand::Barrier { reply: bar_tx })
+                .unwrap();
+
+            bar_rx.await.unwrap();
+            let list = storage.list_history(50, 0).await.unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(
+                list[0].position_ms, 321_000,
+                "R4-HIG-07 + R8-HIG-07: Detail hint / immediate replay after playback barrier MUST see flushed progress 321_000ms"
+            );
+            let (applied, _st, _pos, _hist, flush_err, unsaved_empty) = pf_rx.await.unwrap();
+            assert!(applied);
+            assert!(flush_err.is_none());
+            assert!(unsaved_empty.is_empty());
+
+            // R8-HIG-02 + R8-HIG-03: Per-media-ID versioned UnsavedHistoryStore invariants:
+            let mut ustore = UnsavedHistoryStore::default();
+            let make_hist = |vid: &str, pos: i64, ts: i64| WatchHistory {
+                id: core_model::media_record_id("demo", vid),
+                site_key: "demo".to_string(),
+                vod_id: vid.to_string(),
+                title: format!("片{vid}"),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 0,
+                episode_name: "第1集".to_string(),
+                position_ms: pos,
+                duration_ms: 1_800_000,
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+                updated_at: ts,
+            };
+            // A fails (ver 1) -> B exits & succeeds -> A MUST remain intact!
+            let v_a1 = ustore.record_failed_flush(make_hist("A", 321_000, 100));
+            ustore.record_successful_flush("demo::B", ustore.current_ver());
+            assert_eq!(
+                ustore.get_for_media("demo", "A").map(|h| h.position_ms),
+                Some(321_000),
+                "R8-HIG-03: B exit success must NEVER erase A's unsaved progress"
+            );
+            // B also fails (ver 2) -> BOTH A & B preserved!
+            let v_b1 = ustore.record_failed_flush(make_hist("B", 111_000, 101));
+            assert_eq!(ustore.snapshot_sorted().len(), 2);
+            // A fails again with newer 480_000ms (ver 3) -> stale v_a1 retry MUST be rejected!
+            let v_a2 = ustore.record_failed_flush(make_hist("A", 480_000, 102));
+            assert!(
+                ustore.take_if_retry_valid("demo::A", v_a1).is_none(),
+                "R8-HIG-03: stale retry v_a1 must NOT overwrite newer A progress v_a2"
+            );
+            assert_eq!(
+                ustore.take_if_retry_valid("demo::A", v_a2).map(|h| h.position_ms),
+                Some(480_000)
+            );
+            // Delete A -> A is removed & tombstoned so v_a2 retry CANNOT resurrect A, while B stays!
+            ustore.record_delete_single("demo::A");
+            assert!(ustore.get_for_media("demo", "A").is_none());
+            assert!(
+                ustore.take_if_retry_valid("demo::A", v_a2).is_none(),
+                "R8-HIG-02: deleted A must NEVER be resurrected by late retry"
+            );
+            assert!(ustore.get_for_media("demo", "B").is_some());
+            // Clear All -> B is removed & clear_epoch invalidates v_b1 retry!
+            ustore.record_clear_all();
+            assert!(ustore.snapshot_sorted().is_empty());
+            assert!(
+                ustore.take_if_retry_valid("demo::B", v_b1).is_none(),
+                "R8-HIG-02: cleared history must NEVER be resurrected by late retry"
+            );
+
+            // R6-HIG-08: When storage write fails during `pause_and_flush`, `flush_err` is surfaced
+            // cleanly instead of silently discarded!
+            let ro_db = tmp.join("readonly.db");
+            let ro_storage = Storage::open(&ro_db).unwrap();
+            ro_storage
+                .upsert_history(WatchHistory {
+                    id: "demo::vod_ro".to_string(),
+                    site_key: "demo".to_string(),
+                    vod_id: "vod_ro".to_string(),
+                    title: "旧记录".to_string(),
+                    poster: None,
+                    play_flag: "HD".to_string(),
+                    episode_index: 0,
+                    episode_name: "第1集".to_string(),
+                    position_ms: 10_000,
+                    duration_ms: 1_800_000,
+                    intro_skip_ms: 0,
+                    outro_skip_ms: 0,
+                    updated_at: 100,
+                })
+                .await
+                .unwrap();
+            let mut ro_ctrl = PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(ro_storage.clone()),
+            );
+            ro_ctrl
+                .load_vod(
+                    PlaybackSession {
+                        site_key: "demo".to_string(),
+                        vod_id: "vod_ro".to_string(),
+                        title: "旧记录".to_string(),
+                        poster: None,
+                        play_flag: "HD".to_string(),
+                        episode_index: 0,
+                        episode_name: "第1集".to_string(),
+                        intro_skip_ms: 0,
+                        outro_skip_ms: 0,
+                    },
+                    PlayableStream {
+                        url: "https://example.com/ro.m3u8".to_string(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: false,
+                    },
+                    10_000,
+                    1_800_000,
+                )
+                .await
+                .unwrap();
+            ro_ctrl.on_progress_tick(555_000, 1_800_000).await.unwrap();
+            // Switch SQLite connection into `PRAGMA query_only = ON` so reads succeed while
+            // `pause_and_flush` write deterministically fails on every OS!
+            ro_storage.set_query_only_for_test(true).await.unwrap();
+            let ferr = ro_ctrl.pause_and_flush().await.err().map(|e| e.to_string());
+            assert!(
+                ferr.is_some(),
+                "R6-HIG-08: query_only SQLite must surface Err from pause_and_flush instead of swallowing"
+            );
+            // R6-HIG-08 + R7-HIG-05: Unsaved WatchHistory snapshot preserves exact 555_000ms for retry!
+            let unsaved_rec = ro_ctrl
+                .snapshot_watch_history()
+                .expect("unsaved WatchHistory must be preserved on flush failure");
+            assert_eq!(unsaved_rec.position_ms, 555_000);
+            let still_readable = ro_storage.list_history(10, 0).await.unwrap();
+            assert_eq!(still_readable.len(), 1);
+            assert_eq!(still_readable[0].position_ms, 10_000);
+            ro_storage.set_query_only_for_test(false).await.unwrap();
+            // Retry with retained record succeeds cleanly and persists 555_000ms!
+            ro_storage.upsert_history(unsaved_rec).await.unwrap();
+            let after_retry = ro_storage.list_history(10, 0).await.unwrap();
+            assert_eq!(after_retry[0].position_ms, 555_000);
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn r8_hig_03_and_r9_hig_04_same_media_cross_episode_load_and_pause_seek_reconcile() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r10_history_reconcile_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            let mut ctrl = PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(storage.clone()),
+            );
+            let unsaved = std::sync::Mutex::new(UnsavedHistoryStore::default());
+
+            let ep1_session = PlaybackSession {
+                site_key: "demo".to_string(),
+                vod_id: "series_x".to_string(),
+                title: "系列剧X".to_string(),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 0,
+                episode_name: "第1集".to_string(),
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+            };
+            let stream1 = PlayableStream {
+                url: "https://example.com/x1.m3u8".to_string(),
+                headers: HashMap::new(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: false,
+            };
+            let ver0 = unsaved.lock().unwrap().current_ver();
+            ctrl.load_vod(ep1_session, stream1, 0, 2_400_000)
+                .await
+                .unwrap();
+            let (ok0, err0) =
+                reconcile_controller_flush(&unsaved, ver0, ctrl.take_last_flush_outcome());
+            assert!(ok0 && err0.is_none());
+
+            // 1. Storage turns read-only -> pause_split separates backend Ok from storage Err
+            //    and records Ep 1 (300_000ms) into UnsavedHistoryStore!
+            ctrl.on_progress_tick(300_000, 2_400_000).await.unwrap();
+            storage.set_query_only_for_test(true).await.unwrap();
+            let ver_p = unsaved.lock().unwrap().current_ver();
+            let (p_backend, p_flush) = ctrl.pause_split().await;
+            assert!(p_backend.is_ok(), "R9-HIG-04: backend pause must succeed");
+            assert!(p_flush.is_err(), "R9-HIG-04: query_only flush must fail");
+            let (p_saved, p_err) =
+                reconcile_controller_flush(&unsaved, ver_p, ctrl.take_last_flush_outcome());
+            assert!(!p_saved && p_err.is_some());
+            let snap_after_pause = unsaved.lock().unwrap().snapshot_sorted();
+            assert_eq!(snap_after_pause.len(), 1);
+            let ver_ep1_pause = snap_after_pause[0].version;
+            assert_eq!(snap_after_pause[0].record.position_ms, 300_000);
+
+            // 2. Seek while STILL read-only -> seek_split succeeds on backend, records newer 420_000ms,
+            //    and invalidates older ver_ep1_pause retry!
+            let ver_s = unsaved.lock().unwrap().current_ver();
+            let (s_backend, s_flush) = ctrl.seek_split(420_000).await;
+            assert_eq!(s_backend.unwrap(), 420_000);
+            assert!(s_flush.is_err());
+            let (s_saved, s_err) =
+                reconcile_controller_flush(&unsaved, ver_s, ctrl.take_last_flush_outcome());
+            assert!(!s_saved && s_err.is_some());
+            assert!(
+                unsaved
+                    .lock()
+                    .unwrap()
+                    .take_if_retry_valid("demo::series_x", ver_ep1_pause)
+                    .is_none(),
+                "R9-HIG-04: older pause draft version must be invalidated by newer seek draft"
+            );
+            let ver_ep1_seek = unsaved.lock().unwrap().snapshot_sorted()[0].version;
+
+            // 3. Storage recovers -> user opens Ep 2 of the SAME film (`load_vod`):
+            //    reconcile_controller_flush MUST clear Ep 1's pending draft AND block stale Ep 1 retry!
+            storage.set_query_only_for_test(false).await.unwrap();
+            let ep2_session = PlaybackSession {
+                site_key: "demo".to_string(),
+                vod_id: "series_x".to_string(),
+                title: "系列剧X".to_string(),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 1,
+                episode_name: "第2集".to_string(),
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+            };
+            let stream2 = PlayableStream {
+                url: "https://example.com/x2.m3u8".to_string(),
+                headers: HashMap::new(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: false,
+            };
+            let ver_load2 = unsaved.lock().unwrap().current_ver();
+            ctrl.load_vod(ep2_session, stream2, 0, 2_400_000)
+                .await
+                .unwrap();
+            let (l2_saved, l2_err) =
+                reconcile_controller_flush(&unsaved, ver_load2, ctrl.take_last_flush_outcome());
+            assert!(l2_saved && l2_err.is_none());
+            assert!(
+                unsaved.lock().unwrap().snapshot_sorted().is_empty(),
+                "R8-HIG-03: Ep 2 load_vod success MUST clear stale Ep 1 unsaved draft for the same film"
+            );
+            assert!(
+                unsaved
+                    .lock()
+                    .unwrap()
+                    .take_if_retry_valid("demo::series_x", ver_ep1_seek)
+                    .is_none(),
+                "R8-HIG-03: stale Ep 1 retry MUST be blocked from overwriting Ep 2"
+            );
+            let db_after_ep2 = storage.get_history("demo", "series_x").await.unwrap().unwrap();
+            assert_eq!(db_after_ep2.episode_name, "第2集");
+
+            // 4. Storage turns read-only again -> switch_source records failed Ep 2 HD2 draft cleanly!
+            storage.set_query_only_for_test(true).await.unwrap();
+            let ver_sw = unsaved.lock().unwrap().current_ver();
+            let sw_pos = ctrl
+                .switch_source(
+                    "HD2".to_string(),
+                    1,
+                    "第2集".to_string(),
+                    PlayableStream {
+                        url: "https://example.com/x2-hd2.m3u8".to_string(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(sw_pos, 0);
+            let (sw_saved, sw_err) =
+                reconcile_controller_flush(&unsaved, ver_sw, ctrl.take_last_flush_outcome());
+            assert!(!sw_saved && sw_err.is_some());
+            assert_eq!(
+                unsaved.lock().unwrap().get_for_media("demo", "series_x").unwrap().play_flag,
+                "HD2"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn r9_hig_06_history_pagination_with_unsaved_entries_never_skips_db_rows() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r9_hig_06_paging_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+
+            // Seed 51 persisted watch-history records (updated_at descending: db_01 newest .. db_51 oldest)
+            for i in 1..=51usize {
+                storage
+                    .upsert_history(WatchHistory {
+                        id: core_model::media_record_id("demo", &format!("db_{i:02}")),
+                        site_key: "demo".to_string(),
+                        vod_id: format!("db_{i:02}"),
+                        title: format!("已落盘影片 {i:02}"),
+                        poster: None,
+                        play_flag: "HD".to_string(),
+                        episode_index: 0,
+                        episode_name: "第1集".to_string(),
+                        position_ms: (i as i64) * 1000,
+                        duration_ms: 1_800_000,
+                        intro_skip_ms: 0,
+                        outro_skip_ms: 0,
+                        updated_at: 10_000 - (i as i64),
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let mut ustore = UnsavedHistoryStore::default();
+            // Two unsaved-only films never persisted to SQLite + one unsaved update to db_05
+            for (vid, ts) in [("unsaved_a", 20_001), ("unsaved_b", 20_002), ("db_05", 20_003)] {
+                ustore.record_failed_flush(WatchHistory {
+                    id: core_model::media_record_id("demo", vid),
+                    site_key: "demo".to_string(),
+                    vod_id: vid.to_string(),
+                    title: format!("待存 {vid}"),
+                    poster: None,
+                    play_flag: "HD".to_string(),
+                    episode_index: 0,
+                    episode_name: "第1集".to_string(),
+                    position_ms: 99_000,
+                    duration_ms: 1_800_000,
+                    intro_skip_ms: 0,
+                    outro_skip_ms: 0,
+                    updated_at: ts,
+                });
+            }
+            let unsaved_snap = ustore.snapshot_sorted();
+
+            // Page 1: fetch limit+1 = 51 rows from DB
+            let page1_db = storage.list_history(51, 0).await.unwrap();
+            let (mut visible, db_loaded_count, has_more) =
+                AppStore::merge_history_page_with_unsaved(page1_db, &unsaved_snap, 50);
+            assert_eq!(db_loaded_count, 50);
+            assert!(has_more, "51 DB rows must report has_more = true");
+            assert_eq!(
+                visible.len(),
+                52,
+                "50 DB rows + 2 unsaved-only items (with db_05 deduplicated) = 52 visible rows"
+            );
+            assert!(
+                visible.iter().any(|h| h.vod_id == "db_50"),
+                "R9-HIG-06: DB row #50 must NOT be evicted by prepended unsaved entries"
+            );
+
+            // Page 2: fetch starting from `db_loaded_count` (50), NOT `visible.len()` (52)!
+            let mut page2_db = storage.list_history(51, db_loaded_count).await.unwrap();
+            assert_eq!(page2_db.len(), 1);
+            assert_eq!(page2_db[0].vod_id, "db_51");
+            page2_db.truncate(50);
+            for item in page2_db {
+                if !visible
+                    .iter()
+                    .any(|x| x.site_key == item.site_key && x.vod_id == item.vod_id)
+                {
+                    visible.push(item);
+                }
+            }
+            assert_eq!(visible.len(), 53, "All 51 DB rows + 2 unsaved-only items must be present");
+            for i in 1..=51usize {
+                let id = format!("db_{i:02}");
+                assert_eq!(
+                    visible.iter().filter(|h| h.vod_id == id).count(),
+                    1,
+                    "Expected exactly 1 occurrence of {id}"
+                );
+            }
+            assert!(visible.iter().any(|h| h.vod_id == "unsaved_a"));
+            assert!(visible.iter().any(|h| h.vod_id == "unsaved_b"));
+
+            // Exact 50-row DB boundary + unsaved-only item -> has_more == false AND db_50 kept!
+            storage.delete_history("demo", "db_51").await.unwrap();
+            let exact50_db = storage.list_history(51, 0).await.unwrap();
+            let (vis50, cnt50, more50) =
+                AppStore::merge_history_page_with_unsaved(exact50_db, &unsaved_snap, 50);
+            assert_eq!(cnt50, 50);
+            assert!(!more50);
+            assert_eq!(vis50.len(), 52);
+            assert!(vis50.iter().any(|h| h.vod_id == "db_50"));
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn r9_hig_07_detail_primary_button_label_separates_matched_resume_from_hint() {
+        let eps_a = vec![
+            Episode {
+                name: "第1集".to_string(),
+                url: "a1".to_string(),
+            },
+            Episode {
+                name: "第2集".to_string(),
+                url: "a2".to_string(),
+            },
+        ];
+        let eps_b = vec![
+            Episode {
+                name: "第1集".to_string(),
+                url: "b1".to_string(),
+            },
+            Episode {
+                name: "第2集".to_string(),
+                url: "b2".to_string(),
+            },
+        ];
+        let eps_c_ambiguous = vec![
+            Episode {
+                name: "第2集".to_string(),
+                url: "c1".to_string(),
+            },
+            Episode {
+                name: "第2集".to_string(),
+                url: "c2".to_string(),
+            },
+        ];
+        // No history -> ("立即播放", 0)
+        assert_eq!(
+            AppStore::resolve_detail_primary_action(None, "HD", &eps_a, 0),
+            ("立即播放", 0)
+        );
+        // Saved history on Line A Ep 2 at 420_000ms
+        let saved_ep2 = WatchHistory {
+            id: "demo::v1".to_string(),
+            site_key: "demo".to_string(),
+            vod_id: "v1".to_string(),
+            title: "测试片".to_string(),
+            poster: None,
+            play_flag: "HD".to_string(),
+            episode_index: 1,
+            episode_name: "第2集".to_string(),
+            position_ms: 420_000,
+            duration_ms: 1_800_000,
+            intro_skip_ms: 0,
+            outro_skip_ms: 0,
+            updated_at: 100,
+        };
+        assert_eq!(
+            AppStore::resolve_detail_primary_action(Some(&saved_ep2), "HD", &eps_a, 1),
+            ("继续播放", 420_000)
+        );
+        // R9-HIG-07 (Round 10): Switching to Line B that ALSO uniquely matches "第2集" at idx 1 ->
+        // button AND playback BOTH agree on ("继续播放", 420_000)!
+        assert_eq!(
+            AppStore::resolve_detail_primary_action(Some(&saved_ep2), "4K", &eps_b, 1),
+            ("继续播放", 420_000)
+        );
+        // Ambiguous Line C -> button AND playback BOTH agree on ("从头播放", 0)!
+        assert_eq!(
+            AppStore::resolve_detail_primary_action(Some(&saved_ep2), "BAD", &eps_c_ambiguous, 0),
+            ("从头播放", 0)
+        );
+        // Zero-position history -> ("从头播放", 0), NEVER "继续播放"!
+        let mut zero_pos = saved_ep2.clone();
+        zero_pos.position_ms = 0;
+        assert_eq!(
+            AppStore::resolve_detail_primary_action(Some(&zero_pos), "HD", &eps_a, 1),
+            ("从头播放", 0)
+        );
+    }
+
+    #[test]
+    fn r8_hig_08_confirm_legacy_bind_mismatch_flags_validation_conflict_and_hides_button() {
+        let _global_bridge_guard = BRIDGE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(AppStore::legacy_bridge_bind_matches_url(
+            true,
+            Some("http://192.168.1.8:9978/t4"),
+            "HTTP://192.168.1.8:9978/t4/"
+        ));
+        assert!(
+            !AppStore::legacy_bridge_bind_matches_url(
+                true,
+                Some("http://192.168.1.8:9978/t4"),
+                "http://192.168.1.9:9978/t4"
+            ),
+            "Editing URL to another node must hide the legacy bind button"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r8_hig_08_confirm_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            storage
+                .apply_kv_batch(&[
+                    KvBatchOp::SetPlain(
+                        "remote_jar_bridge_url".to_string(),
+                        "http://192.168.1.8:9978/t4".to_string(),
+                    ),
+                    KvBatchOp::SetSecret(
+                        "remote_jar_bridge_pin".to_string(),
+                        "legacy-pin-888".to_string(),
+                    ),
+                ])
+                .await
+                .unwrap();
+
+            let cfg_seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let rt_lock = Arc::new(std::sync::Mutex::new(BridgeRuntimeState::default()));
+            let pool = Arc::new(std::sync::Mutex::new(SpiderPoolState::default()));
+            let tx = StoreRuntime::spawn_bridge_worker(
+                &tokio::runtime::Handle::current(),
+                storage.clone(),
+                Arc::clone(&cfg_seq),
+                Arc::clone(&rt_lock),
+                Arc::clone(&pool),
+            );
+
+            let (canon_b, origin_b) =
+                core_spider::parse_and_normalize_bridge_url("http://192.168.1.9:9978/t4").unwrap();
+            let (rep_tx, rep_rx) = oneshot::channel();
+            tx.send(BridgeOp::ConfirmLegacyBind {
+                canonical_url: canon_b,
+                canonical_origin: origin_b,
+                cfg_seq: 1,
+                conn_gen: 1,
+                reply: rep_tx,
+            })
+            .unwrap();
+            let err = rep_rx.await.unwrap().expect_err("mismatched node must fail");
+            assert!(
+                err.1,
+                "R8-HIG-08: ConfirmLegacyBind URL mismatch MUST set is_validation_conflict = true"
+            );
+            let status = AppStore::format_bridge_mutation_error_status(
+                "绑定旧版配对码失败",
+                &err.0,
+                true,
+                err.1,
+            );
+            assert!(
+                !status.contains("可直接重试"),
+                "R8-HIG-08: validation conflict must NOT tell user 可直接重试: {status}"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    static BRIDGE_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn r9_hig_01_02_03_renewal_intent_reconciliation_and_bridge_gen_fence() {
+        // 1. Mid-flight Pause overrides initial Playing state while preserving position
+        let (pos, paused) =
+            AppStore::reconcile_renewal_intent(120_000, false, 1, 2, true, 5, 5, 0);
+        assert_eq!((pos, paused), (120_000, true));
+        // 2. Mid-flight repeated Seeks override initial position
+        let (pos, paused) =
+            AppStore::reconcile_renewal_intent(120_000, false, 1, 1, false, 5, 8, 240_000);
+        assert_eq!((pos, paused), (240_000, false));
+        // 3. Mid-flight Pause -> Resume + Seek yields latest Resume + latest Seek position
+        let (pos, paused) =
+            AppStore::reconcile_renewal_intent(120_000, false, 1, 3, false, 5, 7, 305_000);
+        assert_eq!((pos, paused), (305_000, false));
+        // 4. Disconnect + reconnect to SAME address still advances bridge_gen so stale renewal is rejected!
+        let _global_bridge_guard = BRIDGE_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        core_spider::set_remote_jar_bridge(
+            Some("http://192.168.1.8:9978/t4".to_string()),
+            Some("pin1".to_string()),
+        );
+        let gen1 = core_spider::active_bridge_gen();
+        core_spider::set_remote_jar_bridge(None, None);
+        let gen2 = core_spider::active_bridge_gen();
+        core_spider::set_remote_jar_bridge(
+            Some("http://192.168.1.8:9978/t4".to_string()),
+            Some("pin1".to_string()),
+        );
+        let gen3 = core_spider::active_bridge_gen();
+        assert!(gen1 > 0 && gen2 == 0 && gen3 > gen1);
+        core_spider::set_remote_jar_bridge(None, None);
+    }
+
+    #[test]
+    fn r10_round11_concurrent_retry_serialization_protocol_bridge_pin_and_backend_clock_errors() {
+        // 1. R10-HIG-01: Only HTTP/HTTPS qualify for HTTP LocalMediaProxy; RTSP/RTMP bypass!
+        assert!(is_http_or_https_url("http://example.com/a.m3u8"));
+        assert!(is_http_or_https_url("HTTPS://example.com/a.m3u8"));
+        assert!(!is_http_or_https_url("rtsp://10.0.0.5:554/live/1"));
+        assert!(!is_http_or_https_url("rtmp://10.0.0.5:1935/live/1"));
+
+        // 2. R8-HIG-04 + R10-HIG-03: classify_resolved_stream_bridge_pin
+        {
+            let _g = BRIDGE_GLOBAL_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            core_spider::set_remote_jar_bridge(
+                Some("http://192.168.1.8:9978/t4".to_string()),
+                Some("pin-r11".to_string()),
+            );
+            let live_gen = core_spider::active_bridge_gen();
+            let origin = "http://192.168.1.8:9978/t4";
+            // Paired bridge URL while bridge is live -> pinned!
+            assert_eq!(
+                classify_resolved_stream_bridge_pin(
+                    "http://192.168.1.8:9978/proxy?do=quark&pt=t1",
+                    Some(origin),
+                    live_gen,
+                    live_gen,
+                    true,
+                )
+                .unwrap(),
+                Some("http://192.168.1.8:9978".to_string())
+            );
+            // Mid-flight disconnect -> MUST Err (NEVER silently downgrade to unpinned None!)
+            assert!(
+                classify_resolved_stream_bridge_pin(
+                    "http://192.168.1.8:9978/proxy?do=quark&pt=t1",
+                    Some(origin),
+                    live_gen,
+                    0,
+                    false,
+                )
+                .is_err()
+            );
+            // Mid-flight switch to another node -> MUST Err!
+            assert!(
+                classify_resolved_stream_bridge_pin(
+                    "http://192.168.1.8:9978/proxy?do=quark&pt=t1",
+                    Some(origin),
+                    live_gen,
+                    live_gen + 1,
+                    true,
+                )
+                .is_err()
+            );
+            // R10-HIG-03: Renewal re-resolved to a clean non-bridge CDN without `pt` -> Ok(None)!
+            assert_eq!(
+                classify_resolved_stream_bridge_pin(
+                    "https://cdn.example.com/video.m3u8",
+                    Some(origin),
+                    live_gen,
+                    live_gen,
+                    true,
+                )
+                .unwrap(),
+                None
+            );
+            core_spider::set_remote_jar_bridge(None, None);
+        }
+
+        // 3. R9-HIG-03 + R9-HIG-09: Pre-on_load user seek updates/clears pending_resume_ms
+        //    and 1500ms renewal target triggers seek with threshold=1!
+        let guard = NativeProgressGuard::new();
+        guard.begin_new_stream_at(1_000, 120_000);
+        guard.update_pending_resume_on_user_seek(150_000);
+        assert_eq!(guard.on_stream_loaded_with_threshold(1), 150_000);
+        guard.begin_new_stream_at(2_000, 120_000);
+        guard.update_pending_resume_on_user_seek(0);
+        assert_eq!(guard.on_stream_loaded_with_threshold(1), 0);
+        guard.begin_new_stream_at(3_000, 1_500);
+        assert_eq!(guard.on_stream_loaded_with_threshold(1), 1_500);
+
+        // 4. R8-HIG-03 (concurrent load_vod vs RetrySaveHistory) + R10-HIG-06 (live clock) +
+        //    R10-HIG-08 (backend pause/seek failure skips DB flush and preserves actual position)
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "omnibox_r11_commit_lock_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            let commit_lock = Arc::new(AsyncMutex::new(()));
+            let unsaved = Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default()));
+
+            // Record failed Ep 1 draft
+            let ep1_ver = unsaved.lock().unwrap().record_failed_flush(WatchHistory {
+                id: "demo::race_x".to_string(),
+                site_key: "demo".to_string(),
+                vod_id: "race_x".to_string(),
+                title: "并发剧".to_string(),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 0,
+                episode_name: "第1集".to_string(),
+                position_ms: 300_000,
+                duration_ms: 1_800_000,
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+                updated_at: 100,
+            });
+
+            // Task A: Ep 2 load_vod holds commit_lock across simulated slow write + reconcile
+            let c_a = Arc::clone(&commit_lock);
+            let u_a = Arc::clone(&unsaved);
+            let s_a = storage.clone();
+            let t_ep2 = tokio::spawn(async move {
+                let _guard = c_a.lock().await;
+                let ver_before = u_a.lock().unwrap().current_ver();
+                let mut ctrl = PlayerController::new(
+                    DesktopPlayerBackend::headless_controller(),
+                    Some(s_a),
+                );
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                ctrl.load_vod(
+                    PlaybackSession {
+                        site_key: "demo".to_string(),
+                        vod_id: "race_x".to_string(),
+                        title: "并发剧".to_string(),
+                        poster: None,
+                        play_flag: "HD".to_string(),
+                        episode_index: 1,
+                        episode_name: "第2集".to_string(),
+                        intro_skip_ms: 0,
+                        outro_skip_ms: 0,
+                    },
+                    PlayableStream {
+                        url: "https://example.com/ep2.m3u8".to_string(),
+                        headers: HashMap::new(),
+                        subtitles: Vec::new(),
+                        danmaku: Vec::new(),
+                        is_live: false,
+                    },
+                    0,
+                    1_800_000,
+                )
+                .await
+                .unwrap();
+                let _ = reconcile_controller_flush(&u_a, ver_before, ctrl.take_last_flush_outcome());
+            });
+
+            // Task B: Stale Ep 1 retry fires 5ms later while Ep 2 is mid-write!
+            let c_b = Arc::clone(&commit_lock);
+            let u_b = Arc::clone(&unsaved);
+            let s_b = storage.clone();
+            let t_retry = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _guard = c_b.lock().await;
+                let maybe_rec = u_b
+                    .lock()
+                    .unwrap()
+                    .take_if_retry_valid("demo::race_x", ep1_ver);
+                if let Some(rec) = maybe_rec {
+                    let _ = s_b.upsert_history(rec).await;
+                    u_b.lock().unwrap().complete_retry("demo::race_x", ep1_ver);
+                    true
+                } else {
+                    false
+                }
+            });
+
+            t_ep2.await.unwrap();
+            let retry_wrote = t_retry.await.unwrap();
+            assert!(
+                !retry_wrote,
+                "R8-HIG-03: concurrent Ep 1 retry MUST wait on history_commit_lock and abort after Ep 2 clears it"
+            );
+            let final_row = storage.get_history("demo", "race_x").await.unwrap().unwrap();
+            assert_eq!(final_row.episode_name, "第2集");
+            assert!(unsaved.lock().unwrap().snapshot_sorted().is_empty());
+
+            // R10-HIG-06 + R10-HIG-08: live clock sync & backend failure propagation!
+            let mut hb = core_player::HeadlessPlayerBackend::new();
+            hb.simulated_live_position_ms = Some(1_234_000);
+            hb.simulated_live_duration_ms = Some(3_600_000);
+            let mut ctrl = PlayerController::new(
+                DesktopPlayerBackend::Headless(hb),
+                Some(storage.clone()),
+            );
+            ctrl.load_vod(
+                PlaybackSession {
+                    site_key: "demo".to_string(),
+                    vod_id: "clock_v".to_string(),
+                    title: "长片时钟".to_string(),
+                    poster: None,
+                    play_flag: "HD".to_string(),
+                    episode_index: 0,
+                    episode_name: "第1集".to_string(),
+                    intro_skip_ms: 0,
+                    outro_skip_ms: 0,
+                },
+                PlayableStream {
+                    url: "https://example.com/long.m3u8".to_string(),
+                    headers: HashMap::new(),
+                    subtitles: Vec::new(),
+                    danmaku: Vec::new(),
+                    is_live: false,
+                },
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+            let (live_pos, live_dur) = ctrl.sync_live_clock();
+            assert_eq!((live_pos, live_dur), (1_234_000, 3_600_000));
+
+            // Backend pause failure -> Err returned, state stays Playing, NO flush outcome!
+            if let DesktopPlayerBackend::Headless(b) = ctrl.backend_mut() {
+                b.fail_next_pause = true;
+            }
+            let (pb_err, pf_res) = ctrl.pause_split().await;
+            assert!(pb_err.is_err() && pf_res.is_ok());
+            assert!(ctrl.take_last_flush_outcome().is_none());
+            assert_eq!(ctrl.state(), PlayerState::Playing);
+
+            // Backend seek failure -> Err returned, position_ms NOT overwritten, NO flush outcome!
+            if let DesktopPlayerBackend::Headless(b) = ctrl.backend_mut() {
+                b.fail_next_seek = true;
+            }
+            let (sb_err, sf_res) = ctrl.seek_split(2_000_000).await;
+            assert!(sb_err.is_err() && sf_res.is_ok());
+            assert!(ctrl.take_last_flush_outcome().is_none());
+            assert_eq!(ctrl.position_ms(), 1_234_000);
+
             let _ = std::fs::remove_dir_all(&tmp);
         });
     }

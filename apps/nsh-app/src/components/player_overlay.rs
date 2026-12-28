@@ -7,6 +7,7 @@
 use core_player::PlayerState;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
+use nsh_core::{AccessibilityActionDef, AccessibilityValue};
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::friendly_line_name;
@@ -18,6 +19,14 @@ use crate::state::{AppStore, format_duration_ms};
 
 /// Renders the floating Liquid Glass transport and source-switching HUD for Desktop VOD playback.
 pub fn player_overlay(store: AppStore) -> impl IntoElement {
+    player_overlay_with_stage_h(store, || 600.0)
+}
+
+/// Renders the floating Desktop VOD HUD while folding secondary rows on very short stages (HIG-25).
+pub fn player_overlay_with_stage_h(
+    store: AppStore,
+    stage_h_fn: impl Fn() -> f32 + Copy + 'static,
+) -> impl IntoElement {
     let scrub_width = signal(600.0f32);
     let scrub_preview_ms = signal(None::<u64>);
 
@@ -71,11 +80,22 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
         let pad = 10.0;
         let inner_r = inner_radius(dock_r, 8.0); // 12
 
+        // HIG-65: Unified 5-step playback rate palette matching keyboard `[` / `]` shortcuts identically.
         let rate_options = vec![
+            (
+                "0.75".to_string(),
+                "0.75×".to_string(),
+                "btn-player-rate-075x".to_string(),
+            ),
             (
                 "1.0".to_string(),
                 "1.0×".to_string(),
                 "btn-player-rate-1x".to_string(),
+            ),
+            (
+                "1.25".to_string(),
+                "1.25×".to_string(),
+                "btn-player-rate-125x".to_string(),
             ),
             (
                 "1.5".to_string(),
@@ -118,10 +138,56 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
             })
             .child(
                 // Interactive scrubbable progress track (preview during drag, single commit on release)
+                // Exposes native Adjustable slider semantics + increment/decrement actions (HIG-19).
                 view()
                     .test_id("desktop-player-scrub")
+                    .accessible(true)
+                    .focusable(true)
+                    .role(AccessibilityRole::Adjustable)
+                    .label("播放进度")
+                    .accessibility_value(move || {
+                        let pos = scrub_preview_ms
+                            .get()
+                            .unwrap_or_else(|| store.player_position_ms.get());
+                        let dur = store.player_duration_ms.get();
+                        Some(AccessibilityValue {
+                            min: Some(0.0),
+                            max: Some((dur as f32 / 1000.0).max(0.0)),
+                            now: Some((pos as f32 / 1000.0).max(0.0)),
+                            text: Some(
+                                format!(
+                                    "{} / {}",
+                                    format_duration_ms(pos),
+                                    format_duration_ms(dur)
+                                )
+                                .into(),
+                            ),
+                            ..Default::default()
+                        })
+                    })
+                    .accessibility_actions(vec![
+                        AccessibilityActionDef {
+                            name: "increment".into(),
+                            label: Some("快进 10 秒".into()),
+                        },
+                        AccessibilityActionDef {
+                            name: "decrement".into(),
+                            label: Some("快退 10 秒".into()),
+                        },
+                    ])
+                    .on_accessibility_action(move |action: &str| match action {
+                        "increment" => {
+                            store.seek_relative(10_000);
+                            store.flash_desktop_player_hud(true);
+                        }
+                        "decrement" => {
+                            store.seek_relative(-10_000);
+                            store.flash_desktop_player_hud(true);
+                        }
+                        _ => {}
+                    })
                     .w_full()
-                    .h(px(22.0))
+                    .h(px(28.0))
                     .justify_center()
                     .cursor_pointer()
                     .on_layout(move |b: &Bounds<Points>| {
@@ -308,7 +374,7 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                                     .justify_center()
                                     .cursor_pointer()
                                     .transition_opacity()
-                                    .duration(Motion::DUR_FAST)
+                                    .duration(Motion::dur(Motion::DUR_FAST))
                                     .active(|s| s.opacity(0.82))
                                     .on_press(move || {
                                         store.toggle_play_pause();
@@ -437,7 +503,16 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
                             .gap_2()
                             .child(segmented_control(
                                 rate_options,
-                                move || format!("{:.1}", store.player_rate.get()),
+                                move || {
+                                    let r = store.player_rate.get();
+                                    if (r - 0.75).abs() < 0.05 {
+                                        "0.75".to_string()
+                                    } else if (r - 1.25).abs() < 0.05 {
+                                        "1.25".to_string()
+                                    } else {
+                                        format!("{r:.1}")
+                                    }
+                                },
                                 move |val| {
                                     store.flash_desktop_player_hud(true);
                                     if let Ok(r) = val.parse::<f32>() {
@@ -618,7 +693,11 @@ pub fn player_overlay(store: AppStore) -> impl IntoElement {
             )
             .child(
                 // Inline source-switch row carrying over episode, position_ms, paused state, and rate
+                // HIG-25: Fold secondary source row on very short windowed stages (<240px) to preserve subtitle legibility
                 dynamic(move || {
+                    if stage_h_fn() < 240.0 && !store.player_fullscreen.get() {
+                        return None;
+                    }
                     let detail = store.current_detail.get()?;
                     if detail.play_sources.len() <= 1 || store.player_is_live.get() {
                         return None;

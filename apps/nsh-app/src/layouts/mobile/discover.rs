@@ -107,9 +107,8 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                     button()
                                         .test_id("mobile-site-picker")
                                         .accessibility_label(format!("切换站点：{label}"))
-                                        .hit_slop(hit_slop_touch())
-                                        .h(px(36.0))
-                                        .max_w(px(156.0))
+                                        .h(px(44.0))
+                                        .max_w(px(164.0))
                                         .px_3()
                                         .flex_shrink_0()
                                         .flex_row()
@@ -328,7 +327,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                             button()
                                                 .test_id("mobile-hero-play")
                                                 .self_start()
-                                                .h(px(40.0))
+                                                .h(px(44.0))
                                                 .px_4()
                                                 .flex_row()
                                                 .items_center()
@@ -340,7 +339,6 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                     store.quick_play_vod(
                                                         sk_play.clone(),
                                                         vid_play.clone(),
-                                                        None,
                                                     );
                                                 })
                                                 .child(app_icon(
@@ -400,6 +398,10 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                     )
                                     .child(
                                         button()
+                                            .min_h(px(44.0))
+                                            .px_2()
+                                            .items_center()
+                                            .justify_center()
                                             .on_press(move || {
                                                 store.refresh_library();
                                                 store.navigate_root(Route::History);
@@ -420,7 +422,6 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                             let vid = hist.vod_id.clone();
                                             let sk_p = hist.site_key.clone();
                                             let vid_p = hist.vod_id.clone();
-                                            let ep_idx = hist.episode_index.max(0) as usize;
                                             let pos = hist.position_ms.max(0) as u64;
                                             let dur = hist.duration_ms.max(0) as u64;
                                             let pct = if dur > 0 {
@@ -483,10 +484,10 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                                                             vid_p.clone(),
                                                                         );
                                                                     } else {
+                                                                        // R6-HIG-09 + R7-HIG-01: Resolve resume target strictly in `open_detail`!
                                                                         store.quick_play_vod(
                                                                             sk_p.clone(),
                                                                             vid_p.clone(),
-                                                                            Some(ep_idx),
                                                                         );
                                                                     }
                                                                 })
@@ -558,7 +559,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                     let cols = store.mobile_grid_cols.get();
                     Some(
                         view()
-                            .h(px(44.0))
+                            .h(px(48.0))
                             .px(px(side_pad))
                             .flex_row()
                             .items_center()
@@ -651,7 +652,8 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                             .map(|k| friendly_site(&sites, k))
                             .unwrap_or_else(|| "当前数据源".to_string());
 
-                        if store.loading.get() {
+                        let load_err = store.discover_load_error.get();
+                        if store.discover_loading.get() || store.loading.get() {
                             let reduced = reduce_motion();
                             let skel_count = (cols * 2).max(4);
                             return Some(
@@ -727,6 +729,8 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                         .child(
                                             text(if no_runnable_site {
                                                 "当前订阅仓暂无可直接运行的点播数据源".to_string()
+                                            } else if load_err.is_some() {
+                                                format!("「{site_label}」加载失败")
                                             } else {
                                                 format!("「{site_label}」暂无可加载片单")
                                             })
@@ -736,9 +740,11 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                         )
                                         .child(
                                             text(if no_runnable_site {
-                                                "可前往直播频道观看，或在订阅管理中导入其他配置。"
+                                                "可前往直播频道观看，或在订阅管理中导入其他配置。".to_string()
+                                            } else if let Some(err) = load_err {
+                                                err
                                             } else {
-                                                "源站可能暂时超时或无推荐列表，可尝试重新加载或切换其他数据源。"
+                                                "源站可能暂时超时或无推荐列表，可尝试重新加载或切换其他数据源。".to_string()
                                             })
                                             .text_xs()
                                             .text_color(move || theme().muted_foreground),
@@ -871,7 +877,7 @@ pub fn mobile_discover_view(store: AppStore) -> impl IntoElement {
                                 view().px(px(16.0)).items_center().child(
                                     button()
                                         .test_id("mobile-btn-load-more")
-                                        .h(px(40.0))
+                                        .h(px(44.0))
                                         .px(px(24.0))
                                         .rounded(px(Radius::PILL))
                                         .bg(move || theme().card)
@@ -901,7 +907,10 @@ fn mobile_cat_tab<L: IntoReactive<SharedString>, F: Fn() + 'static>(
 ) -> impl IntoElement + use<L, F> {
     button()
         .test_id(tid)
-        .h(px(40.0))
+        .selected(selected)
+        .min_w(px(44.0))
+        .h(px(44.0))
+        .px_2()
         .justify_between()
         .items_center()
         .on_press(on_press)

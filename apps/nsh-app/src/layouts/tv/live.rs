@@ -16,8 +16,11 @@ use crate::components::native_video_surface_live;
 use crate::state::AppStore;
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
+use super::tv_safe_insets;
 
 pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
+    let (pad_x, pad_y) = tv_safe_insets(store);
+
     view()
         .test_id("tv-live-stage")
         .relative()
@@ -25,33 +28,45 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
         .bg(rgb(0x04060a))
         .justify_between()
         .child(native_video_surface_live(store))
-        // Top Status Row: LIVE pill + live clock & numeric digit zap HUD
+        // Top Status Row: Honest LIVE / 待机 pill (HIG-72) + live clock & numeric digit zap HUD (HIG-33)
         .child(
             view()
-                .px(px(36.0))
-                .pt(px(26.0))
+                .px(px(pad_x))
+                .pt(px(pad_y))
                 .flex_row()
                 .justify_between()
                 .items_center()
-                .child(
+                .child(dynamic(move || {
+                    let is_live_playing = store.player_is_live.get();
                     view()
+                        .test_id("tv-live-status-pill")
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
                         .px(px(14.0))
                         .py(px(6.0))
                         .rounded(px(99.0))
-                        .bg(rgba(0x161b26cc))
+                        .bg(rgba(0x161b26d9))
                         .border_1()
-                        .border_color(rgb(0x2a3347))
-                        .child(view().w(px(8.0)).h(px(8.0)).rounded(px(99.0)).bg(rgb(0xef4444)))
+                        .border_color(if is_live_playing {
+                            rgb(0xef4444)
+                        } else {
+                            rgb(0x2a3347)
+                        })
+                        .child(view().w(px(8.0)).h(px(8.0)).rounded(px(99.0)).bg(
+                            if is_live_playing {
+                                rgb(0xef4444)
+                            } else {
+                                rgb(0x94a3b8)
+                            },
+                        ))
                         .child(
-                            text("LIVE")
-                                .text_xs()
+                            text(if is_live_playing { "LIVE" } else { "待机" })
+                                .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(0xffffff)),
-                        ),
-                )
+                        )
+                }))
                 .child(
                     view()
                         .flex_row()
@@ -65,6 +80,9 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             Some(
                                 view()
                                     .test_id("tv-digit-zap-badge")
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .px(px(18.0))
                                     .py(px(8.0))
                                     .rounded(px(12.0))
@@ -77,6 +95,12 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .font_weight(FontWeight::BOLD)
                                             .tabular_nums()
                                             .text_color(rgb(0x7cc0ff)),
+                                    )
+                                    .child(
+                                        text("按 OK 确认")
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x98a4bc)),
                                     ),
                             )
                         }))
@@ -89,11 +113,55 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         ),
                 ),
         )
-        // Center Channel Watermark — strictly hidden while playing or when drawer is open (fixes P0-17)
+        // HIG-60 & R2-HIG-12: Non-blocking debounced buffering pill shown ONLY when active live stream
+        // is truly in PlayerState::Buffering (never coexists with Standby or lingers after channel switch).
+        .child(when(
+            move || {
+                store.player_is_live.get()
+                    && store.player_buffering_visible.get()
+                    && matches!(
+                        store.player_state.get(),
+                        core_player::PlayerState::Buffering
+                    )
+                    && !store.player_stream_url.with(String::is_empty)
+                    && !store.tv_live_drawer_open.get()
+            },
+            move || {
+                view()
+                    .test_id("tv-live-buffering-pill")
+                    .absolute()
+                    .top(px(pad_y + 46.0))
+                    .left(px(pad_x))
+                    .z_index(12)
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(99.0))
+                    .bg(rgba(0x0c111de0))
+                    .border_1()
+                    .border_color(rgb(0x4a9eff))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(tv_icon(TvIcon::Refresh, 15.0, "#7CC0FF"))
+                    .child(
+                        text("缓冲中...")
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff)),
+                    )
+            },
+        ))
+        // Center Channel Watermark — only for Standby/Paused/Idle/Error, NEVER brief Buffering (HIG-60)
         .child(when(
             move || {
                 !store.tv_live_drawer_open.get()
-                    && !matches!(store.player_state.get(), core_player::PlayerState::Playing)
+                    && (!store.player_is_live.get()
+                        || matches!(
+                            store.player_state.get(),
+                            core_player::PlayerState::Paused
+                                | core_player::PlayerState::Idle
+                                | core_player::PlayerState::Error(_)
+                        ))
             },
             move || {
                 view()
@@ -177,8 +245,8 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
             move || {
                 view()
                     .test_id("tv-live-info-bar")
-                    .mx(px(36.0))
-                    .mb(px(28.0))
+                    .mx(px(pad_x))
+                    .mb(px(pad_y))
                     .px(px(26.0))
                     .py(px(18.0))
                     .rounded(px(16.0))
@@ -294,6 +362,7 @@ pub fn tv_live_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                             .cursor_pointer()
                             .bg(rgb(0x4a9eff))
                             .on_press(move || {
+                                store.clear_tv_digit_buffer();
                                 store.tv_live_drawer_open.set(true);
                                 focus.set_zone(store, TvZone::LiveChannels);
                             })
@@ -534,11 +603,11 @@ fn fongmi_live_drawer(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 )
                                 .child(if url_count > 1 {
                                     text(format!("{url_count}线"))
-                                        .text_size(px(11.0))
+                                        .text_size(px(14.0))
                                         .tabular_nums()
                                         .text_color(move || {
                                             if is_focused() {
-                                                AdaptiveColor::rgb(0x475569, 0x475569)
+                                                AdaptiveColor::rgb(0x334155, 0x334155)
                                             } else {
                                                 AdaptiveColor::rgb(0x38bdf8, 0x38bdf8)
                                             }

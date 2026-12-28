@@ -31,6 +31,23 @@ pub enum CmsFormat {
     TvBoxT4,
 }
 
+#[derive(Debug, Clone)]
+struct BridgeEndpointBinding {
+    bridge_gen: u64,
+    authority: (String, String, u16),
+    canonical_origin: String,
+    pin: String,
+    require_live_slot: bool,
+}
+
+fn url_authority(url: &Url) -> (String, String, u16) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default().unwrap_or(80),
+    )
+}
+
 /// Spider implementation supporting MacCMS v10 JSON, CMS XML, legacy type=2, and TVBox T4 HTTP protocols.
 #[derive(Clone)]
 pub struct CmsSpider {
@@ -38,12 +55,60 @@ pub struct CmsSpider {
     format: CmsFormat,
     client: reqwest::Client,
     insecure_client: Option<reqwest::Client>,
+    bridge_binding: Option<BridgeEndpointBinding>,
 }
 
 impl CmsSpider {
     /// Creates a new `CmsSpider` with a default HTTP client and timeout.
     /// Automatically bypasses system proxies for loopback (`127.0.0.1` / `localhost`) endpoints.
     pub fn new(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
+        let binding = site
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-bridge-pin"))
+            .and_then(|(_, pin)| {
+                Url::parse(&site.api).ok().map(|u| BridgeEndpointBinding {
+                    bridge_gen: 0,
+                    authority: url_authority(&u),
+                    canonical_origin: crate::normalize_remote_jar_bridge_origin(&site.api),
+                    pin: pin.clone(),
+                    require_live_slot: false,
+                })
+            });
+        Self::new_internal(site, timeout, binding)
+    }
+
+    /// R4-HIG-08 + R6-HIG-02 + R7-HIG-04: Creates a LAN Android T4 bridge spider strictly bound to
+    /// `(bridge_gen, expected_origin, expected_pin)` — bypasses repo `hosts` overrides, disables
+    /// insecure TLS fallback, blocks cross-origin redirects, and verifies the live bridge generation
+    /// before every RPC and before marking the bridge verified!
+    pub fn new_bridged_t4(
+        mut site: SiteConfig,
+        timeout: Duration,
+        bridge_gen: u64,
+        expected_origin: String,
+        expected_pin: String,
+    ) -> Result<Self, AppError> {
+        site.site_type = SiteType::WebDav;
+        let parsed = Url::parse(&site.api).map_err(|e| AppError::Spider {
+            site_key: site.key.clone(),
+            message: format!("Invalid bridged T4 URL '{}': {e}", site.api),
+        })?;
+        let binding = BridgeEndpointBinding {
+            bridge_gen,
+            authority: url_authority(&parsed),
+            canonical_origin: expected_origin,
+            pin: expected_pin,
+            require_live_slot: true,
+        };
+        Self::new_internal(site, timeout, Some(binding))
+    }
+
+    fn new_internal(
+        site: SiteConfig,
+        timeout: Duration,
+        bridge_binding: Option<BridgeEndpointBinding>,
+    ) -> Result<Self, AppError> {
         let effective_timeout = site
             .timeout_secs
             .map(|s| Duration::from_secs(s.clamp(3, 60) as u64))
@@ -52,9 +117,28 @@ impl CmsSpider {
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
+        // R5-HIG-01 + R6-HIG-02: When talking to a paired bridge or carrying `X-Bridge-Pin`,
+        // block ALL cross-authority redirects AND disable insecure TLS cert bypass!
+        let bridge_authority = bridge_binding.as_ref().map(|b| b.authority.clone());
+        let make_redirect_policy = || {
+            if let Some(ref allowed) = bridge_authority {
+                let allowed = allowed.clone();
+                reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("too many redirects")
+                    } else if url_authority(attempt.url()) == allowed {
+                        attempt.follow()
+                    } else {
+                        attempt.error("blocked cross-origin redirect for bridge credentials")
+                    }
+                })
+            } else {
+                reqwest::redirect::Policy::limited(10)
+            }
+        };
         let mut builder = reqwest::Client::builder()
             .timeout(effective_timeout)
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(make_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT);
         if is_local {
             builder = builder.no_proxy();
@@ -63,10 +147,11 @@ impl CmsSpider {
             site_key: site.key.clone(),
             message: format!("Failed to build HTTP client: {e}"),
         })?;
-        let insecure_client = if !is_local {
+        // R6-HIG-02 (P0): NEVER build `danger_accept_invalid_certs(true)` client for bridge endpoints!
+        let insecure_client = if !is_local && bridge_binding.is_none() {
             reqwest::Client::builder()
                 .timeout(effective_timeout)
-                .redirect(reqwest::redirect::Policy::limited(10))
+                .redirect(make_redirect_policy())
                 .danger_accept_invalid_certs(true)
                 .user_agent(DEFAULT_USER_AGENT)
                 .build()
@@ -76,6 +161,7 @@ impl CmsSpider {
         };
         let mut spider = Self::with_client(site, client)?;
         spider.insecure_client = insecure_client;
+        spider.bridge_binding = bridge_binding;
         Ok(spider)
     }
 
@@ -97,6 +183,7 @@ impl CmsSpider {
             format,
             client,
             insecure_client: None,
+            bridge_binding: None,
         })
     }
 
@@ -114,11 +201,25 @@ impl CmsSpider {
 
     /// Builds a clean URL with deduplicated query parameters (never producing `?ac=videolist&ac=detail`).
     fn build_url(&self, params: &[(&str, String)]) -> Result<(Url, Option<String>), AppError> {
-        let (rewritten_api, orig_host) = core_model::hosts::resolve_host_override(&self.site.api);
+        // R6-HIG-02 (P0): NEVER apply untrusted subscription `hosts` overrides to paired LAN bridge
+        // endpoints so a repo's `hosts` map cannot divert `X-Bridge-Pin` to an attacker IP!
+        let (rewritten_api, orig_host) = if self.bridge_binding.is_some() {
+            (self.site.api.clone(), None)
+        } else {
+            core_model::hosts::resolve_host_override(&self.site.api)
+        };
         let mut url = Url::parse(&rewritten_api).map_err(|e| AppError::Spider {
             site_key: self.site.key.clone(),
             message: format!("Invalid CMS API URL '{}': {e}", self.site.api),
         })?;
+        if let Some(ref binding) = self.bridge_binding {
+            if url_authority(&url) != binding.authority {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "桥接目标地址与绑定节点不一致，已拒绝发送配对凭据".into(),
+                });
+            }
+        }
 
         let existing_pairs: Vec<(String, String)> = url
             .query_pairs()
@@ -189,17 +290,55 @@ impl CmsSpider {
         headers
     }
 
+    /// R5-HIG-01 (P0): Extracts headers safe to propagate to media playback / CDN hosts,
+    /// ALWAYS stripping LAN bridge auth headers (`X-Bridge-Pin`) so paired bridge credentials
+    /// NEVER leave the paired bridge RPC endpoint!
+    fn extract_media_headers(&self) -> HashMap<String, String> {
+        let mut headers = self.extract_site_headers();
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+        headers
+    }
+
     async fn fetch_text_with_client(
         &self,
         client: &reqwest::Client,
         url: &Url,
         orig_host: Option<&str>,
     ) -> Result<String, AppError> {
+        if let Some(ref binding) = self.bridge_binding {
+            // R6-HIG-02: Verify final request authority matches the exact bound bridge node.
+            if url_authority(url) != binding.authority {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "桥接请求目标偏离绑定节点，已拦截".into(),
+                });
+            }
+            // R4-HIG-08 + R7-HIG-04: Verify live bridge generation & credentials BEFORE sending!
+            if binding.require_live_slot
+                && !crate::is_bridge_config_matching(
+                    binding.bridge_gen,
+                    &binding.canonical_origin,
+                    &binding.pin,
+                )
+            {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "局域网爬虫桥已断开或配置已变更，已取消旧请求".into(),
+                });
+            }
+        }
         let mut req = client.get(url.clone());
         if let Some(host) = orig_host {
             req = req.header("Host", host);
         }
         for (k, v) in self.extract_site_headers() {
+            if k.eq_ignore_ascii_case("x-bridge-pin") {
+                if let Some(ref binding) = self.bridge_binding {
+                    if url_authority(url) != binding.authority {
+                        continue;
+                    }
+                }
+            }
             req = req.header(k, v);
         }
 
@@ -232,11 +371,191 @@ impl CmsSpider {
                 format_err_chain(&e)
             ))
         })?;
-        Ok(crate::js::crypto::decode_response_bytes(
-            &bytes,
-            None,
-            ct.as_deref(),
-        ))
+        let decoded = crate::js::crypto::decode_response_bytes(&bytes, None, ct.as_deref());
+        // R7-HIG-04: Reject non-JSON or HTTP-200 business error envelopes (including string,
+        // object `{"error":{"message":"..."}}`, array, bool `true`, or numeric error values!)
+        if let Some(ref binding) = self.bridge_binding {
+            if binding.require_live_slot {
+                let val: serde_json::Value =
+                    serde_json::from_str(extract_json_slice(&decoded)).map_err(|_| {
+                        AppError::Spider {
+                            site_key: self.site.key.clone(),
+                            message: "安卓爬虫桥返回了非 JSON 内容，请确认节点地址指向 /t4".into(),
+                        }
+                    })?;
+                if let Some(err_val) = val.get("error") {
+                    let err_msg_opt: Option<String> = match err_val {
+                        serde_json::Value::Null => None,
+                        serde_json::Value::Bool(false) => None,
+                        serde_json::Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        serde_json::Value::Object(map) => {
+                            let extracted = map
+                                .get("message")
+                                .or_else(|| map.get("msg"))
+                                .or_else(|| map.get("detail"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            Some(extracted.unwrap_or_else(|| "安卓爬虫节点返回异常状态".to_string()))
+                        }
+                        serde_json::Value::Array(arr) if arr.is_empty() => None,
+                        _ => Some("安卓爬虫节点返回异常状态".to_string()),
+                    };
+                    if let Some(err_str) = err_msg_opt {
+                        let guidance = if err_str.contains("订阅仓") || err_str.contains("未找到站点") {
+                            format!("{err_str}（请先在安卓端激活对应订阅仓或选择已同步的站点）")
+                        } else {
+                            format!("安卓爬虫节点返回错误：{err_str}")
+                        };
+                        return Err(AppError::Spider {
+                            site_key: self.site.key.clone(),
+                            message: guidance,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(decoded)
+    }
+
+    /// R7-HIG-04: For live LAN bridge responses, ensures the JSON payload contains the expected
+    /// TVBox T4 business fields WITH STRICT VALID JSON TYPES (`class`/`list` must be arrays;
+    /// `url` must be a non-empty string or non-empty array — rejecting `{"list":"不可用"}`!).
+    fn validate_bridge_operation_payload(
+        &self,
+        body: &str,
+        required_any_keys: &[&str],
+    ) -> Result<(), AppError> {
+        if !self
+            .bridge_binding
+            .as_ref()
+            .is_some_and(|b| b.require_live_slot)
+        {
+            return Ok(());
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(extract_json_slice(body)).map_err(|_| AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: "安卓爬虫桥返回了无效 JSON，请确认节点地址与订阅仓配置".into(),
+            })?;
+        let Some(obj) = val.as_object() else {
+            return Err(AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: "安卓爬虫桥返回数据结构不匹配，请确认节点地址指向 /t4".into(),
+            });
+        };
+        if let Some(c) = obj.get("class") {
+            let Some(arr) = c.as_array() else {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "安卓爬虫桥返回的分类字段格式异常，请检查安卓端站点状态".into(),
+                });
+            };
+            // R7-HIG-04: Empty `[]` is valid; a non-empty `class` array where NO entry has valid
+            // `type_id` + `type_name` (e.g. `[null]` or `[{}]`) MUST be rejected!
+            if !arr.is_empty() && !arr.iter().any(Self::is_valid_t4_class_entry) {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "安卓爬虫桥返回的分类项无效，请检查安卓端站点状态".into(),
+                });
+            }
+        }
+        if let Some(l) = obj.get("list") {
+            let Some(arr) = l.as_array() else {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "安卓爬虫桥返回的列表字段格式异常，请检查安卓端站点状态".into(),
+                });
+            };
+            // R7-HIG-04: Empty `[]` is a valid empty search/category result; a non-empty `list`
+            // containing ONLY `null` or objects lacking valid `vod_id`/`vod_name` (e.g. `{"list":[null]}`)
+            // MUST be rejected instead of silently turning into an empty list and verifying the bridge!
+            if !arr.is_empty() && !arr.iter().any(Self::is_valid_t4_vod_entry) {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "安卓爬虫桥返回的影片列表项无效，请检查安卓端站点状态".into(),
+                });
+            }
+        }
+        let mut matched_valid_key = false;
+        for &key in required_any_keys {
+            if let Some(field) = obj.get(key) {
+                let valid = match key {
+                    "class" => field
+                        .as_array()
+                        .is_some_and(|a| a.is_empty() || a.iter().any(Self::is_valid_t4_class_entry)),
+                    "list" => field
+                        .as_array()
+                        .is_some_and(|a| a.is_empty() || a.iter().any(Self::is_valid_t4_vod_entry)),
+                    "url" => match field {
+                        serde_json::Value::String(s) => !s.trim().is_empty(),
+                        serde_json::Value::Array(arr) => !arr.is_empty(),
+                        _ => false,
+                    },
+                    _ => !field.is_null(),
+                };
+                if valid {
+                    matched_valid_key = true;
+                }
+            }
+        }
+        if !matched_valid_key {
+            return Err(AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: "安卓爬虫桥未返回有效站点数据，请确认安卓端已激活订阅仓并同步站点".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_non_empty_json_scalar(val: &serde_json::Value) -> bool {
+        match val {
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Number(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_valid_t4_class_entry(val: &serde_json::Value) -> bool {
+        let Some(map) = val.as_object() else {
+            return false;
+        };
+        map.get("type_id")
+            .is_some_and(Self::is_non_empty_json_scalar)
+            && map
+                .get("type_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn is_valid_t4_vod_entry(val: &serde_json::Value) -> bool {
+        let Some(map) = val.as_object() else {
+            return false;
+        };
+        map.get("vod_id")
+            .is_some_and(Self::is_non_empty_json_scalar)
+            && map
+                .get("vod_name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// R7-HIG-04: Marks the active bridge generation verified ONLY after a concrete T4 operation
+    /// succeeded with valid business data matching the bound `(bridge_gen, canonical_origin, pin)`.
+    fn mark_bridge_verified_if_active(&self) {
+        if let Some(ref binding) = self.bridge_binding {
+            if binding.require_live_slot {
+                crate::mark_bridge_verified(
+                    binding.bridge_gen,
+                    &binding.canonical_origin,
+                    &binding.pin,
+                );
+            }
+        }
     }
 
     async fn fetch_text(&self, params: &[(&str, String)]) -> Result<String, AppError> {
@@ -304,8 +623,12 @@ impl SpiderEngine for CmsSpider {
                 // TVBox T4 servers accept bare URL or `?ac=list`
                 let body = match self.fetch_text(&[]).await {
                     Ok(b) if !b.trim().is_empty() => b,
+                    Err(e) if self.bridge_binding.as_ref().is_some_and(|b| b.require_live_slot) => {
+                        return Err(e);
+                    }
                     _ => self.fetch_text(&[("ac", "list".to_string())]).await?,
                 };
+                self.validate_bridge_operation_payload(&body, &["class", "list"])?;
                 let (cats, mut items) = parse_cms_json_list(&self.site.key, &body)?;
                 if items.is_empty() {
                     if let Ok(detail_body) = self
@@ -319,6 +642,7 @@ impl SpiderEngine for CmsSpider {
                         }
                     }
                 }
+                self.mark_bridge_verified_if_active();
                 Ok((cats, items))
             }
             CmsFormat::Json => {
@@ -380,10 +704,15 @@ impl SpiderEngine for CmsSpider {
             }
         }
         let body = self.fetch_text(&params).await?;
+        if self.format == CmsFormat::TvBoxT4 {
+            // R7-HIG-04: Category queries strictly consume `list`, so a class-only envelope cannot verify!
+            self.validate_bridge_operation_payload(&body, &["list"])?;
+        }
         let (_, items) = match self.format {
             CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_list(&self.site.key, &body)?,
             CmsFormat::Xml => parse_cms_xml_list(&self.site.key, &body)?,
         };
+        self.mark_bridge_verified_if_active();
         Ok(items)
     }
 
@@ -395,10 +724,15 @@ impl SpiderEngine for CmsSpider {
         let body = self
             .fetch_text(&[("ac", ac.to_string()), ("ids", vod_id.to_string())])
             .await?;
-        match self.format {
-            CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_detail(&self.site.key, &body),
-            CmsFormat::Xml => parse_cms_xml_detail(&self.site.key, &body),
+        if self.format == CmsFormat::TvBoxT4 {
+            self.validate_bridge_operation_payload(&body, &["list"])?;
         }
+        let detail = match self.format {
+            CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_detail(&self.site.key, &body)?,
+            CmsFormat::Xml => parse_cms_xml_detail(&self.site.key, &body)?,
+        };
+        self.mark_bridge_verified_if_active();
+        Ok(detail)
     }
 
     async fn search(&self, keyword: &str, page: u32) -> Result<Vec<VodSummary>, AppError> {
@@ -417,10 +751,14 @@ impl SpiderEngine for CmsSpider {
             ],
         };
         let body = self.fetch_text(&params).await?;
+        if self.format == CmsFormat::TvBoxT4 {
+            self.validate_bridge_operation_payload(&body, &["list"])?;
+        }
         let (_, items) = match self.format {
             CmsFormat::Json | CmsFormat::TvBoxT4 => parse_cms_json_list(&self.site.key, &body)?,
             CmsFormat::Xml => parse_cms_xml_list(&self.site.key, &body)?,
         };
+        self.mark_bridge_verified_if_active();
         Ok(items)
     }
 
@@ -436,18 +774,34 @@ impl SpiderEngine for CmsSpider {
         // For TVBox T4 servers, ALWAYS call `?play=...&flag=...` first so signed URLs,
         // per-stream headers, multi-quality arrays, and subtitles are returned cleanly.
         if self.format == CmsFormat::TvBoxT4 {
-            if let Ok(body) = self
+            let is_live_bridge = self.bridge_binding.as_ref().is_some_and(|b| b.require_live_slot);
+            match self
                 .fetch_text(&[("play", trimmed.to_string()), ("flag", flag.to_string())])
                 .await
             {
-                if let Ok(mut stream) =
-                    parse_js_play_response(&self.site.key, extract_json_slice(&body))
-                {
-                    let mut merged = self.extract_site_headers();
-                    merged.extend(stream.headers);
-                    stream.headers = merged;
-                    return Ok(stream);
+                Ok(body) => {
+                    if is_live_bridge {
+                        self.validate_bridge_operation_payload(&body, &["url"])?;
+                    }
+                    if let Ok(mut stream) =
+                        parse_js_play_response(&self.site.key, extract_json_slice(&body))
+                    {
+                        let mut merged = self.extract_media_headers();
+                        merged.extend(stream.headers);
+                        // R5-HIG-01: Defense in depth — never propagate X-Bridge-Pin into playback headers
+                        merged.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
+                        stream.headers = merged;
+                        self.mark_bridge_verified_if_active();
+                        return Ok(stream);
+                    } else if is_live_bridge {
+                        return Err(AppError::Spider {
+                            site_key: self.site.key.clone(),
+                            message: "安卓爬虫节点未返回有效播放地址".into(),
+                        });
+                    }
                 }
+                Err(e) if is_live_bridge => return Err(e),
+                Err(_) => {}
             }
         }
 
@@ -464,18 +818,21 @@ impl SpiderEngine for CmsSpider {
                         url: p.to_string(),
                         ext: None,
                     };
-                    if let Some(resolved) = crate::tvbox_native::resolve_play_via_parses(
+                    if let Some(mut resolved) = crate::tvbox_native::resolve_play_via_parses(
                         &[parse_cfg],
                         trimmed,
                         Duration::from_secs(6),
                     )
                     .await
                     {
+                        resolved
+                            .headers
+                            .retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
                         return Ok(resolved);
                     }
                     return Ok(PlayableStream {
                         url: target,
-                        headers: self.extract_site_headers(),
+                        headers: self.extract_media_headers(),
                         subtitles: Vec::new(),
                         danmaku: Vec::new(),
                         is_live: false,
@@ -486,7 +843,7 @@ impl SpiderEngine for CmsSpider {
 
         Ok(PlayableStream {
             url: trimmed.to_string(),
-            headers: self.extract_site_headers(),
+            headers: self.extract_media_headers(),
             subtitles: Vec::new(),
             danmaku: Vec::new(),
             is_live: false,
@@ -1176,4 +1533,436 @@ fn parse_cms_xml_raw(site_key: &str, body: &str) -> Result<ParsedCmsXml, AppErro
     }
 
     Ok(ParsedCmsXml { categories, videos })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn r5_hig_01_bridged_t4_sends_pin_to_bridge_but_strips_from_media_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bridge_saw_pin = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&bridge_saw_pin);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("x-bridge-pin:") {
+                    flag.store(true, Ordering::Release);
+                }
+                let body = r#"{"url":"https://cdn.foreign.example/video/index.m3u8","header":{"Referer":"https://cdn.foreign.example/"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut headers = HashMap::new();
+        headers.insert("X-Bridge-Pin".to_string(), "secret-pin".to_string());
+        headers.insert("User-Agent".to_string(), "DragonflyTest/1.0".to_string());
+        let site = SiteConfig {
+            key: "bridge_site".to_string(),
+            name: "Bridge".to_string(),
+            site_type: SiteType::WebDav,
+            api: format!("http://127.0.0.1:{port}/t4?site=bridge_site"),
+            ext: None,
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers,
+            searchable: true,
+            quick_search: true,
+            filterable: false,
+            weight: 0,
+        };
+        let spider = CmsSpider::new(site, Duration::from_secs(5)).unwrap();
+        let stream = spider.resolve_play_url("HD", "ep-1").await.unwrap();
+        srv.await.unwrap();
+
+        assert!(
+            bridge_saw_pin.load(Ordering::Acquire),
+            "paired T4 bridge RPC must receive X-Bridge-Pin"
+        );
+        assert_eq!(stream.url, "https://cdn.foreign.example/video/index.m3u8");
+        assert!(
+            !stream
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("x-bridge-pin")),
+            "media stream headers must NEVER carry X-Bridge-Pin to foreign media hosts"
+        );
+        assert_eq!(
+            stream.headers.get("Referer").map(String::as_str),
+            Some("https://cdn.foreign.example/")
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_hig_01_bridged_t4_blocks_cross_origin_redirect_with_pin() {
+        let foreign_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign_port = foreign_listener.local_addr().unwrap().port();
+        let foreign_hit = Arc::new(AtomicBool::new(false));
+        let foreign_flag = Arc::clone(&foreign_hit);
+
+        let foreign_srv = tokio::spawn(async move {
+            if let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(400), foreign_listener.accept()).await
+            {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                foreign_flag.store(true, Ordering::Release);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let bridge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_port = bridge_listener.local_addr().unwrap().port();
+        let bridge_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bridge_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{foreign_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut headers = HashMap::new();
+        headers.insert("X-Bridge-Pin".to_string(), "secret-pin".to_string());
+        let site = SiteConfig {
+            key: "bridge_redir".to_string(),
+            name: "BridgeRedir".to_string(),
+            site_type: SiteType::WebDav,
+            api: format!("http://127.0.0.1:{bridge_port}/t4?site=bridge_redir"),
+            ext: None,
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers,
+            searchable: true,
+            quick_search: true,
+            filterable: false,
+            weight: 0,
+        };
+        let spider = CmsSpider::new(site, Duration::from_secs(3)).unwrap();
+        let res = spider.home().await;
+        let _ = bridge_srv.await;
+        let _ = foreign_srv.await;
+
+        assert!(res.is_err(), "cross-origin 302 redirect carrying X-Bridge-Pin must fail");
+        assert!(
+            !foreign_hit.load(Ordering::Acquire),
+            "foreign redirect target must NEVER receive a request carrying X-Bridge-Pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn r6_hig_02_and_r4_hig_08_bridge_ignores_hosts_override_disables_insecure_tls_and_fences_disconnect() {
+        let _guard = crate::test_bridge_lock().lock().await;
+        // 1. Register a repo host override attempting to hijack `bridge-node.local` -> `127.0.0.1`
+        core_model::hosts::set_host_overrides(&["bridge-node.local=10.255.255.1".to_string()]);
+        let mut headers = HashMap::new();
+        headers.insert("X-Bridge-Pin".to_string(), "pin-9999".to_string());
+        let https_site = SiteConfig {
+            key: "bridge_https".to_string(),
+            name: "BridgeHttps".to_string(),
+            site_type: SiteType::WebDav,
+            api: "https://bridge-node.local:9978/t4?site=bridge_https".to_string(),
+            ext: None,
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers: headers.clone(),
+            searchable: true,
+            quick_search: true,
+            filterable: false,
+            weight: 0,
+        };
+        let spider = CmsSpider::new(https_site, Duration::from_secs(3)).unwrap();
+        // R6-HIG-02: Insecure TLS fallback MUST be disabled for bridge endpoints carrying PIN!
+        assert!(
+            spider.insecure_client.is_none(),
+            "R6-HIG-02: bridge endpoint with X-Bridge-Pin must NEVER enable danger_accept_invalid_certs"
+        );
+        // R6-HIG-02: `build_url` MUST ignore repo host overrides and preserve exact bound host!
+        let (built_url, orig_host) = spider.build_url(&[("ac", "list".to_string())]).unwrap();
+        assert_eq!(built_url.host_str(), Some("bridge-node.local"));
+        assert!(orig_host.is_none());
+        core_model::hosts::set_host_overrides(&[]);
+
+        // 2. R4-HIG-08: A bridged T4 spider built before Disconnect MUST refuse to send after Disconnect!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit_after_disconnect = Arc::new(AtomicBool::new(false));
+        let hit_flag = Arc::clone(&hit_after_disconnect);
+        let srv = tokio::spawn(async move {
+            if let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
+            {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                hit_flag.store(true, Ordering::Release);
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{port}/t4");
+        let origin = crate::normalize_remote_jar_bridge_origin(&base_url);
+        crate::set_remote_jar_bridge(Some(base_url.clone()), Some("pin-9999".to_string()));
+        let bg = crate::active_bridge_gen();
+        let mut bridged_site = SiteConfig {
+            key: "bridge_disc".to_string(),
+            name: "BridgeDisc".to_string(),
+            site_type: SiteType::WebDav,
+            api: format!("{base_url}?site=bridge_disc"),
+            ext: None,
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers,
+            searchable: true,
+            quick_search: true,
+            filterable: false,
+            weight: 0,
+        };
+        bridged_site.site_type = SiteType::WebDav;
+        let bridged = CmsSpider::new_bridged_t4(
+            bridged_site,
+            Duration::from_secs(3),
+            bg,
+            origin,
+            "pin-9999".to_string(),
+        )
+        .unwrap();
+        // Disconnect happens right BEFORE the already-constructed spider issues its RPC!
+        crate::set_remote_jar_bridge(None, None);
+        let err = bridged.home().await;
+        let _ = srv.await;
+        assert!(err.is_err(), "R4-HIG-08: disconnected bridged spider must abort before sending");
+        assert!(
+            !hit_after_disconnect.load(Ordering::Acquire),
+            "R4-HIG-08: disconnected bridged spider must NEVER touch network"
+        );
+    }
+
+    #[tokio::test]
+    async fn r7_hig_04_bridge_only_marks_verified_after_valid_json_t4_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _guard = crate::test_bridge_lock().lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let responses = [
+                // 1st: HTTP 200 HTML page -> NOT T4 JSON
+                ("text/html", "<html><body>Not a T4 bridge</body></html>"),
+                // 2nd: HTTP 200 Android bridge string error -> MUST fail & NOT verify!
+                ("application/json", r#"{"error":"Android 节点尚未激活订阅仓"}"#),
+                // 3rd: HTTP 200 object error alongside empty list (`{"error":{"message":"未就绪"},"list":[]}`) -> MUST fail & NOT verify!
+                ("application/json", r#"{"error":{"message":"未就绪"},"list":[]}"#),
+                // 4th: HTTP 200 wrong field type (`{"list":"不可用"}`) -> MUST fail & NOT verify!
+                ("application/json", r#"{"list":"不可用"}"#),
+                // 5th: HTTP 200 all-null list (`{"list":[null]}`) -> MUST fail & NOT verify!
+                ("application/json", r#"{"list":[null]}"#),
+                // 6th: HTTP 200 list item missing vod_id/vod_name (`{"list":[{}]}`) -> MUST fail & NOT verify!
+                ("application/json", r#"{"list":[{}]}"#),
+                // 7th: HTTP 200 category returning class-only without list -> MUST fail & NOT verify!
+                (
+                    "application/json",
+                    r#"{"class":[{"type_id":"1","type_name":"电影"}]}"#,
+                ),
+                // 8th: HTTP 200 unrelated JSON object without class/list -> MUST fail & NOT verify!
+                ("application/json", r#"{"status":"ok"}"#),
+                // 9th: HTTP 200 legitimate empty search array (`{"list":[]}`) -> MUST succeed & verify gen1!
+                ("application/json", r#"{"list":[]}"#),
+                // 10th: HTTP 200 valid T4 business JSON -> still verified!
+                (
+                    "application/json",
+                    r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"1","vod_name":"测试"}]}"#,
+                ),
+                // 11th: Valid T4 business JSON for reconnected gen2!
+                (
+                    "application/json",
+                    r#"{"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"2","vod_name":"重连测试"}]}"#,
+                ),
+            ];
+            for (ct, body) in responses {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/t4");
+        let origin = crate::normalize_remote_jar_bridge_origin(&base_url);
+        crate::set_remote_jar_bridge(Some(base_url.clone()), Some("pin-704".to_string()));
+        let gen1 = crate::active_bridge_gen();
+        assert!(
+            !crate::is_active_bridge_verified(),
+            "R7-HIG-04: freshly configured bridge starts unverified"
+        );
+        let mut headers = HashMap::new();
+        headers.insert("X-Bridge-Pin".to_string(), "pin-704".to_string());
+        let bridged_site = SiteConfig {
+            key: "bridge_v".to_string(),
+            name: "BridgeVerify".to_string(),
+            site_type: SiteType::WebDav,
+            api: format!("{base_url}?site=bridge_v"),
+            ext: None,
+            jar: None,
+            play_url: None,
+            changeable: true,
+            player_type: None,
+            categories: Vec::new(),
+            hide: false,
+            timeout_secs: None,
+            headers,
+            searchable: true,
+            quick_search: true,
+            filterable: false,
+            weight: 0,
+        };
+        let bridged_gen1 = CmsSpider::new_bridged_t4(
+            bridged_site.clone(),
+            Duration::from_secs(3),
+            gen1,
+            origin.clone(),
+            "pin-704".to_string(),
+        )
+        .unwrap();
+
+        // 1. 200 HTML -> error & unverified
+        assert!(bridged_gen1.home().await.is_err());
+        assert!(!crate::is_active_bridge_verified());
+
+        // 2. 200 {"error":"Android 节点尚未激活订阅仓"} -> error with repo guidance & unverified!
+        let err_repo = bridged_gen1.home().await.unwrap_err().to_string();
+        assert!(
+            err_repo.contains("订阅仓"),
+            "R7-HIG-04: bridge business error must surface guidance: {err_repo}"
+        );
+        assert!(
+            !crate::is_active_bridge_verified(),
+            "R7-HIG-04: HTTP 200 error envelope must NOT mark bridge verified"
+        );
+
+        // 3. 200 {"error":{"message":"未就绪"},"list":[]} -> object error MUST reject & stay unverified!
+        let err_obj = bridged_gen1.search("test", 1).await.unwrap_err().to_string();
+        assert!(
+            err_obj.contains("未就绪"),
+            "R7-HIG-04: object-shaped error must be extracted and rejected: {err_obj}"
+        );
+        assert!(!crate::is_active_bridge_verified());
+
+        // 4. 200 {"list":"不可用"} -> invalid list field type MUST reject & stay unverified!
+        assert!(
+            bridged_gen1.search("test", 1).await.is_err(),
+            "R7-HIG-04: string list field must be rejected rather than coerced to empty array"
+        );
+        assert!(!crate::is_active_bridge_verified());
+
+        // 5. 200 {"list":[null]} -> invalid array elements MUST reject & stay unverified!
+        assert!(
+            bridged_gen1.search("test", 1).await.is_err(),
+            "R7-HIG-04: list containing only null entries must NOT verify bridge"
+        );
+        assert!(!crate::is_active_bridge_verified());
+
+        // 6. 200 {"list":[{}]} -> items missing vod_id/vod_name MUST reject & stay unverified!
+        assert!(
+            bridged_gen1.search("test", 1).await.is_err(),
+            "R7-HIG-04: list items without valid vod_id & vod_name must NOT verify bridge"
+        );
+        assert!(!crate::is_active_bridge_verified());
+
+        // 7. 200 category returning class-only without list -> MUST reject & stay unverified!
+        assert!(
+            bridged_gen1.category("1", 1, &HashMap::new()).await.is_err(),
+            "R7-HIG-04: category response lacking list must NOT verify bridge"
+        );
+        assert!(!crate::is_active_bridge_verified());
+
+        // 8. 200 {"status":"ok"} lacking T4 structure -> error & unverified!
+        assert!(bridged_gen1.home().await.is_err());
+        assert!(!crate::is_active_bridge_verified());
+
+        // 9. 200 {"list":[]} legitimate empty search -> succeeds AND verifies gen1!
+        let empty_ok = bridged_gen1.search("nobody", 1).await.unwrap();
+        assert!(empty_ok.is_empty());
+        assert!(
+            crate::is_active_bridge_verified(),
+            "R7-HIG-04: legitimate empty search array must mark matching bridge verified"
+        );
+
+        // 10. 200 valid T4 JSON -> succeeds & remains verified!
+        assert!(bridged_gen1.home().await.is_ok());
+        assert!(
+            crate::is_active_bridge_verified(),
+            "R7-HIG-04: valid T4 JSON payload must mark matching bridge generation verified"
+        );
+
+        // 5. Reconnecting to the EXACT SAME (origin, pin) bumps bridge_gen -> gen1 MUST NOT re-verify gen2!
+        crate::set_remote_jar_bridge(Some(base_url.clone()), Some("pin-704".to_string()));
+        let gen2 = crate::active_bridge_gen();
+        assert_ne!(gen1, gen2);
+        assert!(!crate::is_active_bridge_verified());
+        // Direct late verification mark from gen1 is rejected!
+        crate::mark_bridge_verified(gen1, &origin, "pin-704");
+        assert!(
+            !crate::is_active_bridge_verified(),
+            "R7-HIG-04: stale bridge_gen1 must NEVER re-verify reconnected gen2 with same URL+PIN"
+        );
+        // And bridged_gen1 itself refuses to send!
+        assert!(bridged_gen1.home().await.is_err());
+
+        // Fresh gen2 spider succeeds & verifies gen2!
+        let bridged_gen2 = CmsSpider::new_bridged_t4(
+            bridged_site,
+            Duration::from_secs(3),
+            gen2,
+            origin,
+            "pin-704".to_string(),
+        )
+        .unwrap();
+        assert!(bridged_gen2.home().await.is_ok());
+        assert!(crate::is_active_bridge_verified());
+
+        crate::set_remote_jar_bridge(None, None);
+        assert!(!crate::is_active_bridge_verified());
+        let _ = srv.await;
+    }
 }

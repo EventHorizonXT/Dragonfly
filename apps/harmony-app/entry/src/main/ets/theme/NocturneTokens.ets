@@ -1,32 +1,32 @@
 /**
  * Nocturne Cinema shared design tokens for HarmonyOS Next ArkUI thin shell.
- * Mirrors apps/nsh-app/theme.json and apps/nsh-app/src/design/tokens.rs.
+ * Aligned 1:1 with apps/nsh-app/theme.json (dark palette) and apps/nsh-app/src/design/tokens.rs (HIG-87).
  */
 export const NocturneColors = {
-  background: '#09090B',
-  foreground: '#F2F2F5',
-  card: '#121216',
-  cardForeground: '#F2F2F5',
-  surfaceElevated: '#1E1F26',
-  secondary: '#1A1B21',
-  muted: '#15161C',
-  mutedForeground: '#9A9BAA',
-  border: '#242630',
-  primary: '#E5A93C',
-  primaryForeground: '#0D0B07',
-  accent: '#252017',
-  accentForeground: '#F4C76B',
-  signalLive: '#E5484D',
-  signalSuccess: '#30A46C',
-  signalWarning: '#F5A623',
-  signalInfo: '#3E8EDE',
-  dockGlass: 'rgba(18, 18, 22, 0.78)',
+  background: '#080A0F',
+  foreground: '#F3F6FC',
+  card: '#10141E',
+  cardForeground: '#F3F6FC',
+  surfaceElevated: '#182032',
+  secondary: '#161C2A',
+  muted: '#121723',
+  mutedForeground: '#8E9BB2',
+  border: '#222A3B',
+  primary: '#4A9EFF',
+  primaryForeground: '#06111E',
+  accent: '#142238',
+  accentForeground: '#7CC0FF',
+  signalLive: '#F0545C',
+  signalSuccess: '#38D9C0',
+  signalWarning: '#F5B841',
+  signalInfo: '#4A9EFF',
+  dockGlass: 'rgba(16, 20, 30, 0.84)',
   rimBorder: 'rgba(255, 255, 255, 0.14)',
 } as const;
 
 export const NocturneRadius = {
   modal: 24,
-  dock: 28,
+  dock: 20,
   card: 16,
   control: 12,
   badge: 8,

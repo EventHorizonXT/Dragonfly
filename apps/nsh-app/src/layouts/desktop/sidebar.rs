@@ -165,11 +165,13 @@ fn nav_item(
 ) -> impl IntoElement {
     let nav_key = target.nav_key();
     let click_target = target.clone();
-    let is_active = move || store.route.with(|r| r.nav_key() == nav_key);
+    // HIG-64: Highlight the originating primary destination from route_stack when on Detail/Player.
+    let is_active = move || store.active_primary_nav_key() == nav_key;
 
     let btn = button()
         .test_id(tid)
         .accessibility_label(label)
+        .selected(is_active())
         .h(px(44.0))
         .px(px(if collapsed { 0.0 } else { 10.0 }))
         .rounded(px(Radius::CONTROL))
@@ -195,7 +197,7 @@ fn nav_item(
         })
         .cursor_pointer()
         .transition_colors()
-        .duration(Motion::DUR_FAST)
+        .duration(Motion::dur(Motion::DUR_FAST))
         .ease_bezier(
             Motion::EASE_OUT_STRONG.0,
             Motion::EASE_OUT_STRONG.1,

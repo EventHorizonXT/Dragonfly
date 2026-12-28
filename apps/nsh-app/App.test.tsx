@@ -664,8 +664,17 @@ test("FongMi-grade repo management: custom name import, direct M3U live import, 
   await app.press("id:btn-save-repo-edit");
   await app.waitFor("蜂蜜自用直播");
 
-  // 3. Delete the only saved repo -> cleanly resets active repo back to onboarding state!
+  // 3. Delete the only saved repo -> HIG-02 requires confirmation; Cancel preserves, Confirm cleanly resets!
   await app.press("label:删除配置");
+  await app.waitFor("id:confirm-delete-repo-dialog");
+  await app.press("id:btn-cancel-delete-repo");
+  await app.waitUntil(() => !app.shows("id:confirm-delete-repo-dialog"));
+  expect(app.texts()).toContain("蜂蜜自用直播");
+
+  await app.press("label:删除配置");
+  await app.waitFor("id:confirm-delete-repo-dialog");
+  await app.press("id:btn-confirm-delete-repo");
+  await app.waitUntil(() => !app.shows("id:confirm-delete-repo-dialog"));
   await app.waitFor("配置源");
   expect(app.texts()).not.toContain("蜂蜜自用直播");
   await app.press("id:btn-close-repo-modal");
@@ -704,9 +713,9 @@ test("iPad 1024x768 responsive layout: top floating tab bar, multi-col Discover,
   await ipad.press("id:mobile-episode-0");
   await ipad.waitFor("id:mobile-player-portrait");
   await ipad.keyboard.press("ArrowRight");
-  await ipad.waitUntil(() => ipad.texts().some((t) => t.includes("00:15")));
+  await ipad.waitUntil(() => ipad.texts().some((t) => t.includes("00:30")));
   await ipad.keyboard.press("Space");
-  await ipad.waitFor("已暂停 · 进度已保存 (00:15)");
+  await ipad.waitFor("已暂停 · 进度已保存 (00:30)");
   await ipad.keyboard.press("f");
   await ipad.waitFor("id:mobile-player-landscape");
   await ipad.keyboard.press("Escape");
@@ -1222,4 +1231,282 @@ test("HIG Polish: Live auto-play toggle (standby vs auto-play) & iOS orientation
   await coldDesktop.waitFor("CCTV-1 综合");
   await coldDesktop.waitFor("id:desktop-live-manual-play");
   await coldDesktop.waitFor("id:desktop-live-line-0");
+});
+
+test("HIG Remediation Audit: TV Clear History cancel-default confirm, temporary TV preview exit, 8-button TV OSD, and narrow Desktop drawer", async () => {
+  // 1. Desktop temporary TV preview -> Settings exposes exit CTA -> restores Desktop shell cleanly (HIG-03)
+  const app = await open(".", {
+    width: 1280,
+    height: 820,
+    platform: "macos",
+  });
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("三体");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:btn-toggle-dev-layout");
+  await app.press("id:btn-toggle-dev-layout");
+  await app.waitFor("id:btn-layout-tv");
+  await app.press("id:btn-layout-tv");
+  await app.waitFor("id:tv-root");
+  // In TV Settings during temporary preview, exit preview CTA MUST be visible and return to Desktop!
+  await app.waitFor("id:btn-tv-exit-layout-preview");
+
+  // 2. TV Player OSD (HIG-74: Subtitle visible; Danmaku hidden when current stream has no danmaku sources!)
+  await app.press("id:tv-settings-back");
+  await app.waitFor("id:tv-home-toolbar");
+  await app.press("id:tv-vod-card-1002");
+  await app.waitFor("id:tv-detail-preview");
+  await app.press("id:tv-detail-preview");
+  await app.waitFor("id:tv-player-stage");
+  await app.keyboard.press("ArrowDown");
+  await app.waitFor("id:tv-player-osd");
+  await app.waitFor("id:tv-player-subtitle");
+  if (app.shows("id:tv-player-danmaku")) {
+    throw new Error("HIG-74: tv-player-danmaku must stay hidden when no danmaku source exists");
+  }
+  await app.keyboard.press("Escape"); // Hide OSD
+  await app.keyboard.press("Escape"); // Back to Detail
+  await app.keyboard.press("Escape"); // Back to Home
+  await app.waitFor("id:tv-tile-history");
+
+  // Enter TV History -> press Clear History -> Cancel dialog opens with Cancel focused -> Enter preserves history!
+  await app.press("id:tv-tile-history");
+  await app.waitFor("id:tv-history-1002");
+  await app.press("id:tv-btn-clear-history");
+  await app.waitFor("id:tv-confirm-dialog");
+  await app.keyboard.press("Enter"); // Default focus MUST be Cancel (idx 0)!
+  await app.waitUntil(() => !app.shows("id:tv-confirm-dialog"));
+  await app.waitFor("id:tv-history-1002");
+
+  // Now open confirmation again and explicitly Confirm Clear -> empties history cleanly
+  await app.press("id:tv-btn-clear-history");
+  await app.waitFor("id:tv-confirm-dialog");
+  await app.press("id:tv-confirm-clear-history");
+  await app.waitUntil(() => !app.shows("id:tv-confirm-dialog"));
+  await app.waitFor("暂无观看记录，播放任意影片后将自动记录续播进度");
+
+  // Return to Home -> Settings -> Exit temporary TV preview -> back to Desktop shell!
+  await app.keyboard.press("Escape");
+  await app.waitFor("id:tv-tile-settings");
+  await app.press("id:tv-tile-settings");
+  await app.waitFor("id:btn-tv-exit-layout-preview");
+  await app.press("id:btn-tv-exit-layout-preview");
+  await app.waitFor("id:nav-discover");
+});
+
+test("HIG Round 3 regressions: narrow->wide desktop drawer auto-dismiss (R2-HIG-09) & blank bridge URL guard (HIG-23)", async () => {
+  // 1. Open narrow Desktop window (<1100px), enter player, open overlay sidebar drawer, resize wide (>=1100px) ->
+  //    drawer auto-dismisses so Space toggles playback instead of being intercepted by a hidden flag (R2-HIG-09)!
+  const app = await open(".", {
+    width: 900,
+    height: 720,
+    platform: "macos",
+  });
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("三体");
+  await app.press("id:vod-card-1002");
+  await app.waitFor("id:episode-btn-0");
+  await app.press("id:episode-btn-0");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 播放中");
+  await app.press("id:btn-toggle-sidebar");
+  await app.waitFor("id:nav-settings");
+  await app.setViewport(1280, 720);
+  // Space MUST toggle playback immediately (NOT swallowed by stale desktop_sidebar_drawer_open flag!)
+  await app.keyboard.press("Space");
+  await app.waitFor("进度 00:00 / 45:00 · 状态 已暂停");
+  // Navigate to Settings -> expand LAN JAR bridge card -> HIG-23: Disconnect preserves saved config & blank URL never clears!
+  await app.press("id:nav-settings");
+  await app.waitFor("id:btn-toggle-jar-bridge-card");
+  await app.press("id:btn-toggle-jar-bridge-card");
+  await app.waitFor("id:input-jar-bridge-url");
+  await app.waitFor("id:btn-save-jar-bridge");
+  await app.type("id:input-jar-bridge-url", "http://192.168.1.99:9978");
+  await app.press("id:btn-save-jar-bridge");
+  await app.waitFor(
+    "已保存并启用局域网安卓爬虫桥：http://192.168.1.99:9978/t4（待验证，将在加载 JAR 站点时连接验证）",
+  );
+  await app.press("id:btn-clear-jar-bridge");
+  await app.waitFor("已断开本次连接（已保存的节点地址与 PIN 仍保留，随时可重连）");
+  // Forget opens confirmation dialog rather than wiping silently
+  await app.press("id:btn-forget-jar-bridge");
+  await app.waitFor("id:confirm-forget-bridge-dialog");
+  await app.press("id:btn-cancel-forget-bridge");
+  await app.waitUntil(() => !app.shows("id:confirm-forget-bridge-dialog"));
+
+  // HIG-23 Round 4: Saving a PIN shows explicit Clear PIN button; re-saving with blank PIN
+  // strictly preserves the saved PIN; Clear PIN requires confirmation before removing it!
+  await app.type("id:input-jar-bridge-pin", "123456");
+  await app.press("id:btn-save-jar-bridge");
+  await app.waitFor("id:btn-clear-jar-bridge-pin");
+  // Re-save with empty PIN input -> saved PIN must remain intact!
+  await app.press("id:btn-save-jar-bridge");
+  await app.waitFor("id:btn-clear-jar-bridge-pin");
+  // Explicit Clear PIN -> cancel preserves -> confirm clears PIN while keeping URL
+  await app.press("id:btn-clear-jar-bridge-pin");
+  await app.waitFor("id:confirm-clear-bridge-pin-dialog");
+  await app.press("id:btn-cancel-clear-bridge-pin");
+  await app.waitUntil(() => !app.shows("id:confirm-clear-bridge-pin-dialog"));
+  await app.waitFor("id:btn-clear-jar-bridge-pin");
+  await app.press("id:btn-clear-jar-bridge-pin");
+  await app.waitFor("id:confirm-clear-bridge-pin-dialog");
+  await app.press("id:btn-confirm-clear-bridge-pin");
+  await app.waitUntil(() => !app.shows("id:confirm-clear-bridge-pin-dialog"));
+  await app.waitUntil(() => !app.shows("id:btn-clear-jar-bridge-pin"));
+});
+
+test("HIG Round 4 regressions: TV 400x280 scrollable RepoModal (HIG-71) & cross-repo search reset (R3-HIG-07)", async () => {
+  const app = await open(".", {
+    width: 400,
+    height: 280,
+    platform: "macos",
+  });
+  await app.press("id:btn-empty-load-demo");
+  await app.waitFor("三体");
+  // Switch into ephemeral TV preview at 400x280
+  await app.press("id:btn-toggle-sidebar");
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:btn-toggle-dev-layout");
+  await app.press("id:btn-toggle-dev-layout");
+  await app.waitFor("id:btn-layout-tv");
+  await app.press("id:btn-layout-tv");
+  await app.waitFor("id:tv-root");
+  // Open TV Repo Modal on 400x280 -> inputs, primary actions, AND saved repo items stay reachable in unified scroll!
+  await app.waitFor("id:tv-settings-repo");
+  await app.press("id:tv-settings-repo");
+  await app.waitFor("id:tv-repo-modal-card");
+  await app.waitFor("id:input-repo-name");
+  await app.waitFor("id:btn-import-repo");
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => !app.shows("id:tv-repo-modal-card"));
+  await app.setViewport(1280, 720);
+  await app.press("id:tv-settings-back");
+  await app.waitFor("id:tv-home-toolbar");
+
+  // R3-HIG-07: Run a zero-hit TV search, then reload/switch repo -> stale zero-hits state must be cleared!
+  await app.press("id:tv-tile-search");
+  await app.waitFor("id:tv-search-root");
+  // Default focus in TV Search is 'A' (kb_idx=6); type 'AAA' via Enter, move up+right to Search key (kb_idx=4) & press Enter!
+  await app.keyboard.press("Enter");
+  await app.keyboard.press("Enter");
+  await app.keyboard.press("Enter");
+  await app.keyboard.press("ArrowUp");
+  await app.keyboard.press("ArrowRight");
+  await app.keyboard.press("ArrowRight");
+  await app.keyboard.press("ArrowRight");
+  await app.keyboard.press("ArrowRight");
+  await app.keyboard.press("Enter");
+  await app.waitFor("id:tv-search-results-grid");
+  await app.keyboard.press("Escape"); // Back to Home
+  await app.waitFor("id:tv-tile-settings");
+  await app.press("id:tv-tile-settings");
+  await app.waitFor("id:tv-settings-demo");
+  await app.press("id:tv-settings-demo"); // Reloads demo repo -> calls apply_loaded_repo -> resets search state!
+  await app.waitFor("id:tv-settings-back");
+  await app.press("id:tv-settings-back");
+  await app.waitFor("id:tv-tile-search");
+  await app.press("id:tv-tile-search");
+  await app.waitFor("id:tv-search-initial-state");
+  if (app.shows("id:tv-search-zero-hits") || app.shows("id:tv-search-all-failed")) {
+    throw new Error("R3-HIG-07: stale search result status leaked across repo reload");
+  }
+});
+
+test("HIG Round 5 regressions: node-bound bridge PIN isolation (R4-HIG-01) & mobile 44pt touch targets (R4-HIG-09)", async () => {
+  // 1. R4-HIG-01 (P0): Switching LAN bridge URL from Node A to Node B with blank PIN must auto-clear Node A's PIN!
+  const desktop = await open(".", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+  });
+  await desktop.press("id:nav-settings");
+  await desktop.waitFor("id:btn-toggle-jar-bridge-card");
+  await desktop.press("id:btn-toggle-jar-bridge-card");
+  await desktop.waitFor("id:input-jar-bridge-url");
+  await desktop.type("id:input-jar-bridge-url", "http://192.168.1.99:9978");
+  await desktop.type("id:input-jar-bridge-pin", "123456");
+  await desktop.press("id:btn-save-jar-bridge");
+  await desktop.waitFor("id:btn-clear-jar-bridge-pin");
+
+  // Switch target URL to foreign Node B while leaving PIN blank (bare root auto-normalizes to /t4, R6-HIG-04)
+  await desktop.clear("id:input-jar-bridge-url");
+  await desktop.type("id:input-jar-bridge-url", "http://192.168.1.100:9978");
+  await desktop.press("id:btn-save-jar-bridge");
+  await desktop.waitFor(
+    "已切换至新节点：http://192.168.1.100:9978/t4（原节点配对码已自动清除，待验证）",
+  );
+  await desktop.waitUntil(() => !desktop.shows("id:btn-clear-jar-bridge-pin"));
+
+  // 2. R4-HIG-09: Verify >= 44pt touch target height on iOS mobile bridge controls & repo inputs
+  const mobile = await open(".", {
+    width: 390,
+    height: 844,
+    platform: "ios",
+  });
+  await mobile.press("id:mobile-tab-mine");
+  await mobile.waitFor("id:btn-toggle-jar-bridge-card");
+  await mobile.press("id:btn-toggle-jar-bridge-card");
+  await mobile.waitFor("id:input-jar-bridge-url");
+  await mobile.type("id:input-jar-bridge-url", "http://192.168.1.8:9978");
+  await mobile.type("id:input-jar-bridge-pin", "654321");
+  await mobile.press("id:btn-save-jar-bridge");
+  await mobile.waitFor("id:btn-clear-jar-bridge-pin");
+
+  for (const tid of [
+    "id:input-jar-bridge-url",
+    "id:input-jar-bridge-pin",
+    "id:btn-clear-jar-bridge-pin",
+    "id:btn-forget-jar-bridge",
+    "id:btn-clear-jar-bridge",
+    "id:btn-save-jar-bridge",
+  ]) {
+    const box = mobile.layout(tid);
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+  }
+
+  // Also check Repo Modal inputs on iOS mobile meet >= 44pt touch height
+  await mobile.press("id:mobile-tab-discover");
+  await mobile.waitFor("id:mobile-btn-repo");
+  await mobile.press("id:mobile-btn-repo");
+  await mobile.waitFor("id:input-repo-name");
+  for (const tid of ["id:input-repo-name", "id:input-repo-url"]) {
+    const box = mobile.layout(tid);
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+  }
+});
+
+test("HIG Round 6 regressions: uppercase HTTPS bridge URL & invalid scheme rejection preserve PIN (R5-HIG-04)", async () => {
+  const desktop = await open(".", {
+    width: 1280,
+    height: 800,
+    platform: "macos",
+  });
+  await desktop.press("id:nav-settings");
+  await desktop.waitFor("id:btn-toggle-jar-bridge-card");
+  await desktop.press("id:btn-toggle-jar-bridge-card");
+  await desktop.waitFor("id:input-jar-bridge-url");
+
+  // Save https:// node with PIN
+  await desktop.type("id:input-jar-bridge-url", "https://192.168.1.88:9978");
+  await desktop.type("id:input-jar-bridge-pin", "246810");
+  await desktop.press("id:btn-save-jar-bridge");
+  await desktop.waitFor("id:btn-clear-jar-bridge-pin");
+
+  // Re-save with uppercase HTTPS:// and blank PIN -> must preserve PIN on same node (normalized to /t4)!
+  await desktop.clear("id:input-jar-bridge-url");
+  await desktop.type("id:input-jar-bridge-url", "HTTPS://192.168.1.88:9978");
+  await desktop.press("id:btn-save-jar-bridge");
+  await desktop.waitFor(
+    "已保存并启用局域网安卓爬虫桥：https://192.168.1.88:9978/t4（待验证，将在加载 JAR 站点时连接验证）",
+  );
+  expect(desktop.shows("id:btn-clear-jar-bridge-pin")).toBe(true);
+
+  // Enter unsupported ftp:// scheme -> rejected BEFORE deleting saved PIN!
+  await desktop.clear("id:input-jar-bridge-url");
+  await desktop.type("id:input-jar-bridge-url", "ftp://192.168.1.88:9978");
+  await desktop.press("id:btn-save-jar-bridge");
+  await desktop.waitFor("安卓节点地址仅支持 http:// 或 https:// 协议");
+  expect(desktop.shows("id:btn-clear-jar-bridge-pin")).toBe(true);
 });

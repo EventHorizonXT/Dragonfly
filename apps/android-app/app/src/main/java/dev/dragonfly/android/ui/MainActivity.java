@@ -131,6 +131,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView homeSiteLabel;
     private TextView clockView;
     private TextView statusPill;
+    private Button bootstrapRetryBtn;
     private ImageView topQuickActionBtn;
     private FrameLayout contentHost;
     private View cachedHomeView;
@@ -156,7 +157,7 @@ public class MainActivity extends AppCompatActivity {
     private final ExecutorService qrExecutor = Executors.newCachedThreadPool();
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService updatePrefsExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService lanBridgeExecutor = Executors.newSingleThreadExecutor();
+    private boolean bootstrapFailed = false;
     private final AtomicReference<Future<?>> activeQrFuture = new AtomicReference<>(null);
     private final AtomicReference<Call> activeQrCall = new AtomicReference<>(null);
     private final AtomicInteger qrSessionGen = new AtomicInteger(0);
@@ -189,10 +190,19 @@ public class MainActivity extends AppCompatActivity {
     private TextView settingsLanSubtitleRef;
     private TextView settingsLanUrlTvRef;
     private EditText settingsLanPinEtRef;
+    private Button settingsLanRevealPinBtnRef;
     private Button settingsLanSavePinBtnRef;
+    private Button settingsLanClearPinBtnRef;
     private Button settingsLanToggleBtnRef;
+    private Button settingsLanRetryBtnRef;
+    private boolean settingsLanCommitInFlight = false;
+    private boolean lanBridgeLoadFailed = false;
+    private boolean settingsLanPinExternalConflict = false;
     private Button settingsLiveAutoPlayBtnRef;
     private boolean settingsLanPinDirty = false;
+    /** R6-HIG-06: PIN version observed when user started editing draft (distinguishes real external PIN changes from self KEEP toggle). */
+    private long settingsLanPinDraftBaseVersion = 0L;
+    private boolean settingsLanSelfPinCommitPending = false;
     private boolean suppressingLanPinWatcher = false;
     private boolean initialLocalPrefsLoaded = false;
     private RouteSelectorHolder inlineRouteSelectorRef;
@@ -241,13 +251,15 @@ public class MainActivity extends AppCompatActivity {
     };
 
     private static final class MobileNavSlot {
+        final View container;
         final int tabTarget;
         final Icons.Name icon;
         final FrameLayout pill;
         final ImageView iconView;
         final TextView labelView;
 
-        MobileNavSlot(int tabTarget, Icons.Name icon, FrameLayout pill, ImageView iconView, TextView labelView) {
+        MobileNavSlot(View container, int tabTarget, Icons.Name icon, FrameLayout pill, ImageView iconView, TextView labelView) {
+            this.container = container;
             this.tabTarget = tabTarget;
             this.icon = icon;
             this.pill = pill;
@@ -255,6 +267,30 @@ public class MainActivity extends AppCompatActivity {
             this.labelView = labelView;
         }
     }
+
+    // HIG-30 / HIG-31: Library pagination & cached items preserved on error
+    private int historyPageLimit = 30;
+    private int favoritesPageLimit = 30;
+    private final List<JSONObject> cachedHistoryItems = new ArrayList<>();
+    private final List<JSONObject> cachedFavoriteItems = new ArrayList<>();
+    private boolean libraryLoadingHistory = false;
+    private boolean libraryLoadingFavorites = false;
+    private String libraryHistoryError = null;
+    private String libraryFavoritesError = null;
+    private boolean settingsLanPinRevealed = false;
+    private final Runnable remaskSettingsPinTask = () -> {
+        settingsLanPinRevealed = false;
+        if (settingsLanPinEtRef != null) {
+            settingsLanPinEtRef.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                    | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            settingsLanPinEtRef.setTypeface(Typeface.DEFAULT);
+            if (!settingsLanPinDirty) {
+                suppressingLanPinWatcher = true;
+                settingsLanPinEtRef.setText("");
+                suppressingLanPinWatcher = false;
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -297,6 +333,9 @@ public class MainActivity extends AppCompatActivity {
         // on return from LiveActivity (protecting unsaved Settings drafts without rebuilding the tab!).
         refreshCustomLiveSourceAsync();
         syncLiveAutoPlayBtnInPlace();
+        if (initialLocalPrefsLoaded && activeTab == TAB_CONFIG) {
+            syncLanBridgeCardInPlace();
+        }
         if (activeTab == TAB_LIBRARY) {
             refreshLibraryListsInPlace();
         } else if (activeTab == TAB_HOME) {
@@ -399,29 +438,57 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
-            public void onPushCloudDrive(CloudDriveStore.Config config, boolean replaceAll) {
-                new Thread(() -> {
-                    boolean saved = CloudDriveStore.get().mergeAndSave(getApplicationContext(), config, replaceAll);
-                    if (!saved) {
-                        handler.post(() -> {
-                            if (!activityDestroyed.get()) {
-                                Toast.makeText(MainActivity.this, "保存推送网盘凭据失败，请重试", Toast.LENGTH_LONG).show();
-                            }
-                        });
-                        return;
-                    }
-                    JarLoader.get().clear();
-                    Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
-                    if (repo != null && !repo.spiderJar.isEmpty()) {
-                        JarLoader.get().preload(getApplicationContext(), repo.spiderJar);
-                    }
+            public boolean onPushCloudDrive(CloudDriveStore.Config config, boolean replaceAll) {
+                // HIG-62: Execute persistence synchronously on the proxy worker thread so the HTTP
+                // response accurately reflects save success or failure (never claims success early!).
+                boolean saved = CloudDriveStore.get().mergeAndSave(getApplicationContext(), config, replaceAll);
+                if (!saved) {
                     handler.post(() -> {
-                        Toast.makeText(MainActivity.this, "已收到并同步网盘凭据", Toast.LENGTH_SHORT).show();
-                        if (activeTab == TAB_CONFIG) renderActiveTab();
+                        if (!activityDestroyed.get()) {
+                            Toast.makeText(MainActivity.this, "保存推送网盘凭据失败，请重试", Toast.LENGTH_LONG).show();
+                        }
                     });
-                }).start();
+                    return false;
+                }
+                JarLoader.get().clear();
+                Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
+                if (repo != null && !repo.spiderJar.isEmpty()) {
+                    JarLoader.get().preload(getApplicationContext(), repo.spiderJar);
+                }
+                handler.post(() -> {
+                    if (activityDestroyed.get()) return;
+                    Toast.makeText(MainActivity.this, "已收到并同步网盘凭据", Toast.LENGTH_SHORT).show();
+                    if (activeTab == TAB_CONFIG) renderActiveTab();
+                });
+                return true;
             }
         });
+        // R4-HIG-05 + R6-HIG-06: Keep Native Settings LAN bridge card in sync whenever state commits:
+        // only flag external PIN conflict when `pinVersion` actually changed externally (never when
+        // Native toggled `enabled` with KEEP, and never on our own PIN commit!).
+        LocalProxyServer.setLanBridgeStateListener(nextState -> handler.post(() -> {
+            if (activityDestroyed.get()) return;
+            lanBridgeLoadFailed = false;
+            boolean pinChangedSinceDraft = nextState != null
+                    && nextState.pinVersion != settingsLanPinDraftBaseVersion;
+            if (!settingsLanPinDirty) {
+                if (nextState != null) {
+                    settingsLanPinDraftBaseVersion = nextState.pinVersion;
+                }
+                if (pinChangedSinceDraft) {
+                    handler.removeCallbacks(remaskSettingsPinTask);
+                    remaskSettingsPinTask.run();
+                    if (settingsLanRevealPinBtnRef != null) {
+                        settingsLanRevealPinBtnRef.setText("显示");
+                    }
+                }
+            } else if (pinChangedSinceDraft && !settingsLanSelfPinCommitPending) {
+                settingsLanPinExternalConflict = true;
+            }
+            if (initialLocalPrefsLoaded && activeTab == TAB_CONFIG) {
+                syncLanBridgeCardInPlace();
+            }
+        }));
     }
 
     private void buildShell() {
@@ -429,12 +496,14 @@ public class MainActivity extends AppCompatActivity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Theme.BG_CANVAS);
 
-        // Top App Bar (Edge-to-Edge status-bar safe!)
+        // Top App Bar (Edge-to-Edge status-bar safe + HIG-15 5% TV overscan safe!)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(Theme.BG_SURFACE);
-        Theme.applyTopInsetPadding(topBar, BuildConfig.IS_TV ? 24 : 14, 10, BuildConfig.IS_TV ? 24 : 14, 10);
+        int topPadH = BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 14;
+        int topPadV = BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 10;
+        Theme.applyTopInsetPadding(topBar, topPadH, topPadV, topPadH, 10);
 
         homeSitePill = Theme.makeIconPill(this, Icons.Name.HOME, "配置数据源", Icons.Name.CHEVRON_DOWN, true, !BuildConfig.IS_TV);
         homeSiteLabel = homeSitePill.findViewWithTag("pill_label");
@@ -446,8 +515,8 @@ public class MainActivity extends AppCompatActivity {
             homeSiteLabel.setMaxWidth(Theme.dp(this, 220));
             topBar.addView(homeSitePill, hpLp);
 
-            // TV 10-foot Horizontal Nav Row
-            String[] labels = new String[]{"首页", "直播", "搜索", "历史", "配置"};
+            // TV 10-foot Horizontal Nav Row (HIG-82: "片库" accurately reflects History + Favorites)
+            String[] labels = new String[]{"首页", "直播", "搜索", "片库", "配置"};
             tvNavButtons.clear();
             for (int i = 0; i < labels.length; i++) {
                 final int idx = i;
@@ -469,6 +538,15 @@ public class MainActivity extends AppCompatActivity {
             statusPill.setMaxWidth(Theme.dp(this, 240));
             Theme.applyTabularNums(statusPill);
             topBar.addView(statusPill);
+
+            // R5-HIG-05: Dedicated 48dp focusable Button retry control when bootstrap fails
+            bootstrapRetryBtn = Theme.makeChipButton(this, "重试初始化", true);
+            bootstrapRetryBtn.setVisibility(View.GONE);
+            bootstrapRetryBtn.setOnClickListener(v -> bootstrapCore());
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brLp.leftMargin = Theme.dp(this, 8);
+            topBar.addView(bootstrapRetryBtn, brLp);
 
             clockView = Theme.makeTitle(this, clockFmt.format(new Date()), 17f);
             Theme.applyTabularNums(clockView);
@@ -500,9 +578,18 @@ public class MainActivity extends AppCompatActivity {
             stLp.rightMargin = Theme.dp(this, 8);
             topBar.addView(statusPill, stLp);
 
+            // R5-HIG-05: Dedicated 48dp focusable Button retry control when bootstrap fails
+            bootstrapRetryBtn = Theme.makeChipButton(this, "重试", true);
+            bootstrapRetryBtn.setVisibility(View.GONE);
+            bootstrapRetryBtn.setOnClickListener(v -> bootstrapCore());
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brLp.rightMargin = Theme.dp(this, 8);
+            topBar.addView(bootstrapRetryBtn, brLp);
+
             topQuickActionBtn = Theme.makeIconButton(this, Icons.Name.SEARCH, Theme.TEXT_PRIMARY, Theme.BG_PILL_SUBTLE, "全站搜索");
             topQuickActionBtn.setOnClickListener(v -> switchTab(TAB_SEARCH));
-            topBar.addView(topQuickActionBtn, new LinearLayout.LayoutParams(Theme.dp(this, 42), Theme.dp(this, 42)));
+            topBar.addView(topQuickActionBtn, new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48)));
         }
 
         root.addView(topBar, new LinearLayout.LayoutParams(
@@ -553,6 +640,14 @@ public class MainActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         contentHost = new FrameLayout(this);
+        // HIG-35: Consume horizontal display cutouts / system bars + bottom IME inset on middle content!
+        if (!BuildConfig.IS_TV) {
+            Theme.applyContentInsetsPadding(contentHost, 0, 0, 0, 0, true);
+        } else {
+            int tvH = Theme.tvSafeHDp(this);
+            int tvB = Theme.tvSafeVDp(this);
+            contentHost.setPadding(Theme.dp(this, tvH - 24), 0, Theme.dp(this, tvH - 24), Theme.dp(this, tvB));
+        }
         root.addView(contentHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -572,7 +667,9 @@ public class MainActivity extends AppCompatActivity {
             bottomBarRef = bottomBar;
             bottomBar.setOrientation(LinearLayout.HORIZONTAL);
 
-            String[] labels = new String[]{"首页", "直播", "搜索", "历史", "配置"};
+            // HIG-82: "片库" covers History + Favorites; "直播" explicitly signals full-screen player entry
+            String[] labels = new String[]{"首页", "直播 ↗", "搜索", "片库", "配置"};
+            String[] a11yDescs = new String[]{"首页", "打开全屏电视直播", "全站搜索", "片库，观看历史与收藏", "配置与设置"};
             Icons.Name[] icons = new Icons.Name[]{
                     Icons.Name.HOME, Icons.Name.LIVE_TV, Icons.Name.SEARCH, Icons.Name.HISTORY, Icons.Name.SETTINGS
             };
@@ -586,6 +683,7 @@ public class MainActivity extends AppCompatActivity {
                 item.setGravity(Gravity.CENTER);
                 item.setClickable(true);
                 item.setFocusable(true);
+                item.setContentDescription(a11yDescs[i]);
                 item.setMinimumHeight(Theme.dp(this, 50));
                 item.setPadding(0, Theme.dp(this, 2), 0, Theme.dp(this, 2));
                 Theme.attachPressFeedback(item, 0.93f);
@@ -609,7 +707,7 @@ public class MainActivity extends AppCompatActivity {
 
                 item.setOnClickListener(v -> handleNavIndex(navIdx));
                 bottomBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                mobileNavSlots.add(new MobileNavSlot(tabTargets[i], icons[i], iconPill, iv, lbl));
+                mobileNavSlots.add(new MobileNavSlot(item, tabTargets[i], icons[i], iconPill, iv, lbl));
             }
             boolean wideBar = Theme.isTablet(this) || Theme.screenWidthDp(this) >= 600;
             int barW = wideBar
@@ -663,6 +761,8 @@ public class MainActivity extends AppCompatActivity {
         }
         for (MobileNavSlot slot : mobileNavSlots) {
             boolean active = (slot.tabTarget == activeTab);
+            // HIG-79: Expose selection state to TalkBack / Accessibility services
+            slot.container.setSelected(active);
             int color = active ? Theme.ACCENT_AMBER : Theme.TEXT_MUTED;
             slot.iconView.setImageDrawable(Icons.of(this, slot.icon, 20f, color));
             slot.labelView.setTextColor(color);
@@ -677,18 +777,47 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void bootstrapCore() {
+        bootstrapFailed = false;
         statusPill.setText("初始化中");
+        statusPill.setTextColor(Theme.TEXT_MUTED);
+        if (bootstrapRetryBtn != null) {
+            bootstrapRetryBtn.setVisibility(View.GONE);
+        }
         HybridSpiderService.get().bootstrap(this, new HybridSpiderService.ResultCallback<Models.ActiveRepo>() {
             @Override
             public void onSuccess(Models.ActiveRepo repo) {
+                bootstrapFailed = false;
+                statusPill.setTextColor(Theme.TEXT_MUTED);
+                if (bootstrapRetryBtn != null) {
+                    bootstrapRetryBtn.setVisibility(View.GONE);
+                }
                 loadLocalPrefsAsync();
                 onRepoStateUpdated(true);
             }
 
             @Override
             public void onError(String message) {
-                statusPill.setText("初始化异常");
-                Toast.makeText(MainActivity.this, "初始化失败: " + message, Toast.LENGTH_LONG).show();
+                bootstrapFailed = true;
+                // HIG-40 + R5-HIG-05: Humanize startup error cleanly, present ONE calm error dialog
+                // (no duplicate simultaneous toast), and reveal a 48dp focusable Retry Button if user taps "稍后".
+                String friendly = Theme.humanizeError(message, "应用初始化失败，请检查存储空间或网络后重试");
+                statusPill.setText("初始化未完成");
+                statusPill.setTextColor(Theme.ACCENT_RED);
+                if (bootstrapRetryBtn != null) {
+                    bootstrapRetryBtn.setVisibility(View.VISIBLE);
+                }
+                if (!activityDestroyed.get() && !isFinishing()) {
+                    Theme.makeDarkAlert(MainActivity.this)
+                            .setTitle("初始化未完成")
+                            .setMessage(friendly)
+                            .setNegativeButton("稍后", (d, w) -> {
+                                if (BuildConfig.IS_TV && bootstrapRetryBtn != null) {
+                                    bootstrapRetryBtn.requestFocus();
+                                }
+                            })
+                            .setPositiveButton("立即重试", (d, w) -> bootstrapCore())
+                            .show();
+                }
                 // R5-01: Still release initial update prefs gate so Settings Update Check cannot stay permanently disabled
                 loadLocalPrefsAsync();
             }
@@ -697,13 +826,11 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadLocalPrefsAsync() {
         final int initCustomLiveSeq = customLiveSeq.get();
-        final int initBridgeSeq = lanBridgeSeq.get();
         new Thread(() -> {
             List<String> rec = loadRecentSearchesSync();
             String liveName = "";
             String live = "";
-            boolean bridgeOn = false;
-            String bridgePin = "";
+            boolean bridgeOk = false;
             try {
                 // R4-01 + H16: Load from the single unified CustomLiveSource record shared with LiveActivity!
                 Models.CustomLiveSource customLive = CoreBridge.loadCustomLiveSourceSync();
@@ -711,10 +838,9 @@ public class MainActivity extends AppCompatActivity {
                     liveName = customLive.name;
                     live = customLive.url;
                 }
-                String bEn = CoreBridge.getKvSync("lan_bridge_enabled");
-                bridgeOn = "1".equals(bEn) || "true".equalsIgnoreCase(bEn);
-                String bPin = CoreBridge.getKvSync("lan_bridge_pin");
-                if (bPin != null) bridgePin = bPin.trim();
+                // R4-HIG-05 + R5-HIG-03: Load LAN bridge state atomically with error distinction (fail-closed!)
+                LocalProxyServer.LanBridgeLoadResult bridgeRes = LocalProxyServer.loadLanBridgeStateResultSync();
+                bridgeOk = bridgeRes != null && bridgeRes.ok;
             } catch (Throwable ignored) {
             }
             final int initPrefSeq = updatePrefsSeq.get();
@@ -728,8 +854,7 @@ public class MainActivity extends AppCompatActivity {
             }
             final String finalLiveName = liveName;
             final String finalLive = live;
-            final boolean finalBridgeOn = bridgeOn;
-            final String finalBridgePin = bridgePin;
+            final boolean finalBridgeOk = bridgeOk;
             final AppUpdater.UpdatePrefs finalUpdatePrefs = loadedUpdatePrefs;
             handler.post(() -> {
                 if (activityDestroyed.get()) return;
@@ -747,12 +872,10 @@ public class MainActivity extends AppCompatActivity {
                         }
                     }
                 }
-                if (lanBridgeSeq.get() == initBridgeSeq) {
-                    LocalProxyServer.setLanBridgeConfig(finalBridgeOn, finalBridgePin);
-                }
                 if (updatePrefsSeq.get() == initPrefSeq) {
                     cachedUpdatePrefs = finalUpdatePrefs;
                 }
+                lanBridgeLoadFailed = !finalBridgeOk;
                 initialLocalPrefsLoaded = true;
                 initialUpdatePrefsLoaded = true;
                 if (activeTab == TAB_CONFIG) {
@@ -764,6 +887,27 @@ public class MainActivity extends AppCompatActivity {
                     autoUpdateCheckAttempted = true;
                     handler.postDelayed(this::runSilentAutoUpdateCheck, 2500L);
                 }
+            });
+        }).start();
+    }
+
+    private void retryLoadLanBridgeState() {
+        if (settingsLanCommitInFlight) return;
+        settingsLanCommitInFlight = true;
+        syncLanBridgeCardInPlace();
+        new Thread(() -> {
+            LocalProxyServer.LanBridgeLoadResult res = LocalProxyServer.loadLanBridgeStateResultSync();
+            final boolean ok = res != null && res.ok;
+            handler.post(() -> {
+                if (activityDestroyed.get()) return;
+                settingsLanCommitInFlight = false;
+                lanBridgeLoadFailed = !ok;
+                if (!ok) {
+                    Toast.makeText(this, "读取局域网桥接配置仍失败，服务继续安全关闭", Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, "已恢复局域网桥接配置", Toast.LENGTH_SHORT).show();
+                }
+                syncLanBridgeCardInPlace();
             });
         }).start();
     }
@@ -805,6 +949,7 @@ public class MainActivity extends AppCompatActivity {
             settingsLanUrlTvRef = null;
             settingsLanPinEtRef = null;
             settingsLanSavePinBtnRef = null;
+            settingsLanClearPinBtnRef = null;
             settingsLanToggleBtnRef = null;
             settingsLiveAutoPlayBtnRef = null;
             settingsLanPinDirty = false;
@@ -841,11 +986,49 @@ public class MainActivity extends AppCompatActivity {
             if (settingsLanSavePinBtnRef != null) {
                 settingsLanSavePinBtnRef.setEnabled(false);
             }
+            if (settingsLanClearPinBtnRef != null) {
+                settingsLanClearPinBtnRef.setEnabled(false);
+                settingsLanClearPinBtnRef.setVisibility(View.GONE);
+            }
             if (settingsLanToggleBtnRef != null) {
                 settingsLanToggleBtnRef.setEnabled(false);
                 settingsLanToggleBtnRef.setText("读取中...");
             }
+            if (settingsLanRetryBtnRef != null) {
+                settingsLanRetryBtnRef.setVisibility(View.GONE);
+            }
             return;
+        }
+        // R5-HIG-03 (P0): Fail closed and block mutations when persisted LAN bridge state could not be read!
+        if (lanBridgeLoadFailed || !LocalProxyServer.isLanBridgeStateReady()) {
+            if (settingsLanSubtitleRef != null) {
+                settingsLanSubtitleRef.setText("读取局域网桥接配置失败（桥接已安全保持关闭），请点击下方重试");
+            }
+            if (settingsLanPinEtRef != null) {
+                settingsLanPinEtRef.setEnabled(false);
+            }
+            if (settingsLanRevealPinBtnRef != null) {
+                settingsLanRevealPinBtnRef.setEnabled(false);
+            }
+            if (settingsLanSavePinBtnRef != null) {
+                settingsLanSavePinBtnRef.setEnabled(false);
+            }
+            if (settingsLanClearPinBtnRef != null) {
+                settingsLanClearPinBtnRef.setEnabled(false);
+                settingsLanClearPinBtnRef.setVisibility(View.GONE);
+            }
+            if (settingsLanToggleBtnRef != null) {
+                settingsLanToggleBtnRef.setEnabled(false);
+                settingsLanToggleBtnRef.setText("桥接已安全停用");
+            }
+            if (settingsLanRetryBtnRef != null) {
+                settingsLanRetryBtnRef.setVisibility(View.VISIBLE);
+                settingsLanRetryBtnRef.setEnabled(!settingsLanCommitInFlight);
+            }
+            return;
+        }
+        if (settingsLanRetryBtnRef != null) {
+            settingsLanRetryBtnRef.setVisibility(View.GONE);
         }
         boolean bridgeOn = LocalProxyServer.isLanBridgeEnabled();
         String savedPin = LocalProxyServer.getLanBridgePin();
@@ -857,43 +1040,116 @@ public class MainActivity extends AppCompatActivity {
         if (settingsLanUrlTvRef != null) {
             settingsLanUrlTvRef.setTextColor(bridgeOn ? Theme.ACCENT_GREEN : Theme.ACCENT_CYAN);
         }
+        boolean hasSavedPin = savedPin != null && !savedPin.trim().isEmpty();
+        boolean controlsInteractive = !settingsLanCommitInFlight;
         if (settingsLanPinEtRef != null) {
-            settingsLanPinEtRef.setEnabled(true);
-            if (!settingsLanPinDirty) {
-                String currentText = settingsLanPinEtRef.getText().toString();
-                if (!currentText.equals(savedPin)) {
+            settingsLanPinEtRef.setEnabled(controlsInteractive);
+            // HIG-54 / R2-HIG-02: Never prefill plaintext PIN; blank always keeps saved PIN
+            settingsLanPinEtRef.setHint(hasSavedPin
+                    ? "已设置 PIN（留空保持不变，输入新值可更新）"
+                    : "桥接 PIN 码（选填）");
+            if (!settingsLanPinDirty && !settingsLanPinRevealed) {
+                if (!settingsLanPinEtRef.getText().toString().isEmpty()) {
                     suppressingLanPinWatcher = true;
-                    settingsLanPinEtRef.setText(savedPin);
+                    settingsLanPinEtRef.setText("");
                     suppressingLanPinWatcher = false;
                 }
             }
         }
+        if (settingsLanRevealPinBtnRef != null) {
+            settingsLanRevealPinBtnRef.setEnabled(controlsInteractive);
+        }
         if (settingsLanSavePinBtnRef != null) {
-            settingsLanSavePinBtnRef.setEnabled(true);
+            settingsLanSavePinBtnRef.setEnabled(controlsInteractive);
+        }
+        if (settingsLanClearPinBtnRef != null) {
+            settingsLanClearPinBtnRef.setEnabled(controlsInteractive && hasSavedPin);
+            settingsLanClearPinBtnRef.setVisibility(hasSavedPin ? View.VISIBLE : View.GONE);
         }
         if (settingsLanToggleBtnRef != null) {
-            settingsLanToggleBtnRef.setEnabled(true);
-            settingsLanToggleBtnRef.setText(bridgeOn ? "关闭桥接" : "开启桥接");
+            settingsLanToggleBtnRef.setEnabled(controlsInteractive);
+            settingsLanToggleBtnRef.setText(settingsLanCommitInFlight
+                    ? "保存中..."
+                    : (bridgeOn ? "关闭桥接" : "开启桥接"));
             Theme.styleChip(this, settingsLanToggleBtnRef, !bridgeOn);
-            if (bridgeOn) {
+            if (bridgeOn && !settingsLanCommitInFlight) {
                 settingsLanToggleBtnRef.setTextColor(Theme.ACCENT_RED);
             }
         }
     }
 
-    /** R6-02: Swaps ONLY the Update card inside Settings in place so background/manual check
-     *  updates NEVER tear down the Settings ScrollView, discard unsaved text input drafts, or steal focus! */
+    /**
+     * R3-HIG-03 + R4-HIG-05: Routes ALL Native LAN bridge mutations (Toggle / Save PIN / Clear PIN)
+     * through LocalProxyServer's single shared commit queue using field-level intents so Native and
+     * Web (`/action?do=bridge`) never clobber each other's newer PIN or enabled state!
+     */
+    private void commitLanBridgePatch(
+            final Boolean enabledPatch,
+            final LocalProxyServer.PinPatchKind pinKind,
+            final String newPin,
+            final String successToast,
+            final String failToast) {
+        if (!initialLocalPrefsLoaded || lanBridgeLoadFailed || settingsLanCommitInFlight) return;
+        final int opSeq = lanBridgeSeq.incrementAndGet();
+        settingsLanCommitInFlight = true;
+        final boolean isPinMutation = pinKind != LocalProxyServer.PinPatchKind.KEEP;
+        if (isPinMutation) {
+            settingsLanSelfPinCommitPending = true;
+        }
+        if (settingsLanPinEtRef != null) {
+            hideKeyboard(settingsLanPinEtRef);
+        }
+        syncLanBridgeCardInPlace();
+        LocalProxyServer.commitLanBridgePatchAsync(enabledPatch, pinKind, newPin, res -> handler.post(() -> {
+            if (activityDestroyed.get()) return;
+            if (isPinMutation) {
+                settingsLanSelfPinCommitPending = false;
+            }
+            if (lanBridgeSeq.get() != opSeq) return;
+            settingsLanCommitInFlight = false;
+            if (res == null || !res.ok) {
+                Toast.makeText(this, failToast, Toast.LENGTH_LONG).show();
+                syncLanBridgeCardInPlace();
+                return;
+            }
+            if (isPinMutation) {
+                settingsLanPinDirty = false;
+                settingsLanPinExternalConflict = false;
+                settingsLanPinDraftBaseVersion = res.state != null ? res.state.pinVersion : LocalProxyServer.getLanBridgeState().pinVersion;
+                remaskSettingsPinTask.run();
+                if (settingsLanRevealPinBtnRef != null) {
+                    settingsLanRevealPinBtnRef.setText("显示");
+                }
+            }
+            Toast.makeText(this, successToast, Toast.LENGTH_SHORT).show();
+            syncLanBridgeCardInPlace();
+        }));
+    }
+
+    /** R6-02 + HIG-81: Swaps ONLY the Update card inside Settings in place and restores focus to the
+     *  matching tagged child button (or nearest focusable descendant) so TV D-Pad never gets lost! */
     private void refreshUpdateCardInPlace() {
         if (activityDestroyed.get() || activeTab != TAB_CONFIG || settingsUpdateCardHostRef == null) {
             return;
         }
-        boolean focusWasInsideUpdateCard = settingsUpdateCardHostRef.findFocus() != null;
+        View focusedBefore = settingsUpdateCardHostRef.findFocus();
+        Object focusedTag = focusedBefore != null ? focusedBefore.getTag() : null;
         settingsUpdateCardHostRef.removeAllViews();
         LinearLayout nextCard = buildUpdateConfigCard();
         settingsUpdateCardHostRef.addView(nextCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        if (focusWasInsideUpdateCard) {
-            nextCard.requestFocus();
+        if (focusedBefore != null) {
+            View match = (focusedTag != null) ? nextCard.findViewWithTag(focusedTag) : null;
+            if (match != null && match.isFocusable() && match.getVisibility() == View.VISIBLE) {
+                match.requestFocus();
+            } else {
+                ArrayList<View> focusables = nextCard.getFocusables(View.FOCUS_DOWN);
+                if (!focusables.isEmpty()) {
+                    focusables.get(0).requestFocus();
+                } else {
+                    nextCard.requestFocus();
+                }
+            }
         }
     }
 
@@ -1688,22 +1944,29 @@ public class MainActivity extends AppCompatActivity {
         }
         searchWrap.addView(kwEt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        ImageView clearBtn = Theme.makeIconButton(this, Icons.Name.CLOSE, Theme.TEXT_MUTED, 0x00000000, "清空");
+        ImageView clearBtn = Theme.makeIconButton(this, Icons.Name.CLOSE, Theme.TEXT_MUTED, 0x00000000, "清空搜索");
         clearBtn.setVisibility(lastSearchQuery.isEmpty() ? View.GONE : View.VISIBLE);
         clearBtn.setOnClickListener(v -> {
+            // HIG-29: Invalidate any in-flight search, clear results, hide spinner, and reset status!
+            searchReqSeq++;
             kwEt.setText("");
             lastSearchQuery = "";
+            searchItems.clear();
+            if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
+            if (searchProgress != null) searchProgress.setVisibility(View.GONE);
+            if (searchStatusText != null) searchStatusText.setText("全站并发检索当前仓库所有可用站点");
             clearBtn.setVisibility(View.GONE);
         });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48));
         clp.rightMargin = Theme.dp(this, 2);
         searchWrap.addView(clearBtn, clp);
 
         Button goBtn = Theme.makePrimaryButton(this, "搜索");
         goBtn.setTextSize(13.5f);
-        goBtn.setMinHeight(Theme.dp(this, 38));
-        goBtn.setMinimumHeight(Theme.dp(this, 38));
-        goBtn.setPadding(Theme.dp(this, 16), Theme.dp(this, 6), Theme.dp(this, 16), Theme.dp(this, 6));
+        int goMinH = Theme.dp(this, BuildConfig.IS_TV ? 42 : 48);
+        goBtn.setMinHeight(goMinH);
+        goBtn.setMinimumHeight(goMinH);
+        goBtn.setPadding(Theme.dp(this, 16), Theme.dp(this, 8), Theme.dp(this, 16), Theme.dp(this, 8));
         goBtn.setOnClickListener(v -> {
             hideKeyboard(kwEt);
             runSearch(kwEt.getText().toString().trim());
@@ -1955,7 +2218,7 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle("清空观看历史")
                 .setMessage("确定清空全部观看记录吗？")
                 .setPositiveButton("清空", (d, w) -> CoreBridge.clearHistory((ok, env, err) -> {
-                    Toast.makeText(this, ok ? "已清空观看历史" : ("清空失败: " + err), Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, ok ? "已清空观看历史" : ("清空失败：" + Theme.humanizeError(err, "请重试")), Toast.LENGTH_SHORT).show();
                     refreshLibraryListsInPlace();
                 }))
                 .setNegativeButton("取消", null)
@@ -1984,6 +2247,9 @@ public class MainActivity extends AppCompatActivity {
 
         Runnable applySeg = () -> {
             boolean isHist = (librarySegment == 0);
+            // HIG-79: Expose selection state on segmented tabs
+            histSeg.setSelected(isHist);
+            favSeg.setSelected(!isHist);
             histSeg.setBackground(Theme.focusableCardBg(this, Color.TRANSPARENT, isHist, 8f));
             histSeg.setTextColor(isHist ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_SECONDARY);
             histSeg.setTypeface(isHist ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
@@ -1992,7 +2258,7 @@ public class MainActivity extends AppCompatActivity {
             favSeg.setTypeface(!isHist ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             histList.setVisibility(isHist ? View.VISIBLE : View.GONE);
             favList.setVisibility(!isHist ? View.VISIBLE : View.GONE);
-            clearHistBtn.setVisibility(isHist && histList.getChildCount() > 0 && histList.getTag() != null ? View.VISIBLE : View.GONE);
+            clearHistBtn.setVisibility(isHist && !cachedHistoryItems.isEmpty() ? View.VISIBLE : View.GONE);
         };
         histSeg.setOnClickListener(v -> { librarySegment = 0; applySeg.run(); });
         favSeg.setOnClickListener(v -> { librarySegment = 1; applySeg.run(); });
@@ -2000,96 +2266,285 @@ public class MainActivity extends AppCompatActivity {
 
         refreshLibraryListsInPlace();
 
-        int colW = Theme.screenWidthDp(this) >= 720
-                ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 680))
-                : ViewGroup.LayoutParams.MATCH_PARENT;
-        sv.addView(box, new FrameLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        // HIG-57: Dynamically clamp column width on every layout resize (e.g. split-screen narrow widths)
+        sv.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        sv.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            int availW = r - l;
+            if (availW <= 0) return;
+            int maxW = Theme.dp(this, 680);
+            int targetW = (availW >= Theme.dp(this, 720)) ? Math.min(availW, maxW) : ViewGroup.LayoutParams.MATCH_PARENT;
+            ViewGroup.LayoutParams blp = box.getLayoutParams();
+            if (blp != null && blp.width != targetW) {
+                blp.width = targetW;
+                box.setLayoutParams(blp);
+            }
+        });
         centerWrap.addView(sv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentHost.addView(centerWrap);
     }
 
+    private void renderLibraryHistoryListFromState() {
+        if (libraryHistListRef == null) return;
+        View focusedBefore = libraryHistListRef.findFocus();
+        // HIG-81: Walk up from inner delete button to its owning direct media row so delete preserves neighbor focus
+        View focusedRow = findDirectChildContaining(libraryHistListRef, focusedBefore);
+        Object focusedTag = focusedRow != null ? focusedRow.getTag() : null;
+        int focusedIdx = focusedRow != null ? libraryHistListRef.indexOfChild(focusedRow) : -1;
+        boolean focusedInnerDelete = focusedBefore != null && focusedRow != null && focusedBefore != focusedRow;
+
+        libraryHistListRef.removeAllViews();
+        if (libraryHistoryError != null) {
+            LinearLayout errBar = new LinearLayout(this);
+            errBar.setOrientation(LinearLayout.HORIZONTAL);
+            errBar.setGravity(Gravity.CENTER_VERTICAL);
+            errBar.setBackground(Theme.roundedRect(0xFF261217, 0xFF7F1D1D, 1f, 10f, this));
+            errBar.setPadding(Theme.dp(this, 12), Theme.dp(this, 8), Theme.dp(this, 12), Theme.dp(this, 8));
+            TextView errTv = Theme.makeMuted(this, "加载历史失败：" + libraryHistoryError, 12.5f);
+            errTv.setTextColor(0xFFFCA5A5);
+            errBar.addView(errTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button retryBtn = Theme.makeChipButton(this, "重试", true);
+            retryBtn.setTag("hist_retry");
+            retryBtn.setOnClickListener(v -> refreshLibraryListsInPlace());
+            errBar.addView(retryBtn);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            elp.bottomMargin = Theme.dp(this, 10);
+            libraryHistListRef.addView(errBar, elp);
+        }
+
+        if (cachedHistoryItems.isEmpty()) {
+            libraryHistListRef.setTag(null);
+            if (libraryClearHistBtnRef != null) libraryClearHistBtnRef.setVisibility(View.GONE);
+            if (libraryLoadingHistory) {
+                libraryHistListRef.addView(Theme.makeMuted(this, "正在加载观看记录...", 13f));
+            } else if (libraryHistoryError == null) {
+                libraryHistListRef.addView(Theme.makeMuted(this, "暂无观看记录，播放影片后自动同步续播进度。", 13f));
+            }
+            return;
+        }
+
+        libraryHistListRef.setTag(Boolean.TRUE);
+        if (libraryClearHistBtnRef != null) {
+            libraryClearHistBtnRef.setVisibility(librarySegment == 0 ? View.VISIBLE : View.GONE);
+        }
+        for (JSONObject h : cachedHistoryItems) {
+            String sk = h.optString("site_key", "");
+            String vid = h.optString("vod_id", "");
+            String title = h.optString("title", "影片");
+            String playFlag = h.optString("play_flag", "");
+            int epIdx = h.optInt("episode_index", 0);
+            String epName = h.optString("episode_name", "");
+            long pos = h.optLong("position_ms", 0L);
+            String poster = h.isNull("poster") ? "" : h.optString("poster", "");
+            String sub = (epName.isEmpty() ? "继续观看" : epName) + "  ·  " + Models.formatDuration(pos);
+            View row = makeMediaRow(title, sub, poster,
+                    () -> DetailActivity.launch(this, sk, vid, title, poster, playFlag, epIdx, pos),
+                    () -> Theme.makeDarkAlert(this)
+                            .setTitle("删除观看记录")
+                            .setMessage("确定删除「" + title + "」的观看记录吗？")
+                            .setPositiveButton("删除", (d, w) -> CoreBridge.deleteHistory(sk, vid, (dok, denv, derr) -> {
+                                Toast.makeText(this, dok ? "已删除记录" : ("删除失败：" + Theme.humanizeError(derr, "请重试")), Toast.LENGTH_SHORT).show();
+                                refreshLibraryListsInPlace();
+                            }))
+                            .setNegativeButton("取消", null)
+                            .show());
+            row.setTag("hist:" + sk + "::" + vid);
+            libraryHistListRef.addView(row);
+        }
+
+        if (cachedHistoryItems.size() >= historyPageLimit) {
+            Button moreBtn = Theme.makeChipButton(this, "加载更多观看历史", false);
+            moreBtn.setTag("hist_load_more");
+            moreBtn.setOnClickListener(v -> {
+                historyPageLimit += 30;
+                refreshLibraryListsInPlace();
+            });
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.topMargin = Theme.dp(this, 6);
+            libraryHistListRef.addView(moreBtn, mlp);
+        }
+
+        restoreFocusByTagOrIndex(libraryHistListRef, focusedRow, focusedTag, focusedIdx, focusedInnerDelete);
+    }
+
+    private void renderLibraryFavoritesListFromState() {
+        if (libraryFavListRef == null) return;
+        View focusedBefore = libraryFavListRef.findFocus();
+        View focusedRow = findDirectChildContaining(libraryFavListRef, focusedBefore);
+        Object focusedTag = focusedRow != null ? focusedRow.getTag() : null;
+        int focusedIdx = focusedRow != null ? libraryFavListRef.indexOfChild(focusedRow) : -1;
+        boolean focusedInnerDelete = focusedBefore != null && focusedRow != null && focusedBefore != focusedRow;
+
+        libraryFavListRef.removeAllViews();
+        if (libraryFavoritesError != null) {
+            LinearLayout errBar = new LinearLayout(this);
+            errBar.setOrientation(LinearLayout.HORIZONTAL);
+            errBar.setGravity(Gravity.CENTER_VERTICAL);
+            errBar.setBackground(Theme.roundedRect(0xFF261217, 0xFF7F1D1D, 1f, 10f, this));
+            errBar.setPadding(Theme.dp(this, 12), Theme.dp(this, 8), Theme.dp(this, 12), Theme.dp(this, 8));
+            TextView errTv = Theme.makeMuted(this, "加载收藏失败：" + libraryFavoritesError, 12.5f);
+            errTv.setTextColor(0xFFFCA5A5);
+            errBar.addView(errTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button retryBtn = Theme.makeChipButton(this, "重试", true);
+            retryBtn.setTag("fav_retry");
+            retryBtn.setOnClickListener(v -> refreshLibraryListsInPlace());
+            errBar.addView(retryBtn);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            elp.bottomMargin = Theme.dp(this, 10);
+            libraryFavListRef.addView(errBar, elp);
+        }
+
+        if (cachedFavoriteItems.isEmpty()) {
+            if (libraryLoadingFavorites) {
+                libraryFavListRef.addView(Theme.makeMuted(this, "正在加载收藏夹...", 13f));
+            } else if (libraryFavoritesError == null) {
+                libraryFavListRef.addView(Theme.makeMuted(this, "暂无收藏影片，可在详情页点击收藏按钮添加。", 13f));
+            }
+            return;
+        }
+
+        for (JSONObject f : cachedFavoriteItems) {
+            String sk = f.optString("site_key", "");
+            String vid = f.optString("vod_id", "");
+            String title = f.optString("title", "收藏");
+            String poster = f.isNull("poster") ? "" : f.optString("poster", "");
+            String remarks = f.optString("remarks", "已收藏");
+            View row = makeMediaRow(title, remarks.isEmpty() ? "已收藏" : remarks, poster,
+                    () -> DetailActivity.launch(this, sk, vid, title, poster, 0L),
+                    () -> Theme.makeDarkAlert(this)
+                            .setTitle("移除收藏")
+                            .setMessage("确定取消收藏「" + title + "」吗？")
+                            .setPositiveButton("移除", (d, w) -> {
+                                try {
+                                    JSONObject payload = new JSONObject();
+                                    payload.put("id", sk + "::" + vid);
+                                    payload.put("site_key", sk);
+                                    payload.put("vod_id", vid);
+                                    payload.put("title", title);
+                                    payload.put("created_at", System.currentTimeMillis() / 1000L);
+                                    CoreBridge.toggleFavorite(payload.toString(), (tok, tenv, terr) -> {
+                                        Toast.makeText(this, tok ? "已移除收藏" : ("操作失败：" + Theme.humanizeError(terr, "请重试")), Toast.LENGTH_SHORT).show();
+                                        refreshLibraryListsInPlace();
+                                    });
+                                } catch (Throwable ignored) {
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show());
+            row.setTag("fav:" + sk + "::" + vid);
+            libraryFavListRef.addView(row);
+        }
+
+        if (cachedFavoriteItems.size() >= favoritesPageLimit) {
+            Button moreBtn = Theme.makeChipButton(this, "加载更多收藏", false);
+            moreBtn.setTag("fav_load_more");
+            moreBtn.setOnClickListener(v -> {
+                favoritesPageLimit += 30;
+                refreshLibraryListsInPlace();
+            });
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.topMargin = Theme.dp(this, 6);
+            libraryFavListRef.addView(moreBtn, mlp);
+        }
+
+        restoreFocusByTagOrIndex(libraryFavListRef, focusedRow, focusedTag, focusedIdx, focusedInnerDelete);
+    }
+
+    private static View findDirectChildContaining(ViewGroup parent, View descendant) {
+        if (parent == null || descendant == null) return null;
+        View cur = descendant;
+        while (cur != null) {
+            android.view.ViewParent vp = cur.getParent();
+            if (vp == parent) return cur;
+            if (vp instanceof View) {
+                cur = (View) vp;
+            } else {
+                break;
+            }
+        }
+        return null;
+    }
+
+    /** HIG-81: Restores TV D-Pad focus to matching stable item tag, inner delete action, or neighbor row after rebuild. */
+    private void restoreFocusByTagOrIndex(ViewGroup container, View focusedRow, Object focusedTag,
+                                          int focusedIdx, boolean preferInnerDelete) {
+        if (focusedRow == null || container.getChildCount() == 0) return;
+        View targetRow = null;
+        if (focusedTag != null) {
+            View match = container.findViewWithTag(focusedTag);
+            if (match != null && match.getVisibility() == View.VISIBLE) {
+                targetRow = match;
+            }
+        }
+        if (targetRow == null) {
+            int clamped = Math.max(0, Math.min(focusedIdx, container.getChildCount() - 1));
+            targetRow = container.getChildAt(clamped);
+        }
+        if (targetRow != null) {
+            if (preferInnerDelete) {
+                View del = targetRow.findViewWithTag("row_delete_btn");
+                if (del != null && del.isFocusable() && del.getVisibility() == View.VISIBLE) {
+                    del.requestFocus();
+                    return;
+                }
+            }
+            targetRow.requestFocus();
+        }
+    }
+
     private void refreshLibraryListsInPlace() {
         if (libraryHistListRef == null || libraryFavListRef == null) return;
-        CoreBridge.listHistory(30, 0, (ok, env, err) -> {
+        libraryLoadingHistory = true;
+        libraryHistoryError = null;
+        if (cachedHistoryItems.isEmpty()) renderLibraryHistoryListFromState();
+
+        CoreBridge.listHistory(historyPageLimit, 0, (ok, env, err) -> {
             if (isFinishing() || libraryHistListRef == null) return;
-            libraryHistListRef.removeAllViews();
-            JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
-            if (arr == null || arr.length() == 0) {
-                libraryHistListRef.setTag(null);
-                if (libraryClearHistBtnRef != null) libraryClearHistBtnRef.setVisibility(View.GONE);
-                libraryHistListRef.addView(Theme.makeMuted(this, "暂无观看记录，播放影片后自动同步续播进度。", 13f));
+            libraryLoadingHistory = false;
+            if (!ok || env == null) {
+                // HIG-30: Preserve previous items and display Retry banner on failure
+                libraryHistoryError = Theme.humanizeError(err, "无法读取本地观看记录");
+                renderLibraryHistoryListFromState();
                 return;
             }
-            libraryHistListRef.setTag(Boolean.TRUE);
-            if (libraryClearHistBtnRef != null) {
-                libraryClearHistBtnRef.setVisibility(librarySegment == 0 ? View.VISIBLE : View.GONE);
+            libraryHistoryError = null;
+            cachedHistoryItems.clear();
+            JSONArray arr = env.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject h = arr.optJSONObject(i);
+                    if (h != null) cachedHistoryItems.add(h);
+                }
             }
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject h = arr.optJSONObject(i);
-                if (h == null) continue;
-                String sk = h.optString("site_key", "");
-                String vid = h.optString("vod_id", "");
-                String title = h.optString("title", "影片");
-                String playFlag = h.optString("play_flag", "");
-                int epIdx = h.optInt("episode_index", 0);
-                String epName = h.optString("episode_name", "");
-                long pos = h.optLong("position_ms", 0L);
-                String poster = h.isNull("poster") ? "" : h.optString("poster", "");
-                String sub = (epName.isEmpty() ? "继续观看" : epName) + "  ·  " + Models.formatDuration(pos);
-                libraryHistListRef.addView(makeMediaRow(title, sub, poster,
-                        () -> DetailActivity.launch(this, sk, vid, title, poster, playFlag, epIdx, pos),
-                        () -> Theme.makeDarkAlert(this)
-                                .setTitle("删除观看记录")
-                                .setMessage("确定删除「" + title + "」的观看记录吗？")
-                                .setPositiveButton("删除", (d, w) -> CoreBridge.deleteHistory(sk, vid, (dok, denv, derr) -> {
-                                    Toast.makeText(this, dok ? "已删除记录" : ("删除失败: " + derr), Toast.LENGTH_SHORT).show();
-                                    refreshLibraryListsInPlace();
-                                }))
-                                .setNegativeButton("取消", null)
-                                .show()));
-            }
+            renderLibraryHistoryListFromState();
         });
 
-        CoreBridge.listFavorites(30, 0, (ok, env, err) -> {
+        libraryLoadingFavorites = true;
+        libraryFavoritesError = null;
+        if (cachedFavoriteItems.isEmpty()) renderLibraryFavoritesListFromState();
+
+        CoreBridge.listFavorites(favoritesPageLimit, 0, (ok, env, err) -> {
             if (isFinishing() || libraryFavListRef == null) return;
-            libraryFavListRef.removeAllViews();
-            JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
-            if (arr == null || arr.length() == 0) {
-                libraryFavListRef.addView(Theme.makeMuted(this, "暂无收藏影片，可在详情页点击收藏按钮添加。", 13f));
+            libraryLoadingFavorites = false;
+            if (!ok || env == null) {
+                libraryFavoritesError = Theme.humanizeError(err, "无法读取收藏列表");
+                renderLibraryFavoritesListFromState();
                 return;
             }
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject f = arr.optJSONObject(i);
-                if (f == null) continue;
-                String sk = f.optString("site_key", "");
-                String vid = f.optString("vod_id", "");
-                String title = f.optString("title", "收藏");
-                String poster = f.isNull("poster") ? "" : f.optString("poster", "");
-                String remarks = f.optString("remarks", "已收藏");
-                libraryFavListRef.addView(makeMediaRow(title, remarks.isEmpty() ? "已收藏" : remarks, poster,
-                        () -> DetailActivity.launch(this, sk, vid, title, poster, 0L),
-                        () -> Theme.makeDarkAlert(this)
-                                .setTitle("移除收藏")
-                                .setMessage("确定取消收藏「" + title + "」吗？")
-                                .setPositiveButton("移除", (d, w) -> {
-                                    try {
-                                        JSONObject payload = new JSONObject();
-                                        payload.put("id", sk + "::" + vid);
-                                        payload.put("site_key", sk);
-                                        payload.put("vod_id", vid);
-                                        payload.put("title", title);
-                                        payload.put("created_at", System.currentTimeMillis() / 1000L);
-                                        CoreBridge.toggleFavorite(payload.toString(), (tok, tenv, terr) -> {
-                                            Toast.makeText(this, tok ? "已移除收藏" : ("操作失败: " + terr), Toast.LENGTH_SHORT).show();
-                                            refreshLibraryListsInPlace();
-                                        });
-                                    } catch (Throwable ignored) {
-                                    }
-                                })
-                                .setNegativeButton("取消", null)
-                                .show()));
+            libraryFavoritesError = null;
+            cachedFavoriteItems.clear();
+            JSONArray arr = env.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject f = arr.optJSONObject(i);
+                    if (f != null) cachedFavoriteItems.add(f);
+                }
             }
+            renderLibraryFavoritesListFromState();
         });
     }
 
@@ -2136,8 +2591,9 @@ public class MainActivity extends AppCompatActivity {
 
         if (onDelete != null) {
             ImageView delIv = Theme.makeIconButton(this, Icons.Name.TRASH, Theme.TEXT_MUTED, Theme.BG_PILL_SUBTLE, "删除");
+            delIv.setTag("row_delete_btn");
             delIv.setOnClickListener(v -> onDelete.run());
-            row.addView(delIv, new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40)));
+            row.addView(delIv, new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48)));
         }
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -2218,7 +2674,7 @@ public class MainActivity extends AppCompatActivity {
         srLp.topMargin = Theme.dp(this, 10);
         cloudCard.addView(chipScroll, srLp);
 
-        View qrQuickBar = buildCloudQrQuickStrip(cloudCfg, provider -> showCloudQrLoginDialog(provider, null));
+        View qrQuickBar = buildCloudQrQuickStrip(cloudCfg, true, provider -> showCloudQrLoginDialog(provider, null));
         LinearLayout.LayoutParams qrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         qrLp.topMargin = Theme.dp(this, 10);
@@ -2440,17 +2896,13 @@ public class MainActivity extends AppCompatActivity {
         lanLp.topMargin = Theme.dp(this, 8);
         lanCard.addView(lanRow, lanLp);
 
-        LinearLayout bCtrlRow = new LinearLayout(this);
-        bCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
-        bCtrlRow.setGravity(Gravity.CENTER_VERTICAL);
-        EditText pinEt = Theme.makeInput(this, "桥接 PIN 码（选填）");
+        // R3-HIG-02: Give PIN EditText its own full-width row so narrow 320dp + large font screens never crush input!
+        EditText pinEt = Theme.makeSecretInput(this, "桥接 PIN 码（选填）");
         settingsLanPinEtRef = pinEt;
         settingsLanPinDirty = false;
-        if (initialLocalPrefsLoaded) {
-            suppressingLanPinWatcher = true;
-            pinEt.setText(LocalProxyServer.getLanBridgePin());
-            suppressingLanPinWatcher = false;
-        }
+        settingsLanPinExternalConflict = false;
+        settingsLanPinDraftBaseVersion = LocalProxyServer.getLanBridgeState().pinVersion;
+        settingsLanPinRevealed = false;
         pinEt.addTextChangedListener(new android.text.TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -2459,6 +2911,9 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 if (!suppressingLanPinWatcher) {
+                    if (!settingsLanPinDirty) {
+                        settingsLanPinDraftBaseVersion = LocalProxyServer.getLanBridgeState().pinVersion;
+                    }
                     settingsLanPinDirty = true;
                 }
             }
@@ -2467,50 +2922,153 @@ public class MainActivity extends AppCompatActivity {
             public void afterTextChanged(android.text.Editable s) {
             }
         });
+        LinearLayout.LayoutParams pEtRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pEtRowLp.topMargin = Theme.dp(this, 8);
+        lanCard.addView(pinEt, pEtRowLp);
+
+        Button revealPinBtn = Theme.makeChipButton(this, "显示", false);
+        settingsLanRevealPinBtnRef = revealPinBtn;
+        revealPinBtn.setOnClickListener(v -> {
+            if (!initialLocalPrefsLoaded || settingsLanCommitInFlight) return;
+            handler.removeCallbacks(remaskSettingsPinTask);
+            settingsLanPinRevealed = !settingsLanPinRevealed;
+            if (settingsLanPinRevealed) {
+                pinEt.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                pinEt.setTypeface(Typeface.DEFAULT);
+                if (!settingsLanPinDirty) {
+                    suppressingLanPinWatcher = true;
+                    pinEt.setText(LocalProxyServer.getLanBridgePin());
+                    suppressingLanPinWatcher = false;
+                }
+                revealPinBtn.setText("隐藏");
+                handler.postDelayed(() -> {
+                    remaskSettingsPinTask.run();
+                    revealPinBtn.setText("显示");
+                }, 8000L);
+            } else {
+                remaskSettingsPinTask.run();
+                revealPinBtn.setText("显示");
+            }
+        });
 
         Button savePinBtn = Theme.makeChipButton(this, "保存 PIN", false);
         settingsLanSavePinBtnRef = savePinBtn;
         savePinBtn.setOnClickListener(v -> {
-            if (!initialLocalPrefsLoaded) return;
-            lanBridgeSeq.incrementAndGet();
-            final String pin = pinEt.getText().toString().trim();
-            LocalProxyServer.setLanBridgeConfig(LocalProxyServer.isLanBridgeEnabled(), pin);
-            settingsLanPinDirty = false;
-            hideKeyboard(pinEt);
-            lanBridgeExecutor.execute(() -> CoreBridge.setKvSync("lan_bridge_pin", pin));
-            Toast.makeText(this, pin.isEmpty() ? "已清除桥接 PIN 码" : "已保存桥接 PIN 码", Toast.LENGTH_SHORT).show();
+            if (!initialLocalPrefsLoaded || lanBridgeLoadFailed || settingsLanCommitInFlight) return;
+            final String typedPin = pinEt.getText().toString().trim();
+            // R2-HIG-02: Blank save NEVER clears an existing PIN! Dedicated confirmed Clear PIN handles removal.
+            if (typedPin.isEmpty()) {
+                boolean hadPin = !LocalProxyServer.getLanBridgePin().isEmpty();
+                Toast.makeText(
+                        this,
+                        hadPin ? "未输入新 PIN，现有 PIN 保持不变（如需移除请点击「清除 PIN」）" : "请先输入要设置的 PIN 码",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!settingsLanPinDirty) {
+                Toast.makeText(this, "PIN 未修改，如需更新请输入新 PIN 码", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (settingsLanPinExternalConflict) {
+                Theme.makeDarkAlert(this)
+                        .setTitle("确认覆盖最新桥接 PIN")
+                        .setMessage("检测到网页端刚刚更新了局域网桥接设置，确定要用当前输入的 PIN 覆盖最新设置吗？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认覆盖", (d, w) -> {
+                            settingsLanPinExternalConflict = false;
+                            commitLanBridgePatch(
+                                    null,
+                                    LocalProxyServer.PinPatchKind.SET,
+                                    typedPin,
+                                    "已保存桥接 PIN 码",
+                                    "保存桥接 PIN 失败，原有设置未改变，请重试");
+                        })
+                        .show();
+                return;
+            }
+            commitLanBridgePatch(
+                    null,
+                    LocalProxyServer.PinPatchKind.SET,
+                    typedPin,
+                    "已保存桥接 PIN 码",
+                    "保存桥接 PIN 失败，原有设置未改变，请重试");
+        });
+
+        Button clearPinBtn = Theme.makeChipButton(this, "清除 PIN", false);
+        clearPinBtn.setTextColor(Theme.ACCENT_RED);
+        settingsLanClearPinBtnRef = clearPinBtn;
+        clearPinBtn.setOnClickListener(v -> {
+            if (!initialLocalPrefsLoaded || lanBridgeLoadFailed || settingsLanCommitInFlight || LocalProxyServer.getLanBridgePin().isEmpty()) return;
+            Theme.makeDarkAlert(this)
+                    .setTitle("确认清除桥接 PIN")
+                    .setMessage("清除后，同一局域网内的设备将无需 PIN 即可访问本机爬虫桥。确定继续吗？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认清除", (d, w) -> commitLanBridgePatch(
+                            null,
+                            LocalProxyServer.PinPatchKind.CLEAR,
+                            "",
+                            "已清除桥接 PIN 码",
+                            "清除桥接 PIN 失败，原有保护仍生效，请重试"))
+                    .show();
         });
 
         Button toggleBridgeBtn = Theme.makeChipButton(this, bridgeOn ? "关闭桥接" : "开启桥接", !bridgeOn);
         settingsLanToggleBtnRef = toggleBridgeBtn;
         toggleBridgeBtn.setOnClickListener(v -> {
-            if (!initialLocalPrefsLoaded) return;
-            lanBridgeSeq.incrementAndGet();
+            if (!initialLocalPrefsLoaded || lanBridgeLoadFailed || settingsLanCommitInFlight) return;
             final boolean nextEnabled = !LocalProxyServer.isLanBridgeEnabled();
-            final String pin = pinEt.getText().toString().trim();
-            LocalProxyServer.setLanBridgeConfig(nextEnabled, pin);
-            settingsLanPinDirty = false;
-            hideKeyboard(pinEt);
-            lanBridgeExecutor.execute(() -> {
-                CoreBridge.setKvSync("lan_bridge_enabled", nextEnabled ? "1" : "0");
-                CoreBridge.setKvSync("lan_bridge_pin", pin);
-            });
-            Toast.makeText(this, nextEnabled ? "已开启局域网爬虫桥" : "已关闭局域网爬虫桥", Toast.LENGTH_SHORT).show();
-            syncLanBridgeCardInPlace();
+            // R4-HIG-05: Toggle ONLY patches `enabled` (ALWAYS PinPatchKind.KEEP) so a revealed old PIN
+            // copy or unconfirmed draft can NEVER overwrite a newer Web PIN change!
+            final boolean hasUnsavedDraft = settingsLanPinDirty && !pinEt.getText().toString().trim().isEmpty();
+            String okMsg = nextEnabled ? "已开启局域网爬虫桥" : "已关闭局域网爬虫桥";
+            if (hasUnsavedDraft) {
+                okMsg += "（未保存的新 PIN 请另点「保存 PIN」）";
+            }
+            commitLanBridgePatch(
+                    nextEnabled,
+                    LocalProxyServer.PinPatchKind.KEEP,
+                    "",
+                    okMsg,
+                    "保存局域网桥接状态失败，原有设置未改变，请重试");
         });
 
-        LinearLayout.LayoutParams pEtLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        pEtLp.rightMargin = Theme.dp(this, 6);
-        bCtrlRow.addView(pinEt, pEtLp);
+        Button retryLanBtn = Theme.makeChipButton(this, "重试读取桥接配置", true);
+        retryLanBtn.setVisibility(View.GONE);
+        retryLanBtn.setOnClickListener(v -> retryLoadLanBridgeState());
+        settingsLanRetryBtnRef = retryLanBtn;
+
+        // R3-HIG-02: Put PIN actions on a dedicated horizontal-scrollable row and Bridge toggle cleanly below!
+        HorizontalScrollView pinActionsScroll = new HorizontalScrollView(this);
+        pinActionsScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout pinActionsRow = new LinearLayout(this);
+        pinActionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        pinActionsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rvBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rvBtnLp.rightMargin = Theme.dp(this, 8);
+        pinActionsRow.addView(revealPinBtn, rvBtnLp);
         LinearLayout.LayoutParams spBtnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        spBtnLp.rightMargin = Theme.dp(this, 6);
-        bCtrlRow.addView(savePinBtn, spBtnLp);
-        bCtrlRow.addView(toggleBridgeBtn);
-        LinearLayout.LayoutParams bcrLp = new LinearLayout.LayoutParams(
+        spBtnLp.rightMargin = Theme.dp(this, 8);
+        pinActionsRow.addView(savePinBtn, spBtnLp);
+        pinActionsRow.addView(clearPinBtn);
+        pinActionsScroll.addView(pinActionsRow);
+        LinearLayout.LayoutParams pasLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bcrLp.topMargin = Theme.dp(this, 8);
-        lanCard.addView(bCtrlRow, bcrLp);
+        pasLp.topMargin = Theme.dp(this, 8);
+        lanCard.addView(pinActionsScroll, pasLp);
+
+        LinearLayout.LayoutParams tglLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tglLp.topMargin = Theme.dp(this, 8);
+        lanCard.addView(toggleBridgeBtn, tglLp);
+
+        LinearLayout.LayoutParams rtyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rtyLp.topMargin = Theme.dp(this, 8);
+        lanCard.addView(retryLanBtn, rtyLp);
         syncLanBridgeCardInPlace();
 
         TextView verTv = Theme.makeMuted(this,
@@ -2566,10 +3124,19 @@ public class MainActivity extends AppCompatActivity {
         ucLp.topMargin = Theme.dp(this, 14);
         box.addView(settingsUpdateCardHostRef, ucLp);
 
-        int colW = Theme.screenWidthDp(this) >= 720
-                ? Math.min(getResources().getDisplayMetrics().widthPixels, Theme.dp(this, 680))
-                : ViewGroup.LayoutParams.MATCH_PARENT;
-        sv.addView(box, new FrameLayout.LayoutParams(colW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        // HIG-57: Dynamically recalculate column cap on every layout/split-screen width change
+        sv.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        sv.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            int availW = r - l;
+            if (availW <= 0) return;
+            int maxW = Theme.dp(this, 680);
+            int targetW = (availW >= Theme.dp(this, 720)) ? Math.min(availW, maxW) : ViewGroup.LayoutParams.MATCH_PARENT;
+            ViewGroup.LayoutParams blp = box.getLayoutParams();
+            if (blp != null && blp.width != targetW) {
+                blp.width = targetW;
+                box.setLayoutParams(blp);
+            }
+        });
         contentHost.addView(sv);
     }
 
@@ -2600,11 +3167,15 @@ public class MainActivity extends AppCompatActivity {
         void onSuccess(String credential);
     }
 
-    private View buildCloudQrQuickStrip(CloudDriveStore.Config cfg, QrProviderClick onClick) {
+    private View buildCloudQrQuickStrip(CloudDriveStore.Config cfg, boolean autoPersist, QrProviderClick onClick) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
 
-        TextView lbl = Theme.makeMuted(this, "一键扫码登录（自动获取并保存，免手动抓包）", 12f);
+        // R4-HIG-03: Distinguish standalone auto-save QR login from editor stage-into-form QR scan
+        String stripHint = autoPersist
+                ? "一键扫码登录（扫码确认后自动保存并同步，免手动抓包）"
+                : "一键扫码填入（扫码后仅填入下方表单，点击保存后生效）";
+        TextView lbl = Theme.makeMuted(this, stripHint, 12f);
         lbl.setTextColor(Theme.ACCENT_AMBER);
         wrap.addView(lbl);
 
@@ -2664,15 +3235,7 @@ public class MainActivity extends AppCompatActivity {
 
     private static String sanitizeQrUiError(Throwable err) {
         if (err == null) return "网络连接异常，请稍后重试";
-        String msg = err.getMessage();
-        if (msg == null) return "网络连接异常，请稍后重试";
-        msg = msg.trim();
-        if (msg.isEmpty() || msg.length() > 96
-                || msg.contains("http://") || msg.contains("https://")
-                || msg.contains("{") || msg.contains("}") || msg.contains("token=")) {
-            return "网络或服务异常，请刷新二维码重试";
-        }
-        return msg;
+        return Theme.humanizeError(err.getMessage(), "网络或服务异常，请刷新二维码重试");
     }
 
     private boolean applyAndPersistCloudQrCredential(
@@ -2697,6 +3260,24 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showCloudQrLoginDialog(CloudQrLogin.Provider provider, QrSuccessCallback onSuccess) {
+        // R2-HIG-03: Standalone Ali QR login confirms before replacing existing Ali Open Token
+        if (provider == CloudQrLogin.Provider.ALI) {
+            CloudDriveStore.Config existing = CloudDriveStore.get().getCached();
+            if (existing.aliOpenToken != null && !existing.aliOpenToken.trim().isEmpty()) {
+                Theme.makeDarkAlert(this)
+                        .setTitle("确认阿里云盘扫码登录")
+                        .setMessage("扫码确认后将使用新 Token 覆盖当前阿里云盘授权，并同时移除已保存的旧 Open Token。是否继续？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("继续扫码", (d, w) -> showCloudQrLoginDialogInternal(provider, onSuccess, true))
+                        .show();
+                return;
+            }
+        }
+        showCloudQrLoginDialogInternal(provider, onSuccess, true);
+    }
+
+    private void showCloudQrLoginDialogInternal(
+            CloudQrLogin.Provider provider, QrSuccessCallback onSuccess, final boolean autoPersist) {
         if (activityDestroyed.get() || isFinishing()) return;
         if (activeQrDialog != null && activeQrDialog.isShowing()) {
             try {
@@ -2747,9 +3328,11 @@ public class MainActivity extends AppCompatActivity {
         msgTv.setTextColor(Theme.TEXT_PRIMARY);
         info.addView(msgTv);
 
-        String singleDeviceTip = BuildConfig.IS_TV
-                ? ("扫码确认后自动保存 " + provider.credentialLabel + " 并热同步至爬虫，无需遥控器输入。")
-                : ("扫码确认后自动保存 " + provider.credentialLabel + "；单台手机可点「保存二维码」后在 " + provider.appHint + " 相册扫一扫。");
+        String singleDeviceTip = autoPersist
+                ? (BuildConfig.IS_TV
+                        ? ("扫码确认后自动保存 " + provider.credentialLabel + " 并热同步至爬虫，无需遥控器输入。")
+                        : ("扫码确认后自动保存 " + provider.credentialLabel + "；单台手机可点「保存二维码」后在 " + provider.appHint + " 相册扫一扫。"))
+                : ("扫码确认后将暂填入表单，点击「保存并同步到爬虫」后正式生效（取消保存不会修改已存凭据）。");
         TextView tipTv = Theme.makeMuted(this, singleDeviceTip, 12f);
         LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2951,29 +3534,33 @@ public class MainActivity extends AppCompatActivity {
                                 return;
                             }
                             if (res.status == CloudQrLogin.PollStatus.CONFIRMED) {
-                                boolean saved = applyAndPersistCloudQrCredential(
-                                        provider, res.credential, myGen, cancelled);
-                                if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
-                                if (!saved) {
-                                    handler.post(() -> {
-                                        if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
-                                        statusBadge.setText("保存失败");
-                                        statusBadge.setTextColor(Theme.ACCENT_RED);
-                                        msgTv.setText("扫码已确认，但本地写入失败，请点击「刷新二维码」重试");
-                                    });
-                                    return;
+                                if (autoPersist) {
+                                    boolean saved = applyAndPersistCloudQrCredential(
+                                            provider, res.credential, myGen, cancelled);
+                                    if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                    if (!saved) {
+                                        handler.post(() -> {
+                                            if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
+                                            statusBadge.setText("保存失败");
+                                            statusBadge.setTextColor(Theme.ACCENT_RED);
+                                            msgTv.setText("扫码已确认，但本地写入失败，请点击「刷新二维码」重试");
+                                        });
+                                        return;
+                                    }
                                 }
                                 String hint = !res.accountHint.isEmpty() ? ("（" + res.accountHint + "）") : "";
-                                String okMsg = provider.displayName + "扫码登录成功" + hint + "，已自动保存并同步到爬虫";
+                                String okMsg = autoPersist
+                                        ? (provider.displayName + "扫码登录成功" + hint + "，已自动保存并同步到爬虫")
+                                        : (provider.displayName + "扫码成功" + hint + "，已填入表单（点击保存后生效）");
                                 handler.post(() -> {
                                     if (activityDestroyed.get() || cancelled.get() || qrSessionGen.get() != myGen) return;
-                                    statusBadge.setText("登录成功 · 已自动保存");
+                                    statusBadge.setText(autoPersist ? "登录成功 · 已自动保存" : "扫码成功 · 待保存");
                                     statusBadge.setTextColor(Theme.ACCENT_GREEN);
                                     msgTv.setText(okMsg);
                                     if (onSuccess != null) {
                                         onSuccess.onSuccess(res.credential);
                                     }
-                                    if (activeTab == TAB_CONFIG) {
+                                    if (autoPersist && activeTab == TAB_CONFIG) {
                                         renderActiveTab();
                                     }
                                     Toast.makeText(this, okMsg, Toast.LENGTH_LONG).show();
@@ -3118,30 +3705,42 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
 
-        EditText quarkEt = addCloudField(form, "夸克网盘 Cookie（最常用，含 __pus / __kp）", cur.quarkCookie);
-        EditText ucEt = addCloudField(form, "UC 网盘 Cookie（含 __pus / kps）", cur.ucCookie);
-        EditText aliEt = addCloudField(form, "阿里云盘 32位 Refresh Token", cur.aliToken);
-        EditText aliOpenEt = addCloudField(form, "阿里云盘 Open Token（280位，选填）", cur.aliOpenToken);
-        EditText c115Et = addCloudField(form, "115 网盘 Cookie（UID / CID / SEID）", cur.cookie115);
-        EditText baiduEt = addCloudField(form, "百度网盘 Cookie（BDUSS）", cur.baiduCookie);
-        EditText tianyiEt = addCloudField(form, "天翼云盘 Cookie", cur.tianyiCookie);
-        EditText c123Et = addCloudField(form, "123 云盘 Cookie / Token", cur.cookie123);
-        EditText biliEt = addCloudField(form, "哔哩哔哩 Cookie（解锁高画质）", cur.biliCookie);
+        final java.util.HashSet<EditText> explicitCleared = new java.util.HashSet<>();
+        final java.util.LinkedHashMap<EditText, String> fieldDisplayNames = new java.util.LinkedHashMap<>();
+        final java.util.LinkedHashMap<EditText, Runnable> fieldClearResetters = new java.util.LinkedHashMap<>();
+
+        EditText quarkEt = addCloudField(form, "夸克网盘 Cookie（最常用，含 __pus / __kp）", cur.quarkCookie, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText ucEt = addCloudField(form, "UC 网盘 Cookie（含 __pus / kps）", cur.ucCookie, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText aliEt = addCloudField(form, "阿里云盘 32位 Refresh Token", cur.aliToken, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText aliOpenEt = addCloudField(form, "阿里云盘 Open Token（280位，选填）", cur.aliOpenToken, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText c115Et = addCloudField(form, "115 网盘 Cookie（UID / CID / SEID）", cur.cookie115, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText baiduEt = addCloudField(form, "百度网盘 Cookie（BDUSS）", cur.baiduCookie, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText tianyiEt = addCloudField(form, "天翼云盘 Cookie", cur.tianyiCookie, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText c123Et = addCloudField(form, "123 云盘 Cookie / Token", cur.cookie123, explicitCleared, fieldDisplayNames, fieldClearResetters);
+        EditText biliEt = addCloudField(form, "哔哩哔哩 Cookie（解锁高画质）", cur.biliCookie, explicitCleared, fieldDisplayNames, fieldClearResetters);
 
         sv.addView(form);
 
-        View pinnedQrStrip = buildCloudQrQuickStrip(cur, provider -> showCloudQrLoginDialog(provider, cred -> {
+        // R2-HIG-03 + R4-HIG-03: Inside Cloud Drive editor, QR scan stages credentials into form (autoPersist=false)
+        // with matching strip copy so canceling the editor or Save confirmation leaves existing disk credentials untouched!
+        View pinnedQrStrip = buildCloudQrQuickStrip(cur, false, provider -> showCloudQrLoginDialogInternal(provider, cred -> {
             switch (provider) {
                 case QUARK: quarkEt.setText(cred); break;
                 case UC: ucEt.setText(cred); break;
                 case ALI:
                     aliEt.setText(cred);
-                    aliOpenEt.setText("");
+                    Runnable markAliOpenClear = fieldClearResetters.get(aliOpenEt);
+                    if (markAliOpenClear != null) {
+                        markAliOpenClear.run();
+                    } else {
+                        aliOpenEt.setText("");
+                        explicitCleared.add(aliOpenEt);
+                    }
                     break;
                 case PAN115: c115Et.setText(cred); break;
                 case BILI: biliEt.setText(cred); break;
             }
-        }));
+        }, false));
 
         if (BuildConfig.IS_TV) {
             LinearLayout tvTop = new LinearLayout(this);
@@ -3191,29 +3790,18 @@ public class MainActivity extends AppCompatActivity {
             dialog = Theme.makeDarkSheet(this, "网盘账号预配置", pinnedQrStrip, sv, footer);
         }
 
-        clearBtn.setOnClickListener(v -> {
-            quarkEt.setText("");
-            ucEt.setText("");
-            aliEt.setText("");
-            aliOpenEt.setText("");
-            c115Et.setText("");
-            baiduEt.setText("");
-            tianyiEt.setText("");
-            c123Et.setText("");
-            biliEt.setText("");
-        });
-
-        saveBtn.setOnClickListener(v -> {
+        final Runnable[] doCommitSave = new Runnable[1];
+        doCommitSave[0] = () -> {
             CloudDriveStore.Config next = new CloudDriveStore.Config();
-            next.quarkCookie = quarkEt.getText().toString().trim();
-            next.ucCookie = ucEt.getText().toString().trim();
-            next.aliToken = aliEt.getText().toString().trim();
-            next.aliOpenToken = aliOpenEt.getText().toString().trim();
-            next.cookie115 = c115Et.getText().toString().trim();
-            next.baiduCookie = baiduEt.getText().toString().trim();
-            next.tianyiCookie = tianyiEt.getText().toString().trim();
-            next.cookie123 = c123Et.getText().toString().trim();
-            next.biliCookie = biliEt.getText().toString().trim();
+            next.quarkCookie = resolveMaskedSecret(quarkEt, cur.quarkCookie, explicitCleared);
+            next.ucCookie = resolveMaskedSecret(ucEt, cur.ucCookie, explicitCleared);
+            next.aliToken = resolveMaskedSecret(aliEt, cur.aliToken, explicitCleared);
+            next.aliOpenToken = resolveMaskedSecret(aliOpenEt, cur.aliOpenToken, explicitCleared);
+            next.cookie115 = resolveMaskedSecret(c115Et, cur.cookie115, explicitCleared);
+            next.baiduCookie = resolveMaskedSecret(baiduEt, cur.baiduCookie, explicitCleared);
+            next.tianyiCookie = resolveMaskedSecret(tianyiEt, cur.tianyiCookie, explicitCleared);
+            next.cookie123 = resolveMaskedSecret(c123Et, cur.cookie123, explicitCleared);
+            next.biliCookie = resolveMaskedSecret(biliEt, cur.biliCookie, explicitCleared);
             dialog.dismiss();
             new Thread(() -> {
                 boolean saved = CloudDriveStore.get().save(getApplicationContext(), next);
@@ -3236,23 +3824,180 @@ public class MainActivity extends AppCompatActivity {
                     if (activeTab == TAB_CONFIG) renderActiveTab();
                 });
             }).start();
+        };
+
+        clearBtn.setOnClickListener(v -> {
+            // R2-HIG-03: Clearing all configured credentials lists items and requires explicit confirmation
+            java.util.List<String> namesToClear = new java.util.ArrayList<>();
+            for (java.util.Map.Entry<EditText, Runnable> e : fieldClearResetters.entrySet()) {
+                String dn = fieldDisplayNames.get(e.getKey());
+                if (dn != null) namesToClear.add("· " + dn);
+            }
+            if (namesToClear.isEmpty()) {
+                Toast.makeText(this, "当前没有已保存的网盘凭据", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Theme.makeDarkAlert(this)
+                    .setTitle("标记清空全部网盘凭据")
+                    .setMessage("以下已配置项将被标记为清除（点击保存后生效）：\n" + TextUtils.join("\n", namesToClear))
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("标记清空", (d, w) -> {
+                        for (Runnable mark : fieldClearResetters.values()) {
+                            mark.run();
+                        }
+                        Toast.makeText(this, "已标记清除全部已配置项，点击保存后生效", Toast.LENGTH_SHORT).show();
+                    })
+                    .show();
+        });
+
+        saveBtn.setOnClickListener(v -> {
+            // R2-HIG-03: Confirm exact list of explicitly cleared credentials before committing
+            java.util.List<String> clearedNames = new java.util.ArrayList<>();
+            for (EditText et : explicitCleared) {
+                if (et.getText().toString().trim().isEmpty()) {
+                    String dn = fieldDisplayNames.get(et);
+                    if (dn != null) clearedNames.add("· " + dn);
+                }
+            }
+            if (!clearedNames.isEmpty()) {
+                Theme.makeDarkAlert(this)
+                        .setTitle("确认清除所选网盘凭据")
+                        .setMessage("保存后将移除以下已配置凭据：\n" + TextUtils.join("\n", clearedNames))
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认保存", (d, w) -> doCommitSave[0].run())
+                        .show();
+            } else {
+                doCommitSave[0].run();
+            }
         });
 
         dialog.show();
     }
 
-    private EditText addCloudField(LinearLayout parent, String label, String initialValue) {
-        TextView lbl = Theme.makeMuted(this, label, 12f);
-        lbl.setTextColor(Theme.TEXT_SECONDARY);
+    /** R2-HIG-03: Blank input ALWAYS preserves existing credential unless explicitly marked for clear. */
+    private String resolveMaskedSecret(EditText et, String existing, java.util.Set<EditText> explicitCleared) {
+        String typed = et.getText().toString().trim();
+        if (!typed.isEmpty()) return typed;
+        if (explicitCleared.contains(et)) return "";
+        return existing != null ? existing : "";
+    }
+
+    /** HIG-54 + R2-HIG-03: Masks cloud credentials by default; separates "keep when blank" from explicit per-field Clear. */
+    private EditText addCloudField(
+            LinearLayout parent,
+            String label,
+            String initialValue,
+            java.util.Set<EditText> explicitCleared,
+            java.util.Map<EditText, String> fieldDisplayNames,
+            java.util.Map<EditText, Runnable> fieldClearResetters) {
+        boolean configured = initialValue != null && !initialValue.trim().isEmpty();
+        String shortLabel = label.split("（")[0];
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lbl = Theme.makeMuted(this, label + (configured ? " · 已配置" : ""), 12f);
+        lbl.setTextColor(configured ? Theme.ACCENT_GREEN : Theme.TEXT_SECONDARY);
+        header.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        String defaultHint = configured
+                ? "已配置（留空保持不变，输入新值可覆盖）"
+                : ("粘贴 " + shortLabel);
+        EditText et = Theme.makeSecretInput(this, defaultHint);
+        et.setTag(Boolean.FALSE);
+        final boolean[] programmatic = new boolean[]{false};
+        final boolean[] revealed = new boolean[]{false};
+        Button clearFieldBtn = configured ? Theme.makeChipButton(this, "清除", false) : null;
+        if (clearFieldBtn != null) {
+            clearFieldBtn.setTextSize(11.5f);
+            clearFieldBtn.setTextColor(Theme.ACCENT_RED);
+        }
+        et.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                if (!programmatic[0]) {
+                    et.setTag(Boolean.TRUE);
+                    // R2-HIG-03: Typing a replacement cancels pending Clear; deleting back to empty keeps existing!
+                    if (s != null && s.toString().trim().length() > 0 && explicitCleared.remove(et)) {
+                        lbl.setText(label + (configured ? " · 已配置" : ""));
+                        lbl.setTextColor(configured ? Theme.ACCENT_GREEN : Theme.TEXT_SECONDARY);
+                        et.setHint(defaultHint);
+                        if (clearFieldBtn != null) clearFieldBtn.setText("清除");
+                    }
+                }
+            }
+            @Override public void afterTextChanged(android.text.Editable s) {}
+        });
+
+        Button revealBtn = Theme.makeChipButton(this, "显示", false);
+        revealBtn.setTextSize(11.5f);
+        final Runnable remask = () -> {
+            revealed[0] = false;
+            et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                    | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            et.setTypeface(Typeface.DEFAULT);
+            if (!Boolean.TRUE.equals(et.getTag())) {
+                programmatic[0] = true;
+                et.setText("");
+                programmatic[0] = false;
+            }
+            revealBtn.setText("显示");
+        };
+        revealBtn.setOnClickListener(v -> {
+            handler.removeCallbacks(remask);
+            if (!revealed[0]) {
+                revealed[0] = true;
+                et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                et.setTypeface(Typeface.DEFAULT);
+                if (!Boolean.TRUE.equals(et.getTag()) && configured && !explicitCleared.contains(et)) {
+                    programmatic[0] = true;
+                    et.setText(initialValue);
+                    programmatic[0] = false;
+                }
+                revealBtn.setText("隐藏");
+                handler.postDelayed(remask, 8000L);
+            } else {
+                remask.run();
+            }
+        });
+        header.addView(revealBtn);
+
+        if (clearFieldBtn != null) {
+            fieldDisplayNames.put(et, shortLabel);
+            Runnable markCleared = () -> {
+                explicitCleared.add(et);
+                remask.run();
+                programmatic[0] = true;
+                et.setText("");
+                programmatic[0] = false;
+                et.setHint("已标记清除（点击保存后移除）");
+                lbl.setText(label + " · 将清除");
+                lbl.setTextColor(Theme.ACCENT_RED);
+                clearFieldBtn.setText("撤销");
+            };
+            fieldClearResetters.put(et, markCleared);
+            clearFieldBtn.setOnClickListener(v -> {
+                if (explicitCleared.contains(et)) {
+                    explicitCleared.remove(et);
+                    et.setHint(defaultHint);
+                    lbl.setText(label + " · 已配置");
+                    lbl.setTextColor(Theme.ACCENT_GREEN);
+                    clearFieldBtn.setText("清除");
+                } else {
+                    markCleared.run();
+                }
+            });
+            LinearLayout.LayoutParams cfbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cfbLp.leftMargin = Theme.dp(this, 6);
+            header.addView(clearFieldBtn, cfbLp);
+        }
+
         LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lLp.topMargin = Theme.dp(this, 8);
-        parent.addView(lbl, lLp);
+        parent.addView(header, lLp);
 
-        EditText et = Theme.makeInput(this, "粘贴 " + label.split("（")[0]);
-        et.setSingleLine(false);
-        et.setMaxLines(3);
-        et.setText(initialValue != null ? initialValue : "");
         LinearLayout.LayoutParams eLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         eLp.topMargin = Theme.dp(this, 4);
@@ -3435,6 +4180,7 @@ public class MainActivity extends AppCompatActivity {
                 this,
                 "启动自动检查更新：" + (cachedUpdatePrefs.autoCheck ? "开启" : "关闭"),
                 cachedUpdatePrefs.autoCheck);
+        autoCheckBtn.setTag("upd_auto_toggle");
         autoCheckBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         autoCheckBtn.setEnabled(initialUpdatePrefsLoaded);
         autoCheckBtn.setOnClickListener(v -> {
@@ -3591,6 +4337,7 @@ public class MainActivity extends AppCompatActivity {
         inlineTaskBtns.setOrientation(LinearLayout.HORIZONTAL);
         inlineTaskBtns.setGravity(Gravity.CENTER_VERTICAL);
         Button inlineTaskBtn = Theme.makePrimaryButton(this, "取消下载");
+        inlineTaskBtn.setTag("upd_task_action");
         inlineTaskBtns.addView(inlineTaskBtn);
         LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3621,6 +4368,7 @@ public class MainActivity extends AppCompatActivity {
                 ? "正在读取更新设置..."
                 : (updateCheckInFlight ? "正在检查更新..." : (hasError ? "重试检查" : "检查更新"));
         Button checkBtn = Theme.makePrimaryButton(this, checkLabel);
+        checkBtn.setTag("upd_check_btn");
         checkBtn.setEnabled(initialUpdatePrefsLoaded && !updateCheckInFlight);
         checkBtn.setOnClickListener(v -> checkForUpdatesManually());
         actionRow.addView(checkBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -3635,6 +4383,7 @@ public class MainActivity extends AppCompatActivity {
                     this,
                     canDirectVerified ? "立即下载更新" : "前往发布页",
                     true);
+            dlNowBtn.setTag("upd_dl_btn");
             dlNowBtn.setOnClickListener(v -> {
                 if (canDirectVerified) {
                     startSharedUpdateDownload(targetInfo, cachedUpdatePrefs.downloadRoute);
@@ -3652,6 +4401,7 @@ public class MainActivity extends AppCompatActivity {
             inlineStartDownloadBtnRef = dlNowBtn;
 
             Button detailBtn = Theme.makeChipButton(this, "查看详情", false);
+            detailBtn.setTag("upd_detail_btn");
             detailBtn.setOnClickListener(v -> showUpdateDialog(targetInfo));
             LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -4134,7 +4884,7 @@ public class MainActivity extends AppCompatActivity {
                         Toast.makeText(this, successToast, Toast.LENGTH_SHORT).show();
                     }
                 } else if (finalErr != null && !finalErr.isEmpty()) {
-                    Toast.makeText(this, "保存更新设置失败：" + finalErr, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "保存更新设置失败：" + Theme.humanizeError(finalErr, "请稍后重试"), Toast.LENGTH_SHORT).show();
                 }
             });
         });
@@ -4786,7 +5536,16 @@ public class MainActivity extends AppCompatActivity {
         try {
             startActivity(AppUpdater.buildInstallApkIntent(this, apkFile));
         } catch (Throwable t) {
-            Toast.makeText(this, "拉起系统安装器失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+            // HIG-40: Never leak raw exception message; provide calm Chinese guidance + official release recovery!
+            final String fallbackUrl = (sharedUpdateTargetInfo != null && !sharedUpdateTargetInfo.htmlUrl.isEmpty())
+                    ? sharedUpdateTargetInfo.htmlUrl
+                    : "https://github.com/EventHorizonXT/Dragonfly/releases";
+            Theme.makeDarkAlert(this)
+                    .setTitle("无法打开系统安装器")
+                    .setMessage("当前设备未能启动安装包安装程序，请确认已授予「安装未知应用」权限，或前往官方发布页下载安装。")
+                    .setNegativeButton("关闭", null)
+                    .setPositiveButton("前往官方发布页", (d, w) -> openUrlInBrowserOrCopy(fallbackUrl))
+                    .show();
         }
     }
 
@@ -4830,7 +5589,7 @@ public class MainActivity extends AppCompatActivity {
         CoreBridge.syncRepoNamed(url, customName, (ok, env, err) -> {
             if (!ok || env == null) {
                 statusPill.setText("导入失败");
-                Toast.makeText(this, "导入失败: " + err, Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "导入失败：" + Theme.humanizeError(err, "请检查配置地址或网络后重试"), Toast.LENGTH_LONG).show();
                 return;
             }
             JSONObject data = env.optJSONObject("data");
@@ -4867,7 +5626,7 @@ public class MainActivity extends AppCompatActivity {
                         }
                     });
                 } catch (Throwable t) {
-                    handler.post(() -> Toast.makeText(this, "刷新状态失败: " + t.getMessage(), Toast.LENGTH_LONG).show());
+                    handler.post(() -> Toast.makeText(this, "刷新状态失败：" + Theme.humanizeError(t.getMessage(), "请稍后重试"), Toast.LENGTH_LONG).show());
                 }
             }).start();
         });
@@ -4893,7 +5652,7 @@ public class MainActivity extends AppCompatActivity {
     private void activateSavedRepo(String repoId, String name) {
         CoreBridge.activateRepo(repoId, (ok, env, err) -> {
             if (!ok) {
-                Toast.makeText(this, "切换失败: " + err, Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "切换失败：" + Theme.humanizeError(err, "请重试或检查配置"), Toast.LENGTH_SHORT).show();
                 return;
             }
             JarLoader.get().clear();
@@ -4926,7 +5685,7 @@ public class MainActivity extends AppCompatActivity {
                     if (next.isEmpty()) return;
                     CoreBridge.renameRepo(repo.id, next, (ok, env, err) -> {
                         if (!ok) {
-                            Toast.makeText(this, "重命名失败: " + err, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, "重命名失败：" + Theme.humanizeError(err, "请重试"), Toast.LENGTH_SHORT).show();
                             return;
                         }
                         Toast.makeText(this, "已重命名为「" + next + "」", Toast.LENGTH_SHORT).show();
@@ -4952,7 +5711,7 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage("确定删除配置「" + repo.name + "」吗？")
                 .setPositiveButton("删除", (d, w) -> CoreBridge.deleteRepo(repo.id, (ok, env, err) -> {
                     if (!ok) {
-                        Toast.makeText(this, "删除失败: " + err, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "删除失败：" + Theme.humanizeError(err, "请重试"), Toast.LENGTH_SHORT).show();
                         return;
                     }
                     JarLoader.get().clear();
@@ -5205,7 +5964,7 @@ public class MainActivity extends AppCompatActivity {
         qrExecutor.shutdownNow();
         updateExecutor.shutdownNow();
         updatePrefsExecutor.shutdownNow();
-        lanBridgeExecutor.shutdown();
+        LocalProxyServer.setLanBridgeStateListener(null);
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

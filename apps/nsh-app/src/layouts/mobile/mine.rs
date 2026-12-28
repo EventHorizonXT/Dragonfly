@@ -15,8 +15,8 @@ use crate::components::update_modal::{
     update_inline_panel, update_route_description, update_route_selector,
 };
 use crate::design::{
-    ButtonVariant, GlassConfig, Radius, app_button, hit_slop_touch, is_store_dark,
-    segmented_control_full_width, signal_success, toggle_switch,
+    ButtonVariant, GlassConfig, Radius, app_button, is_store_dark, segmented_control_full_width,
+    signal_success, toggle_switch,
 };
 use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
@@ -97,9 +97,11 @@ fn mine_home(
 
     let primary_col = view()
         .gap(px(14.0))
-        // Compact History summary
+        // Compact History summary (HIG-30: distinguishes load error vs empty; R8-HIG-06: persistent unsaved retry)
         .child(dynamic(move || {
             let items = store.history_items.get();
+            let hist_err = store.history_load_error.get();
+            let unsaved_entries = store.pending_unsaved_histories.get();
             view()
                 .p(px(12.0))
                 .gap(px(10.0))
@@ -120,7 +122,10 @@ fn mine_home(
                         )
                         .child((!items.is_empty()).then(|| {
                             button()
-                                .hit_slop(hit_slop_touch())
+                                .min_h(px(44.0))
+                                .px_2()
+                                .items_center()
+                                .justify_center()
                                 .on_press(move || {
                                     store.refresh_library();
                                     store.navigate_root(Route::History);
@@ -133,6 +138,43 @@ fn mine_home(
                                 )
                         })),
                 )
+                .child((!unsaved_entries.is_empty()).then(|| {
+                    let count = unsaved_entries.len();
+                    let label = unsaved_entries
+                        .first()
+                        .map(|e| {
+                            format!(
+                                "有 {count} 条进度暂未保存（{}）",
+                                format_duration_ms(e.record.position_ms.max(0) as u64)
+                            )
+                        })
+                        .unwrap_or_else(|| format!("有 {count} 条进度暂未保存"));
+                    view()
+                        .test_id("mobile-mine-unsaved-banner")
+                        .p(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .rounded(px(Radius::CONTROL))
+                        .bg(move || theme().accent.opacity(0.18))
+                        .border_1()
+                        .border_color(move || theme().primary.opacity(0.55))
+                        .child(
+                            text(label)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(crate::design::app_button_touch(
+                            "mobile-mine-btn-retry-save-unsaved",
+                            ButtonVariant::Primary,
+                            "重试保存",
+                            move || store.retry_save_pending_history(None),
+                        ))
+                }))
                 .child(if let Some(first) = items.into_iter().next() {
                     let sk = first.site_key.clone();
                     let vid = first.vod_id.clone();
@@ -200,6 +242,26 @@ fn mine_home(
                                 ),
                         )
                         .into_element()
+                } else if let Some(err) = hist_err {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("读取失败：{err}"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(app_button(
+                            "mobile-mine-history-retry",
+                            ButtonVariant::Secondary,
+                            "重试",
+                            move || store.refresh_library(),
+                        ))
+                        .into_element()
                 } else {
                     view()
                         .flex_row()
@@ -218,9 +280,10 @@ fn mine_home(
                         .into_element()
                 })
         }))
-        // Compact Favorites summary (up to 3 mini 68×102 posters)
+        // Compact Favorites summary (up to 3 mini 68×102 posters — HIG-30)
         .child(dynamic(move || {
             let items = store.favorite_items.get();
+            let fav_err = store.favorites_load_error.get();
             view()
                 .p(px(12.0))
                 .gap(px(10.0))
@@ -241,7 +304,10 @@ fn mine_home(
                         )
                         .child((!items.is_empty()).then(|| {
                             button()
-                                .hit_slop(hit_slop_touch())
+                                .min_h(px(44.0))
+                                .px_2()
+                                .items_center()
+                                .justify_center()
                                 .on_press(move || {
                                     store.refresh_library();
                                     store.navigate_root(Route::Favorites);
@@ -255,21 +321,43 @@ fn mine_home(
                         })),
                 )
                 .child(if items.is_empty() {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(app_icon(
-                            AppIcon::Shared(TvIcon::Favorite),
-                            16.0,
-                            IconColors::muted(is_dark),
-                        ))
-                        .child(
-                            text("还没有收藏影片")
-                                .text_xs()
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .into_element()
+                    if let Some(err) = fav_err {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(format!("读取失败：{err}"))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(app_button(
+                                "mobile-mine-favorites-retry",
+                                ButtonVariant::Secondary,
+                                "重试",
+                                move || store.refresh_library(),
+                            ))
+                            .into_element()
+                    } else {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(app_icon(
+                                AppIcon::Shared(TvIcon::Favorite),
+                                16.0,
+                                IconColors::muted(is_dark),
+                            ))
+                            .child(
+                                text("还没有收藏影片")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .into_element()
+                    }
                 } else {
                     view()
                         .flex_row()
@@ -442,7 +530,6 @@ fn mine_home(
             let bridge_open = signal(false);
             dynamic(move || {
                 let open = bridge_open.get();
-                let connected = !store.remote_jar_bridge_url.get().trim().is_empty();
                 view()
                     .p(px(14.0))
                     .gap(px(8.0))
@@ -472,7 +559,7 @@ fn mine_home(
                                             .text_color(move || theme().foreground),
                                     )
                                     .child(
-                                        text(move || store.remote_jar_bridge_status.get())
+                                        text(move || store.remote_jar_bridge_header_status())
                                             .test_id("jar-bridge-status")
                                             .text_xs()
                                             .number_of_lines(2)
@@ -486,12 +573,24 @@ fn mine_home(
                                     .gap(px(4.0))
                                     .flex_shrink_0()
                                     .child(
-                                        text(if open {
-                                            "收起"
-                                        } else if connected {
-                                            "已配置"
-                                        } else {
-                                            "展开"
+                                        text(move || {
+                                            if open {
+                                                "收起"
+                                            } else if store.remote_jar_bridge_connected.get() {
+                                                "已连接"
+                                            } else if store.remote_jar_bridge_pending_verify.get() {
+                                                "待验证"
+                                            } else if !store
+                                                .remote_jar_bridge_url
+                                                .with(|s| s.trim().is_empty())
+                                                || store
+                                                    .remote_jar_bridge_read_error
+                                                    .with(Option::is_some)
+                                            {
+                                                "已断开"
+                                            } else {
+                                                "展开"
+                                            }
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
@@ -519,7 +618,8 @@ fn mine_home(
                                     .on_change(move |v: &str| {
                                         store.remote_jar_bridge_url.set(v.to_string())
                                     })
-                                    .placeholder("http://192.168.1.8:9978（安卓端局域网桥地址）")
+                                    .placeholder("http://192.168.1.8:9978/t4（安卓端局域网桥地址）")
+                                    .min_h(px(44.0))
                                     .px_3()
                                     .py_2()
                                     .rounded(px(Radius::BADGE))
@@ -535,7 +635,8 @@ fn mine_home(
                                     .on_change(move |v: &str| {
                                         store.remote_jar_bridge_pin.set(v.to_string())
                                     })
-                                    .placeholder("安全配对码（PIN，选填）")
+                                    .placeholder("输入新 PIN 可更新，同节点留空保留，换节点会自动清除")
+                                    .min_h(px(44.0))
                                     .px_3()
                                     .py_2()
                                     .rounded(px(Radius::BADGE))
@@ -544,26 +645,110 @@ fn mine_home(
                                     .text_color(move || theme().foreground),
                             )
                             .child(
+                                text(move || {
+                                    if store.remote_jar_bridge_legacy_unbound.get()
+                                        && !store.can_confirm_legacy_bridge_pin()
+                                    {
+                                        "节点地址已变更，无法绑定旧版 PIN；请直接输入新节点 PIN 后启用，或恢复原地址后再确认绑定。"
+                                    } else if store.remote_jar_bridge_has_pin.get() {
+                                        "已保存 PIN；同节点留空启用会保留原 PIN，更换节点地址时会自动清除，不会发往新节点。"
+                                    } else {
+                                        "未保存 PIN，如安卓端开启了配对码请在此填写。"
+                                    }
+                                })
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
                                 view()
                                     .flex_row()
+                                    .flex_wrap()
                                     .justify_end()
                                     .gap(px(6.0))
-                                    .child(app_button(
+                                    .child(dynamic(move || {
+                                        store
+                                            .remote_jar_bridge_read_error
+                                            .with(Option::is_some)
+                                            .then(|| {
+                                                crate::design::app_button_touch(
+                                                    "btn-retry-jar-bridge-load",
+                                                    ButtonVariant::Secondary,
+                                                    "重试读取",
+                                                    move || {
+                                                        store.retry_load_remote_jar_bridge_settings(
+                                                        )
+                                                    },
+                                                )
+                                            })
+                                    }))
+                                    .child(dynamic(move || {
+                                        store.can_confirm_legacy_bridge_pin().then(|| {
+                                            crate::design::app_button_touch(
+                                                "btn-confirm-legacy-bridge-pin",
+                                                ButtonVariant::Secondary,
+                                                "确认绑定节点",
+                                                move || store.confirm_bind_legacy_bridge_pin(),
+                                            )
+                                        })
+                                    }))
+                                    .child(dynamic(move || {
+                                        store.remote_jar_bridge_has_pin.get().then(|| {
+                                            crate::design::app_button_touch(
+                                                "btn-clear-jar-bridge-pin",
+                                                ButtonVariant::Secondary,
+                                                "清除 PIN",
+                                                move || {
+                                                    store.confirm_clear_bridge_pin_open.set(true)
+                                                },
+                                            )
+                                        })
+                                    }))
+                                    .child(crate::design::app_button_touch(
+                                        "btn-forget-jar-bridge",
+                                        ButtonVariant::Destructive,
+                                        "忘记配置",
+                                        move || {
+                                            if store.remote_jar_bridge_url.with_untracked(|s| !s.trim().is_empty())
+                                                || store.remote_jar_bridge_pin.with_untracked(|s| !s.trim().is_empty())
+                                                || store.remote_jar_bridge_has_pin.get_untracked()
+                                            {
+                                                store.confirm_forget_bridge_open.set(true);
+                                            } else {
+                                                store.show_toast("当前未保存爬虫桥地址或配对码");
+                                            }
+                                        },
+                                    ))
+                                    .child(crate::design::app_button_touch(
                                         "btn-clear-jar-bridge",
                                         ButtonVariant::Secondary,
                                         "断开",
-                                        move || {
-                                            store.remote_jar_bridge_url.set(String::new());
-                                            store.remote_jar_bridge_pin.set(String::new());
-                                            store.save_remote_jar_bridge_settings();
-                                        },
+                                        move || store.disconnect_remote_jar_bridge(),
                                     ))
-                                    .child(app_button(
-                                        "btn-save-jar-bridge",
-                                        ButtonVariant::Primary,
-                                        "启用",
-                                        move || store.save_remote_jar_bridge_settings(),
-                                    )),
+                                    .child(dynamic(move || {
+                                        // HIG-23: Disable save/enable when URL is blank without rebuilding the parent input card!
+                                        let url_empty = store
+                                            .remote_jar_bridge_url
+                                            .with(|s| s.trim().is_empty());
+                                        button()
+                                            .test_id("btn-save-jar-bridge")
+                                            .disabled(url_empty)
+                                            .h(px(44.0))
+                                            .px_4()
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().primary)
+                                            .opacity(if url_empty { 0.45 } else { 1.0 })
+                                            .items_center()
+                                            .justify_center()
+                                            .on_press(move || {
+                                                store.save_remote_jar_bridge_settings()
+                                            })
+                                            .child(
+                                                text("启用")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().primary_foreground),
+                                            )
+                                    })),
                             )
                     }))
             })
@@ -697,8 +882,7 @@ fn mine_home(
                                                 let tid = format!("btn-qr-cloud-{}", provider.id());
                                                 button()
                                                     .test_id(&tid)
-                                                    .hit_slop(hit_slop_touch())
-                                                    .h(px(36.0))
+                                                    .h(px(44.0))
                                                     .px_3()
                                                     .flex_shrink_0()
                                                     .flex_row()
@@ -1085,12 +1269,13 @@ fn mine_home(
                         button()
                             .test_id("btn-toggle-dev-layout")
                             .w_full()
+                            .min_h(px(44.0))
                             .flex_row()
                             .justify_between()
                             .items_center()
                             .on_press(move || dev_open.update(|v| *v = !*v))
                             .child(
-                                text("高级 · 开发者布局预览")
+                                text("高级 · 开发者布局预览（临时生效，重启自动恢复）")
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || theme().muted_foreground),
@@ -1106,12 +1291,22 @@ fn mine_home(
                             )),
                     )
                     .child(open.then(|| {
-                        segmented_control_full_width(
-                            layout_opts,
-                            move || store.layout_override.get(),
-                            move |mode| store.set_layout_override(&mode),
-                            false,
-                        )
+                        view()
+                            .gap(px(8.0))
+                            .child(segmented_control_full_width(
+                                layout_opts,
+                                move || store.layout_override.get(),
+                                move |mode| store.set_layout_override(&mode),
+                                false,
+                            ))
+                            .child(store.is_previewing_layout().then(|| {
+                                app_button(
+                                    "btn-exit-layout-preview",
+                                    ButtonVariant::Secondary,
+                                    "退出预览并恢复默认布局",
+                                    move || store.set_layout_override("auto"),
+                                )
+                            }))
                     }))
             })
         });
@@ -1161,8 +1356,7 @@ fn mine_home(
                     button()
                         .test_id("mobile-mine-open-repo")
                         .accessibility_label("仓库配置")
-                        .hit_slop(hit_slop_touch())
-                        .h(px(36.0))
+                        .h(px(44.0))
                         .px_3()
                         .flex_shrink_0()
                         .flex_row()
@@ -1203,6 +1397,8 @@ fn full_history_subview(
     is_dark: bool,
 ) -> impl IntoElement {
     let items = store.history_items.get();
+    let hist_err = store.history_load_error.get();
+    let unsaved_entries = store.pending_unsaved_histories.get();
     let sites = store.sites.get();
     let mut seen_ids = std::collections::HashSet::new();
     view()
@@ -1250,6 +1446,70 @@ fn full_history_subview(
                     move || store.confirm_clear_history_open.set(true),
                 )),
         )
+        .child((!unsaved_entries.is_empty()).then(|| {
+            let count = unsaved_entries.len();
+            let summary = unsaved_entries
+                .first()
+                .map(|e| {
+                    format!(
+                        "有 {count} 条观看进度暂未保存（如《{}》{}）",
+                        e.record.title,
+                        format_duration_ms(e.record.position_ms.max(0) as u64)
+                    )
+                })
+                .unwrap_or_else(|| format!("有 {count} 条观看进度暂未保存"));
+            view()
+                .test_id("mobile-history-unsaved-banner")
+                .p_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(Radius::CONTROL))
+                .bg(move || theme().accent.opacity(0.18))
+                .border_1()
+                .border_color(move || theme().primary.opacity(0.55))
+                .child(
+                    text(summary)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(crate::design::app_button_touch(
+                    "mobile-btn-retry-save-unsaved",
+                    ButtonVariant::Primary,
+                    "重试保存",
+                    move || store.retry_save_pending_history(None),
+                ))
+        }))
+        .child(hist_err.map(|err| {
+            view()
+                .test_id("mobile-history-load-error")
+                .p_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(Radius::CONTROL))
+                .bg(move || theme().destructive.opacity(0.14))
+                .border_1()
+                .border_color(move || theme().destructive.opacity(0.55))
+                .child(
+                    text(format!("读取历史失败：{err}"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(move || theme().foreground),
+                )
+                .child(app_button(
+                    "mobile-history-retry",
+                    ButtonVariant::Secondary,
+                    "重试",
+                    move || store.refresh_library(),
+                ))
+        }))
         .children(items.into_iter().map(move |item| {
             let sk = item.site_key.clone();
             let vid = item.vod_id.clone();
@@ -1376,6 +1636,7 @@ fn full_favorites_subview(
     is_dark: bool,
 ) -> impl IntoElement {
     let items = store.favorite_items.get();
+    let fav_err = store.favorites_load_error.get();
     let mut seen_ids = std::collections::HashSet::new();
     let gap_x = 12.0;
     let cols = if is_ipad_tabs {
@@ -1420,6 +1681,32 @@ fn full_favorites_subview(
                         .text_color(move || theme().foreground),
                 ),
         )
+        .child(fav_err.map(|err| {
+            view()
+                .test_id("mobile-favorites-load-error")
+                .p_3()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(Radius::CONTROL))
+                .bg(move || theme().destructive.opacity(0.14))
+                .border_1()
+                .border_color(move || theme().destructive.opacity(0.55))
+                .child(
+                    text(format!("读取收藏失败：{err}"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(move || theme().foreground),
+                )
+                .child(app_button(
+                    "mobile-favorites-retry",
+                    ButtonVariant::Secondary,
+                    "重试",
+                    move || store.refresh_library(),
+                ))
+        }))
         .child(
             view()
                 .flex_row()

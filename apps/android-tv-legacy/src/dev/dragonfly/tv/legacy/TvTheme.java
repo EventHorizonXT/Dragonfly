@@ -27,6 +27,68 @@ public final class TvTheme {
         return Math.round(dp * density);
     }
 
+    /** HIG-15: TV 5% overscan horizontal safe inset (at least 48dp). */
+    public static int safeH(Context ctx) {
+        int widthPx = ctx.getResources().getDisplayMetrics().widthPixels;
+        return Math.max(dp(ctx, 48), Math.round(widthPx * 0.05f));
+    }
+
+    /** HIG-15: TV 5% overscan vertical safe inset (at least 27dp). */
+    public static int safeV(Context ctx) {
+        int heightPx = ctx.getResources().getDisplayMetrics().heightPixels;
+        return Math.max(dp(ctx, 27), Math.round(heightPx * 0.05f));
+    }
+
+    /** HIG-40: Map raw technical/network/JNI errors to concise user-facing guidance. */
+    public static String humanizeError(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String t = raw.trim();
+        if (t.length() == 0) return fallback;
+        String lower = t.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("timeout") || lower.contains("timed out")) {
+            return "网络连接超时，请检查网络或稍后重试";
+        }
+        if (lower.contains("unknownhost") || lower.contains("dns") || lower.contains("nodename")
+                || lower.contains("connect") || lower.contains("network is unreachable")
+                || lower.contains("broken pipe") || lower.contains("connection reset")) {
+            return "无法连接到服务器，请检查网络或切换配置源";
+        }
+        if (lower.contains("ssl") || lower.contains("tls") || lower.contains("cert")
+                || lower.contains("handshake")) {
+            return "安全连接建立失败，请检查网络或尝试更换源";
+        }
+        if (lower.contains("403") || lower.contains("forbidden") || lower.contains("401")) {
+            return "当前源拒绝访问，请尝试切换其他线路或站点";
+        }
+        if (lower.contains("404") || lower.contains("not found")) {
+            return "未找到对应资源，请刷新配置或更换站点";
+        }
+        if (lower.contains("500") || lower.contains("502") || lower.contains("503") || lower.contains("504")) {
+            return "源站服务暂时不可用，请稍后重试或切换其他站点";
+        }
+        if (lower.contains("json") || lower.contains("parse") || lower.contains("syntax")
+                || lower.contains("eof")) {
+            return "配置或内容格式解析失败，请确认地址有效后重试";
+        }
+        if (lower.contains("exception") || lower.contains("error:") || lower.contains("errno")
+                || lower.contains("127.0.0.1") || lower.contains("localhost")
+                || lower.contains("java.") || lower.contains("rust") || lower.contains("panic")
+                || lower.contains("eacces") || lower.contains("enoent") || lower.contains("eperm")
+                || t.length() > 72) {
+            return fallback;
+        }
+        // HIG-40: Require CJK prose so short raw POSIX/ASCII codes (e.g. EACCES, ECONNRESET) never leak verbatim
+        boolean hasCjk = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c >= '\u4e00' && c <= '\u9fff') {
+                hasCjk = true;
+                break;
+            }
+        }
+        return hasCjk ? t : fallback;
+    }
+
     /** Flat rounded background with high-contrast amber D-Pad focus ring (API 16+). */
     public static Drawable focusableBox(Context ctx, int normalFill, int focusedFill, int radiusDp, int strokeDp) {
         int rad = dp(ctx, radiusDp);

@@ -160,6 +160,27 @@ napi_value InitApp(napi_env env, napi_callback_info info) {
   });
 }
 
+napi_value GetState(napi_env env, napi_callback_info /*info*/) {
+  auto *ctx = new AsyncJsonWork();
+  return QueueAsync(env, ctx, "omnibox_get_state", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_get_state());
+  });
+}
+
+napi_value SetHomeSite(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  auto *ctx = new AsyncJsonWork();
+  ctx->arg0 = (argc >= 1) ? ReadStringArg(env, args[0]) : "";
+  ctx->arg1 = (argc >= 2) ? ReadStringArg(env, args[1]) : "";
+  return QueueAsync(env, ctx, "omnibox_set_home_site", [](napi_env, void *data) {
+    auto *c = static_cast<AsyncJsonWork *>(data);
+    c->result_json = TakeRustString(omnibox_set_home_site(c->arg0.c_str(), c->arg1.c_str()));
+  });
+}
+
 napi_value SyncRepo(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1];
@@ -353,6 +374,8 @@ napi_value UpdateCancelDownload(napi_env env, napi_callback_info info) {
 napi_value InitModule(napi_env env, napi_value exports) {
   napi_property_descriptor desc[] = {
       {"initApp", nullptr, InitApp, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"getState", nullptr, GetState, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setHomeSite", nullptr, SetHomeSite, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"syncRepo", nullptr, SyncRepo, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"getHome", nullptr, GetHome, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"searchStream", nullptr, SearchStream, nullptr, nullptr, nullptr, napi_default, nullptr},

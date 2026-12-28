@@ -62,6 +62,14 @@ pub struct Storage {
     legacy_cipher: SecretCipher,
 }
 
+/// Single atomic operation inside [`Storage::apply_kv_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvBatchOp {
+    SetPlain(String, String),
+    SetSecret(String, String),
+    Delete(String),
+}
+
 impl Storage {
     /// Opens (or creates) a file-backed SQLite database in WAL mode using a per-installation
     /// randomly generated master secret stored alongside the database.
@@ -775,6 +783,80 @@ impl Storage {
         .await
     }
 
+    /// HIG-23: Atomically deletes multiple KV keys inside a single SQLite transaction so
+    /// multi-key credential removal never leaves orphaned URL or PIN records on partial failure.
+    pub async fn delete_kv_batch(&self, keys: &[&str]) -> Result<(), AppError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+        self.run_blocking(move |conn| {
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            {
+                let mut stmt = tx
+                    .prepare("DELETE FROM kv_settings WHERE key = ?1;")
+                    .map_err(map_sql_err)?;
+                for key in &owned {
+                    stmt.execute(params![key]).map_err(map_sql_err)?;
+                }
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// HIG-23: Atomically applies a mixed sequence of plain sets, encrypted secret sets, and
+    /// deletes inside ONE SQLite transaction (encrypting all secrets before opening the tx).
+    pub async fn apply_kv_batch(&self, ops: &[KvBatchOp]) -> Result<(), AppError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        enum PreparedOp {
+            Upsert(String, String),
+            Delete(String),
+        }
+        let mut prepared = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                KvBatchOp::SetPlain(k, v) => prepared.push(PreparedOp::Upsert(k.clone(), v.clone())),
+                KvBatchOp::SetSecret(k, plain) => {
+                    let enc = format!("{SECRET_PREFIX}{}", self.cipher.encrypt(plain)?);
+                    prepared.push(PreparedOp::Upsert(k.clone(), enc));
+                }
+                KvBatchOp::Delete(k) => prepared.push(PreparedOp::Delete(k.clone())),
+            }
+        }
+        self.run_blocking(move |conn| {
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            {
+                let mut upsert_stmt = tx
+                    .prepare(
+                        "INSERT INTO kv_settings (key, value)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+                    )
+                    .map_err(map_sql_err)?;
+                let mut del_stmt = tx
+                    .prepare("DELETE FROM kv_settings WHERE key = ?1;")
+                    .map_err(map_sql_err)?;
+                for op in &prepared {
+                    match op {
+                        PreparedOp::Upsert(k, v) => {
+                            upsert_stmt.execute(params![k, v]).map_err(map_sql_err)?;
+                        }
+                        PreparedOp::Delete(k) => {
+                            del_stmt.execute(params![k]).map_err(map_sql_err)?;
+                        }
+                    }
+                }
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Encrypts `plaintext` with ChaCha20-Poly1305 before persisting to `kv_settings`.
     /// Plaintext is never written to logs.
     pub async fn set_secret_kv(
@@ -910,6 +992,47 @@ impl Storage {
         Err(AppError::Storage(format!(
             "Failed to decrypt secret kv '{key}'"
         )))
+    }
+
+    /// R5-HIG-02: Strictly reads a secret KV value (migrating legacy plaintext if needed),
+    /// returning `Ok(None)` ONLY when the key is genuinely absent and `Err(...)` whenever an
+    /// existing encrypted value fails decryption — NEVER disguising unreadable secrets as absent!
+    pub async fn get_secret_kv_strict(&self, key: &str) -> Result<Option<String>, AppError> {
+        let Some(raw) = self.get_kv(key).await? else {
+            return Ok(None);
+        };
+        if let Some(payload) = raw.strip_prefix(SECRET_PREFIX) {
+            if let Ok(plain) = self.cipher.decrypt(payload) {
+                return Ok(Some(plain));
+            }
+            if let Ok(plain) = self.legacy_cipher.decrypt(payload) {
+                let _ = self.set_secret_kv(key, &plain).await;
+                return Ok(Some(plain));
+            }
+            return Err(AppError::Storage(format!(
+                "Failed to decrypt secret kv '{key}'"
+            )));
+        }
+        if !raw.is_empty() {
+            let _ = self.set_secret_kv(key, &raw).await;
+        }
+        Ok(Some(raw))
+    }
+
+    /// Test helper: toggles SQLite `PRAGMA query_only` so integration tests can deterministically
+    /// simulate write failures while reads continue succeeding (R6-HIG-03 / R6-HIG-08 / HIG-23).
+    #[doc(hidden)]
+    pub async fn set_query_only_for_test(&self, enabled: bool) -> Result<(), AppError> {
+        let sql = if enabled {
+            "PRAGMA query_only = ON;"
+        } else {
+            "PRAGMA query_only = OFF;"
+        };
+        self.run_blocking(move |conn| {
+            conn.execute_batch(sql)
+                .map_err(|e| AppError::Storage(format!("Failed to set query_only: {e}")))
+        })
+        .await
     }
 
     /// Reads a secret KV value and transparently migrates legacy plaintext values (e.g. pre-B0
@@ -2158,6 +2281,81 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("rt_new_123")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_kv_batch_and_delete_kv_batch_are_atomic() {
+        let storage = Storage::open_in_memory().unwrap();
+        // Atomic save of URL + encrypted PIN
+        storage
+            .apply_kv_batch(&[
+                KvBatchOp::SetPlain(
+                    "remote_jar_bridge_url".to_string(),
+                    "http://192.168.1.99:9978".to_string(),
+                ),
+                KvBatchOp::SetSecret("remote_jar_bridge_pin".to_string(), "654321".to_string()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_kv("remote_jar_bridge_url")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("http://192.168.1.99:9978")
+        );
+        assert_eq!(
+            storage
+                .get_secret_kv("remote_jar_bridge_pin")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("654321")
+        );
+        // Atomic URL update preserving existing PIN
+        storage
+            .apply_kv_batch(&[KvBatchOp::SetPlain(
+                "remote_jar_bridge_url".to_string(),
+                "http://192.168.1.100:9978".to_string(),
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_secret_kv("remote_jar_bridge_pin")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("654321")
+        );
+        // Atomic multi-key deletion removes both keys together
+        storage
+            .delete_kv_batch(&["remote_jar_bridge_url", "remote_jar_bridge_pin"])
+            .await
+            .unwrap();
+        assert_eq!(storage.get_kv("remote_jar_bridge_url").await.unwrap(), None);
+        assert_eq!(
+            storage.get_kv("remote_jar_bridge_pin").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_hig_02_strict_secret_kv_errors_on_corrupted_ciphertext() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(
+            storage.get_secret_kv_strict("remote_jar_bridge_pin").await.unwrap(),
+            None
+        );
+        storage
+            .set_kv("remote_jar_bridge_pin", "enc:v1:not_valid_ciphertext!!!")
+            .await
+            .unwrap();
+        assert!(
+            storage.get_secret_kv_strict("remote_jar_bridge_pin").await.is_err(),
+            "R5-HIG-02: undecryptable secret MUST return Err instead of Ok(None)"
         );
     }
 }

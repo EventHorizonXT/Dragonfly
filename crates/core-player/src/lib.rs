@@ -20,11 +20,15 @@ pub use danmaku::{
     parse_danmaku_text, DanmakuComment, DanmakuMode,
 };
 pub use mpv::{DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend};
-pub use proxy::{maybe_strip_fake_image_ts_prefix, rewrite_m3u8, LocalMediaProxy};
+pub use proxy::{
+    is_http_or_https_url, is_loopback_http_url, is_loopback_url_host,
+    maybe_strip_fake_image_ts_prefix, parse_http_or_https_url, rewrite_m3u8, LocalMediaProxy,
+};
 pub use subtitles::{
-    active_subtitle_at, active_subtitle_at_with_offset, clean_subtitle_search_query,
-    decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues, resolve_online_subtitle_url,
-    search_online_subtitles, SubtitleCue,
+    active_subtitle_at, active_subtitle_at_with_offset, active_subtitle_cue_with_offset,
+    active_subtitle_cues_with_offset, active_subtitle_cues_with_unblocked_window,
+    clean_subtitle_search_query, decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues,
+    resolve_online_subtitle_url, search_online_subtitles, ActiveSubtitleCue, SubtitleCue,
 };
 
 /// Normalized playback lifecycle state shared across all platform backends.
@@ -53,6 +57,14 @@ pub trait PlayerBackend: Send + Sync {
     }
     fn set_muted(&mut self, _muted: bool) -> Result<(), AppError> {
         Ok(())
+    }
+    /// R10-HIG-06: Queries live playback position from an active native backend (e.g. libmpv `time-pos`).
+    fn live_position_ms(&mut self) -> Option<u64> {
+        None
+    }
+    /// R10-HIG-06: Queries live media duration from an active native backend (e.g. libmpv `duration`).
+    fn live_duration_ms(&mut self) -> Option<u64> {
+        None
     }
     fn state(&self) -> PlayerState;
 }

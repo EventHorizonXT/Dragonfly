@@ -73,9 +73,22 @@ public final class DragonflyJavaHostBridge {
                 }
                 case "poll_qr" -> {
                     JSONObject data = new JSONObject();
-                    appendQr(data);
+                    String targetReqId = req.optString("target_req_id", "").trim();
+                    if (!targetReqId.isEmpty()) {
+                        // R2-HIG-05: Scoped delayed-QR polling strictly attributed to `target_req_id`
+                        appendQrPrompt(data, HostRuntimeState.consumeQrForRequest(targetReqId));
+                    } else {
+                        appendQr(data);
+                    }
                     data.put("toast", HostRuntimeState.getLastToast());
                     return ok(reqId, data);
+                }
+                case "cancel_qr" -> {
+                    String targetReqId = req.optString("target_req_id", "").trim();
+                    if (!targetReqId.isEmpty()) {
+                        HostRuntimeState.cancelRequestQrScope(targetReqId);
+                    }
+                    return ok(reqId, new JSONObject());
                 }
                 case "clear_qr" -> {
                     HostRuntimeState.clearPendingQr();
@@ -114,6 +127,10 @@ public final class DragonflyJavaHostBridge {
 
         SpiderArchiveRuntime archive = acquireArchive(jarUrl);
         activeArchive = archive;
+        String scopeId = (reqId != null && !reqId.isEmpty())
+                ? reqId
+                : ("req-" + java.util.UUID.randomUUID());
+        HostRuntimeState.beginRequestQrScope(scopeId);
         try {
             Spider spider = archive.getOrCreateSpider(siteKey, api, ext);
             String rawResult;
@@ -159,9 +176,16 @@ public final class DragonflyJavaHostBridge {
             data.put("raw", rawResult != null ? rawResult : "");
             data.put("proxy_port", LocalProxyHost.getPort());
             data.put("proxy_base", LocalProxyHost.getBaseUrl());
-            appendQr(data);
+            data.put("scope_req_id", scopeId);
+            // R2-HIG-05: Attach ONLY a QR explicitly attributed to THIS request scope (never global fallback!)
+            HostRuntimeState.QrPrompt inlineQr = HostRuntimeState.consumeQrForRequest(scopeId);
+            appendQrPrompt(data, inlineQr);
+            if (inlineQr != null) {
+                HostRuntimeState.cancelRequestQrScope(scopeId);
+            }
             return ok(reqId, data);
         } finally {
+            HostRuntimeState.endRequestQrScope(scopeId);
             archive.release();
         }
     }
@@ -219,7 +243,10 @@ public final class DragonflyJavaHostBridge {
     }
 
     private static void appendQr(JSONObject data) {
-        HostRuntimeState.QrPrompt qr = HostRuntimeState.getPendingQr();
+        appendQrPrompt(data, HostRuntimeState.getPendingQr());
+    }
+
+    private static void appendQrPrompt(JSONObject data, HostRuntimeState.QrPrompt qr) {
         if (qr != null) {
             try {
                 JSONObject q = new JSONObject();

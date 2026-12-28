@@ -1,18 +1,22 @@
 import UIAbility from '@ohos.app.ability.UIAbility';
 import window from '@ohos.window';
 import hilog from '@ohos.hilog';
-import { OmniBoxBridge } from '../bridge/OmniBoxBridge';
+import { OmniBoxBridge, humanizeHarmonyError } from '../bridge/OmniBoxBridge';
 
 const LOG_DOMAIN = 0x0001;
 const LOG_TAG = 'OmniBoxAbility';
 
 export default class EntryAbility extends UIAbility {
   async onWindowStageCreate(windowStage: window.WindowStage): Promise<void> {
+    AppStorage.setOrCreate<string>('coreDataDir', this.context.filesDir);
     try {
       const info = await OmniBoxBridge.initApp(this.context.filesDir);
+      AppStorage.setOrCreate<string>('coreInitError', '');
       hilog.info(LOG_DOMAIN, LOG_TAG, 'Rust core ready: backend=%{public}s sites=%{public}d',
         info.player_backend, info.site_count);
     } catch (err) {
+      const friendly = humanizeHarmonyError(err, '本地核心启动失败，请重试');
+      AppStorage.setOrCreate<string>('coreInitError', friendly);
       hilog.error(LOG_DOMAIN, LOG_TAG, 'Core init failed: %{public}s', String(err));
     }
 

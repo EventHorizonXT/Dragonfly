@@ -109,7 +109,17 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                 let primary_ep = active_source
                     .as_ref()
                     .and_then(|s| s.episodes.get(primary_idx).cloned());
-                let has_resume = store.detail_resume_hint.with(Option::is_some);
+                let active_eps = active_source
+                    .as_ref()
+                    .map(|s| s.episodes.as_slice())
+                    .unwrap_or(&[]);
+                let detail_history = store.detail_history_snapshot.get();
+                let (primary_play_label, _) = AppStore::resolve_detail_primary_action(
+                    detail_history.as_ref(),
+                    &play_flag,
+                    active_eps,
+                    primary_idx,
+                );
 
                 let meta_line = format_vod_meta(
                     detail.summary.year.as_deref(),
@@ -278,15 +288,11 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                     })
                                     .child(app_icon(AppIcon::Shared(TvIcon::Play), 16.0, "#06111E"))
                                     .child(
-                                        text(if has_resume {
-                                            "继续播放"
-                                        } else {
-                                            "立即播放"
-                                        })
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .number_of_lines(1)
-                                        .text_color(rgb(0x06111e)),
+                                        text(primary_play_label)
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .number_of_lines(1)
+                                            .text_color(rgb(0x06111e)),
                                     ),
                             )
                             .child(
@@ -586,8 +592,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                         .transition_colors()
                                         .duration(Motion::DUR_FAST)
                                         .on_press(move || {
-                                            store.selected_play_flag.set(set_flag.clone());
-                                            store.tv_episode_range_idx.set(0);
+                                            store.select_detail_play_flag(set_flag.clone());
                                         })
                                         .child(
                                             text(label)
@@ -645,7 +650,7 @@ pub fn detail_view(store: AppStore) -> impl IntoElement {
                                                         .items_center()
                                                         .cursor_pointer()
                                                         .on_press(move || {
-                                                            store.tv_episode_range_idx.set(r);
+                                                            store.select_detail_episode_range(r);
                                                         })
                                                         .child(view().h(px(2.0)))
                                                         .child(

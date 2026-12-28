@@ -217,6 +217,7 @@ public class LiveActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                // HIG-36: Single-layer predictable Back (SideSheet -> Drawer -> HUD -> Exit cleanly)
                 if (activeSideSheet != null) {
                     dismissSideSheet(true);
                     return;
@@ -229,13 +230,7 @@ public class LiveActivity extends AppCompatActivity {
                     setHudVisible(false);
                     return;
                 }
-                long now = System.currentTimeMillis();
-                if (now - lastBackPressAt < 2000L) {
-                    finish();
-                } else {
-                    lastBackPressAt = now;
-                    Toast.makeText(LiveActivity.this, "再按一次返回退出直播", Toast.LENGTH_SHORT).show();
-                }
+                finish();
             }
         });
 
@@ -510,8 +505,9 @@ public class LiveActivity extends AppCompatActivity {
         digitOverlay.setVisibility(View.GONE);
         FrameLayout.LayoutParams digLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        digLp.topMargin = Theme.dp(this, 36);
-        digLp.rightMargin = Theme.dp(this, 36);
+        // HIG-15: Honor 5% TV overscan safe insets on top/right for numeric channel-zap badge
+        digLp.topMargin = Theme.dp(this, BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 36);
+        digLp.rightMargin = Theme.dp(this, BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 36);
         root.addView(digitOverlay, digLp);
 
         // Touch Floating HUD (Mobile/Tablet)
@@ -530,17 +526,21 @@ public class LiveActivity extends AppCompatActivity {
         drawer.setOrientation(LinearLayout.VERTICAL);
         drawer.setClickable(true);
         drawer.setBackgroundColor(0xF00B0E15);
-        Theme.applyAllInsetsPadding(drawer, 14, 10, 14, 12);
+        // HIG-15: TV 5% overscan safe insets on left/top/bottom of drawer
+        int drPadH = BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 14;
+        int drPadV = BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 10;
+        Theme.applyAllInsetsPadding(drawer, drPadH, drPadV, 14, drPadV);
         drawerPanel = drawer;
 
-        // Clean HIG Drawer Header (max 2 trailing icons — NEVER crushes title on 360dp phones!)
+        // Clean HIG Drawer Header (48dp touch targets on mobile, HIG-34)
         LinearLayout drawerTop = new LinearLayout(this);
         drawerTop.setOrientation(LinearLayout.HORIZONTAL);
         drawerTop.setGravity(Gravity.CENTER_VERTICAL);
+        int hdrBtnDp = BuildConfig.IS_TV ? 42 : 48;
 
         ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, Theme.BG_PILL_SUBTLE, "退出直播");
         backBtn.setOnClickListener(v -> finish());
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(Theme.dp(this, hdrBtnDp), Theme.dp(this, hdrBtnDp));
         bLp.rightMargin = Theme.dp(this, 8);
         drawerTop.addView(backBtn, bLp);
 
@@ -551,13 +551,13 @@ public class LiveActivity extends AppCompatActivity {
 
         ImageView settingsBtn = Theme.makeIconButton(this, Icons.Name.SLIDERS, Theme.TEXT_SECONDARY, Theme.BG_PILL_SUBTLE, "直播源与解码设置");
         settingsBtn.setOnClickListener(v -> showLiveSettingsSideSheet());
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(Theme.dp(this, hdrBtnDp), Theme.dp(this, hdrBtnDp));
         slp.leftMargin = Theme.dp(this, 6);
         drawerTop.addView(settingsBtn, slp);
 
         ImageView closeBtn = Theme.makeIconButton(this, Icons.Name.CLOSE, Theme.TEXT_MUTED, Theme.BG_PILL_SUBTLE, "收起频道表");
         closeBtn.setOnClickListener(v -> setDrawerVisible(false));
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(Theme.dp(this, hdrBtnDp), Theme.dp(this, hdrBtnDp));
         clp.leftMargin = Theme.dp(this, 6);
         drawerTop.addView(closeBtn, clp);
 
@@ -604,11 +604,15 @@ public class LiveActivity extends AppCompatActivity {
         LinearLayout hudCol = new LinearLayout(this);
         hudCol.setOrientation(LinearLayout.VERTICAL);
 
-        // Top floating pill row
+        // Top floating pill row (HIG-15: 5% TV overscan safe insets)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        Theme.applyTopInsetPadding(topBar, 14, 10, 14, 8);
+        Theme.applyTopInsetPadding(topBar,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 14,
+                BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 10,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 14,
+                8);
 
         LinearLayout leftPill = new LinearLayout(this);
         leftPill.setOrientation(LinearLayout.HORIZONTAL);
@@ -618,7 +622,7 @@ public class LiveActivity extends AppCompatActivity {
 
         ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x22FFFFFF, "返回");
         backBtn.setOnClickListener(v -> finish());
-        leftPill.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 38), Theme.dp(this, 38)));
+        leftPill.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -997,19 +1001,38 @@ public class LiveActivity extends AppCompatActivity {
     private void updateGroupHighlightsInPlace() {
         for (int i = 0; i < groupButtons.size(); i++) {
             boolean active = (i == browsingGroupIdx);
-            groupButtons.get(i).setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, active, 10f));
-            groupButtons.get(i).setTextColor(active ? Theme.ACCENT_AMBER : Theme.TEXT_SECONDARY);
+            Button b = groupButtons.get(i);
+            b.setSelected(active);
+            b.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, active, 10f));
+            b.setTextColor(active ? Theme.ACCENT_AMBER : Theme.TEXT_SECONDARY);
         }
     }
 
     private void renderGroupsAndChannels() {
-        if (groupButtons.size() != groups.size()) {
+        // HIG-39: Always synchronize group labels & click targets even when the new source has the exact
+        // same group count as the previous source, while preserving focus by stable group identity!
+        View focusedBefore = groupListHost.findFocus();
+        String focusedGroupName = (focusedBefore != null && focusedBefore.getTag() instanceof String)
+                ? (String) focusedBefore.getTag()
+                : null;
+        boolean sameIdentity = groupButtons.size() == groups.size();
+        if (sameIdentity) {
+            for (int i = 0; i < groups.size(); i++) {
+                String expected = groups.get(i).name;
+                if (!expected.equals(groupButtons.get(i).getTag())) {
+                    sameIdentity = false;
+                    break;
+                }
+            }
+        }
+        if (!sameIdentity) {
             groupListHost.removeAllViews();
             groupButtons.clear();
             for (int i = 0; i < groups.size(); i++) {
                 final int gIdx = i;
                 Models.LiveGroupItem g = groups.get(i);
                 Button btn = Theme.makeChipButton(this, g.name, i == browsingGroupIdx);
+                btn.setTag(g.name);
                 btn.setBackground(Theme.focusableCardBg(this, Theme.BG_SURFACE, i == browsingGroupIdx, 10f));
                 btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                 btn.setOnClickListener(v -> {
@@ -1022,6 +1045,23 @@ public class LiveActivity extends AppCompatActivity {
                 lp.bottomMargin = Theme.dp(this, 6);
                 groupListHost.addView(btn, lp);
                 groupButtons.add(btn);
+            }
+            if (focusedBefore != null && !groupButtons.isEmpty()) {
+                Button match = null;
+                if (focusedGroupName != null) {
+                    for (Button b : groupButtons) {
+                        if (focusedGroupName.equals(b.getTag())) {
+                            match = b;
+                            break;
+                        }
+                    }
+                }
+                if (match != null) {
+                    match.requestFocus();
+                } else {
+                    int idx = Math.max(0, Math.min(browsingGroupIdx, groupButtons.size() - 1));
+                    groupButtons.get(idx).requestFocus();
+                }
             }
         } else {
             updateGroupHighlightsInPlace();
@@ -1231,10 +1271,11 @@ public class LiveActivity extends AppCompatActivity {
         drawer.setOrientation(LinearLayout.VERTICAL);
         drawer.setClickable(true);
         drawer.setBackground(Theme.leftRoundedDrawerBg(this, 0xF20E131E, 0x26FFFFFF, 20f));
-        int baseL = Theme.dp(this, 14);
-        int baseT = Theme.dp(this, 10);
-        int baseR = Theme.dp(this, 14);
-        int baseB = Theme.dp(this, 12);
+        // HIG-15: Apply 5% TV overscan safe insets on outer top/right/bottom of TV settings drawer
+        int baseL = Theme.dp(this, 16);
+        int baseT = Theme.dp(this, BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 10);
+        int baseR = Theme.dp(this, BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 14);
+        int baseB = Theme.dp(this, BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 12);
         drawer.setPadding(baseL, baseT, baseR, baseB);
         ViewCompat.setOnApplyWindowInsetsListener(drawer, (v, insets) -> {
             Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());

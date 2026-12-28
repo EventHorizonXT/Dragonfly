@@ -107,6 +107,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private JSONArray episodes = new JSONArray();
     private long lastSavedMs = 0;
     private boolean hasPreparedCurrent = false;
+    // HIG-42: Track explicit pause vs lifecycle backgrounding so returning resumes idempotently
+    private boolean userPaused = false;
+    private boolean resumePlaybackOnReturn = false;
+    private boolean playbackStarting = false;
 
     // Live state
     private JSONArray liveGroups = new JSONArray();
@@ -123,6 +127,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         public void run() {
             if (osdBar != null) {
                 osdBar.setVisibility(View.GONE);
+                updateSubtitleBottomMargin();
             }
         }
     };
@@ -202,7 +207,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         surfaceHolder = surfaceView.getHolder();
         surfaceHolder.addCallback(this);
 
-        // Top-right numeric channel jump HUD
+        int safeH = TvTheme.safeH(this);
+        int safeV = TvTheme.safeV(this);
+
+        // Top-right numeric channel jump HUD (HIG-15: 5% TV overscan safe area)
         digitHud = new TextView(this);
         digitHud.setTextColor(TvTheme.ACCENT_AMBER);
         digitHud.setTextSize(36);
@@ -212,10 +220,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         digitHud.setVisibility(View.GONE);
         FrameLayout.LayoutParams digLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT);
-        digLp.setMargins(0, TvTheme.dp(this, 28), TvTheme.dp(this, 32), 0);
+        digLp.setMargins(0, safeV, safeH, 0);
         root.addView(digitHud, digLp);
 
-        // Top-center status toast
+        // Top-center status toast (HIG-15)
         statusToast = new TextView(this);
         statusToast.setTextColor(TvTheme.TEXT_PRIMARY);
         statusToast.setTextSize(16);
@@ -224,10 +232,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         statusToast.setVisibility(View.GONE);
         FrameLayout.LayoutParams toastLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        toastLp.setMargins(0, TvTheme.dp(this, 24), 0, 0);
+        toastLp.setMargins(safeH, safeV, safeH, 0);
         root.addView(statusToast, toastLp);
 
-        // Subtitle overlay for embedded timed-text tracks
+        // Subtitle overlay for embedded timed-text tracks (HIG-41: dynamically lifted above OSD)
         subtitleHud = new TextView(this);
         subtitleHud.setTextColor(0xFFF8FAFC);
         subtitleHud.setTextSize(22);
@@ -239,16 +247,21 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         FrameLayout.LayoutParams subLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        subLp.setMargins(TvTheme.dp(this, 48), 0, TvTheme.dp(this, 48), TvTheme.dp(this, 56));
+        subLp.setMargins(safeH, 0, safeH, safeV + TvTheme.dp(this, 16));
         root.addView(subtitleHud, subLp);
 
-        // Bottom flat Cinema OSD bar
+        // Bottom flat Cinema OSD bar (HIG-15: 5% TV overscan safe insets)
         osdBar = new LinearLayout(this);
         osdBar.setOrientation(LinearLayout.VERTICAL);
         osdBar.setBackgroundColor(0xE6090A0D);
-        int padH = TvTheme.dp(this, 36);
-        int padV = TvTheme.dp(this, 18);
-        osdBar.setPadding(padH, padV, padH, padV);
+        osdBar.setPadding(safeH, TvTheme.dp(this, 16), safeH, Math.max(TvTheme.dp(this, 18), safeV));
+        osdBar.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                updateSubtitleBottomMargin();
+            }
+        });
 
         osdTitle = new TextView(this);
         osdTitle.setTextColor(TvTheme.TEXT_PRIMARY);
@@ -271,12 +284,12 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         root.addView(osdBar, osdLp);
 
-        // Dual-column Live drawer (left side, flat high-contrast)
+        // Dual-column Live drawer (left side, flat high-contrast, HIG-15 overscan safe area)
         liveDrawer = new LinearLayout(this);
         liveDrawer.setOrientation(LinearLayout.HORIZONTAL);
         liveDrawer.setBackgroundColor(0xF20D1017);
         liveDrawer.setVisibility(View.GONE);
-        liveDrawer.setPadding(TvTheme.dp(this, 16), TvTheme.dp(this, 20), TvTheme.dp(this, 16), TvTheme.dp(this, 20));
+        liveDrawer.setPadding(safeH, safeV, TvTheme.dp(this, 16), safeV);
 
         groupListView = new ListView(this);
         groupListView.setDividerHeight(TvTheme.dp(this, 4));
@@ -372,15 +385,27 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         populateChannelList(liveGroupIndex);
     }
 
+    /** HIG-43: Compute 0-based global offset so displayed channel numbers match digit-key jump 1:1. */
+    private int groupGlobalOffset(int gIdx) {
+        int offset = 0;
+        for (int g = 0; g < gIdx && g < liveGroups.length(); g++) {
+            JSONObject grp = liveGroups.optJSONObject(g);
+            JSONArray chs = grp != null ? grp.optJSONArray("channels") : null;
+            if (chs != null) offset += chs.length();
+        }
+        return offset;
+    }
+
     private void populateChannelList(int gIdx) {
         List<String> names = new ArrayList<String>();
         JSONObject g = liveGroups.optJSONObject(gIdx);
+        int baseOffset = groupGlobalOffset(gIdx);
         if (g != null) {
             JSONArray chs = g.optJSONArray("channels");
             if (chs != null) {
                 for (int i = 0; i < chs.length(); i++) {
                     JSONObject c = chs.optJSONObject(i);
-                    names.add((i + 1) + ". " + (c != null ? c.optString("name", "频道") : "频道"));
+                    names.add((baseOffset + i + 1) + ". " + (c != null ? c.optString("name", "频道") : "频道"));
                 }
             }
         }
@@ -446,7 +471,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         final boolean liveMode = isLive;
         final String headersJson = headersToJson(currentHeaders);
         final boolean useDirect = forceDirectWithoutProxy;
-        showToast(useDirect ? ("正在直连缓冲：" + currentTitle) : ("正在通过本地 TLS 代理缓冲：" + currentTitle));
+        userPaused = false;
+        resumePlaybackOnReturn = false;
+        playbackStarting = true;
+        // HIG-40: Concise user-facing buffering status without internal proxy jargon
+        showToast("正在缓冲：" + currentTitle);
 
         new Thread(new Runnable() {
             @Override
@@ -459,6 +488,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         if (seq != playReqSeq || !surfaceReady || isFinishing()) {
                             return;
                         }
+                        playbackStarting = false;
                         startMediaPlayerOnUi(targetUrl, targetUrl.startsWith("http://127.0.0.1"));
                     }
                 });
@@ -490,6 +520,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                             } else {
                                 subtitleHud.setText(s);
                                 subtitleHud.setVisibility(View.VISIBLE);
+                                updateSubtitleBottomMargin();
                             }
                         }
                     });
@@ -548,13 +579,21 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                         startPlayback();
                         return true;
                     }
-                    showToast("解码或网络失败 (" + what + "/" + extra + ")，按菜单键可调用外部播放器，或返回换源");
+                    // HIG-40: Human-friendly playback error without raw engine codes
+                    String reason = (extra == MediaPlayer.MEDIA_ERROR_IO
+                            || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT)
+                            ? "网络连接中断或超时"
+                            : (extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED
+                            || extra == MediaPlayer.MEDIA_ERROR_MALFORMED
+                            ? "当前视频格式不受本机硬件解码支持"
+                            : "当前视频暂时无法播放");
+                    showToast(reason + "，请按菜单键切换播放方式或返回换源");
                     return true;
                 }
             });
             mediaPlayer.prepareAsync();
         } catch (Throwable t) {
-            showToast("起播失败：" + t.getMessage());
+            showToast("播放启动失败：" + TvTheme.humanizeError(t.getMessage(), "请重试或返回换源"));
         }
     }
 
@@ -622,7 +661,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
                 if (!ok || env == null) {
-                    showToast("解析选集失败：" + error);
+                    showToast("选集解析失败：" + TvTheme.humanizeError(error, "请稍后重试或切换其他线路"));
                     return;
                 }
                 JSONObject data = env.optJSONObject("data");
@@ -641,6 +680,16 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
+    private void updateVodProgressUi(int posMs, int durMs) {
+        if (isLive || durMs <= 0 || osdProgress == null || osdMeta == null) return;
+        int clamped = Math.max(0, Math.min(durMs, posMs));
+        osdProgress.setProgress((int) ((clamped * 1000L) / durMs));
+        String hint = userPaused
+                ? "   [已暂停 · ←/→ 快进退 · OK 继续]"
+                : "   [←/→ 快进退 · OK 暂停 · ↑/↓ 选集]";
+        osdMeta.setText(episodeName + "   " + formatTime(clamped) + " / " + formatTime(durMs) + hint);
+    }
+
     private void updatePlaybackTick() {
         if (mediaPlayer == null) return;
         try {
@@ -649,9 +698,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                 int pos = mediaPlayer.getCurrentPosition();
                 int dur = mediaPlayer.getDuration();
                 if (dur > 0) {
-                    osdProgress.setProgress((int) ((pos * 1000L) / dur));
-                    osdMeta.setText(episodeName + "   " + formatTime(pos) + " / " + formatTime(dur)
-                            + "   [←/→ 快进退 · OK 暂停 · ↑/↓ 选集]");
+                    updateVodProgressUi(pos, dur);
                 }
                 if (Math.abs(pos - lastSavedMs) >= 5000) {
                     lastSavedMs = pos;
@@ -714,12 +761,44 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
                 if (isLive) {
                     openLiveDrawer();
                 } else {
                     togglePause();
                 }
+                return true;
+            // HIG-83: Dedicated media keys control playback only (never open Live channel drawer)
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                togglePause();
+                return true;
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                if (mediaPlayer == null) {
+                    if (surfaceReady && currentUrl.length() > 0) {
+                        userPaused = false;
+                        startPlayback();
+                    }
+                } else {
+                    try {
+                        if (!mediaPlayer.isPlaying()) {
+                            userPaused = false;
+                            mediaPlayer.start();
+                            showToast("继续播放");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                showOsd();
+                return true;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                if (mediaPlayer != null) {
+                    try {
+                        if (mediaPlayer.isPlaying()) {
+                            userPaused = true;
+                            mediaPlayer.pause();
+                            showToast("已暂停");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                showOsd();
                 return true;
             case KeyEvent.KEYCODE_MENU:
                 openTvQuickMenu();
@@ -884,14 +963,28 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void togglePause() {
-        if (mediaPlayer == null) return;
+        // HIG-42: If MediaPlayer was released while Surface persisted, OK/Play idempotently restarts
+        if (mediaPlayer == null) {
+            if (surfaceReady && currentUrl.length() > 0) {
+                userPaused = false;
+                startPlayback();
+                showOsd();
+            }
+            return;
+        }
         try {
             if (mediaPlayer.isPlaying()) {
+                userPaused = true;
                 mediaPlayer.pause();
                 showToast("已暂停");
             } else {
+                userPaused = false;
                 mediaPlayer.start();
                 showToast("继续播放");
+            }
+            if (!isLive && hasPreparedCurrent) {
+                int dur = mediaPlayer.getDuration();
+                if (dur > 0) updateVodProgressUi(mediaPlayer.getCurrentPosition(), dur);
             }
             showOsd();
         } catch (Throwable ignored) {}
@@ -904,6 +997,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             if (dur <= 0) return;
             int next = Math.max(0, Math.min(dur - 1000, mediaPlayer.getCurrentPosition() + deltaMs));
             mediaPlayer.seekTo(next);
+            // HIG-84: Immediately refresh OSD timestamp, progress bar, and watch history even while paused
+            resumeMs = next;
+            lastSavedMs = next;
+            updateVodProgressUi(next, dur);
+            persistWatchHistory(next, dur);
             showOsd();
             showToast((deltaMs > 0 ? "快进 " : "快退 ") + formatTime(next));
         } catch (Throwable ignored) {}
@@ -920,9 +1018,37 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    /** HIG-41: Dynamically lift subtitles above visible bottom OSD and restore when hidden. */
+    private void updateSubtitleBottomMargin() {
+        if (subtitleHud == null) return;
+        ViewGroup.LayoutParams rawLp = subtitleHud.getLayoutParams();
+        if (!(rawLp instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+        int safeH = TvTheme.safeH(this);
+        int safeV = TvTheme.safeV(this);
+        int baseBottom = safeV + TvTheme.dp(this, 16);
+        int bottom = baseBottom;
+        if (osdBar != null && osdBar.getVisibility() == View.VISIBLE) {
+            int osdH = osdBar.getHeight();
+            if (osdH <= 0) {
+                osdBar.measure(
+                        View.MeasureSpec.makeMeasureSpec(
+                                getResources().getDisplayMetrics().widthPixels, View.MeasureSpec.AT_MOST),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                osdH = osdBar.getMeasuredHeight();
+            }
+            bottom = Math.max(baseBottom, osdH + TvTheme.dp(this, 14));
+        }
+        if (lp.bottomMargin != bottom || lp.leftMargin != safeH || lp.rightMargin != safeH) {
+            lp.setMargins(safeH, 0, safeH, bottom);
+            subtitleHud.setLayoutParams(lp);
+        }
+    }
+
     private void showOsd() {
         if (osdBar == null) return;
         osdBar.setVisibility(View.VISIBLE);
+        updateSubtitleBottomMargin();
         ui.removeCallbacks(hideOsdTask);
         ui.postDelayed(hideOsdTask, 4500);
     }
@@ -936,6 +1062,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void releasePlayer() {
+        playReqSeq++;
+        playbackStarting = false;
         if (mediaPlayer != null) {
             try {
                 if (!isLive && hasPreparedCurrent) {
@@ -956,7 +1084,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         surfaceReady = true;
-        startPlayback();
+        // HIG-42: Idempotent playback restore when Surface is created or recreated
+        if (mediaPlayer == null && !playbackStarting && !userPaused && currentUrl.length() > 0) {
+            resumePlaybackOnReturn = false;
+            startPlayback();
+        }
     }
 
     @Override
@@ -969,8 +1101,20 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // HIG-42: Restore prior playback state if Surface persisted across onPause/onResume
+        if (surfaceReady && mediaPlayer == null && !playbackStarting && resumePlaybackOnReturn
+                && !userPaused && currentUrl.length() > 0) {
+            resumePlaybackOnReturn = false;
+            startPlayback();
+        }
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
+        resumePlaybackOnReturn = !userPaused && (mediaPlayer != null || playbackStarting || currentUrl.length() > 0);
         releasePlayer();
     }
 

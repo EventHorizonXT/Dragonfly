@@ -4,6 +4,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import dev.dragonfly.javahost.HostRuntimeState;
+
 public class Handler {
     private static final ScheduledExecutorService EXEC = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r, "dragonfly-handler");
@@ -25,25 +27,30 @@ public class Handler {
         return looper;
     }
 
-    public boolean post(Runnable r) {
-        if (r == null) return false;
-        EXEC.execute(() -> {
+    private static Runnable wrapWithRequestScope(Runnable r) {
+        // R2-HIG-05: Capture submitting request ID explicitly so pooled Handler threads NEVER
+        // inherit an older request's ThreadLocal or leak QR attribution across concurrent requests!
+        final String capturedReqId = HostRuntimeState.currentRequestId();
+        return () -> {
+            String prev = HostRuntimeState.bindRequestId(capturedReqId);
             try {
                 r.run();
             } catch (Throwable ignored) {
+            } finally {
+                HostRuntimeState.restoreRequestId(prev);
             }
-        });
+        };
+    }
+
+    public boolean post(Runnable r) {
+        if (r == null) return false;
+        EXEC.execute(wrapWithRequestScope(r));
         return true;
     }
 
     public boolean postDelayed(Runnable r, long delayMillis) {
         if (r == null) return false;
-        EXEC.schedule(() -> {
-            try {
-                r.run();
-            } catch (Throwable ignored) {
-            }
-        }, Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
+        EXEC.schedule(wrapWithRequestScope(r), Math.max(0L, delayMillis), TimeUnit.MILLISECONDS);
         return true;
     }
 

@@ -435,7 +435,6 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let is_open = expanded.get();
         let is_dark = is_store_dark(store);
-        let connected = !store.remote_jar_bridge_url.get().trim().is_empty();
         settings_card()
             .child(
                 button()
@@ -460,7 +459,7 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
                                     .text_color(move || theme().card_foreground),
                             )
                             .child(
-                                text(move || store.remote_jar_bridge_status.get())
+                                text(move || store.remote_jar_bridge_header_status())
                                     .test_id("jar-bridge-status")
                                     .text_xs()
                                     .number_of_lines(2)
@@ -474,12 +473,20 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
                             .gap(px(6.0))
                             .flex_shrink_0()
                             .child(
-                                text(if is_open {
-                                    "收起"
-                                } else if connected {
-                                    "已配置"
-                                } else {
-                                    "展开配置"
+                                text(move || {
+                                    if is_open {
+                                        "收起"
+                                    } else if store.remote_jar_bridge_connected.get() {
+                                        "已连接"
+                                    } else if store.remote_jar_bridge_pending_verify.get() {
+                                        "待验证"
+                                    } else if !store.remote_jar_bridge_url.with(|s| s.trim().is_empty())
+                                        || store.remote_jar_bridge_read_error.with(Option::is_some)
+                                    {
+                                        "已断开"
+                                    } else {
+                                        "展开配置"
+                                    }
                                 })
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
@@ -513,7 +520,7 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
                                     .on_change(move |v: &str| {
                                         store.remote_jar_bridge_url.set(v.to_string())
                                     })
-                                    .placeholder("http://192.168.1.8:9978")
+                                    .placeholder("http://192.168.1.8:9978/t4")
                                     .px_3()
                                     .py_2()
                                     .rounded(px(Radius::BADGE))
@@ -532,7 +539,7 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
                                     .on_change(move |v: &str| {
                                         store.remote_jar_bridge_pin.set(v.to_string())
                                     })
-                                    .placeholder("安卓端显示的 6 位 PIN")
+                                    .placeholder("输入新 PIN 可更新，同节点留空保留，换节点会自动清除")
                                     .px_3()
                                     .py_2()
                                     .rounded(px(Radius::BADGE))
@@ -544,26 +551,101 @@ fn lan_jar_bridge_card(store: AppStore) -> impl IntoElement {
                             )),
                     )
                     .child(
+                        text(move || {
+                            if store.remote_jar_bridge_legacy_unbound.get()
+                                && !store.can_confirm_legacy_bridge_pin()
+                            {
+                                "节点地址已变更，无法将旧版配对码绑定到新节点；请直接输入新节点的 PIN 后保存，或恢复原地址后再确认绑定。"
+                            } else if store.remote_jar_bridge_has_pin.get() {
+                                "已保存安全配对码（PIN）；同节点留空保存会保留原 PIN，更换节点地址时会自动清除，不会发送给新节点。"
+                            } else {
+                                "未保存安全配对码（PIN），如安卓端已开启 PIN 请在此填写。"
+                            }
+                        })
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .justify_end()
                             .gap_2()
+                            .child(dynamic(move || {
+                                store.remote_jar_bridge_read_error.with(Option::is_some).then(|| {
+                                    app_button(
+                                        "btn-retry-jar-bridge-load",
+                                        ButtonVariant::Secondary,
+                                        "重试读取",
+                                        move || store.retry_load_remote_jar_bridge_settings(),
+                                    )
+                                })
+                            }))
+                            .child(dynamic(move || {
+                                store.can_confirm_legacy_bridge_pin().then(|| {
+                                    app_button(
+                                        "btn-confirm-legacy-bridge-pin",
+                                        ButtonVariant::Secondary,
+                                        "确认绑定当前节点",
+                                        move || store.confirm_bind_legacy_bridge_pin(),
+                                    )
+                                })
+                            }))
+                            .child(dynamic(move || {
+                                store.remote_jar_bridge_has_pin.get().then(|| {
+                                    app_button(
+                                        "btn-clear-jar-bridge-pin",
+                                        ButtonVariant::Secondary,
+                                        "清除 PIN",
+                                        move || store.confirm_clear_bridge_pin_open.set(true),
+                                    )
+                                })
+                            }))
+                            .child(app_button(
+                                "btn-forget-jar-bridge",
+                                ButtonVariant::Destructive,
+                                "忘记配置",
+                                move || {
+                                    if store.remote_jar_bridge_url.with_untracked(|s| !s.trim().is_empty())
+                                        || store.remote_jar_bridge_pin.with_untracked(|s| !s.trim().is_empty())
+                                        || store.remote_jar_bridge_has_pin.get_untracked()
+                                    {
+                                        store.confirm_forget_bridge_open.set(true);
+                                    } else {
+                                        store.show_toast("当前未保存爬虫桥地址或配对码");
+                                    }
+                                },
+                            ))
                             .child(app_button(
                                 "btn-clear-jar-bridge",
                                 ButtonVariant::Secondary,
                                 "断开",
-                                move || {
-                                    store.remote_jar_bridge_url.set(String::new());
-                                    store.remote_jar_bridge_pin.set(String::new());
-                                    store.save_remote_jar_bridge_settings();
-                                },
+                                move || store.disconnect_remote_jar_bridge(),
                             ))
-                            .child(app_button(
-                                "btn-save-jar-bridge",
-                                ButtonVariant::Primary,
-                                "保存并启用",
-                                move || store.save_remote_jar_bridge_settings(),
-                            )),
+                            .child(dynamic(move || {
+                                // HIG-23: Disable save/enable when URL is blank without rebuilding the parent input card!
+                                let url_empty =
+                                    store.remote_jar_bridge_url.with(|s| s.trim().is_empty());
+                                button()
+                                    .test_id("btn-save-jar-bridge")
+                                    .disabled(url_empty)
+                                    .h(px(36.0))
+                                    .px_4()
+                                    .rounded(px(Radius::CONTROL))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .bg(move || theme().primary)
+                                    .opacity(if url_empty { 0.45 } else { 1.0 })
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_press(move || store.save_remote_jar_bridge_settings())
+                                    .child(
+                                        text("保存并启用")
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().primary_foreground),
+                                    )
+                            })),
                     )
             }))
     })
@@ -1130,7 +1212,7 @@ fn dev_layout_preview_card(store: AppStore) -> impl IntoElement {
                     .cursor_pointer()
                     .on_press(move || expanded.update(|v| *v = !*v))
                     .child(
-                        text("高级 · 开发者布局预览（默认自动识别设备）")
+                        text("高级 · 开发者布局预览（仅本次临时生效，重启恢复默认）")
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().muted_foreground),
@@ -1146,11 +1228,21 @@ fn dev_layout_preview_card(store: AppStore) -> impl IntoElement {
                     )),
             )
             .child(is_open.then(|| {
-                segmented_control(
-                    layout_opts,
-                    move || store.layout_override.get(),
-                    move |mode| store.set_layout_override(&mode),
-                )
+                view()
+                    .gap(px(8.0))
+                    .child(segmented_control(
+                        layout_opts,
+                        move || store.layout_override.get(),
+                        move |mode| store.set_layout_override(&mode),
+                    ))
+                    .child(store.is_previewing_layout().then(|| {
+                        app_button(
+                            "btn-exit-layout-preview",
+                            ButtonVariant::Secondary,
+                            "退出预览并恢复默认布局",
+                            move || store.set_layout_override("auto"),
+                        )
+                    }))
             }))
     })
 }

@@ -2,7 +2,7 @@
 name = "omnibox-nsh"
 version.workspace = true
 edition = "2024"
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 publish = false
 

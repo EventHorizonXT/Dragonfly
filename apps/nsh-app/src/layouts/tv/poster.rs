@@ -262,7 +262,8 @@ pub fn fongmi_poster_card(
     let year = vod.year.clone().unwrap_or_default();
 
     let ease = Motion::EASE_OUT_STRONG;
-    let dur = Motion::DUR_FAST;
+    let dur = Motion::dur(Motion::DUR_FAST);
+    let reduced = reduce_motion();
 
     view()
         .test_id(&test_id_str)
@@ -274,7 +275,13 @@ pub fn fongmi_poster_card(
         .transition_transform()
         .duration(dur)
         .ease_bezier(ease.0, ease.1, ease.2, ease.3)
-        .scale(move || if is_focused() { 1.045_f32 } else { 1.0_f32 })
+        .scale(move || {
+            if is_focused() && !reduced {
+                1.045_f32
+            } else {
+                1.0_f32
+            }
+        })
         .child(
             // 2:3 Poster Frame (zero blur, zero shadow; crisp pure-white FongMi focus ring)
             view()
@@ -340,12 +347,12 @@ pub fn fongmi_poster_card(
                                 .child(if let Some(badge) = site_badge_label {
                                     view()
                                         .px_2()
-                                        .py(px(3.0))
+                                        .py(px(4.0))
                                         .rounded(px(6.0))
                                         .bg(rgb(0x4a9eff))
                                         .child(
                                             text(badge)
-                                                .text_size(px(10.0))
+                                                .text_size(px(14.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
                                                 .text_color(rgb(0x06111e)),
@@ -356,12 +363,12 @@ pub fn fongmi_poster_card(
                                 .child(if !remarks.is_empty() {
                                     view()
                                         .px_2()
-                                        .py(px(3.0))
+                                        .py(px(4.0))
                                         .rounded(px(6.0))
-                                        .bg(rgba(0x0a0d14cc))
+                                        .bg(rgba(0x0a0d14e0))
                                         .child(
                                             text(remarks)
-                                                .text_size(px(10.0))
+                                                .text_size(px(14.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .number_of_lines(1)
                                                 .text_color(rgb(0x7cc0ff)),
@@ -373,31 +380,30 @@ pub fn fongmi_poster_card(
                 ),
         )
         .child(
-            // Clean FongMi poster title + optional subtle year caption below artwork
+            // Clean 10-foot FongMi poster title (expands to 2 lines when focused, HIG-70) + year
             view()
                 .px(px(2.0))
-                .h(px(40.0))
+                .min_h(px(54.0))
                 .justify_start()
-                .gap(px(2.0))
-                .child(
-                    text(title)
-                        .text_size(px(14.0))
+                .gap(px(3.0))
+                .child(dynamic(move || {
+                    let focused = is_focused();
+                    text(title.clone())
+                        .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .number_of_lines(1)
-                        .text_color(move || {
-                            if is_focused() {
-                                AdaptiveColor::rgb(0xffffff, 0xffffff)
-                            } else {
-                                AdaptiveColor::rgb(0xd6d9e2, 0xd6d9e2)
-                            }
-                        }),
-                )
+                        .number_of_lines(if focused { 2 } else { 1 })
+                        .text_color(if focused {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0xd6d9e2)
+                        })
+                }))
                 .child((!year.is_empty()).then(|| {
                     text(year)
-                        .text_size(px(11.5))
+                        .text_size(px(14.0))
                         .tabular_nums()
                         .number_of_lines(1)
-                        .text_color(rgb(0x8a97b0))
+                        .text_color(rgb(0x98a4bc))
                 })),
         )
 }

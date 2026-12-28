@@ -179,8 +179,13 @@ pub async fn fetch_danmaku(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         );
         for (k, v) in headers {
-            if !k.trim().is_empty() && !v.trim().is_empty() {
-                req = req.header(k.trim(), v.trim());
+            let key = k.trim();
+            if !key.is_empty() && !v.trim().is_empty() {
+                // R5-HIG-01: Never leak bridge credentials to danmaku hosts
+                if key.eq_ignore_ascii_case("x-bridge-pin") {
+                    continue;
+                }
+                req = req.header(key, v.trim());
             }
         }
         let resp = req

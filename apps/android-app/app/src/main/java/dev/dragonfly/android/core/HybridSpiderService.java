@@ -249,12 +249,10 @@ public final class HybridSpiderService {
         if (rawJson == null || rawJson.trim().isEmpty()) {
             rawJson = "{}";
         }
-        // Rewrite loopback proxy URLs to this Android device's LAN IP so Mac/iOS/Win players can stream them!
+        // R6-HIG-01 (P0): Rewrite loopback proxy URLs to this Android device's LAN IP AND attach
+        // short-lived resource-scoped playback tickets so paired NSH players stream without X-Bridge-Pin!
         if (lanBaseUrl != null && !lanBaseUrl.isEmpty()) {
-            String localPrefix = LocalProxyServer.getBaseUrl() + "/proxy";
-            String lanPrefix = lanBaseUrl + "/proxy";
-            rawJson = rawJson.replace(localPrefix, lanPrefix)
-                    .replace("proxy://", lanPrefix + "?");
+            rawJson = LocalProxyServer.rewriteLanProxyUrlsWithTickets(rawJson, lanBaseUrl);
         }
         return rawJson;
     }

@@ -516,6 +516,15 @@ pub unsafe extern "C" fn omnibox_proxy_stream(
 ) -> *mut c_char {
     ffi_guard(|| {
         let u = unsafe { read_c_str(url, "url") }?;
+        let trimmed = u.trim();
+        // R10-HIG-01 + R12-HIG-01/02: Reject arbitrary non-HTTP/Unicode/malformed strings and
+        // ALL loopback HTTP/HTTPS variants (any case, IPv4/IPv6/localhost, with or without port)
+        // at the direct FFI boundary so no duplicate/self-proxy token is ever allocated!
+        if !core_player::is_http_or_https_url(trimmed)
+            || core_player::is_loopback_http_url(trimmed)
+        {
+            return Ok(trimmed.to_string());
+        }
         let headers: std::collections::HashMap<String, String> = if headers_json.is_null() {
             std::collections::HashMap::new()
         } else {
@@ -523,7 +532,7 @@ pub unsafe extern "C" fn omnibox_proxy_stream(
             serde_json::from_str(&raw).unwrap_or_default()
         };
         let proxy = core_player::LocalMediaProxy::global_on(runtime())?;
-        Ok(proxy.register_stream(&u, headers, is_live))
+        Ok(proxy.register_stream(trimmed, headers, is_live))
     })
 }
 

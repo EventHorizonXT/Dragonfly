@@ -188,7 +188,24 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(status_badge(StatusBadgeKind::Live))
+                        .child(dynamic(move || {
+                            if store.player_is_live.get() {
+                                status_badge(StatusBadgeKind::Live).into_element()
+                            } else {
+                                view()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(rgba(0xffffff22))
+                                    .child(
+                                        text("待机")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xd4d4dc)),
+                                    )
+                                    .into_element()
+                            }
+                        }))
                         .child(
                             text(move || {
                                 store
@@ -219,8 +236,7 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                                         "进入直播自动播放：已关闭"
                                     }))
                                 })
-                                .hit_slop(hit_slop_touch())
-                                .h(px(36.0))
+                                .h(px(44.0))
                                 .px_3()
                                 .flex_shrink_0()
                                 .items_center()
@@ -263,8 +279,7 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                             button()
                                 .test_id("mobile-live-probe")
                                 .accessibility_label("测速")
-                                .hit_slop(hit_slop_touch())
-                                .h(px(36.0))
+                                .h(px(44.0))
                                 .px_3()
                                 .flex_shrink_0()
                                 .flex_row()
@@ -293,8 +308,7 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                             button()
                                 .test_id("mobile-live-landscape")
                                 .accessibility_label("横屏")
-                                .hit_slop(hit_slop_touch())
-                                .h(px(36.0))
+                                .h(px(44.0))
                                 .px_3()
                                 .flex_shrink_0()
                                 .flex_row()
@@ -325,10 +339,16 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                         ),
                 ),
         )
+        // HIG-60: Separate standby / paused state from transient buffering!
         .child(when(
             move || {
                 !store.player_is_live.get()
-                    || !matches!(store.player_state.get(), core_player::PlayerState::Playing)
+                    || matches!(
+                        store.player_state.get(),
+                        core_player::PlayerState::Paused
+                            | core_player::PlayerState::Error(_)
+                            | core_player::PlayerState::Idle
+                    )
             },
             move || {
                 dynamic(move || {
@@ -354,7 +374,6 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                             button()
                                 .test_id("mobile-live-manual-play")
                                 .accessibility_label("播放当前频道")
-                                .hit_slop(hit_slop_touch())
                                 .h(px(44.0))
                                 .px(px(20.0))
                                 .flex_row()
@@ -374,6 +393,36 @@ fn live_stage_portrait_overlay(store: AppStore) -> impl IntoElement {
                         }))
                         .into_element()
                 })
+            },
+        ))
+        // HIG-60 & R2-HIG-12: Subtle non-blocking buffering pill shown only after sustained (>=380ms) buffering
+        // AND while the active live stream is currently in PlayerState::Buffering.
+        .child(when(
+            move || {
+                store.player_is_live.get()
+                    && store.player_buffering_visible.get()
+                    && matches!(
+                        store.player_state.get(),
+                        core_player::PlayerState::Buffering
+                    )
+                    && !store.player_stream_url.with(String::is_empty)
+            },
+            move || {
+                view()
+                    .test_id("mobile-live-buffering-pill")
+                    .self_center()
+                    .px_3()
+                    .py(px(6.0))
+                    .rounded(px(Radius::PILL))
+                    .bg(rgba(0x0c111de6))
+                    .border_1()
+                    .border_color(rgba(0xffffff26))
+                    .child(
+                        text("正在缓冲...")
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(white()),
+                    )
             },
         ))
         .child(
@@ -583,7 +632,8 @@ fn live_epg_and_probes(store: AppStore) -> impl IntoElement {
                                 let active = i == cur_line;
                                 button()
                                     .test_id(&format!("mobile-live-line-{i}"))
-                                    .h(px(32.0))
+                                    .selected(active)
+                                    .h(px(44.0))
                                     .px_3()
                                     .flex_shrink_0()
                                     .items_center()
@@ -652,7 +702,7 @@ fn live_epg_and_probes(store: AppStore) -> impl IntoElement {
                         button()
                             .test_id(&format!("mobile-probe-result-{true_idx}"))
                             .disabled(!reachable)
-                            .min_h(px(36.0))
+                            .min_h(px(44.0))
                             .px_2()
                             .rounded(px(Radius::BADGE))
                             .bg(move || theme().muted)
@@ -699,7 +749,9 @@ fn live_groups_strip(store: AppStore) -> impl IntoElement {
                     .child((fav_count > 0).then(|| {
                         button()
                             .test_id("mobile-live-group-favorites")
-                            .h(px(36.0))
+                            .selected(fav_selected)
+                            .min_w(px(44.0))
+                            .h(px(44.0))
                             .px_3()
                             .flex_shrink_0()
                             .items_center()
@@ -744,7 +796,9 @@ fn live_groups_strip(store: AppStore) -> impl IntoElement {
                         let click_n = g.name.clone();
                         button()
                             .test_id(&format!("mobile-live-group-{i}"))
-                            .h(px(36.0))
+                            .selected(selected)
+                            .min_w(px(44.0))
+                            .h(px(44.0))
                             .px_3()
                             .flex_shrink_0()
                             .items_center()
@@ -907,9 +961,8 @@ fn live_channels_list(store: AppStore, is_dark: bool) -> impl IntoElement {
                             } else {
                                 "收藏频道"
                             })
-                            .hit_slop(hit_slop_touch())
-                            .w(px(32.0))
-                            .h(px(32.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .flex_shrink_0()
                             .rounded(px(Radius::BADGE))
                             .items_center()
@@ -1083,13 +1136,17 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                     ),
                             ),
                     )
+                    // HIG-60: Landscape center overlay only for standby / paused, not short buffers
                     .child(when(
                         move || {
                             !store.mobile_live_drawer_open.get()
-                                && !matches!(
-                                    store.player_state.get(),
-                                    core_player::PlayerState::Playing
-                                )
+                                && (!store.player_is_live.get()
+                                    || matches!(
+                                        store.player_state.get(),
+                                        core_player::PlayerState::Paused
+                                            | core_player::PlayerState::Error(_)
+                                            | core_player::PlayerState::Idle
+                                    ))
                         },
                         move || {
                             view()
@@ -1139,6 +1196,38 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                             )
                                     },
                                 ))
+                        },
+                    ))
+                    // HIG-60 & R2-HIG-12: Lightweight landscape buffering pill shown only when drawer is closed
+                    // AND live stream has sustained (>=380ms) buffering in PlayerState::Buffering.
+                    .child(when(
+                        move || {
+                            !store.mobile_live_drawer_open.get()
+                                && store.player_is_live.get()
+                                && store.player_buffering_visible.get()
+                                && matches!(
+                                    store.player_state.get(),
+                                    core_player::PlayerState::Buffering
+                                )
+                                && !store.player_stream_url.with(String::is_empty)
+                        },
+                        move || {
+                            view()
+                                .test_id("mobile-live-landscape-buffering-pill")
+                                .self_center()
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(Radius::PILL))
+                                .bg(rgba(0x0c111de6))
+                                .border_1()
+                                .border_color(rgba(0xffffff26))
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    text("正在缓冲直播流...")
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(white()),
+                                )
                         },
                     ))
                     .child(when(
@@ -1253,7 +1342,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                         )),
                                 ),
                         )
-                        // Drawer tab switcher: 频道 / 节目单与线路
+                        // Drawer tab switcher: 频道 / 节目单与线路 (44pt targets — HIG-18)
                         .child(
                             view()
                                 .flex_row()
@@ -1262,7 +1351,8 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                     button()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .h(px(36.0))
+                                        .selected(tab == "channels")
+                                        .h(px(44.0))
                                         .px_2()
                                         .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
@@ -1294,7 +1384,8 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                     button()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .h(px(36.0))
+                                        .selected(tab == "epg")
+                                        .h(px(44.0))
                                         .px_2()
                                         .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
@@ -1377,7 +1468,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                 .child(
                                     button()
                                         .test_id("mobile-drawer-probe")
-                                        .h(px(40.0))
+                                        .h(px(44.0))
                                         .px_3()
                                         .overflow_hidden()
                                         .rounded(px(Radius::CONTROL))
@@ -1406,7 +1497,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                                     "mobile-drawer-probe-result-{true_idx}"
                                                 ))
                                                 .disabled(!reachable)
-                                                .min_h(px(36.0))
+                                                .min_h(px(44.0))
                                                 .px_2()
                                                 .rounded(px(Radius::BADGE))
                                                 .bg(move || theme().muted)
@@ -1440,7 +1531,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                     move |i| {
                                         let active = i == cur_line;
                                         button()
-                                            .h(px(42.0))
+                                            .min_h(px(44.0))
                                             .px_3()
                                             .rounded(px(Radius::CONTROL))
                                             .bg(
@@ -1506,7 +1597,8 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                             .child(has_favs.then(|| {
                                                 button()
                                                     .test_id("mobile-drawer-group-fav")
-                                                    .h(px(36.0))
+                                                    .selected(fav_selected)
+                                                    .h(px(44.0))
                                                     .px_3()
                                                     .flex_shrink_0()
                                                     .overflow_hidden()
@@ -1550,7 +1642,8 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                                         .test_id(&format!(
                                                             "mobile-drawer-group-{gi}"
                                                         ))
-                                                        .h(px(36.0))
+                                                        .selected(selected)
+                                                        .h(px(44.0))
                                                         .px_3()
                                                         .flex_shrink_0()
                                                         .overflow_hidden()

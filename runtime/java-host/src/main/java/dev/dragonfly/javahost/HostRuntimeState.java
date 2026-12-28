@@ -49,6 +49,7 @@ public final class HostRuntimeState {
         public final String imageUrl;
         public final byte[] pngBytes;
         public final long createdAtMs;
+        public final AtomicReference<String> claimedByReqId = new AtomicReference<>(null);
 
         public QrPrompt(String id, String title, String message, String dataUri, String imageUrl, byte[] pngBytes) {
             this.id = id;
@@ -76,6 +77,15 @@ public final class HostRuntimeState {
     private static final Map<String, FileSharedPreferences> PREFS = new ConcurrentHashMap<>();
     private static final AtomicReference<QrPrompt> PENDING_QR = new AtomicReference<>(null);
     private static final AtomicReference<QrPrompt> LAST_RENDERED_QR = new AtomicReference<>(null);
+    // R2-HIG-05: Explicit non-inheriting ThreadLocal propagated manually by `android.os.Handler`
+    // so pooled threads NEVER retain an earlier request's ID across unrelated spider calls!
+    private static final ThreadLocal<String> ACTIVE_REQUEST_ID = new ThreadLocal<>();
+    private static final Map<String, QrPrompt> REQUEST_QR = new ConcurrentHashMap<>();
+    /** R2-HIG-05: Bounded TTL window (`reqId -> expiresAtMs`) so delayed Handler QR tasks posted
+     *  after an RPC returns stay attributed ONLY to their originating `reqId` and are evicted on cancel/expiry. */
+    private static final Map<String, Long> WATCHED_QR_REQUESTS = new ConcurrentHashMap<>();
+    private static final long DELAYED_QR_WINDOW_MS = 60_000L;
+    private static final int MAX_WATCHED_QR_REQUESTS = 32;
     private static final AtomicReference<String> LAST_TOAST = new AtomicReference<>("");
     private static volatile HostApplication application;
     private static volatile HostActivity activity;
@@ -272,6 +282,127 @@ public final class HostRuntimeState {
         return PREFS.computeIfAbsent(safe, k -> new FileSharedPreferences(new File(new File(getDataDir(), "prefs"), k + ".json")));
     }
 
+    public static String currentRequestId() {
+        return ACTIVE_REQUEST_ID.get();
+    }
+
+    public static String bindRequestId(String reqId) {
+        String prev = ACTIVE_REQUEST_ID.get();
+        if (reqId != null && !reqId.isEmpty()) {
+            ACTIVE_REQUEST_ID.set(reqId);
+        } else {
+            ACTIVE_REQUEST_ID.remove();
+        }
+        return prev;
+    }
+
+    public static void restoreRequestId(String prev) {
+        if (prev != null && !prev.isEmpty()) {
+            ACTIVE_REQUEST_ID.set(prev);
+        } else {
+            ACTIVE_REQUEST_ID.remove();
+        }
+    }
+
+    private static void pruneExpiredQrWindowsLocked(long nowMs) {
+        Iterator<Map.Entry<String, Long>> it = WATCHED_QR_REQUESTS.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> e = it.next();
+            if (e.getValue() == null || e.getValue() < nowMs) {
+                it.remove();
+                REQUEST_QR.remove(e.getKey());
+            }
+        }
+        while (WATCHED_QR_REQUESTS.size() > MAX_WATCHED_QR_REQUESTS) {
+            String oldestKey = null;
+            long oldestExp = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : WATCHED_QR_REQUESTS.entrySet()) {
+                long exp = e.getValue() != null ? e.getValue() : 0L;
+                if (exp < oldestExp) {
+                    oldestExp = exp;
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            WATCHED_QR_REQUESTS.remove(oldestKey);
+            REQUEST_QR.remove(oldestKey);
+        }
+    }
+
+    public static void beginRequestQrScope(String reqId) {
+        if (reqId != null && !reqId.isEmpty()) {
+            long now = System.currentTimeMillis();
+            pruneExpiredQrWindowsLocked(now);
+            ACTIVE_REQUEST_ID.set(reqId);
+            WATCHED_QR_REQUESTS.put(reqId, now + DELAYED_QR_WINDOW_MS);
+            REQUEST_QR.remove(reqId);
+        } else {
+            ACTIVE_REQUEST_ID.remove();
+        }
+    }
+
+    /**
+     * Ends synchronous RPC thread binding while keeping `reqId`'s bounded delayed-QR window open
+     * so `Handler.postDelayed(...)` tasks posted during the RPC can still deliver to `poll_qr(reqId)`
+     * until consumed, cancelled, or expired (R2-HIG-05).
+     */
+    public static void endRequestQrScope(String reqId) {
+        ACTIVE_REQUEST_ID.remove();
+        if (reqId != null && !reqId.isEmpty()) {
+            long now = System.currentTimeMillis();
+            pruneExpiredQrWindowsLocked(now);
+            if (WATCHED_QR_REQUESTS.containsKey(reqId)) {
+                WATCHED_QR_REQUESTS.put(reqId, now + DELAYED_QR_WINDOW_MS);
+            }
+        }
+    }
+
+    /** Explicitly cancels a request's delayed-QR window and discards any pending QR for `reqId`. */
+    public static void cancelRequestQrScope(String reqId) {
+        if (reqId != null && !reqId.isEmpty()) {
+            WATCHED_QR_REQUESTS.remove(reqId);
+            REQUEST_QR.remove(reqId);
+        }
+    }
+
+    private static void recordCapturedQr(QrPrompt prompt) {
+        String activeReq = ACTIVE_REQUEST_ID.get();
+        if (activeReq != null && !activeReq.isEmpty()) {
+            long now = System.currentTimeMillis();
+            Long exp = WATCHED_QR_REQUESTS.get(activeReq);
+            if (exp != null && exp >= now) {
+                prompt.claimedByReqId.set(activeReq);
+                REQUEST_QR.put(activeReq, prompt);
+            }
+            // Cancelled or expired delayed request -> drop silently without leaking into REQUEST_QR!
+        }
+        PENDING_QR.set(prompt);
+        LAST_RENDERED_QR.set(prompt);
+    }
+
+    /**
+     * R2-HIG-05: Returns ONLY a QR prompt explicitly attributed to `reqId` (either synchronously
+     * on the spider thread or via a delayed Handler task that captured `reqId` at submission time).
+     * Never falls back to claiming unattributed global QRs, preventing concurrent request hijacking!
+     */
+    public static QrPrompt consumeQrForRequest(String reqId) {
+        if (reqId == null || reqId.isEmpty()) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        pruneExpiredQrWindowsLocked(now);
+        Long exp = WATCHED_QR_REQUESTS.get(reqId);
+        if (exp == null || exp < now) {
+            REQUEST_QR.remove(reqId);
+            return null;
+        }
+        QrPrompt scoped = REQUEST_QR.remove(reqId);
+        if (scoped != null && now - scoped.createdAtMs <= 180_000L) {
+            return scoped;
+        }
+        return null;
+    }
+
     public static void captureQrBitmap(String title, String message, Bitmap bitmap) {
         if (bitmap == null) return;
         byte[] png = bitmap.toPngBytes();
@@ -281,16 +412,14 @@ public final class HostRuntimeState {
         int port = LocalProxyHost.ensureStarted();
         String imgUrl = "http://127.0.0.1:" + port + "/qr/" + id + ".png";
         QrPrompt prompt = new QrPrompt(id, title, message, dataUri, imgUrl, png);
-        PENDING_QR.set(prompt);
-        LAST_RENDERED_QR.set(prompt);
+        recordCapturedQr(prompt);
     }
 
     public static void captureQrUrl(String title, String message, String url) {
         if (url == null || url.trim().isEmpty()) return;
         String id = UUID.randomUUID().toString().replace("-", "");
         QrPrompt prompt = new QrPrompt(id, title, message, url.startsWith("data:image/") ? url : "", url, new byte[0]);
-        PENDING_QR.set(prompt);
-        LAST_RENDERED_QR.set(prompt);
+        recordCapturedQr(prompt);
     }
 
     public static QrPrompt getPendingQr() {

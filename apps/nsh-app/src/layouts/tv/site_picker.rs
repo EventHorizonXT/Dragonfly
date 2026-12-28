@@ -8,6 +8,7 @@ use crate::components::media_art::site_protocol_label;
 use crate::state::AppStore;
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
+use super::tv_modal_bounds;
 
 pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
     when(store.tv_site_picker_open, move || {
@@ -19,10 +20,11 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
             .bg(rgba(0x05070bcc))
             .items_center()
             .justify_center()
-            .child(
+            .child(dynamic(move || {
+                let (card_w, card_h) = tv_modal_bounds(store, 600.0, 560.0);
                 view()
-                    .w(px(560.0))
-                    .max_h(px(560.0))
+                    .w(px(card_w))
+                    .max_h(px(card_h))
                     .rounded(px(20.0))
                     .border_curve(BorderCurve::Continuous)
                     .bg(rgb(0x131722))
@@ -43,18 +45,18 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                     .child(tv_icon(TvIcon::Vod, 22.0, "#7CC0FF"))
                                     .child(
                                         text("切换点播站源")
-                                            .text_size(px(20.0))
+                                            .text_size(px(22.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xffffff)),
                                     ),
                             )
                             .child(
                                 text("↑/↓ 选择 · OK 确认 · 返回关闭")
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8)),
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(0x98a4bc)),
                             ),
                     )
-                    .child(scroll().h(px(320.0)).child(dynamic(move || {
+                    .child(scroll().flex_1().max_h(px((card_h - 116.0).max(160.0))).child(dynamic(move || {
                         let sites = store.sites.get();
                         let active_key = store.active_site_key.get();
                         let total_sites = sites.len();
@@ -117,7 +119,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                             })
                                             .child(
                                                 text(site.name)
-                                                    .text_size(px(16.0))
+                                                    .text_size(px(18.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xf8fafc)),
                                             ),
@@ -125,14 +127,14 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                     .child(
                                         view()
                                             .px_2()
-                                            .py(px(3.0))
+                                            .py(px(4.0))
                                             .rounded(px(6.0))
                                             .bg(rgb(0x0f131d))
                                             .child(
                                                 text(kind_lbl)
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(14.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x94a3b8)),
+                                                    .text_color(rgb(0x98a4bc)),
                                             ),
                                     )
                             }))
@@ -181,7 +183,7 @@ pub fn tv_site_picker_modal(store: AppStore, focus: TvFocus) -> impl IntoElement
                                             }),
                                     ),
                             )
-                    }))),
-            )
+                    })))
+            }))
     })
 }

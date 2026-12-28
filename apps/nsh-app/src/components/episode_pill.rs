@@ -39,10 +39,16 @@ pub fn episode_pill_sized(
     on_select: impl Fn(usize, Episode) + 'static,
 ) -> impl IntoElement {
     let label = episode.name.clone();
+    let a11y_label = label.clone();
     let compact = width.is_some_and(|w| w < 108.0);
     let mut b = button()
         .test_id(&test_id_str)
-        .h(px(42.0))
+        .accessibility_label(a11y_label)
+        .accessibility_state(AccessibilityState {
+            selected: is_active,
+            ..Default::default()
+        })
+        .h(px(44.0))
         .px_2()
         .flex_row()
         .items_center()
@@ -68,7 +74,7 @@ pub fn episode_pill_sized(
         })
         .cursor_pointer()
         .transition_colors()
-        .duration(Motion::DUR_FAST)
+        .duration(Motion::dur(Motion::DUR_FAST))
         .ease_bezier(
             Motion::EASE_OUT_STRONG.0,
             Motion::EASE_OUT_STRONG.1,

@@ -13,7 +13,7 @@ use crate::components::media_art::{
     content_badge, episode_range_label, format_vod_meta, friendly_line_name, friendly_site,
     media_art_frame, plain_synopsis,
 };
-use crate::design::{Radius, hit_slop_touch, is_store_dark, skeleton_rows};
+use crate::design::{Radius, is_store_dark, skeleton_rows};
 use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::AppStore;
@@ -97,7 +97,17 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
             let primary_ep = active_source
                 .as_ref()
                 .and_then(|s| s.episodes.get(primary_idx).cloned());
-            let has_resume = store.detail_resume_hint.with(Option::is_some);
+            let active_eps = active_source
+                .as_ref()
+                .map(|s| s.episodes.as_slice())
+                .unwrap_or(&[]);
+            let detail_history = store.detail_history_snapshot.get();
+            let (primary_play_label, _) = AppStore::resolve_detail_primary_action(
+                detail_history.as_ref(),
+                &play_flag,
+                active_eps,
+                primary_idx,
+            );
 
             let meta_line = format_vod_meta(
                 detail.summary.year.as_deref(),
@@ -339,7 +349,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                         .test_id("mobile-btn-play-primary")
                                         .self_start()
                                         .disabled(primary_ep.is_none())
-                                        .h(px(42.0))
+                                        .h(px(44.0))
                                         .px_5()
                                         .flex_shrink_0()
                                         .flex_row()
@@ -376,28 +386,24 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                             },
                                         ))
                                         .child(
-                                            text(if has_resume {
-                                                "继续播放"
-                                            } else {
-                                                "立即播放"
-                                            })
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .number_of_lines(1)
-                                            .text_color(move || {
-                                                if is_dark {
-                                                    theme().primary_foreground
-                                                } else {
-                                                    AdaptiveColor::rgb(0xffffff, 0xffffff)
-                                                }
-                                            }),
+                                            text(primary_play_label)
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .number_of_lines(1)
+                                                .text_color(move || {
+                                                    if is_dark {
+                                                        theme().primary_foreground
+                                                    } else {
+                                                        AdaptiveColor::rgb(0xffffff, 0xffffff)
+                                                    }
+                                                }),
                                         ),
                                 )
                                 .child(
                                     button()
                                         .test_id("mobile-detail-change-source")
                                         .self_start()
-                                        .h(px(42.0))
+                                        .h(px(44.0))
                                         .px_4()
                                         .flex_shrink_0()
                                         .flex_row()
@@ -469,8 +475,11 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                 .child((synopsis.chars().count() > 54).then(|| {
                                     button()
                                         .self_start()
-                                        .hit_slop(hit_slop_touch())
-                                        .py(px(4.0))
+                                        .min_w(px(44.0))
+                                        .min_h(px(44.0))
+                                        .px_2()
+                                        .items_center()
+                                        .justify_center()
                                         .on_press(move || {
                                             synopsis_expanded.update(|v| *v = !*v);
                                         })
@@ -530,7 +539,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                             format!("{sname} · {}", alt.remarks)
                                                         };
                                                         button()
-                                                            .h(px(36.0))
+                                                            .h(px(44.0))
                                                             .max_w(px(220.0))
                                                             .px_3()
                                                             .flex_shrink_0()
@@ -592,7 +601,8 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                 let set_f = flag.clone();
                                                 button()
                                                     .test_id(&format!("mobile-source-{flag}"))
-                                                    .h(px(38.0))
+                                                    .selected(selected)
+                                                    .h(px(44.0))
                                                     .max_w(px(220.0))
                                                     .px_4()
                                                     .flex_shrink_0()
@@ -616,8 +626,7 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                         }
                                                     })
                                                     .on_press(move || {
-                                                        store.selected_play_flag.set(set_f.clone());
-                                                        store.tv_episode_range_idx.set(0);
+                                                        store.select_detail_play_flag(set_f.clone());
                                                     })
                                                     .child(
                                                         text(label)
@@ -657,7 +666,8 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                         .child(
                                             button()
                                                 .test_id("mobile-detail-sort")
-                                                .h(px(36.0))
+                                                .min_w(px(44.0))
+                                                .h(px(44.0))
                                                 .px_3()
                                                 .flex_row()
                                                 .items_center()
@@ -689,12 +699,14 @@ pub fn mobile_detail_view(store: AppStore) -> impl IntoElement {
                                                 let active_r = r == range_idx;
                                                 button()
                                                     .test_id(&format!("mobile-detail-range-{r}"))
-                                                    .h(px(36.0))
+                                                    .selected(active_r)
+                                                    .min_w(px(44.0))
+                                                    .h(px(44.0))
                                                     .px_3()
                                                     .justify_between()
                                                     .items_center()
                                                     .on_press(move || {
-                                                        store.tv_episode_range_idx.set(r);
+                                                        store.select_detail_episode_range(r);
                                                     })
                                                     .child(view().h(px(2.0)))
                                                     .child(

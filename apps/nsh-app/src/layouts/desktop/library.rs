@@ -28,6 +28,9 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                 let is_dark = is_store_dark(store);
                 let items = store.history_items.get();
                 let sites = store.sites.get();
+                let hist_err = store.history_load_error.get();
+                let lib_loading = store.history_loading.get();
+                let unsaved_entries = store.pending_unsaved_histories.get();
 
                 view()
                     .w(px(content_w))
@@ -62,38 +65,151 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                 move || store.confirm_clear_history_open.set(true),
                             )),
                     )
-                    .child(if items.is_empty() {
+                    // R8-HIG-06: Persistent, keyboard/VoiceOver-focusable retry banner whenever any
+                    // exit-flush progress snapshot awaits retry (survives 3.6s ephemeral Toast).
+                    .child((!unsaved_entries.is_empty()).then(|| {
+                        let count = unsaved_entries.len();
+                        let summary = unsaved_entries
+                            .first()
+                            .map(|e| {
+                                format!(
+                                    "有 {count} 条观看进度暂未保存（如《{}》{}）",
+                                    e.record.title,
+                                    format_duration_ms(e.record.position_ms.max(0) as u64)
+                                )
+                            })
+                            .unwrap_or_else(|| format!("有 {count} 条观看进度暂未保存"));
                         view()
-                            .p_8()
+                            .test_id("desktop-history-unsaved-banner")
+                            .p_3()
+                            .flex_row()
                             .items_center()
-                            .gap_4()
-                            .rounded(px(Radius::DOCK))
-                            .bg(move || theme().card)
+                            .justify_between()
+                            .gap_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().accent.opacity(0.18))
                             .border_1()
-                            .border_color(move || theme().border)
-                            .child(icon_empty_box(
-                                AppIcon::Shared(TvIcon::History),
-                                is_dark,
-                                56.0,
-                            ))
+                            .border_color(move || theme().primary.opacity(0.55))
                             .child(
-                                text("还没有观看记录")
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                                text(summary)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || theme().foreground),
                             )
+                            .child(app_button(
+                                "desktop-btn-retry-save-unsaved",
+                                ButtonVariant::Primary,
+                                "重试保存",
+                                move || store.retry_save_pending_history(None),
+                            ))
+                    }))
+                    // HIG-30: Preserve loaded history on error and display explicit retry banner
+                    .child(hist_err.clone().filter(|_| !items.is_empty()).map(|err| {
+                        view()
+                            .test_id("desktop-history-load-error-banner")
+                            .p_3()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().destructive.opacity(0.14))
+                            .border_1()
+                            .border_color(move || theme().destructive.opacity(0.55))
                             .child(
-                                text("播放影片后，系统会自动记录线路、集数与续播进度。")
-                                    .text_sm()
-                                    .text_color(move || theme().muted_foreground),
+                                text(format!("刷新观看历史失败：{err}（已保留上次数据）"))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .text_color(move || theme().foreground),
                             )
                             .child(app_button(
-                                "btn-history-go-discover",
-                                ButtonVariant::Primary,
-                                "去发现片库",
-                                move || store.navigate_root(Route::Discover),
+                                "btn-history-retry-banner",
+                                ButtonVariant::Secondary,
+                                "重试",
+                                move || store.refresh_library(),
                             ))
-                            .into_element()
+                    }))
+                    .child(if items.is_empty() {
+                        if let Some(err) = hist_err {
+                            view()
+                                .test_id("desktop-history-load-error")
+                                .p_8()
+                                .items_center()
+                                .gap_4()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().destructive.opacity(0.55))
+                                .child(icon_empty_box(AppIcon::Alert, is_dark, 56.0))
+                                .child(
+                                    text("读取观看历史失败")
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text(err)
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(app_button(
+                                    "btn-history-retry",
+                                    ButtonVariant::Primary,
+                                    "重新读取",
+                                    move || store.refresh_library(),
+                                ))
+                                .into_element()
+                        } else if lib_loading {
+                            view()
+                                .p_8()
+                                .items_center()
+                                .gap_3()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .child(
+                                    text("正在读取观看历史...")
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .into_element()
+                        } else {
+                            view()
+                                .p_8()
+                                .items_center()
+                                .gap_4()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .child(icon_empty_box(
+                                    AppIcon::Shared(TvIcon::History),
+                                    is_dark,
+                                    56.0,
+                                ))
+                                .child(
+                                    text("还没有观看记录")
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text("播放影片后，系统会自动记录线路、集数与续播进度。")
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(app_button(
+                                    "btn-history-go-discover",
+                                    ButtonVariant::Primary,
+                                    "去发现片库",
+                                    move || store.navigate_root(Route::Discover),
+                                ))
+                                .into_element()
+                        }
                     } else {
                         let mut seen_ids = std::collections::HashSet::new();
                         view()
@@ -106,7 +222,6 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                 let vid_play = item.vod_id.clone();
                                 let sk_del = item.site_key.clone();
                                 let vid_del = item.vod_id.clone();
-                                let ep_idx = item.episode_index.max(0) as usize;
                                 let is_local = site_key == "local_file";
                                 let site_label = if is_local {
                                     "本地文件".to_string()
@@ -147,7 +262,7 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                     .border_color(move || theme().border)
                                     .cursor_pointer()
                                     .transition_colors()
-                                    .duration(Motion::DUR_FAST)
+                                    .duration(Motion::dur(Motion::DUR_FAST))
                                     .hover(|s| s.border_color(move || theme().primary))
                                     .on_press(move || {
                                         store.open_detail(site_key.clone(), vod_id.clone());
@@ -225,10 +340,10 @@ pub fn history_view(store: AppStore) -> impl IntoElement {
                                                                 vid_play.clone(),
                                                             );
                                                         } else {
+                                                            // R6-HIG-09 + R7-HIG-01: Resolve resume target strictly in `open_detail`!
                                                             store.quick_play_vod(
                                                                 sk_play.clone(),
                                                                 vid_play.clone(),
-                                                                Some(ep_idx),
                                                             );
                                                         }
                                                     })
@@ -296,6 +411,8 @@ pub fn favorites_view(store: AppStore) -> impl IntoElement {
                 let content_w = desktop_content_width(store);
                 let is_dark = is_store_dark(store);
                 let items = store.favorite_items.get();
+                let fav_err = store.favorites_load_error.get();
+                let lib_loading = store.favorites_loading.get();
                 let gap_x = 16.0;
                 let cols = ((content_w + gap_x) / 176.0).floor().clamp(2.0, 8.0) as usize;
                 let card_w = ((content_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
@@ -321,38 +438,110 @@ pub fn favorites_view(store: AppStore) -> impl IntoElement {
                                     .text_color(move || theme().muted_foreground),
                             ),
                     )
-                    .child(if items.is_empty() {
+                    .child(fav_err.clone().filter(|_| !items.is_empty()).map(|err| {
                         view()
-                            .p_8()
+                            .test_id("desktop-favorites-load-error-banner")
+                            .p_3()
+                            .flex_row()
                             .items_center()
-                            .gap_4()
-                            .rounded(px(Radius::DOCK))
-                            .bg(move || theme().card)
+                            .justify_between()
+                            .gap_3()
+                            .rounded(px(Radius::CONTROL))
+                            .bg(move || theme().destructive.opacity(0.14))
                             .border_1()
-                            .border_color(move || theme().border)
-                            .child(icon_empty_box(
-                                AppIcon::Shared(TvIcon::Favorite),
-                                is_dark,
-                                56.0,
-                            ))
+                            .border_color(move || theme().destructive.opacity(0.55))
                             .child(
-                                text("还没有收藏影片")
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                                text(format!("刷新收藏列表失败：{err}（已保留上次数据）"))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
                                     .text_color(move || theme().foreground),
                             )
-                            .child(
-                                text("在影片详情页点击“收藏”，喜爱的片源会集中呈现在这里。")
-                                    .text_sm()
-                                    .text_color(move || theme().muted_foreground),
-                            )
                             .child(app_button(
-                                "btn-favorites-go-discover",
-                                ButtonVariant::Primary,
-                                "去发现片库",
-                                move || store.navigate_root(Route::Discover),
+                                "btn-favorites-retry-banner",
+                                ButtonVariant::Secondary,
+                                "重试",
+                                move || store.refresh_library(),
                             ))
-                            .into_element()
+                    }))
+                    .child(if items.is_empty() {
+                        if let Some(err) = fav_err {
+                            view()
+                                .test_id("desktop-favorites-load-error")
+                                .p_8()
+                                .items_center()
+                                .gap_4()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().destructive.opacity(0.55))
+                                .child(icon_empty_box(AppIcon::Alert, is_dark, 56.0))
+                                .child(
+                                    text("读取收藏列表失败")
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text(err)
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(app_button(
+                                    "btn-favorites-retry",
+                                    ButtonVariant::Primary,
+                                    "重新读取",
+                                    move || store.refresh_library(),
+                                ))
+                                .into_element()
+                        } else if lib_loading {
+                            view()
+                                .p_8()
+                                .items_center()
+                                .gap_3()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .child(
+                                    text("正在读取收藏列表...")
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .into_element()
+                        } else {
+                            view()
+                                .p_8()
+                                .items_center()
+                                .gap_4()
+                                .rounded(px(Radius::DOCK))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .child(icon_empty_box(
+                                    AppIcon::Shared(TvIcon::Favorite),
+                                    is_dark,
+                                    56.0,
+                                ))
+                                .child(
+                                    text("还没有收藏影片")
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text("在影片详情页点击“收藏”，喜爱的片源会集中呈现在这里。")
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(app_button(
+                                    "btn-favorites-go-discover",
+                                    ButtonVariant::Primary,
+                                    "去发现片库",
+                                    move || store.navigate_root(Route::Discover),
+                                ))
+                                .into_element()
+                        }
                     } else {
                         let mut seen_ids = std::collections::HashSet::new();
                         view()
@@ -613,6 +802,188 @@ pub fn confirm_clear_history_dialog(store: AppStore) -> impl IntoElement {
             .items_center()
             .justify_center()
             .on_press(move || store.confirm_clear_history_open.set(false))
+            .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
+    })
+}
+
+/// HIG-02: Confirmation dialog before deleting a saved subscription repository (mounted above repo_modal).
+pub fn confirm_delete_repo_dialog(store: AppStore) -> impl IntoElement {
+    dynamic(move || {
+        let (repo_id, repo_name, is_active) = store.confirm_delete_repo.get()?;
+        let cfg = GlassConfig::from_store(store);
+        let other_count = store
+            .repos
+            .with(|list| list.iter().filter(|r| r.id != repo_id).count());
+        let impact = if is_active && other_count > 0 {
+            format!(
+                "确定要删除当前正在使用的订阅配置「{repo_name}」吗？删除后将自动切换至其他已保存的订阅配置。"
+            )
+        } else if is_active {
+            format!(
+                "确定要删除当前唯一的订阅配置「{repo_name}」吗？删除后将清空当前点播站点与直播列表。"
+            )
+        } else {
+            format!("确定要永久删除订阅配置「{repo_name}」吗？此操作无法撤销。")
+        };
+        let card = view()
+            .test_id("confirm-delete-repo-dialog")
+            .w(px(420.0))
+            .max_w(relative(0.92))
+            .p(px(20.0))
+            .gap(px(14.0))
+            .rounded(px(Radius::MODAL))
+            .on_press(|| {})
+            .child(
+                text("删除订阅配置？")
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                text(impact)
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .child(app_button(
+                        "btn-cancel-delete-repo",
+                        ButtonVariant::Secondary,
+                        "取消",
+                        move || store.confirm_delete_repo.set(None),
+                    ))
+                    .child(app_button(
+                        "btn-confirm-delete-repo",
+                        ButtonVariant::Destructive,
+                        "确认删除",
+                        move || {
+                            store.confirm_delete_repo.set(None);
+                            store.delete_saved_repo(repo_id.clone());
+                        },
+                    )),
+            );
+        Some(
+            view()
+                .absolute()
+                .inset_0()
+                .z_index(76)
+                .bg(rgba(0x05070bcc))
+                .items_center()
+                .justify_center()
+                .on_press(move || store.confirm_delete_repo.set(None))
+                .child(apply_liquid_glass(card, GlassKind::Modal, cfg)),
+        )
+    })
+}
+
+/// HIG-23: Confirmation dialog before permanently forgetting saved LAN JAR bridge URL & PIN.
+pub fn confirm_forget_bridge_dialog(store: AppStore) -> impl IntoElement {
+    when(store.confirm_forget_bridge_open, move || {
+        let cfg = GlassConfig::from_store(store);
+        let card = view()
+            .test_id("confirm-forget-bridge-dialog")
+            .w(px(420.0))
+            .max_w(relative(0.92))
+            .p(px(20.0))
+            .gap(px(14.0))
+            .rounded(px(Radius::MODAL))
+            .on_press(|| {})
+            .child(
+                text("忘记局域网爬虫桥配置？")
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                text("将断开连接并永久清除已保存的局域网桥地址与安全配对码（PIN），下次需要重新输入。若仅临时停用，可选择「断开」。")
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .child(app_button(
+                        "btn-cancel-forget-bridge",
+                        ButtonVariant::Secondary,
+                        "取消",
+                        move || store.confirm_forget_bridge_open.set(false),
+                    ))
+                    .child(app_button(
+                        "btn-confirm-forget-bridge",
+                        ButtonVariant::Destructive,
+                        "忘记并清除",
+                        move || store.forget_remote_jar_bridge_settings(),
+                    )),
+            );
+        view()
+            .absolute()
+            .inset_0()
+            .z_index(75)
+            .bg(rgba(0x05070bcc))
+            .items_center()
+            .justify_center()
+            .on_press(move || store.confirm_forget_bridge_open.set(false))
+            .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
+    })
+}
+
+/// HIG-23: Confirmation dialog before clearing only the saved LAN JAR bridge PIN.
+pub fn confirm_clear_bridge_pin_dialog(store: AppStore) -> impl IntoElement {
+    when(store.confirm_clear_bridge_pin_open, move || {
+        let cfg = GlassConfig::from_store(store);
+        let card = view()
+            .test_id("confirm-clear-bridge-pin-dialog")
+            .w(px(420.0))
+            .max_w(relative(0.92))
+            .p(px(20.0))
+            .gap(px(14.0))
+            .rounded(px(Radius::MODAL))
+            .on_press(|| {})
+            .child(
+                text("清除安全配对码（PIN）？")
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                text("将移除已保存的局域网爬虫桥 PIN，保留节点地址。若安卓端仍开启 PIN，请重新填写后再连接。")
+                    .text_sm()
+                    .line_height(px(20.0))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .child(app_button(
+                        "btn-cancel-clear-bridge-pin",
+                        ButtonVariant::Secondary,
+                        "取消",
+                        move || store.confirm_clear_bridge_pin_open.set(false),
+                    ))
+                    .child(app_button(
+                        "btn-confirm-clear-bridge-pin",
+                        ButtonVariant::Destructive,
+                        "确认清除 PIN",
+                        move || store.clear_remote_jar_bridge_pin(),
+                    )),
+            );
+        view()
+            .absolute()
+            .inset_0()
+            .z_index(75)
+            .bg(rgba(0x05070bcc))
+            .items_center()
+            .justify_center()
+            .on_press(move || store.confirm_clear_bridge_pin_open.set(false))
             .child(apply_liquid_glass(card, GlassKind::Modal, cfg))
     })
 }

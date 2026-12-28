@@ -9,6 +9,7 @@ use crate::components::update_modal::{update_route_description, update_route_tes
 use crate::state::{AppStore, format_update_bytes, format_update_speed};
 
 use super::focus::{TvFocus, TvZone, tv_focus_ref};
+use super::tv_modal_bounds;
 
 pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
     when(store.update_modal_open, move || {
@@ -110,6 +111,7 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         )
                         .into_element()
                 } else if let Some(err) = check_error.clone() {
+                    let friendly = AppStore::humanize_error_message(&err);
                     view()
                         .p(px(14.0))
                         .rounded(px(12.0))
@@ -117,8 +119,8 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         .border_1()
                         .border_color(rgb(0x7f1d1d))
                         .child(
-                            text(format!("检查更新失败：{err}"))
-                                .text_sm()
+                            text(format!("检查更新失败：{friendly}"))
+                                .text_size(px(15.0))
                                 .text_color(rgb(0xfca5a5)),
                         )
                         .into_element()
@@ -230,7 +232,11 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                 .child(
                                     text(format!(
                                         "{}（当前线路：{}）",
-                                        prog.status_message,
+                                        if prog.state == UpdateDownloadState::Failed {
+                                            AppStore::humanize_error_message(&prog.status_message)
+                                        } else {
+                                            prog.status_message.clone()
+                                        },
                                         prog.active_route.short_name()
                                     ))
                                     .flex_1()
@@ -269,15 +275,18 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         )
                 });
 
+                let (card_w, card_h) = tv_modal_bounds(store, 780.0, 620.0);
+
                 view()
-                    .w(px(780.0))
+                    .w(px(card_w))
+                    .max_h(px(card_h))
                     .rounded(px(22.0))
                     .border_curve(BorderCurve::Continuous)
                     .bg(rgb(0x131722))
                     .border_1()
                     .border_color(rgb(0x283147))
-                    .p(px(28.0))
-                    .gap(px(18.0))
+                    .p(px(26.0))
+                    .gap(px(16.0))
                     .child(
                         view()
                             .flex_row()
@@ -311,9 +320,14 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     ),
                             ),
                     )
-                    .child(status_block)
-                    // 3 Parallel Selectable Download Routes (D-Pad row 0: indices 0, 1, 2)
+                    // Scrollable body keeps action buttons pinned even on compact TV viewports (HIG-71)
                     .child(
+                        scroll().flex_1().child(
+                            view()
+                                .gap(px(14.0))
+                                .child(status_block)
+                                // 3 Parallel Selectable Download Routes (D-Pad row 0: indices 0, 1, 2)
+                                .child(
                         view()
                             .gap(px(8.0))
                             .child(
@@ -323,15 +337,17 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                     .items_center()
                                     .child(
                                         text("安装包下载线路（方向键左右切换 · 即时保存）")
-                                            .text_xs()
+                                            .text_size(px(14.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(0xcbd5e1)),
                                     )
                                     .child(is_downloading.then(|| {
-                                        text("下载中暂不可切换").text_xs().text_color(rgb(0xf5b841))
+                                        text("下载中暂不可切换")
+                                            .text_size(px(14.0))
+                                            .text_color(rgb(0xf5b841))
                                     })),
                             )
-                            .child(view().flex_row().gap(px(10.0)).children(
+                            .child(view().flex_row().flex_wrap().gap(px(10.0)).children(
                                 UpdateDownloadRoute::ALL.into_iter().enumerate().map(
                                     move |(idx, route)| {
                                         let active = selected_route == route;
@@ -344,7 +360,7 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             .test_id(&tid)
                                             .element_ref(&route_refs[idx])
                                             .flex_1()
-                                            .min_w(px(0.0))
+                                            .min_w(px(140.0))
                                             .p(px(12.0))
                                             .gap(px(4.0))
                                             .rounded(px(12.0))
@@ -384,7 +400,7 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                                         text(route.display_name())
                                                             .flex_1()
                                                             .min_w(px(0.0))
-                                                            .text_xs()
+                                                            .text_size(px(14.0))
                                                             .font_weight(FontWeight::BOLD)
                                                             .number_of_lines(1)
                                                             .text_color(if active {
@@ -399,33 +415,37 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                                             )
                                             .child(
                                                 text(update_route_description(route))
-                                                    .text_size(px(11.0))
-                                                    .line_height(px(15.0))
+                                                    .text_size(px(13.0))
+                                                    .line_height(px(18.0))
                                                     .number_of_lines(2)
-                                                    .text_color(rgb(0x94a3b8)),
+                                                    .text_color(rgb(0x98a4bc)),
                                             )
                                     },
                                 ),
                             )),
                     )
-                    .child(progress_block)
-                    // Action buttons row (D-Pad row 1: indices 3, 4, 5)
+                                .child(progress_block),
+                        ),
+                    )
+                    // Action buttons row (D-Pad row 1: indices 3, 4, 5; wraps on narrow preview windows per HIG-71)
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(12.0))
                             .child(
                                 view()
                                     .test_id("tv-update-modal-primary")
                                     .element_ref(&act_refs[0])
                                     .flex_1()
+                                    .min_w(px(120.0))
                                     .items_center()
                                     .justify_center()
                                     .py(px(13.0))
                                     .rounded(px(12.0))
                                     .cursor_pointer()
                                     .bg(if is_downloading {
-                                        rgb(0xd92d36)
+                                        rgb(0xc81e2b)
                                     } else {
                                         rgb(0x4a9eff)
                                     })

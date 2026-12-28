@@ -229,26 +229,62 @@ public final class DanmakuOverlayView extends View {
         return config.enabled && !suppressedByPip && track != null && !track.isEmpty();
     }
 
-    private int laneCount(int viewH) {
-        float lineH = Math.max(24f, fillPaint.getTextSize() * 1.32f);
-        int usableH = Math.round(viewH * config.areaFraction());
-        return Math.max(2, Math.min(14, (int) (usableH / lineH)));
+    private int bottomExclusionPx = 0;
+
+    /** HIG-86: Reserves bottom subtitle & HUD exclusion height and reflows/prunes active lanes. */
+    public void setBottomExclusionPx(int px) {
+        int clamped = Math.max(0, px);
+        if (this.bottomExclusionPx != clamped) {
+            this.bottomExclusionPx = clamped;
+            int h = getHeight();
+            if (h > 0 && !active.isEmpty()) {
+                int lanes = laneCount(h);
+                Iterator<ActiveItem> it = active.iterator();
+                while (it.hasNext()) {
+                    ActiveItem a = it.next();
+                    if (lanes <= 0 || a.lane >= lanes) {
+                        it.remove();
+                    }
+                }
+            }
+            invalidate();
+        }
     }
 
+    public int getBottomExclusionPx() {
+        return bottomExclusionPx;
+    }
+
+    private int laneCount(int viewH) {
+        float textSize = fillPaint.getTextSize();
+        float lineH = Math.max(24f, textSize * 1.32f);
+        float topMargin = Math.max(textSize * 1.25f, getPaddingTop() + textSize);
+        float bottomReserve = Math.max(getPaddingBottom(), bottomExclusionPx + textSize * 0.6f);
+        float safeH = Math.max(0f, viewH - topMargin - bottomReserve);
+        float usableH = safeH * config.areaFraction();
+        // HIG-86: Never force 2+ lanes when safe viewport height cannot fit them; drop overflow cleanly!
+        return Math.max(0, Math.min(14, (int) (usableH / lineH)));
+    }
+
+    /**
+     * HIG-86: Unified vertical lane grid shared by Scrolling, Top-pinned, AND Bottom-pinned comments.
+     * Every mode allocates a concrete lane index in [0, lanes) so Top, Scroll, and Bottom never intersect.
+     */
     private void spawnComment(DanmakuEngine.Comment c) {
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0 || active.size() >= 64) return;
 
         int lanes = laneCount(h);
+        if (lanes <= 0) return;
         float textW = fillPaint.measureText(c.text);
 
-        if (c.mode == DanmakuEngine.MODE_TOP || c.mode == DanmakuEngine.MODE_BOTTOM) {
+        if (c.mode == DanmakuEngine.MODE_TOP) {
             int chosen = -1;
             for (int l = 0; l < lanes; l++) {
                 boolean busy = false;
                 for (ActiveItem a : active) {
-                    if (a.comment.mode == c.mode && a.lane == l) {
+                    if (a.lane == l) {
                         busy = true;
                         break;
                     }
@@ -264,7 +300,29 @@ public final class DanmakuOverlayView extends View {
             return;
         }
 
-        // Scrolling lane selection: pick first lane with sufficient trailing gap
+        if (c.mode == DanmakuEngine.MODE_BOTTOM) {
+            int bottomStart = Math.max(0, lanes - Math.min(4, lanes));
+            int chosen = -1;
+            for (int l = lanes - 1; l >= bottomStart; l--) {
+                boolean busy = false;
+                for (ActiveItem a : active) {
+                    if (a.lane == l) {
+                        busy = true;
+                        break;
+                    }
+                }
+                if (!busy) {
+                    chosen = l;
+                    break;
+                }
+            }
+            if (chosen < 0) return;
+            float cx = (w - textW) * 0.5f;
+            active.add(new ActiveItem(c, textW, chosen, cx, 0f, 3_600L));
+            return;
+        }
+
+        // Scrolling lane selection: avoid both occupied pinned rows (TOP & BOTTOM) AND overlapping SCROLL tails
         float baseDurationMs = 7_600f / config.speedMultiplier();
         float speedPxMs = (w + textW) / baseDurationMs;
         float minGap = Math.max(36f, fillPaint.getTextSize() * 1.8f);
@@ -272,11 +330,14 @@ public final class DanmakuOverlayView extends View {
         for (int l = 0; l < lanes; l++) {
             boolean ok = true;
             for (ActiveItem a : active) {
-                if (a.comment.mode == DanmakuEngine.MODE_SCROLL && a.lane == l) {
-                    if (a.x + a.textWidth + minGap > w) {
-                        ok = false;
-                        break;
-                    }
+                if (a.lane != l) continue;
+                if (a.comment.mode == DanmakuEngine.MODE_TOP || a.comment.mode == DanmakuEngine.MODE_BOTTOM) {
+                    ok = false;
+                    break;
+                }
+                if (a.comment.mode == DanmakuEngine.MODE_SCROLL && a.x + a.textWidth + minGap > w) {
+                    ok = false;
+                    break;
                 }
             }
             if (ok) {
@@ -301,9 +362,10 @@ public final class DanmakuOverlayView extends View {
         float scaledDt = dtMs * playbackSpeed;
 
         int h = getHeight();
+        int lanes = laneCount(h);
         int alpha = config.alphaByte();
         float textSize = fillPaint.getTextSize();
-        float lineH = textSize * 1.32f;
+        float lineH = Math.max(24f, textSize * 1.32f);
         float topMargin = Math.max(textSize * 1.25f, getPaddingTop() + textSize);
         int strokeAlpha = Math.round(alpha * 0.85f);
         strokePaint.setColor((strokeAlpha << 24));
@@ -311,6 +373,11 @@ public final class DanmakuOverlayView extends View {
         Iterator<ActiveItem> it = active.iterator();
         while (it.hasNext()) {
             ActiveItem a = it.next();
+            if (lanes <= 0 || a.lane >= lanes) {
+                it.remove();
+                continue;
+            }
+            float y = topMargin + a.lane * lineH;
             if (a.comment.mode == DanmakuEngine.MODE_SCROLL) {
                 if (scaledDt > 0f) {
                     a.x -= a.speedPxPerMs * scaledDt;
@@ -319,7 +386,6 @@ public final class DanmakuOverlayView extends View {
                     it.remove();
                     continue;
                 }
-                float y = topMargin + a.lane * lineH;
                 drawBullet(canvas, a.comment.text, a.x, y, a.comment.colorRgb, alpha);
             } else {
                 if (scaledDt > 0f) {
@@ -329,9 +395,6 @@ public final class DanmakuOverlayView extends View {
                     it.remove();
                     continue;
                 }
-                float y = (a.comment.mode == DanmakuEngine.MODE_TOP)
-                        ? (topMargin + a.lane * lineH)
-                        : (h - textSize * 2.4f - a.lane * lineH);
                 drawBullet(canvas, a.comment.text, a.x, y, a.comment.colorRgb, alpha);
             }
         }

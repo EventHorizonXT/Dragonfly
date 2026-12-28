@@ -12,18 +12,20 @@ use core_player::PlayerState;
 use nsh_base::{button, theme};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
+use nsh_core::{AccessibilityActionDef, AccessibilityValue};
 
 use crate::components::episode_pill::episode_pill_sized;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{episode_range_label, friendly_line_name, media_art_frame};
 use crate::components::{
     danmaku_panel_section, danmaku_stage_overlay, native_video_surface,
-    online_subtitle_search_section, styled_subtitle_overlay, subtitle_style_controls,
+    online_subtitle_search_section, styled_subtitle_overlay_cues, subtitle_style_controls,
 };
 use crate::design::{
     GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
     trigger_haptic,
 };
+use crate::layouts::mobile::mobile_has_blocking_modal;
 use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
 use crate::state::{AppStore, format_duration_ms};
 
@@ -38,6 +40,7 @@ enum GestureMode {
 
 pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
     // Apple HIG Playing Video: universal keyboard support across Mac, iPhone, iPad (Magic Keyboard)
+    // HIG-22: gate playback shortcuts behind blocking modal check; HIG-75: align Right seek (+30s) with HUD buttons!
     let opts = KeyOptions {
         scope: KeyScope::Window,
         when: When::NotEditing,
@@ -47,38 +50,30 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
         over_focused: OverFocused::Never,
     };
     on_key_with("space", opts, move |_| {
-        store.toggle_play_pause();
-        store.flash_mobile_player_hud(true);
+        if !mobile_has_blocking_modal(store) {
+            store.toggle_play_pause();
+            store.flash_mobile_player_hud(true);
+        }
     });
     on_key_with("left", opts, move |_| {
-        store.seek_relative(-10_000);
-        store.flash_mobile_player_hud(true);
+        if !mobile_has_blocking_modal(store) {
+            store.seek_relative(-10_000);
+            store.flash_mobile_player_hud(true);
+        }
     });
     on_key_with("right", opts, move |_| {
-        store.seek_relative(15_000);
-        store.flash_mobile_player_hud(true);
+        if !mobile_has_blocking_modal(store) {
+            store.seek_relative(30_000);
+            store.flash_mobile_player_hud(true);
+        }
     });
     on_key_with("f", opts, move |_| {
-        store.set_mobile_landscape(!store.mobile_landscape.get_untracked());
-        store.flash_mobile_player_hud(true);
-    });
-    on_key_with("escape", opts, move |_| {
-        if store.pending_jar_qr.with(Option::is_some)
-            || store.repo_modal_open.get_untracked()
-            || store.mobile_site_picker_open.get_untracked()
-        {
-            return;
-        }
-        if store.mobile_player_drawer_open.get_untracked() {
-            store.mobile_player_drawer_open.set(false);
-        } else if store.mobile_player_tune_open.get_untracked() {
-            store.mobile_player_tune_open.set(false);
-        } else if store.mobile_landscape.get_untracked() {
-            store.set_mobile_landscape(false);
-        } else {
-            store.go_back();
+        if !mobile_has_blocking_modal(store) {
+            store.set_mobile_landscape(!store.mobile_landscape.get_untracked());
+            store.flash_mobile_player_hud(true);
         }
     });
+    // HIG-22: Esc handling is unified in mobile_shell::handle_mobile_back_or_escape (no duplicate window Escape handler).
 
     let win_w = signal(390.0f32);
     let win_h = signal(844.0f32);
@@ -222,7 +217,10 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 }))
                 // Real-time external subtitle overlay honoring full SubtitleStyleConfig
                 .child(dynamic(move || {
-                    let line = store.active_subtitle_line()?;
+                    let cues = store.active_subtitle_cues();
+                    if cues.is_empty() {
+                        return None;
+                    }
                     let style = store.subtitle_style.get();
                     let landscape = store.mobile_landscape.get();
                     let hud_on =
@@ -241,13 +239,16 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                         let bo = if hud_on { 60.0 } else { 14.0 };
                         (14.0, bo, 12.5)
                     };
-                    Some(styled_subtitle_overlay(
+                    let sw = win_w.get().max(280.0);
+                    let sh = mobile_stage_height(store, win_w, win_h);
+                    Some(styled_subtitle_overlay_cues(
                         "mobile-subtitle-overlay",
-                        line,
+                        &cues,
                         style,
                         base_size,
                         side_pad,
                         bottom_off,
+                        Some((sw, sh)),
                     ))
                 }))
                 // Live gesture feedback pill (seek / brightness / volume / 2x)
@@ -348,7 +349,9 @@ fn attach_stage_gestures(
     let start_vol = signal(80i32);
     let hold_nonce = signal(0u64);
 
-    let finish_gesture = move |commit_seek: bool| {
+    // HIG-76: Distinguish normal release from system touch cancellation (`terminated = true`):
+    // cancellation cleans gesture state (and restores Hold2x) WITHOUT toggling HUD or closing tune panel!
+    let finish_gesture = move |commit_seek: bool, terminated: bool| {
         hold_nonce.update(|n| *n = n.wrapping_add(1));
         let m = mode.get_untracked();
         mode.set(GestureMode::None);
@@ -357,37 +360,45 @@ fn attach_stage_gestures(
         let preview = scrub_preview_ms.get_untracked();
         scrub_preview_ms.set(None);
         if store.mobile_landscape.get_untracked() && store.mobile_screen_locked.get_untracked() {
-            if commit_seek {
+            if commit_seek && !terminated {
                 flash_unlock_button(unlock_btn_visible, unlock_btn_nonce);
             }
             return;
         }
         match m {
             GestureMode::Seek => {
-                if commit_seek && let Some(target_ms) = preview {
+                if commit_seek && !terminated && let Some(target_ms) = preview {
                     let cur = store.player_position_ms.get_untracked();
                     let delta = target_ms as i64 - cur as i64;
                     if delta != 0 {
                         store.seek_relative(delta);
                     }
                 }
-                store.flash_mobile_player_hud(true);
+                if !terminated {
+                    store.flash_mobile_player_hud(true);
+                }
             }
             GestureMode::Hold2x => {
                 store.set_mobile_2x(false);
-                store.flash_mobile_player_hud(true);
+                if !terminated {
+                    store.flash_mobile_player_hud(true);
+                }
             }
             GestureMode::Brightness | GestureMode::Volume => {
-                store.flash_mobile_player_hud(true);
+                if !terminated {
+                    store.flash_mobile_player_hud(true);
+                }
             }
             GestureMode::None => {
-                let next = !store.mobile_player_hud_visible.get_untracked();
-                if !next {
-                    store.mobile_player_tune_open.set(false);
-                }
-                store.mobile_player_hud_visible.set(next);
-                if next {
-                    store.flash_mobile_player_hud(true);
+                if !terminated {
+                    let next = !store.mobile_player_hud_visible.get_untracked();
+                    if !next {
+                        store.mobile_player_tune_open.set(false);
+                    }
+                    store.mobile_player_hud_visible.set(next);
+                    if next {
+                        store.flash_mobile_player_hud(true);
+                    }
                 }
             }
         }
@@ -481,11 +492,12 @@ fn attach_stage_gestures(
                 _ => {}
             }
         })
-        .on_responder_release(move |_: &ResponderEvent| finish_gesture(true))
-        .on_responder_terminate(move |_: &ResponderEvent| finish_gesture(false))
+        .on_responder_release(move |_: &ResponderEvent| finish_gesture(true, false))
+        .on_responder_terminate(move |_: &ResponderEvent| finish_gesture(false, true))
 }
 
 /// Interactive scrubbable progress bar committing a single seek on release.
+/// HIG-19: 44pt touch target + full `AccessibilityRole::Adjustable` value and increment/decrement actions.
 fn scrub_bar(
     tid: &'static str,
     store: AppStore,
@@ -497,7 +509,52 @@ fn scrub_bar(
 
     view()
         .test_id(tid)
-        .h(px(28.0))
+        .accessible(true)
+        .focusable(true)
+        .role(AccessibilityRole::Adjustable)
+        .label("播放进度")
+        .accessibility_value(move || {
+            let pos = preview_ms
+                .get()
+                .unwrap_or_else(|| store.player_position_ms.get());
+            let dur = store.player_duration_ms.get();
+            Some(AccessibilityValue {
+                min: Some(0.0),
+                max: Some((dur as f32 / 1000.0).max(0.0)),
+                now: Some((pos as f32 / 1000.0).max(0.0)),
+                text: Some(
+                    format!(
+                        "{} / {}",
+                        format_duration_ms(pos),
+                        format_duration_ms(dur)
+                    )
+                    .into(),
+                ),
+                ..Default::default()
+            })
+        })
+        .accessibility_actions(vec![
+            AccessibilityActionDef {
+                name: "increment".into(),
+                label: Some("快进 10 秒".into()),
+            },
+            AccessibilityActionDef {
+                name: "decrement".into(),
+                label: Some("快退 10 秒".into()),
+            },
+        ])
+        .on_accessibility_action(move |action: &str| match action {
+            "increment" => {
+                store.seek_relative(10_000);
+                store.flash_mobile_player_hud(true);
+            }
+            "decrement" => {
+                store.seek_relative(-10_000);
+                store.flash_mobile_player_hud(true);
+            }
+            _ => {}
+        })
+        .h(px(44.0))
         .justify_center()
         .on_layout(move |b: &Bounds<Points>| {
             if b.size.width.0 > 40.0 {
@@ -592,26 +649,31 @@ fn portrait_stage_hud(store: AppStore, scrub_preview_ms: Signal<Option<u64>>) ->
                         view()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(stage_icon_btn(
-                                "mobile-btn-pip",
-                                "画中画",
-                                AppIcon::PictureInPicture,
-                                solid,
-                                move || {
-                                    store.toggle_pip();
-                                    store.flash_mobile_player_hud(true);
-                                },
-                            ))
-                            .child(stage_icon_btn(
-                                "mobile-btn-cast",
-                                "投屏",
-                                AppIcon::Cast,
-                                solid,
-                                move || {
-                                    store.trigger_cast();
-                                    store.flash_mobile_player_hud(true);
-                                },
-                            )),
+                            // HIG-20: Only expose PiP / Cast buttons when supported by runtime host
+                            .child(store.supports_system_pip().then(|| {
+                                stage_icon_btn(
+                                    "mobile-btn-pip",
+                                    "画中画",
+                                    AppIcon::PictureInPicture,
+                                    solid,
+                                    move || {
+                                        store.toggle_pip();
+                                        store.flash_mobile_player_hud(true);
+                                    },
+                                )
+                            }))
+                            .child(store.supports_system_cast().then(|| {
+                                stage_icon_btn(
+                                    "mobile-btn-cast",
+                                    "投屏",
+                                    AppIcon::Cast,
+                                    solid,
+                                    move || {
+                                        store.trigger_cast();
+                                        store.flash_mobile_player_hud(true);
+                                    },
+                                )
+                            })),
                     ),
             )
             .child(
@@ -830,7 +892,7 @@ fn portrait_below_stage_body(
                     button()
                         .test_id("mobile-portrait-btn-landscape")
                         .accessibility_label("横屏全屏播放")
-                        .h(px(40.0))
+                        .h(px(44.0))
                         .px(px(18.0))
                         .flex_row()
                         .items_center()
@@ -878,7 +940,8 @@ fn portrait_below_stage_body(
                                     };
                                     button()
                                         .test_id(&tid)
-                                        .h(px(36.0))
+                                        .selected(active)
+                                        .h(px(44.0))
                                         .px_3()
                                         .items_center()
                                         .justify_center()
@@ -952,8 +1015,7 @@ fn portrait_below_stage_body(
                             .child(
                                 button()
                                     .test_id("mobile-portrait-subtitle")
-                                    .hit_slop(hit_slop_touch())
-                                    .h(px(36.0))
+                                    .h(px(44.0))
                                     .px_3()
                                     .flex_row()
                                     .items_center()
@@ -1014,8 +1076,7 @@ fn portrait_below_stage_body(
                             .child(
                                 button()
                                     .test_id("mobile-portrait-subtitle-import")
-                                    .hit_slop(hit_slop_touch())
-                                    .h(px(36.0))
+                                    .h(px(44.0))
                                     .px_3()
                                     .flex_row()
                                     .items_center()
@@ -1035,8 +1096,7 @@ fn portrait_below_stage_body(
                             .child(
                                 button()
                                     .test_id("mobile-portrait-danmaku")
-                                    .hit_slop(hit_slop_touch())
-                                    .h(px(36.0))
+                                    .h(px(44.0))
                                     .px_3()
                                     .flex_row()
                                     .items_center()
@@ -1094,7 +1154,7 @@ fn portrait_below_stage_body(
                                     .overflow_hidden()
                                     .child(
                                         button()
-                                            .h(px(42.0))
+                                            .min_h(px(44.0))
                                             .px_3()
                                             .flex_row()
                                             .items_center()
@@ -1134,7 +1194,7 @@ fn portrait_below_stage_body(
                                         move |(idx, sub)| {
                                             let selected = active_sub == Some(idx);
                                             button()
-                                                .h(px(42.0))
+                                                .min_h(px(44.0))
                                                 .px_3()
                                                 .border_t_1()
                                                 .border_color(move || theme().border)
@@ -1182,7 +1242,7 @@ fn portrait_below_stage_body(
                                     )),
                             )
                             .child(subtitle_style_controls(store))
-                            .child(online_subtitle_search_section(store, "mobile-pt"))
+                            .child(online_subtitle_search_section(store, "mobile-pt", true))
                     })),
             )
             // Quick source switcher + 20-ep range tabs + episode grid
@@ -1222,7 +1282,8 @@ fn portrait_below_stage_body(
                                     let click_f = flag.clone();
                                     button()
                                         .test_id(&format!("mobile-player-src-{flag}"))
-                                        .h(px(36.0))
+                                        .selected(selected)
+                                        .h(px(44.0))
                                         .px_3()
                                         .items_center()
                                         .justify_center()
@@ -1276,8 +1337,8 @@ fn portrait_below_stage_body(
                                         let lbl = episode_range_label(total_eps, r, reverse);
                                         let active_r = r == range_idx;
                                         button()
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(36.0))
+                                            .selected(active_r)
+                                            .h(px(44.0))
                                             .px_3()
                                             .flex_shrink_0()
                                             .rounded(px(Radius::PILL))
@@ -1417,18 +1478,18 @@ fn landscape_overlays(
                     ..cfg
                 };
 
-                // Apple TV corner-floating top pills (leaves center top completely open!)
+                // Apple TV corner-floating top pills (independent 44pt containers, zero overlapping hit slop — HIG-77)
                 let top_left_pill = apply_liquid_glass(
                     view()
                         .self_start()
                         .max_w(px(if narrow { 248.0 } else { 420.0 }))
-                        .h(px(40.0))
-                        .pl(px(4.0))
+                        .h(px(48.0))
+                        .pl(px(2.0))
                         .pr(px(14.0))
                         .rounded(px(Radius::PILL))
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(compact_glass_circle_btn(
                             "mobile-btn-exit-landscape",
                             "退出横屏",
@@ -1470,12 +1531,12 @@ fn landscape_overlays(
                 let top_right_pill = apply_liquid_glass(
                     view()
                         .self_end()
-                        .h(px(40.0))
-                        .px(px(4.0))
+                        .h(px(48.0))
+                        .px(px(2.0))
                         .rounded(px(Radius::PILL))
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .child(compact_glass_circle_btn(
                             "mobile-ls-flip-orientation",
                             "翻转横屏方向",
@@ -1496,16 +1557,18 @@ fn landscape_overlays(
                                 store.flash_mobile_player_hud(true);
                             },
                         ))
-                        .child(compact_glass_circle_btn(
-                            "mobile-ls-cast",
-                            "投屏",
-                            AppIcon::Cast,
-                            solid,
-                            move || {
-                                store.trigger_cast();
-                                store.flash_mobile_player_hud(true);
-                            },
-                        )),
+                        .child(store.supports_system_cast().then(|| {
+                            compact_glass_circle_btn(
+                                "mobile-ls-cast",
+                                "投屏",
+                                AppIcon::Cast,
+                                solid,
+                                move || {
+                                    store.trigger_cast();
+                                    store.flash_mobile_player_hud(true);
+                                },
+                            )
+                        })),
                     GlassKind::MediaGlass,
                     hud_cfg,
                 );
@@ -1694,10 +1757,10 @@ fn landscape_overlays(
                                         button()
                                             .test_id("mobile-ls-toggle")
                                             .accessibility_label("播放或暂停")
-                                            .w(px(38.0))
-                                            .h(px(38.0))
+                                            .w(px(44.0))
+                                            .h(px(44.0))
                                             .rounded(px(Radius::PILL))
-                                            .bg(rgb(0x4a9eff))
+                                            .bg(AdaptiveColor::TRANSPARENT)
                                             .active(|s| s.opacity(0.86).scale(0.95))
                                             .items_center()
                                             .justify_center()
@@ -1705,21 +1768,30 @@ fn landscape_overlays(
                                                 store.toggle_play_pause();
                                                 store.flash_mobile_player_hud(true);
                                             })
-                                            .child(dynamic(move || {
-                                                let playing = matches!(
-                                                    store.player_state.get(),
-                                                    PlayerState::Playing
-                                                );
-                                                app_icon(
-                                                    AppIcon::Shared(if playing {
-                                                        TvIcon::Pause
-                                                    } else {
-                                                        TvIcon::Play
-                                                    }),
-                                                    18.0,
-                                                    IconColors::primary_fg(is_dark),
-                                                )
-                                            })),
+                                            .child(
+                                                view()
+                                                    .w(px(38.0))
+                                                    .h(px(38.0))
+                                                    .rounded(px(Radius::PILL))
+                                                    .bg(rgb(0x4a9eff))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(dynamic(move || {
+                                                        let playing = matches!(
+                                                            store.player_state.get(),
+                                                            PlayerState::Playing
+                                                        );
+                                                        app_icon(
+                                                            AppIcon::Shared(if playing {
+                                                                TvIcon::Pause
+                                                            } else {
+                                                                TvIcon::Play
+                                                            }),
+                                                            18.0,
+                                                            IconColors::primary_fg(is_dark),
+                                                        )
+                                                    })),
+                                            ),
                                     )
                                     .child(compact_glass_circle_btn(
                                         "mobile-ls-seek-fwd",
@@ -1751,8 +1823,7 @@ fn landscape_overlays(
                                     .child(
                                         button()
                                             .test_id("mobile-gesture-2x")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(move || {
@@ -1799,8 +1870,7 @@ fn landscape_overlays(
                                     .child(next_source_flag.map(|nf| {
                                         button()
                                             .test_id("mobile-ls-switch-source")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(if solid {
@@ -1821,8 +1891,7 @@ fn landscape_overlays(
                                     .child(
                                         button()
                                             .test_id("mobile-ls-rate")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(if solid {
@@ -1859,8 +1928,7 @@ fn landscape_overlays(
                                     .child(
                                         button()
                                             .test_id("mobile-ls-subtitle")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(if solid {
@@ -1881,8 +1949,7 @@ fn landscape_overlays(
                                     .child(
                                         button()
                                             .test_id("mobile-ls-danmaku")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(move || {
@@ -1924,8 +1991,7 @@ fn landscape_overlays(
                                     .child(
                                         button()
                                             .test_id("mobile-ls-episodes")
-                                            .hit_slop(hit_slop_touch())
-                                            .h(px(34.0))
+                                            .h(px(44.0))
                                             .px(px(10.0))
                                             .rounded(px(Radius::PILL))
                                             .bg(if solid {
@@ -2035,9 +2101,12 @@ fn landscape_overlays(
                     ),
             )
         }))
-        // Right Vertical-Center Picture-in-Picture button (symmetrical opposite Lock!)
+        // Right Vertical-Center Picture-in-Picture button (only when host supports system PiP — HIG-20!)
         .child(dynamic(move || {
-            if store.mobile_screen_locked.get() || !store.mobile_player_hud_visible.get() {
+            if !store.supports_system_pip()
+                || store.mobile_screen_locked.get()
+                || !store.mobile_player_hud_visible.get()
+            {
                 return None;
             }
             let solid = store.reduce_transparency.get();
@@ -2136,7 +2205,7 @@ fn landscape_overlays(
                                         .child(
                                             button()
                                                 .flex_1()
-                                                .h(px(36.0))
+                                                .h(px(44.0))
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || {
                                                     if tab == "episodes" {
@@ -2165,7 +2234,7 @@ fn landscape_overlays(
                                         .child(
                                             button()
                                                 .flex_1()
-                                                .h(px(36.0))
+                                                .h(px(44.0))
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || {
                                                     if tab == "subtitles" {
@@ -2194,7 +2263,7 @@ fn landscape_overlays(
                                         .child(
                                             button()
                                                 .flex_1()
-                                                .h(px(36.0))
+                                                .h(px(44.0))
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || {
                                                     if tab == "danmaku" {
@@ -2223,8 +2292,8 @@ fn landscape_overlays(
                                 .child(
                                     button()
                                         .accessibility_label("关闭抽屉")
-                                        .w(px(40.0))
-                                        .h(px(40.0))
+                                        .w(px(44.0))
+                                        .h(px(44.0))
                                         .flex_shrink_0()
                                         .rounded(px(Radius::PILL))
                                         .bg(move || theme().secondary)
@@ -2242,7 +2311,7 @@ fn landscape_overlays(
                             scroll()
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .child(danmaku_panel_section(store, "mobile-ls", is_dark))
+                                .child(danmaku_panel_section(store, "mobile-ls", is_dark, true))
                                 .into_element()
                         } else if tab == "subtitles" {
                             view()
@@ -2257,7 +2326,7 @@ fn landscape_overlays(
                                             button()
                                                 .test_id("mobile-ls-subtitle-import")
                                                 .flex_1()
-                                                .h(px(38.0))
+                                                .h(px(44.0))
                                                 .px_2()
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || theme().secondary)
@@ -2278,7 +2347,7 @@ fn landscape_overlays(
                                             button()
                                                 .test_id("mobile-ls-external")
                                                 .flex_1()
-                                                .h(px(38.0))
+                                                .h(px(44.0))
                                                 .px_2()
                                                 .rounded(px(Radius::CONTROL))
                                                 .bg(move || theme().secondary)
@@ -2408,6 +2477,7 @@ fn landscape_overlays(
                                             .child(online_subtitle_search_section(
                                                 store,
                                                 "mobile-ls",
+                                                true,
                                             )),
                                     ),
                                 )
@@ -2431,7 +2501,8 @@ fn landscape_overlays(
                                                         episode_range_label(total_eps, r, reverse);
                                                     let active_r = r == range_idx;
                                                     button()
-                                                        .h(px(32.0))
+                                                        .min_w(px(44.0))
+                                                        .h(px(44.0))
                                                         .px_3()
                                                         .flex_shrink_0()
                                                         .rounded(px(Radius::PILL))
@@ -2464,8 +2535,9 @@ fn landscape_overlays(
                                         ))
                                         .child(
                                             button()
-                                                .h(px(32.0))
-                                                .px_2()
+                                                .min_w(px(44.0))
+                                                .h(px(44.0))
+                                                .px_3()
                                                 .flex_shrink_0()
                                                 .rounded(px(Radius::PILL))
                                                 .bg(move || theme().secondary)
@@ -2520,6 +2592,7 @@ fn compact_glass_circle_btn(
     compact_glass_circle_btn_disabled(tid, a11y, icon, solid, false, on_press)
 }
 
+/// HIG-77: Independent 44×44pt container with visual 34×34pt pill inside and ZERO overlapping hit_slop.
 fn compact_glass_circle_btn_disabled(
     tid: &str,
     a11y: &'static str,
@@ -2531,17 +2604,12 @@ fn compact_glass_circle_btn_disabled(
     button()
         .test_id(tid)
         .accessibility_label(a11y)
-        .hit_slop(hit_slop_touch())
         .disabled(disabled)
-        .w(px(34.0))
-        .h(px(34.0))
+        .w(px(44.0))
+        .h(px(44.0))
         .flex_shrink_0()
         .rounded(px(Radius::PILL))
-        .bg(if solid {
-            rgb(0x262832)
-        } else {
-            rgba(0xffffff14)
-        })
+        .bg(AdaptiveColor::TRANSPARENT)
         .opacity(if disabled { 0.35 } else { 1.0 })
         .transition_all()
         .duration(Motion::dur(Motion::DUR_FAST))
@@ -2558,9 +2626,23 @@ fn compact_glass_circle_btn_disabled(
             trigger_haptic(Haptic::Impact(HapticImpact::Light));
             on_press();
         })
-        .child(app_icon(icon, 16.0, "#FFFFFF"))
+        .child(
+            view()
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded(px(Radius::PILL))
+                .bg(if solid {
+                    rgb(0x262832)
+                } else {
+                    rgba(0xffffff14)
+                })
+                .items_center()
+                .justify_center()
+                .child(app_icon(icon, 16.0, "#FFFFFF")),
+        )
 }
 
+/// HIG-77: Independent 44×44pt container for tune +/- controls with ZERO overlapping hit_slop.
 fn compact_stage_btn(
     tid: &str,
     a11y: &'static str,
@@ -2571,22 +2653,11 @@ fn compact_stage_btn(
     button()
         .test_id(tid)
         .accessibility_label(a11y)
-        .hit_slop(hit_slop_touch())
-        .w(px(34.0))
-        .h(px(34.0))
+        .w(px(44.0))
+        .h(px(44.0))
         .flex_shrink_0()
         .rounded(px(Radius::PILL))
-        .bg(if solid {
-            rgb(0x262832)
-        } else {
-            rgba(0xffffff1f)
-        })
-        .border_1()
-        .border_color(if solid {
-            rgb(0x3a3d4c)
-        } else {
-            rgba(0xffffff26)
-        })
+        .bg(AdaptiveColor::TRANSPARENT)
         .transition_all()
         .duration(Motion::dur(Motion::DUR_FAST))
         .ease_bezier(
@@ -2602,7 +2673,26 @@ fn compact_stage_btn(
             trigger_haptic(Haptic::Impact(HapticImpact::Light));
             on_press();
         })
-        .child(app_icon(icon, 15.0, "#FFFFFF"))
+        .child(
+            view()
+                .w(px(34.0))
+                .h(px(34.0))
+                .rounded(px(Radius::PILL))
+                .bg(if solid {
+                    rgb(0x262832)
+                } else {
+                    rgba(0xffffff1f)
+                })
+                .border_1()
+                .border_color(if solid {
+                    rgb(0x3a3d4c)
+                } else {
+                    rgba(0xffffff26)
+                })
+                .items_center()
+                .justify_center()
+                .child(app_icon(icon, 15.0, "#FFFFFF")),
+        )
 }
 
 fn stage_icon_btn(

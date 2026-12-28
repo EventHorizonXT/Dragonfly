@@ -275,4 +275,123 @@ public class JavaHostUnitTest {
         short[] ordOut = (short[]) fixtureCls.getMethod("runOrdinaryCopy", short[].class).invoke(null, (Object) ordInput);
         assertArrayEquals(ordInput, ordOut);
     }
+
+    @Test
+    public void isolatesPerRequestQrAttributionAcrossPooledHandlerAndConcurrentRequests() throws Exception {
+        HostRuntimeState.clearPendingQr();
+        android.os.Handler handler = new android.os.Handler();
+
+        // 1. Warm up BOTH pooled Handler threads inside an earlier request ("req-old")
+        final java.util.concurrent.CountDownLatch warmLatch = new java.util.concurrent.CountDownLatch(2);
+        HostRuntimeState.beginRequestQrScope("req-old");
+        try {
+            handler.post(warmLatch::countDown);
+            handler.post(warmLatch::countDown);
+            assertTrue(warmLatch.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            HostRuntimeState.endRequestQrScope("req-old");
+        }
+
+        // 2. Now run Play (posting async QR onto the ALREADY-WARMED Handler pool) & Home concurrently,
+        // PLUS emit an unattributed global QR from an unrelated background thread!
+        final HostRuntimeState.QrPrompt[] playResult = new HostRuntimeState.QrPrompt[1];
+        final HostRuntimeState.QrPrompt[] homeResult = new HostRuntimeState.QrPrompt[1];
+        final java.util.concurrent.CountDownLatch playCaptured = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch homeFinished = new java.util.concurrent.CountDownLatch(1);
+
+        Thread homeThread = new Thread(() -> {
+            HostRuntimeState.beginRequestQrScope("req-home");
+            try {
+                playCaptured.await();
+                // Home completes AFTER Play posted QR on reused Handler AND after unattributed global QR -> must get NULL!
+                homeResult[0] = HostRuntimeState.consumeQrForRequest("req-home");
+            } catch (InterruptedException ignored) {
+            } finally {
+                HostRuntimeState.endRequestQrScope("req-home");
+                homeFinished.countDown();
+            }
+        });
+        Thread playThread = new Thread(() -> {
+            HostRuntimeState.beginRequestQrScope("req-play");
+            try {
+                final java.util.concurrent.CountDownLatch postedDone = new java.util.concurrent.CountDownLatch(1);
+                handler.post(() -> {
+                    HostRuntimeState.captureQrUrl("夸克授权", "扫码播放", "https://qr.test/play-handler-ep2");
+                    postedDone.countDown();
+                });
+                assertTrue(postedDone.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                // Also test unattributed background QR cannot be hijacked by req-home
+                Thread bg = new Thread(() -> HostRuntimeState.captureQrUrl("未知来源", "背景扫码", "https://qr.test/unscoped"));
+                bg.start();
+                bg.join(3000);
+                playCaptured.countDown();
+                homeFinished.await();
+                playResult[0] = HostRuntimeState.consumeQrForRequest("req-play");
+            } catch (InterruptedException ignored) {
+            } finally {
+                HostRuntimeState.endRequestQrScope("req-play");
+            }
+        });
+
+        homeThread.start();
+        playThread.start();
+        homeThread.join(5000);
+        playThread.join(5000);
+
+        assertNull("Old warm-up request must NEVER receive Play's Handler QR",
+                HostRuntimeState.consumeQrForRequest("req-old"));
+        assertNull("Concurrent Home request must NEVER claim Play's QR or unscoped global QR", homeResult[0]);
+        assertNotNull("Play request must receive its own Handler-propagated QR prompt", playResult[0]);
+        assertEquals("https://qr.test/play-handler-ep2", playResult[0].imageUrl);
+
+        // 3. R2-HIG-05 (Round 6): Delayed Handler QR firing AFTER the RPC returns is delivered
+        // strictly to the originating reqId via `poll_qr(target_req_id)`, never to a sibling request,
+        // and `cancel_qr(target_req_id)` discards any delayed QR cleanly!
+        final java.util.concurrent.CountDownLatch delayedFired = new java.util.concurrent.CountDownLatch(1);
+        HostRuntimeState.beginRequestQrScope("req-delayed-ep5");
+        try {
+            handler.postDelayed(() -> {
+                HostRuntimeState.captureQrUrl("延迟扫码", "RPC 返回后弹码", "https://qr.test/delayed-ep5");
+                delayedFired.countDown();
+            }, 40L);
+            // RPC returns BEFORE delayed runnable fires!
+            assertNull(HostRuntimeState.consumeQrForRequest("req-delayed-ep5"));
+        } finally {
+            HostRuntimeState.endRequestQrScope("req-delayed-ep5");
+        }
+        assertTrue(delayedFired.await(3, java.util.concurrent.TimeUnit.SECONDS));
+        // Unrelated sibling request MUST NOT receive req-delayed-ep5's delayed QR
+        HostRuntimeState.beginRequestQrScope("req-sibling");
+        try {
+            assertNull(HostRuntimeState.consumeQrForRequest("req-sibling"));
+        } finally {
+            HostRuntimeState.cancelRequestQrScope("req-sibling");
+        }
+        // Polling via DragonflyJavaHostBridge `poll_qr` for `req-delayed-ep5` retrieves the exact QR!
+        String pollResp = DragonflyJavaHostBridge.handleJson(
+                "{\"id\":\"p1\",\"cmd\":\"poll_qr\",\"target_req_id\":\"req-delayed-ep5\"}");
+        org.json.JSONObject pollObj = new org.json.JSONObject(pollResp);
+        assertTrue(pollObj.optBoolean("ok", false));
+        assertEquals("https://qr.test/delayed-ep5",
+                pollObj.getJSONObject("data").getJSONObject("qr").getString("image_url"));
+        // Subsequent cancel discards any further late emissions from cancelled requests
+        final java.util.concurrent.CountDownLatch cancelledFired = new java.util.concurrent.CountDownLatch(1);
+        HostRuntimeState.beginRequestQrScope("req-cancelled");
+        try {
+            handler.postDelayed(() -> {
+                HostRuntimeState.captureQrUrl("已取消", "不应残留", "https://qr.test/should-drop");
+                cancelledFired.countDown();
+            }, 40L);
+        } finally {
+            HostRuntimeState.endRequestQrScope("req-cancelled");
+        }
+        DragonflyJavaHostBridge.handleJson(
+                "{\"id\":\"c1\",\"cmd\":\"cancel_qr\",\"target_req_id\":\"req-cancelled\"}");
+        assertTrue(cancelledFired.await(3, java.util.concurrent.TimeUnit.SECONDS));
+        assertNull("Cancelled request must discard late QR emissions",
+                HostRuntimeState.consumeQrForRequest("req-cancelled"));
+
+        HostRuntimeState.cancelRequestQrScope("req-delayed-ep5");
+        HostRuntimeState.clearPendingQr();
+    }
 }

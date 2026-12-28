@@ -34,10 +34,11 @@ pub use cms::{
     parse_play_sources, CmsFormat, CmsSpider,
 };
 pub use jar::{
-    active_spider_jar, clear_pending_jar_qr, effective_jar_for_site,
+    active_spider_jar, cancel_jar_qr_request, clear_pending_jar_qr, effective_jar_for_site,
     is_local_jar_runtime_available, jar_runtime_dirs, local_jar_runtime_summary,
-    parse_jar_player_response, pending_jar_qr, set_active_spider_jar, set_jar_runtime_dirs,
-    sync_jar_cloud_credentials, JarSpider, PendingJarQr,
+    parse_jar_player_response, pending_jar_qr, poll_jar_qr_for_request, set_active_spider_jar,
+    set_jar_runtime_dirs, sync_jar_cloud_credentials, with_jar_qr_scope,
+    with_jar_qr_scope_tracked, JarSpider, PendingJarQr,
 };
 pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
 pub use netdisk::{
@@ -57,8 +58,14 @@ pub use webdav::{normalize_dav_scheme, parse_propfind_xml, DavEntry, WebDavSpide
 /// hosted by a Dragonfly Android phone/TV on the same Wi-Fi network.
 #[derive(Debug, Clone, Default)]
 pub struct RemoteJarBridgeConfig {
+    pub bridge_gen: u64,
     pub base_url: String,
     pub pin: String,
+}
+
+fn bridge_gen_seq() -> &'static std::sync::atomic::AtomicU64 {
+    static SEQ: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    SEQ.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
 }
 
 fn remote_bridge_slot() -> &'static RwLock<Option<RemoteJarBridgeConfig>> {
@@ -66,23 +73,266 @@ fn remote_bridge_slot() -> &'static RwLock<Option<RemoteJarBridgeConfig>> {
     SLOT.get_or_init(|| RwLock::new(None))
 }
 
-/// Configures (or clears when empty) the LAN Android T4 Spider Bridge endpoint.
+fn verified_bridge_slot() -> &'static RwLock<Option<(u64, String, String)>> {
+    static SLOT: OnceLock<RwLock<Option<(u64, String, String)>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// R4-HIG-01 + R5-HIG-04: Parses, validates, and canonicalizes a LAN Android T4 bridge URL into
+/// `(canonical_url, canonical_origin)` where `canonical_origin` is `scheme://host:port/trimmed-path[?query]`.
+/// - Case-insensitively normalizes `HTTP://` / `HTTPS://` (never prepending `http://` onto `HTTPS://`!)
+/// - Rejects empty input, whitespace/control chars, unsupported schemes (`ftp://`, `file://`, etc.),
+///   missing/invalid hosts, or embedded userinfo credentials.
+pub fn parse_and_normalize_bridge_url(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请先填写安卓节点地址".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("安卓节点地址包含空白或非法字符，请检查后重试".to_string());
+    }
+    let had_explicit_scheme = trimmed.contains("://");
+    let candidate = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme_low = scheme_raw.to_ascii_lowercase();
+        if scheme_low != "http" && scheme_low != "https" {
+            return Err("安卓节点地址仅支持 http:// 或 https:// 协议".to_string());
+        }
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("安卓节点地址格式无效，请填写如 http://192.168.1.8:9978".to_string());
+        }
+        format!("{scheme_low}://{rest}")
+    } else {
+        if !trimmed.starts_with('[') {
+            if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
+                let port_token = after_colon
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                if before_colon.is_empty()
+                    || before_colon.contains('/')
+                    || port_token.is_empty()
+                    || port_token.parse::<u16>().is_err()
+                {
+                    return Err("安卓节点地址格式无效，请填写 http:// 或 https:// 开头的有效地址".to_string());
+                }
+            }
+        }
+        format!("http://{trimmed}")
+    };
+
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|_| "安卓节点地址格式无效，请检查主机名与端口".to_string())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("安卓节点地址仅支持 http:// 或 https:// 协议".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("安卓节点地址不支持内嵌账号密码，请使用安全配对码（PIN）".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "安卓节点地址缺少有效主机名或 IP".to_string())?;
+    let host_low = host.to_ascii_lowercase();
+    if !had_explicit_scheme
+        && parsed.port().is_none()
+        && host_low != "localhost"
+        && !host_low.contains('.')
+        && !host_low.starts_with('[')
+    {
+        return Err("安卓节点地址格式无效，请填写完整 IP 或域名（如 http://192.168.1.8:9978）".to_string());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let raw_path = parsed.path().trim_end_matches('/');
+    // R6-HIG-04: Bare Android bridge root URLs (`http://192.168.1.8:9978` or `/`) point to the
+    // LAN push HTML page rather than `/t4`; normalize empty/root paths to `/t4` while preserving
+    // any explicit non-root custom path (e.g. `/t4`, `/custom/t4`, `/api`).
+    let path = if raw_path.is_empty() { "/t4" } else { raw_path };
+
+    let mut canonical_url = if parsed.port().is_some() {
+        format!("{scheme}://{host_low}:{port}{path}")
+    } else {
+        format!("{scheme}://{host_low}{path}")
+    };
+    let mut canonical_origin = format!("{scheme}://{host_low}:{port}{path}");
+    if let Some(q) = parsed.query() {
+        if !q.is_empty() {
+            canonical_url.push('?');
+            canonical_url.push_str(q);
+            canonical_origin.push('?');
+            canonical_origin.push_str(q);
+        }
+    }
+    Ok((canonical_url, canonical_origin))
+}
+
+/// R4-HIG-01: Canonicalizes a LAN Android T4 bridge URL into a normalized node identity
+/// (`scheme://host:port/trimmed-path`) so saved PIN credentials stay strictly bound to one node
+/// and are NEVER forwarded across different hosts, ports, schemes, or paths.
+pub fn normalize_remote_jar_bridge_origin(raw: &str) -> String {
+    parse_and_normalize_bridge_url(raw)
+        .map(|(_, origin)| origin)
+        .unwrap_or_default()
+}
+
+/// Configures (or clears when empty) the LAN Android T4 Spider Bridge endpoint, bumping a strictly
+/// monotonic `bridge_gen` and clearing any prior live-verification mark so even reconnecting to
+/// the same `(origin, pin)` cannot be falsely verified by a late response from an earlier session (R7-HIG-04).
 pub fn set_remote_jar_bridge(base_url: Option<String>, pin: Option<String>) {
+    let next_gen = bridge_gen_seq()
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
     let parsed = base_url
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .map(|u| RemoteJarBridgeConfig {
+        .and_then(|s| parse_and_normalize_bridge_url(&s).ok())
+        .map(|(u, _)| RemoteJarBridgeConfig {
+            bridge_gen: next_gen,
             base_url: u,
             pin: pin.unwrap_or_default().trim().to_string(),
         });
     if let Ok(mut guard) = remote_bridge_slot().write() {
         *guard = parsed;
     }
+    if let Ok(mut vguard) = verified_bridge_slot().write() {
+        *vguard = None;
+    }
+}
+
+/// R7-HIG-04: Returns the current active bridge generation (`0` when disconnected).
+pub fn active_bridge_gen() -> u64 {
+    remote_jar_bridge().map(|b| b.bridge_gen).unwrap_or(0)
+}
+
+/// R7-HIG-04: Records that a live bridged T4 business operation succeeded against
+/// `(bridge_gen, origin, pin)` while that exact connection generation is still active.
+pub fn mark_bridge_verified(bridge_gen: u64, origin: &str, pin: &str) {
+    if is_bridge_config_matching(bridge_gen, origin, pin) {
+        if let Ok(mut vguard) = verified_bridge_slot().write() {
+            *vguard = Some((bridge_gen, origin.to_string(), pin.to_string()));
+        }
+    }
+}
+
+/// R7-HIG-04: Returns `true` ONLY when the currently configured bridge generation has succeeded on
+/// at least one real T4 business operation matching its active `(bridge_gen, origin, pin)`.
+pub fn is_active_bridge_verified() -> bool {
+    let Some(live) = remote_jar_bridge() else {
+        return false;
+    };
+    let live_origin = normalize_remote_jar_bridge_origin(&live.base_url);
+    verified_bridge_slot()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|(g, o, p)| g == live.bridge_gen && o == live_origin && p == live.pin)
 }
 
 /// Returns the currently configured LAN Android T4 Spider Bridge, if any.
 pub fn remote_jar_bridge() -> Option<RemoteJarBridgeConfig> {
     remote_bridge_slot().read().ok().and_then(|g| g.clone())
+}
+
+/// R4-HIG-08 + R6-HIG-02 + R7-HIG-04: Verifies the live global bridge slot is STILL active and
+/// matches the exact `(bridge_gen, canonical_origin, pin)` bound at construction time.
+pub fn is_bridge_config_matching(
+    expected_bridge_gen: u64,
+    expected_origin: &str,
+    expected_pin: &str,
+) -> bool {
+    let Some(live) = remote_jar_bridge() else {
+        return false;
+    };
+    live.bridge_gen == expected_bridge_gen
+        && normalize_remote_jar_bridge_origin(&live.base_url) == expected_origin
+        && live.pin == expected_pin
+}
+
+/// R8-HIG-04: If `raw_url` targets the currently paired Android LAN bridge's `/proxy` media
+/// endpoint, returns its pinned authority (`scheme://host:port`) so `LocalMediaProxy` bypasses
+/// repository `hosts` overrides and blocks cross-authority redirects carrying playback tickets.
+pub fn paired_bridge_proxy_authority_for_url(raw_url: &str) -> Option<String> {
+    let live = remote_jar_bridge()?;
+    let bridge_url = url::Url::parse(&live.base_url).ok()?;
+    let stream_url = url::Url::parse(raw_url.trim()).ok()?;
+    let b_scheme = bridge_url.scheme().to_ascii_lowercase();
+    let s_scheme = stream_url.scheme().to_ascii_lowercase();
+    let b_host = bridge_url.host_str()?.to_ascii_lowercase();
+    let s_host = stream_url.host_str()?.to_ascii_lowercase();
+    let b_port = bridge_url.port_or_known_default().unwrap_or(80);
+    let s_port = stream_url.port_or_known_default().unwrap_or(80);
+    if b_scheme != s_scheme || b_host != s_host || b_port != s_port {
+        return None;
+    }
+    let path = stream_url.path().trim_end_matches('/');
+    if path.eq_ignore_ascii_case("/proxy") || path.to_ascii_lowercase().starts_with("/proxy/") {
+        Some(format!("{s_scheme}://{s_host}:{s_port}"))
+    } else {
+        None
+    }
+}
+
+/// R8-HIG-04 + R10-HIG-03: Classifies a resolved media stream URL against the paired Android
+/// bridge context captured when resolution began:
+/// - If the URL targets the expected/live paired bridge `/proxy` endpoint (or carries a bridge
+///   `pt=` ticket on `/proxy` / the expected bridge origin), verifies that the exact paired bridge
+///   session is STILL live and unchanged; refuses silent downgrade to unpinned media if
+///   disconnected or re-paired mid-flight.
+/// - If the URL is a clean external CDN URL (not targeting `/proxy` or the paired bridge),
+///   returns `Ok(None)` so legitimate bridge-to-CDN renewals are not pinned to a stale authority.
+pub fn classify_resolved_stream_bridge_pin(
+    url: &str,
+    expected_bridge_origin: Option<&str>,
+    expected_bridge_gen: u64,
+    live_bridge_gen: u64,
+    runtime_connected: bool,
+) -> Result<Option<String>, String> {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return Ok(None);
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Ok(None);
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(None);
+    };
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let url_auth = format!("{scheme}://{}:{}", host.to_ascii_lowercase(), port);
+    let path = parsed.path().trim_end_matches('/');
+    let is_proxy_path =
+        path.eq_ignore_ascii_case("/proxy") || path.to_ascii_lowercase().starts_with("/proxy/");
+    let carries_ticket = parsed
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("pt"));
+    let expected_auth = expected_bridge_origin.and_then(|o| {
+        let u = url::Url::parse(o.trim()).ok()?;
+        let s = u.scheme().to_ascii_lowercase();
+        let h = u.host_str()?.to_ascii_lowercase();
+        let p = u
+            .port_or_known_default()
+            .unwrap_or(if s == "https" { 443 } else { 80 });
+        Some(format!("{s}://{h}:{p}"))
+    });
+    let same_expected_origin = expected_auth.as_deref() == Some(url_auth.as_str());
+    let targets_expected_bridge = same_expected_origin && (is_proxy_path || carries_ticket);
+    let matches_current_bridge = paired_bridge_proxy_authority_for_url(url).is_some();
+    let foreign_bridge_proxy_ticket = expected_auth.is_some() && is_proxy_path && carries_ticket;
+
+    if targets_expected_bridge || matches_current_bridge || foreign_bridge_proxy_ticket {
+        let still_bound = runtime_connected
+            && expected_bridge_gen > 0
+            && live_bridge_gen == expected_bridge_gen
+            && same_expected_origin;
+        if !still_bound {
+            return Err(
+                "局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试".to_string(),
+            );
+        }
+        return Ok(Some(url_auth));
+    }
+    Ok(None)
 }
 
 fn build_bridged_t4_site(site: &SiteConfig, bridge: &RemoteJarBridgeConfig) -> SiteConfig {
@@ -493,7 +743,14 @@ pub fn create_spider_with_storage(
             if is_android_only_jar_site(&site) {
                 if let Some(bridge) = remote_jar_bridge() {
                     let bridged = build_bridged_t4_site(&site, &bridge);
-                    return Ok(Arc::new(CmsSpider::new_t4(bridged, timeout)?));
+                    let expected_origin = normalize_remote_jar_bridge_origin(&bridge.base_url);
+                    return Ok(Arc::new(CmsSpider::new_bridged_t4(
+                        bridged,
+                        timeout,
+                        bridge.bridge_gen,
+                        expected_origin,
+                        bridge.pin,
+                    )?));
                 }
             }
             Ok(Arc::new(JsSpider::new(
@@ -518,6 +775,12 @@ pub fn create_spider_with_storage(
             message: format!("Unsupported spider site type {other:?}"),
         }),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bridge_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 #[cfg(test)]
@@ -1313,6 +1576,8 @@ mod tests {
 
     #[tokio::test]
     async fn site_runnability_null_safe_cms_and_t4_http_spider_work() {
+        let _bridge_guard = crate::test_bridge_lock().lock().await;
+        set_remote_jar_bridge(None, None);
         // 1. Distinguish Android-only DEX JAR `csp_*Guard` from native Rust `csp_Douban`/`csp_XBPQ`/`csp_AppYsV2`, QuickJS, T4, and WebDAV
         let csp_jar = test_site("WoGG", SiteType::Js, "csp_WoGGGuard", true);
         assert!(!is_site_runnable(&csp_jar));
@@ -1850,6 +2115,8 @@ mod tests {
         assert_eq!(ag_items[0].title, "星际穿越");
 
         // 6. Android LAN T4 Spider Bridge transparently executes `csp_TestGuard` + parses T4 `filters`!
+        let _bridge_guard = crate::test_bridge_lock().lock().await;
+        set_remote_jar_bridge(None, None);
         let guard_site = test_site("csp_TestGuard", SiteType::Js, "csp_TestGuard", true);
         assert!(is_android_only_jar_site(&guard_site));
         assert!(!is_site_runnable(&guard_site));

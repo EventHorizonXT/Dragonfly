@@ -8,9 +8,9 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon, qr_code_view};
 use crate::components::media_art::safe_url_summary;
+use crate::components::modal_visible_bounds;
 use crate::design::{
-    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass, hit_slop_touch,
-    inner_radius,
+    ButtonVariant, GlassConfig, GlassKind, Radius, app_button, apply_liquid_glass, inner_radius,
 };
 use crate::state::AppStore;
 
@@ -23,22 +23,15 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
         let modal_r = Radius::MODAL;
         let pad = 16.0;
         let inner_r = inner_radius(modal_r, 12.0);
-        let calc_modal_w = move || {
-            let win_w = store.desktop_window_width.get().max(300.0);
-            px((win_w - 32.0).clamp(320.0, 520.0))
-        };
-        let calc_max_modal_h = move || {
-            let insets = safe_area();
-            let kb_h = keyboard_height().0;
-            let win_h = store.window_height.get().max(300.0);
-            (win_h - kb_h - insets.top.0 - insets.bottom.0 - 24.0).clamp(220.0, 600.0)
-        };
+        // HIG-78: Share unified visible rect subtracting OS safe areas AND soft keyboard height
+        let calc_modal_w = move || px(modal_visible_bounds(store, 520.0, 600.0).avail_w);
+        let calc_max_modal_h = move || modal_visible_bounds(store, 520.0, 600.0).avail_h;
 
         let close_modal = move || {
             armed_delete_id.set(None);
-            store.app_push_modal_open.set(false);
-            store.app_push_consent_given.set(false);
-            store.app_push_error.set(None);
+            if store.app_push_modal_open.get_untracked() {
+                store.close_app_push_modal();
+            }
             store.repo_modal_error.set(None);
             store.editing_repo_id.set(None);
             store.repo_modal_open.set(false);
@@ -110,9 +103,8 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                 "btn-close-repo-modal"
                             })
                             .accessibility_label("关闭")
-                            .hit_slop(hit_slop_touch())
-                            .w(px(38.0))
-                            .h(px(38.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .flex_shrink_0()
                             .rounded(px(inner_r))
                             .bg(move || theme().secondary)
@@ -122,9 +114,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                             .justify_center()
                             .on_press(move || {
                                 if store.app_push_modal_open.get_untracked() {
-                                    store.app_push_modal_open.set(false);
-                                    store.app_push_consent_given.set(false);
-                                    store.app_push_error.set(None);
+                                    store.close_app_push_modal();
                                 } else {
                                     armed_delete_id.set(None);
                                     store.repo_modal_error.set(None);
@@ -138,7 +128,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
             .child(dynamic(move || {
                 if store.app_push_modal_open.get() {
                     return scroll()
-                        .max_h(move || px((calc_max_modal_h() - 82.0).max(150.0)))
+                        .max_h(move || px((calc_max_modal_h() - 78.0).max(0.0)))
                         .child(mobile_lan_push_body(store, inner_r))
                         .into_element();
                 }
@@ -147,7 +137,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                 let is_editing = store.editing_repo_id.with(Option::is_some);
 
                 scroll()
-                    .max_h(move || px((calc_max_modal_h() - 82.0).max(150.0)))
+                    .max_h(move || px((calc_max_modal_h() - 78.0).max(0.0)))
                     .child(
                         view()
                             .gap(px(10.0))
@@ -159,7 +149,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                             .child(
                                 input()
                                     .test_id("input-repo-name")
-                                    .h(px(38.0))
+                                    .min_h(px(44.0))
                                     .value(store.repo_input_name)
                                     .on_change(move |v: &str| {
                                         store.repo_modal_error.set(None);
@@ -177,7 +167,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                             .child(
                                 input()
                                     .test_id("input-repo-url")
-                                    .h(px(40.0))
+                                    .min_h(px(44.0))
                                     .value(store.repo_input_url)
                                     .on_change(move |v: &str| {
                                         store.repo_modal_error.set(None);
@@ -214,7 +204,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                 .text_xs()
                                                 .line_height(px(17.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().destructive),
+                                                .text_color(AdaptiveColor::rgb(0x991b1b, 0xfca5a5)),
                                         ),
                                 )
                             }))
@@ -263,7 +253,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                     .child(
                                         button()
                                             .test_id("btn-pick-local-config")
-                                            .h(px(36.0))
+                                            .h(px(44.0))
                                             .px_3()
                                             .flex_shrink_0()
                                             .flex_row()
@@ -299,7 +289,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                     ))
                                     .child(
                                         button()
-                                            .h(px(36.0))
+                                            .h(px(44.0))
                                             .px_3()
                                             .flex_shrink_0()
                                             .flex_row()
@@ -378,6 +368,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                         )
                                         .children(saved.into_iter().map(move |repo| {
                                             let repo_id = repo.id.clone();
+                                            let repo_name_del = repo.name.clone();
                                             let repo_for_edit = repo.clone();
                                             let id_switch = repo_id.clone();
                                             let id_refresh = repo_id.clone();
@@ -454,7 +445,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                     view()
                                                         .flex_row()
                                                         .items_center()
-                                                        .gap(px(8.0))
+                                                        .gap(px(4.0))
                                                         .flex_shrink_0()
                                                         .child(
                                                             button()
@@ -462,9 +453,8 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     "repo-edit-{repo_id}"
                                                                 ))
                                                                 .accessibility_label("编辑")
-                                                                .hit_slop(hit_slop_touch())
-                                                                .w(px(36.0))
-                                                                .h(px(36.0))
+                                                                .w(px(44.0))
+                                                                .h(px(44.0))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || theme().secondary)
@@ -478,7 +468,7 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                 })
                                                                 .child(app_icon(
                                                                     AppIcon::Shared(TvIcon::Edit),
-                                                                    14.0,
+                                                                    15.0,
                                                                     IconColors::fg(is_dark),
                                                                 )),
                                                         )
@@ -488,9 +478,8 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     "repo-refresh-{repo_id}"
                                                                 ))
                                                                 .accessibility_label("刷新")
-                                                                .hit_slop(hit_slop_touch())
-                                                                .w(px(36.0))
-                                                                .h(px(36.0))
+                                                                .w(px(44.0))
+                                                                .h(px(44.0))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || theme().secondary)
@@ -506,63 +495,44 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
                                                                     AppIcon::Shared(
                                                                         TvIcon::Refresh,
                                                                     ),
-                                                                    14.0,
+                                                                    15.0,
                                                                     IconColors::fg(is_dark),
                                                                 )),
                                                         )
-                                                        .child({
-                                                            let armed = armed_delete_id.get().as_deref() == Some(repo_id.as_str());
-                                                            let id_arm = id_delete.clone();
+                                                        .child(
                                                             button()
                                                                 .test_id(&format!(
                                                                     "repo-delete-{repo_id}"
                                                                 ))
-                                                                .accessibility_label(if armed {
-                                                                    "再次点击确认删除"
-                                                                } else {
-                                                                    "删除"
-                                                                })
-                                                                .hit_slop(hit_slop_touch())
-                                                                .min_w(px(36.0))
-                                                                .h(px(36.0))
-                                                                .px(px(if armed { 8.0 } else { 0.0 }))
+                                                                .accessibility_label("删除")
+                                                                .w(px(44.0))
+                                                                .h(px(44.0))
                                                                 .flex_shrink_0()
                                                                 .rounded(px(Radius::BADGE))
                                                                 .bg(move || {
-                                                                    if armed {
-                                                                        theme().destructive
-                                                                    } else {
-                                                                        theme()
-                                                                            .destructive
-                                                                            .opacity(0.14)
-                                                                    }
+                                                                    theme()
+                                                                        .destructive
+                                                                        .opacity(0.14)
                                                                 })
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .on_press(move || {
-                                                                    if armed_delete_id.get_untracked().as_deref() == Some(id_arm.as_str()) {
-                                                                        armed_delete_id.set(None);
-                                                                        store.delete_saved_repo(id_delete.clone());
-                                                                    } else {
-                                                                        armed_delete_id.set(Some(id_arm.clone()));
-                                                                        store.show_toast("再次点击「确认删」以删除该订阅");
-                                                                    }
+                                                                    armed_delete_id.set(None);
+                                                                    // HIG-02: Confirm repo deletion with impact disclosure
+                                                                    store
+                                                                        .confirm_delete_repo
+                                                                        .set(Some((
+                                                                            id_delete.clone(),
+                                                                            repo_name_del.clone(),
+                                                                            is_active,
+                                                                        )));
                                                                 })
-                                                                .child(if armed {
-                                                                    text("确认删")
-                                                                        .text_xs()
-                                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                                        .text_color(white())
-                                                                        .into_element()
-                                                                } else {
-                                                                    app_icon(
-                                                                        AppIcon::Shared(TvIcon::Trash),
-                                                                        14.0,
-                                                                        IconColors::danger(is_dark),
-                                                                    )
-                                                                    .into_element()
-                                                                })
-                                                        }),
+                                                                .child(app_icon(
+                                                                    AppIcon::Shared(TvIcon::Trash),
+                                                                    15.0,
+                                                                    IconColors::danger(is_dark),
+                                                                )),
+                                                        ),
                                                 )
                                         })),
                                 )
@@ -576,7 +546,10 @@ pub fn mobile_repo_modal(store: AppStore) -> impl IntoElement {
             .absolute()
             .inset_0()
             .z_index(72)
-            .pb(move || px(keyboard_height().0))
+            .pt(move || px(modal_visible_bounds(store, 520.0, 600.0).pad_top))
+            .pb(move || px(modal_visible_bounds(store, 520.0, 600.0).pad_bottom))
+            .pl(move || px(modal_visible_bounds(store, 520.0, 600.0).pad_left))
+            .pr(move || px(modal_visible_bounds(store, 520.0, 600.0).pad_right))
             .bg(rgba(0x05070bcc))
             .items_center()
             .justify_center()
@@ -647,7 +620,7 @@ fn mobile_lan_push_body(store: AppStore, inner_r: f32) -> impl IntoElement {
                     text(err)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().destructive),
+                        .text_color(AdaptiveColor::rgb(0x991b1b, 0xfca5a5)),
                 )
         }))
         .child(loopback_note.then(|| {
@@ -694,18 +667,52 @@ fn mobile_lan_push_body(store: AppStore, inner_r: f32) -> impl IntoElement {
                 .justify_center()
                 .gap(px(8.0))
                 .child(url_opt.map(|copy_url| {
-                    app_button(
-                        "mobile-push-copy",
-                        ButtonVariant::Secondary,
-                        "复制地址",
-                        move || {
+                    // HIG-67: Await clipboard result and show inline button feedback inside modal
+                    let copy_label = signal("复制地址".to_string());
+                    let copy_nonce = signal(0u64);
+                    button()
+                        .test_id("mobile-push-copy")
+                        .h(px(44.0))
+                        .px_4()
+                        .rounded(px(Radius::CONTROL))
+                        .bg(move || theme().secondary)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || {
                             let text_to_copy = copy_url.clone();
+                            let tok = copy_nonce.get_untracked().wrapping_add(1);
+                            copy_nonce.set(tok);
+                            copy_label.set("复制中...".to_string());
                             spawn(async move {
-                                let _ = set_clipboard_text(text_to_copy).await;
+                                let msg = match set_clipboard_text(text_to_copy).await {
+                                    nsh_core::element::ClipboardWrite::Written => {
+                                        "已复制".to_string()
+                                    }
+                                    nsh_core::element::ClipboardWrite::Requested => {
+                                        "已请求复制".to_string()
+                                    }
+                                    nsh_core::element::ClipboardWrite::Failed => {
+                                        "复制失败，请手动复制".to_string()
+                                    }
+                                };
+                                if copy_nonce.get_untracked() == tok {
+                                    copy_label.set(msg);
+                                    set_timeout(std::time::Duration::from_millis(2600), move || {
+                                        if copy_nonce.get_untracked() == tok {
+                                            copy_label.set("复制地址".to_string());
+                                        }
+                                    });
+                                }
                             });
-                            store.show_toast("已复制推送地址");
-                        },
-                    )
+                        })
+                        .child(
+                            text(move || copy_label.get())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().secondary_foreground),
+                        )
                 }))
                 .child(app_button(
                     "mobile-push-stop",

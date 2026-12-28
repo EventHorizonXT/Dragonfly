@@ -437,6 +437,7 @@ public class PlayerActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                // HIG-36: Single-layer predictable Back (QR -> Modal -> HUD -> Exit cleanly)
                 if (qrOverlayScrim != null) {
                     dismissCenteredQrOverlay(true);
                     return;
@@ -449,13 +450,7 @@ public class PlayerActivity extends AppCompatActivity {
                     setOsdVisible(false);
                     return;
                 }
-                long now = System.currentTimeMillis();
-                if (now - lastBackPressAt < 2000L) {
-                    finishWithOptionalHandoff();
-                } else {
-                    lastBackPressAt = now;
-                    Toast.makeText(PlayerActivity.this, "再按一次返回退出播放", Toast.LENGTH_SHORT).show();
-                }
+                finishWithOptionalHandoff();
             }
         });
 
@@ -666,11 +661,15 @@ public class PlayerActivity extends AppCompatActivity {
         LinearLayout osd = new LinearLayout(this);
         osd.setOrientation(LinearLayout.VERTICAL);
 
-        // Top Bar (Apple TV floating translucent pill)
+        // Top Bar (Apple TV floating translucent pill, HIG-15 TV 5% overscan safe area)
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        Theme.applyTopInsetPadding(topBar, 18, 10, 18, 8);
+        Theme.applyTopInsetPadding(topBar,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 18,
+                BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 10,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 18,
+                8);
 
         LinearLayout leftPill = new LinearLayout(this);
         leftPill.setOrientation(LinearLayout.HORIZONTAL);
@@ -681,7 +680,8 @@ public class PlayerActivity extends AppCompatActivity {
         ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x22FFFFFF, "返回");
         if (BuildConfig.IS_TV) backBtn.setFocusable(false);
         backBtn.setOnClickListener(v -> finishWithOptionalHandoff());
-        leftPill.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40)));
+        int backSizeDp = BuildConfig.IS_TV ? 42 : 48;
+        leftPill.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, backSizeDp), Theme.dp(this, backSizeDp)));
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -753,13 +753,24 @@ public class PlayerActivity extends AppCompatActivity {
 
         // Bottom Floating Translucent Liquid Glass Capsule Dock
         FrameLayout bottomHost = new FrameLayout(this);
-        Theme.applyBottomInsetPadding(bottomHost, 16, 4, 16, 12, false);
+        Theme.applyBottomInsetPadding(bottomHost,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 16,
+                4,
+                BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 16,
+                BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 12,
+                false);
 
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBarRef = bottomBar;
         bottomBar.setOrientation(LinearLayout.VERTICAL);
         bottomBar.setBackground(Theme.roundedRect(0x740C101A, 0x38FFFFFF, 0.85f, 24f, this));
         bottomBar.setPadding(Theme.dp(this, 14), Theme.dp(this, 8), Theme.dp(this, 14), Theme.dp(this, 8));
+        // HIG-41 & HIG-86: Recompute subtitle lift & danmaku bottom exclusion whenever bottom HUD lays out!
+        bottomHost.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if ((b - t) != (ob - ot)) {
+                updateSubtitleAndDanmakuBounds();
+            }
+        });
 
         // Timeline row
         LinearLayout timeRow = new LinearLayout(this);
@@ -772,10 +783,27 @@ public class PlayerActivity extends AppCompatActivity {
         seekBar.setId(View.generateViewId());
         seekBar.setMax(1000);
         seekBar.setFocusable(BuildConfig.IS_TV);
-        seekBar.setKeyProgressIncrement(25);
+        seekBar.setContentDescription("播放进度条");
+        // HIG-80: Consistent second-based step instead of 2.5% of duration; intercept TV D-Pad Left/Right!
+        seekBar.setKeyProgressIncrement(10);
         if (BuildConfig.IS_TV) {
             seekBar.setBackground(Theme.focusableCardBg(this, 0x00000000, false, 8f));
             seekBar.setPadding(Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6));
+            seekBar.setOnKeyListener((v, keyCode, event) -> {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && hasActivePlayer()) {
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                        stepTvAccumulativeSeek(-15_000L);
+                        scheduleHideOsd();
+                        return true;
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        stepTvAccumulativeSeek(30_000L);
+                        scheduleHideOsd();
+                        return true;
+                    }
+                }
+                return false;
+            });
         }
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -785,7 +813,8 @@ public class PlayerActivity extends AppCompatActivity {
                     if (dur > 0) {
                         long target = (dur * progress) / 1000L;
                         timePosView.setText(Models.formatDuration(target));
-                        if (BuildConfig.IS_TV && !userSeeking) {
+                        // HIG-80: Commit non-touch adjustments (both TV D-Pad & Mobile TalkBack/Accessibility!)
+                        if (!userSeeking) {
                             tvSeekAccumTargetMs = target;
                             tvSeekPending = true;
                             showCenterBanner("跳转 · " + Models.formatDuration(target)
@@ -933,10 +962,10 @@ public class PlayerActivity extends AppCompatActivity {
         osdContainer.addView(osd, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Landscape Left/Right Side Controls (unified Lock/Unlock position on Left, PiP symmetric on Right!)
+        // Landscape Left/Right Side Controls (unified Lock/Unlock position on Left, PiP symmetric on Right, 48dp HIG-34!)
         if (!BuildConfig.IS_TV) {
             final int sideMarginBase = Theme.dp(this, 20);
-            final int sideBtnSize = Theme.dp(this, 44);
+            final int sideBtnSize = Theme.dp(this, 48);
 
             // LEFT vertical-center: Lock button (exact same position & size as Unlock button!)
             sideLockBtn = Theme.makeIconButton(this, Icons.Name.LOCK, Theme.TEXT_PRIMARY, 0x990C101A, "锁定屏幕");
@@ -983,7 +1012,7 @@ public class PlayerActivity extends AppCompatActivity {
             unlockFloatingBtn = Theme.makeIconButton(this, Icons.Name.UNLOCK, Theme.ACCENT_AMBER, 0xCC0D111A, "解锁屏幕");
             unlockFloatingBtn.setVisibility(View.GONE);
             unlockFloatingBtn.setOnClickListener(v -> setScreenLocked(false));
-            FrameLayout.LayoutParams uLp = new FrameLayout.LayoutParams(Theme.dp(this, 44), Theme.dp(this, 44), Gravity.START | Gravity.CENTER_VERTICAL);
+            FrameLayout.LayoutParams uLp = new FrameLayout.LayoutParams(Theme.dp(this, 48), Theme.dp(this, 48), Gravity.START | Gravity.CENTER_VERTICAL);
             final int baseLeft = Theme.dp(this, 20);
             uLp.leftMargin = baseLeft;
             root.addView(unlockFloatingBtn, uLp);
@@ -1043,6 +1072,52 @@ public class PlayerActivity extends AppCompatActivity {
         ExoPlayerHolder.applySubtitleStyle(playerView != null ? playerView.getSubtitleView() : null, subtitleStyle, BuildConfig.IS_TV);
         ExoPlayerHolder.applyExternalSubtitleStyle(systemSubtitleView, subtitleStyle, BuildConfig.IS_TV);
         ExoPlayerHolder.applyExternalSubtitleStyle(externalSubtitleView, subtitleStyle, BuildConfig.IS_TV);
+        updateSubtitleAndDanmakuBounds();
+    }
+
+    /**
+     * HIG-41 & HIG-86: Measures the actual rendered bottom HUD height and lifts embedded & external
+     * subtitles plus the danmaku bottom exclusion zone dynamically when OSD is visible, restoring cleanly on hide.
+     */
+    private void updateSubtitleAndDanmakuBounds() {
+        int baseBottomPx = Theme.dp(this, subtitleStyle.bottomMarginDp(BuildConfig.IS_TV));
+        int hudLiftPx = 0;
+        if (osdVisible && bottomBarRef != null) {
+            View parent = (View) bottomBarRef.getParent();
+            int dockHeight = parent != null && parent.getHeight() > 0 ? parent.getHeight() : bottomBarRef.getHeight();
+            if (dockHeight <= 0) {
+                dockHeight = Theme.dp(this, BuildConfig.IS_TV ? 132 : 116);
+            }
+            hudLiftPx = dockHeight + Theme.dp(this, 10);
+        }
+        int effectiveBottomPx = Math.max(baseBottomPx, hudLiftPx);
+
+        if (externalSubtitleView != null && externalSubtitleView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) externalSubtitleView.getLayoutParams();
+            if (lp.bottomMargin != effectiveBottomPx) {
+                lp.bottomMargin = effectiveBottomPx;
+                externalSubtitleView.setLayoutParams(lp);
+            }
+        }
+        if (systemSubtitleView != null && systemSubtitleView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) systemSubtitleView.getLayoutParams();
+            if (lp.bottomMargin != effectiveBottomPx) {
+                lp.bottomMargin = effectiveBottomPx;
+                systemSubtitleView.setLayoutParams(lp);
+            }
+        }
+        if (playerView != null && playerView.getSubtitleView() != null) {
+            View subView = playerView.getSubtitleView();
+            if (subView.getPaddingBottom() != effectiveBottomPx) {
+                subView.setPadding(subView.getPaddingLeft(), subView.getPaddingTop(),
+                        subView.getPaddingRight(), effectiveBottomPx);
+            }
+        }
+        if (danmakuView != null) {
+            // Reserve space for both HUD and rendered subtitles so bottom danmaku never collides!
+            int subReserve = effectiveBottomPx + Theme.dp(this, BuildConfig.IS_TV ? 48 : 38);
+            danmakuView.setBottomExclusionPx(subReserve);
+        }
     }
 
     private void applySystemSubtitleSize() {
@@ -1459,7 +1534,8 @@ public class PlayerActivity extends AppCompatActivity {
                     });
                     return;
                 }
-                showCenterBanner("播放失败(" + error.errorCode + ")，请点击「播放器·解码」切换内核或外部播放");
+                // HIG-40: User-friendly playback failure copy (no raw error codes or proxy jargon)
+                showCenterBanner("视频加载或解码受阻，请点击「播放器·解码」切换线路、软解或外部播放器");
                 setOsdVisible(true);
             }
         };
@@ -1727,7 +1803,7 @@ public class PlayerActivity extends AppCompatActivity {
             });
             mp.setOnErrorListener((p, what, extra) -> {
                 hideLoadingSpinnerNow();
-                showCenterBanner("系统原生内核播放失败(" + what + "/" + extra + ")，建议切回 Media3 或外部播放");
+                showCenterBanner("系统播放器无法解码此片源，建议切回推荐内核或使用外部播放器");
                 setOsdVisible(true);
                 return true;
             });
@@ -1737,7 +1813,7 @@ public class PlayerActivity extends AppCompatActivity {
             scheduleHideOsd();
         } catch (Throwable t) {
             hideLoadingSpinnerNow();
-            showCenterBanner("系统原生起播异常：" + t.getMessage());
+            showCenterBanner("起播失败：" + Theme.humanizeError(t.getMessage(), "请切换线路或播放器内核重试"));
             setOsdVisible(true);
         }
     }
@@ -3771,20 +3847,27 @@ public class PlayerActivity extends AppCompatActivity {
     // ==================== EPISODE / LINE / QUALITY PICKERS ====================
 
     private void showEpisodePicker(View returnFocus) {
-        Models.PlayLine line = detail.playLines.get(lineIndex);
+        showEpisodePickerForLine(lineIndex, returnFocus, false);
+    }
+
+    /** R2-HIG-04: Allows browsing a candidate line's episodes without releasing the current player until confirmed. */
+    private void showEpisodePickerForLine(int targetLineIdx, View returnFocus, boolean isCandidateSwitch) {
+        if (detail == null || targetLineIdx < 0 || targetLineIdx >= detail.playLines.size()) return;
+        Models.PlayLine line = detail.playLines.get(targetLineIdx);
         if (BuildConfig.IS_TV) {
-            showTvEpisodeGridModal(line, returnFocus);
+            showTvEpisodeGridModal(line, targetLineIdx, returnFocus, isCandidateSwitch);
         } else {
-            showMobileEpisodeSideSheet(line);
+            showMobileEpisodeSideSheet(line, targetLineIdx, isCandidateSwitch);
         }
     }
 
-    /** Mobile Landscape Episode Side Sheet: 20-ep range tabs + 3-column pill grid (15-18 eps visible at once!). */
-    private void showMobileEpisodeSideSheet(Models.PlayLine line) {
+    /** Mobile Landscape Episode Side Sheet: 20-ep range tabs + 3-column pill grid (HIG-34: 48dp touch targets). */
+    private void showMobileEpisodeSideSheet(Models.PlayLine line, int targetLineIdx, boolean isCandidateSwitch) {
         int total = line.episodes.size();
         int pageSize = 20;
         int pageCount = Math.max(1, (total + pageSize - 1) / pageSize);
-        final int[] curPage = new int[]{Math.min(pageCount - 1, episodeIndex / pageSize)};
+        int initialEpIdx = isCandidateSwitch ? 0 : episodeIndex;
+        final int[] curPage = new int[]{Math.min(pageCount - 1, Math.max(0, initialEpIdx) / pageSize)};
 
         ScrollView gridScroll = new ScrollView(this);
         gridScroll.setVerticalScrollBarEnabled(true);
@@ -3815,7 +3898,7 @@ public class PlayerActivity extends AppCompatActivity {
                 }
                 final int idx = i;
                 Models.EpisodeItem ep = line.episodes.get(i);
-                boolean active = (i == episodeIndex);
+                boolean active = (!isCandidateSwitch && targetLineIdx == lineIndex && i == episodeIndex);
                 TextView pill = new TextView(this);
                 pill.setText(ep.name);
                 pill.setSingleLine(true);
@@ -3832,11 +3915,14 @@ public class PlayerActivity extends AppCompatActivity {
                     dismissTvModalPanel(false);
                     flushOrCancelTvSeek(false);
                     releasePlayer();
+                    lineIndex = targetLineIdx;
                     episodeIndex = idx;
+                    pendingResumeMs = 0L;
                     resetPerStreamFallbackFlags();
                     resolveAndPlayCurrent(0L);
                 });
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, Theme.dp(this, 38), 1f);
+                // HIG-34: 48dp minimum touch target height for mobile episode selection
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
                 if ((i - start) % cols != cols - 1) plp.rightMargin = gap;
                 row.addView(pill, plp);
             }
@@ -3845,7 +3931,7 @@ public class PlayerActivity extends AppCompatActivity {
                 if (rem != 0) {
                     for (int k = rem; k < cols; k++) {
                         View sp = new View(this);
-                        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, Theme.dp(this, 38), 1f);
+                        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
                         if (k != cols - 1) slp.rightMargin = gap;
                         row.addView(sp, slp);
                     }
@@ -3904,7 +3990,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     /** 10-foot Android TV 4-Column D-pad Grid Episode Modal (with 20-ep range tabs for long series). */
-    private void showTvEpisodeGridModal(Models.PlayLine line, View returnFocus) {
+    private void showTvEpisodeGridModal(Models.PlayLine line, int targetLineIdx, View returnFocus, boolean isCandidateSwitch) {
         flushOrCancelTvSeek(true);
         dismissTvModalPanel(false);
         modalReturnFocusView = returnFocus;
@@ -3915,7 +4001,8 @@ public class PlayerActivity extends AppCompatActivity {
         int total = line.episodes.size();
         int pageSize = 24;
         int pageCount = Math.max(1, (total + pageSize - 1) / pageSize);
-        final int[] curPage = new int[]{Math.min(pageCount - 1, episodeIndex / pageSize)};
+        int initialEpIdx = isCandidateSwitch ? 0 : episodeIndex;
+        final int[] curPage = new int[]{Math.min(pageCount - 1, Math.max(0, initialEpIdx) / pageSize)};
 
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xCC12161F);
@@ -4007,7 +4094,7 @@ public class PlayerActivity extends AppCompatActivity {
                 }
                 final int idx = i;
                 Models.EpisodeItem ep = line.episodes.get(i);
-                boolean active = (i == episodeIndex);
+                boolean active = (!isCandidateSwitch && targetLineIdx == lineIndex && i == episodeIndex);
                 TextView cell = new TextView(this);
                 cell.setId(View.generateViewId());
                 cell.setFocusable(true);
@@ -4025,7 +4112,9 @@ public class PlayerActivity extends AppCompatActivity {
                     dismissTvModalPanel(true);
                     flushOrCancelTvSeek(false);
                     releasePlayer();
+                    lineIndex = targetLineIdx;
                     episodeIndex = idx;
+                    pendingResumeMs = 0L;
                     resetPerStreamFallbackFlags();
                     resolveAndPlayCurrent(0L);
                 });
@@ -4095,6 +4184,143 @@ public class PlayerActivity extends AppCompatActivity {
         renderTvGrid[0].run();
     }
 
+    /**
+     * HIG-37: Matches the active episode on a target play line strictly:
+     * 1) Unique exact normalized title match (duplicate identical titles return -1 -> manual pick).
+     * 2) Unique exact (season, episode) match across the entire list BEFORE any unknown-season fallback.
+     * 3) Unique unambiguous unknown-season match ONLY when no conflicting known season exists (including S01 vs S02!).
+     * 4) Non-numeric distinct titles or unverified names NEVER fall back by raw index (return -1 -> manual pick from 00:00).
+     */
+    public static int findMatchingEpisodeIndex(Models.PlayLine targetLine, String currentEpName, int currentIdx) {
+        if (targetLine == null || targetLine.episodes == null || targetLine.episodes.isEmpty()) {
+            return -1;
+        }
+        String normCur = currentEpName != null ? currentEpName.trim().toLowerCase(Locale.ROOT) : "";
+        if (normCur.isEmpty()) {
+            return -1;
+        }
+        int exactTitleHit = -1;
+        int exactTitleCount = 0;
+        for (int i = 0; i < targetLine.episodes.size(); i++) {
+            String n = targetLine.episodes.get(i).name;
+            if (n != null && n.trim().toLowerCase(Locale.ROOT).equals(normCur)) {
+                exactTitleHit = i;
+                exactTitleCount++;
+            }
+        }
+        if (exactTitleCount == 1) {
+            return exactTitleHit;
+        }
+        if (exactTitleCount > 1) {
+            // Ambiguous duplicate exact titles (different URLs) -> let user pick manually!
+            return -1;
+        }
+        int[] curSE = extractSeasonAndEpisode(normCur);
+        if (curSE[1] > 0) {
+            int exactSeasonHit = -1;
+            int exactSeasonCount = 0;
+            int unknownSeasonHit = -1;
+            int unknownSeasonCount = 0;
+            // HIG-37: Collect ALL known seasons across the ENTIRE target line BEFORE filtering by
+            // episode number so S01E02 against [S02E01, 第2集, S02E03] detects the Season 2 conflict!
+            java.util.HashSet<Integer> allKnownSeasons = new java.util.HashSet<>();
+            for (int i = 0; i < targetLine.episodes.size(); i++) {
+                String n = targetLine.episodes.get(i).name;
+                if (n == null) continue;
+                int[] candSE = extractSeasonAndEpisode(n.trim().toLowerCase(Locale.ROOT));
+                if (candSE[0] > 0) {
+                    allKnownSeasons.add(candSE[0]);
+                }
+                if (candSE[1] != curSE[1]) continue;
+                if (curSE[0] > 0) {
+                    if (candSE[0] == curSE[0]) {
+                        exactSeasonHit = i;
+                        exactSeasonCount++;
+                    } else if (candSE[0] < 0) {
+                        unknownSeasonHit = i;
+                        unknownSeasonCount++;
+                    }
+                } else {
+                    if (candSE[0] > 0) {
+                        exactSeasonHit = i;
+                        exactSeasonCount++;
+                    } else {
+                        unknownSeasonHit = i;
+                        unknownSeasonCount++;
+                    }
+                }
+            }
+            if (curSE[0] > 0) {
+                if (exactSeasonCount == 1) {
+                    return exactSeasonHit;
+                }
+                if (exactSeasonCount > 1) {
+                    return -1;
+                }
+                // Reject unknown-season fallback whenever ANY conflicting known season exists in the line!
+                boolean anyOtherSeason = false;
+                for (Integer s : allKnownSeasons) {
+                    if (s != curSE[0]) {
+                        anyOtherSeason = true;
+                        break;
+                    }
+                }
+                if (!anyOtherSeason && unknownSeasonCount == 1) {
+                    return unknownSeasonHit;
+                }
+                return -1;
+            }
+            // Current episode has unknown season
+            if (allKnownSeasons.size() > 1) {
+                return -1;
+            }
+            int totalHits = exactSeasonCount + unknownSeasonCount;
+            if (totalHits == 1) {
+                return exactSeasonCount == 1 ? exactSeasonHit : unknownSeasonHit;
+            }
+            return -1;
+        }
+        // Distinct non-numeric titles must NEVER inherit playback time by raw index.
+        return -1;
+    }
+
+    /** Returns {season (-1 if unspecified), episode (-1 if unspecified)}. */
+    private static int[] extractSeasonAndEpisode(String name) {
+        if (name == null || name.isEmpty()) return new int[]{-1, -1};
+        String cleaned = name.replaceAll("\\b(480|720|1080|2160)[pi]?\\b", "")
+                .replaceAll("\\b[248]k\\b", "")
+                .replaceAll("\\bh\\.?26[45]\\b", "");
+        // Explicit S01E02 / S1E2 pattern first so season digits never get mistaken for episode number
+        java.util.regex.Matcher se = java.util.regex.Pattern
+                .compile("\\bs\\s*0*(\\d{1,2})\\s*[-_.]?\\s*e(?:p)?\\s*0*(\\d{1,4})\\b").matcher(cleaned);
+        if (se.find()) {
+            try {
+                return new int[]{Integer.parseInt(se.group(1)), Integer.parseInt(se.group(2))};
+            } catch (Throwable ignored) {
+            }
+        }
+        int season = -1;
+        java.util.regex.Matcher sm = java.util.regex.Pattern
+                .compile("(?:第\\s*0*(\\d{1,2})\\s*季|\\bs\\s*0*(\\d{1,2})\\b)").matcher(cleaned);
+        if (sm.find()) {
+            String sg = sm.group(1) != null ? sm.group(1) : sm.group(2);
+            try {
+                season = Integer.parseInt(sg);
+            } catch (Throwable ignored) {
+            }
+            cleaned = cleaned.substring(0, sm.start()) + " " + cleaned.substring(sm.end());
+        }
+        java.util.regex.Matcher em = java.util.regex.Pattern
+                .compile("(?:第\\s*0*|e(?:p)?\\s*0*|\\b0*)(\\d{1,4})(?:\\s*[集话期]|\\b)").matcher(cleaned);
+        if (em.find()) {
+            try {
+                return new int[]{season, Integer.parseInt(em.group(1))};
+            } catch (Throwable ignored) {
+            }
+        }
+        return new int[]{season, -1};
+    }
+
     private void showLinePicker(View returnFocus) {
         List<ModalChoice> items = new ArrayList<>();
         for (int i = 0; i < detail.playLines.size(); i++) {
@@ -4105,14 +4331,28 @@ public class PlayerActivity extends AppCompatActivity {
                     l.episodes.size() + " 集",
                     i == lineIndex,
                     () -> {
-                        flushOrCancelTvSeek(false);
+                        if (idx == lineIndex) return;
                         long curPos = getActivePositionMs();
-                        releasePlayer();
-                        lineIndex = idx;
-                        Models.PlayLine nextLine = detail.playLines.get(lineIndex);
-                        if (episodeIndex >= nextLine.episodes.size()) episodeIndex = 0;
-                        resetPerStreamFallbackFlags();
-                        resolveAndPlayCurrent(curPos);
+                        String prevEpName = (detail != null && lineIndex < detail.playLines.size()
+                                && episodeIndex < detail.playLines.get(lineIndex).episodes.size())
+                                ? detail.playLines.get(lineIndex).episodes.get(episodeIndex).name
+                                : "";
+                        Models.PlayLine nextLine = detail.playLines.get(idx);
+                        int matchedIdx = findMatchingEpisodeIndex(nextLine, prevEpName, episodeIndex);
+                        if (matchedIdx >= 0) {
+                            flushOrCancelTvSeek(false);
+                            releasePlayer();
+                            lineIndex = idx;
+                            episodeIndex = matchedIdx;
+                            resetPerStreamFallbackFlags();
+                            resolveAndPlayCurrent(curPos);
+                        } else {
+                            // R2-HIG-04 + HIG-37: Keep current player & playback intact while offering candidate line's picker;
+                            // canceling leaves original playback untouched!
+                            Toast.makeText(this, "新线路未找到「" + prevEpName + "」，请选择剧集从头播放（取消则继续当前播放）", Toast.LENGTH_LONG).show();
+                            setOsdVisible(true);
+                            showEpisodePickerForLine(idx, epPickerBtn != null ? epPickerBtn : playPauseBtn, true);
+                        }
                     }));
         }
         showChoicePanel("切换线路", detail.playLines.size() + " 条", items, returnFocus);
@@ -5107,17 +5347,12 @@ public class PlayerActivity extends AppCompatActivity {
             showTvQuickMenu();
             return true;
         } else if (keyCode == KeyEvent.KEYCODE_BACK) {
+            // HIG-36: One layer per Back; exit cleanly when no overlay is open
             if (osdVisible) {
                 setOsdVisible(false);
                 return true;
             }
-            long now = System.currentTimeMillis();
-            if (now - lastBackPressAt < 2000L) {
-                finishWithOptionalHandoff();
-            } else {
-                lastBackPressAt = now;
-                Toast.makeText(this, "再按一次返回退出播放", Toast.LENGTH_SHORT).show();
-            }
+            finishWithOptionalHandoff();
             return true;
         }
         return super.onKeyDown(keyCode, event);
@@ -5170,6 +5405,7 @@ public class PlayerActivity extends AppCompatActivity {
                     .withEndAction(() -> osdRoot.setVisibility(View.GONE)).start();
             handler.removeCallbacks(hideOsdTask);
         }
+        updateSubtitleAndDanmakuBounds();
     }
 
     private void scheduleHideOsd() {

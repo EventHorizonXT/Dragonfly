@@ -10,8 +10,8 @@ set -euo pipefail
 #   6. Dragonfly-TV-${VER}-android-universal.apk (Android TV 4.4-15 API 19+, arm64-v8a + armeabi-v7a)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VER="${1:-v26.12.25}"
-VER_CODE="${2:-2612251}"
+VER="${1:-v26.12.28}"
+VER_CODE="${2:-2612281}"
 TARGET="${3:-all}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist/native-jar}"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"

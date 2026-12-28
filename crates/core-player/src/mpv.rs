@@ -529,6 +529,26 @@ impl Drop for MpvPlayerBackend {
     }
 }
 
+/// R10-HIG-01 + R12-HIG-01/02: Resolves the effective URL passed to libmpv.
+/// ONLY non-loopback HTTP/HTTPS streams carrying custom headers are registered with
+/// `LocalMediaProxy`; arbitrary malformed/Unicode inputs, non-HTTP protocols (`rtsp://`,
+/// `rtmp://`, `udp://`, `mms://`, `file://`, etc.), and ALL loopback HTTP/HTTPS URLs
+/// (HTTP/HTTPS, any case, IPv4/IPv6/localhost, with or without port) bypass the HTTP proxy.
+fn resolve_mpv_effective_url_with<F>(stream: &PlayableStream, register_http_proxy: F) -> String
+where
+    F: FnOnce(&str, std::collections::HashMap<String, String>, bool) -> String,
+{
+    let url = stream.url.trim();
+    if !stream.headers.is_empty()
+        && crate::proxy::is_http_or_https_url(url)
+        && !crate::proxy::is_loopback_http_url(url)
+    {
+        register_http_proxy(url, stream.headers.clone(), stream.is_live)
+    } else {
+        url.to_string()
+    }
+}
+
 impl PlayerBackend for MpvPlayerBackend {
     fn load(&mut self, stream: &PlayableStream, start_pos_ms: u64) -> Result<(), AppError> {
         let url = stream.url.trim();
@@ -536,17 +556,16 @@ impl PlayerBackend for MpvPlayerBackend {
             return Err(AppError::Player("Cannot load empty stream URL".into()));
         }
 
-        // Route streams carrying custom headers through LocalMediaProxy if running, so headers
-        // with commas (Cookie/User-Agent) AND fake-PNG TS unwrapping work 100% reliably!
-        let effective_url = if !stream.headers.is_empty() && !url.starts_with("http://127.0.0.1:") {
+        // Route ONLY HTTP/HTTPS streams carrying custom headers through LocalMediaProxy if running,
+        // so headers with commas (Cookie/User-Agent) AND fake-PNG TS unwrapping work reliably while
+        // non-HTTP protocols (`rtsp://`, `rtmp://`, `udp://`, etc.) always pass natively to libmpv!
+        let effective_url = resolve_mpv_effective_url_with(stream, |u, headers, is_live| {
             if let Some(proxy) = crate::LocalMediaProxy::global_if_started() {
-                proxy.register_stream(url, stream.headers.clone(), stream.is_live)
+                proxy.register_stream(u, headers, is_live)
             } else {
-                url.to_string()
+                u.to_string()
             }
-        } else {
-            url.to_string()
-        };
+        });
 
         let ctx = self
             .ctx
@@ -652,12 +671,9 @@ impl PlayerBackend for MpvPlayerBackend {
             .lock()
             .map_err(|_| AppError::Player("libmpv mutex poisoned".into()))?;
         let secs = format!("{:.3}", pos_ms as f64 / 1000.0);
-        if let Err(err) = ctx.command(&["seek", &secs, "absolute"]) {
-            debug!(target: "core_player", pos_ms, error = %err, "libmpv seek deferred/failed");
-            if matches!(self.state(), PlayerState::Playing | PlayerState::Paused) {
-                let _ = ctx.set_property("start", &format!("+{secs}"));
-            }
-        }
+        // R10-HIG-08: Never swallow libmpv seek failures or persist an unconfirmed deferred `start`
+        // seek as an arrived position — only update `last_position_ms` once libmpv confirms `seek`.
+        ctx.command(&["seek", &secs, "absolute"])?;
         self.last_position_ms = pos_ms;
         Ok(())
     }
@@ -726,6 +742,30 @@ impl PlayerBackend for MpvPlayerBackend {
         Ok(())
     }
 
+    fn live_position_ms(&mut self) -> Option<u64> {
+        let val = self.get_property("time-pos")?;
+        let secs = val.parse::<f64>().ok()?;
+        if secs.is_finite() && secs >= 0.0 {
+            let ms = (secs * 1000.0) as u64;
+            self.last_position_ms = ms;
+            Some(ms)
+        } else {
+            None
+        }
+    }
+
+    fn live_duration_ms(&mut self) -> Option<u64> {
+        let val = self.get_property("duration")?;
+        let secs = val.parse::<f64>().ok()?;
+        if secs.is_finite() && secs >= 0.0 {
+            let ms = (secs * 1000.0) as u64;
+            self.last_duration_ms = ms;
+            Some(ms)
+        } else {
+            None
+        }
+    }
+
     fn state(&self) -> PlayerState {
         self.shared_state
             .lock()
@@ -747,6 +787,10 @@ pub struct HeadlessPlayerBackend {
     pub state: PlayerState,
     pub load_history: Vec<(String, u64)>,
     pub fail_next_loads: usize,
+    pub fail_next_pause: bool,
+    pub fail_next_seek: bool,
+    pub simulated_live_position_ms: Option<u64>,
+    pub simulated_live_duration_ms: Option<u64>,
 }
 
 impl HeadlessPlayerBackend {
@@ -762,6 +806,10 @@ impl HeadlessPlayerBackend {
             state: PlayerState::Idle,
             load_history: Vec::new(),
             fail_next_loads: 0,
+            fail_next_pause: false,
+            fail_next_seek: false,
+            simulated_live_position_ms: None,
+            simulated_live_duration_ms: None,
         }
     }
 }
@@ -789,12 +837,23 @@ impl PlayerBackend for HeadlessPlayerBackend {
     }
 
     fn pause(&mut self) -> Result<(), AppError> {
+        if self.fail_next_pause {
+            self.fail_next_pause = false;
+            return Err(AppError::Player("Simulated pause failure".into()));
+        }
         self.state = PlayerState::Paused;
         Ok(())
     }
 
     fn seek(&mut self, pos_ms: u64) -> Result<(), AppError> {
+        if self.fail_next_seek {
+            self.fail_next_seek = false;
+            return Err(AppError::Player("Simulated seek failure".into()));
+        }
         self.position_ms = pos_ms;
+        if self.simulated_live_position_ms.is_some() {
+            self.simulated_live_position_ms = Some(pos_ms);
+        }
         Ok(())
     }
 
@@ -824,6 +883,14 @@ impl PlayerBackend for HeadlessPlayerBackend {
     fn set_muted(&mut self, muted: bool) -> Result<(), AppError> {
         self.muted = muted;
         Ok(())
+    }
+
+    fn live_position_ms(&mut self) -> Option<u64> {
+        self.simulated_live_position_ms
+    }
+
+    fn live_duration_ms(&mut self) -> Option<u64> {
+        self.simulated_live_duration_ms
     }
 
     fn state(&self) -> PlayerState {
@@ -931,6 +998,20 @@ impl PlayerBackend for DesktopPlayerBackend {
         }
     }
 
+    fn live_position_ms(&mut self) -> Option<u64> {
+        match self {
+            Self::Mpv(b) => b.live_position_ms(),
+            Self::Headless(b) => b.live_position_ms(),
+        }
+    }
+
+    fn live_duration_ms(&mut self) -> Option<u64> {
+        match self {
+            Self::Mpv(b) => b.live_duration_ms(),
+            Self::Headless(b) => b.live_duration_ms(),
+        }
+    }
+
     fn state(&self) -> PlayerState {
         match self {
             Self::Mpv(b) => b.state(),
@@ -941,4 +1022,137 @@ impl PlayerBackend for DesktopPlayerBackend {
 
 fn to_cstr(s: &str) -> Result<CString, AppError> {
     CString::new(s).map_err(|_| AppError::Player(format!("String contains interior NUL byte: {s}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn r10_hig_01_mpv_and_proxy_bypass_non_http_protocols_even_with_headers() {
+        let proxy = crate::LocalMediaProxy::start().await.expect("start proxy");
+        let port = proxy.port();
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), "VLC/3.0".to_string());
+        headers.insert("Referer".to_string(), "https://iptv.example.com/".to_string());
+        headers.insert("Cookie".to_string(), "sid=abc".to_string());
+
+        let proxy_calls = AtomicUsize::new(0);
+        // R10-HIG-01 + R12-HIG-01 (multibyte Unicode/emoji/malformed) + R12-HIG-02 (all loopback variants)
+        let bypass_urls = vec![
+            // Non-HTTP protocols
+            "rtsp://10.0.0.5:554/live/ch1".to_string(),
+            "rtmp://10.0.0.5:1935/live/ch2".to_string(),
+            "RTSP://10.0.0.5:554/live/upper".to_string(),
+            "RTMP://10.0.0.5:1935/live/upper".to_string(),
+            "udp://239.0.0.1:1234".to_string(),
+            "mms://10.0.0.5/live".to_string(),
+            "file:///tmp/movie.mp4".to_string(),
+            // R12-HIG-01: Multibyte UTF-8 / emoji / whitespace / malformed strings must NEVER panic!
+            "😀😀http://cdn.example/live".to_string(),
+            "中文协议头://example.com/a".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+            "http://".to_string(),
+            "https://".to_string(),
+            "javascript:alert(1)".to_string(),
+            // R12-HIG-02: Self-proxy & loopback variants (HTTP/HTTPS, uppercase, IPv4/IPv6/localhost, with & without port)
+            format!("http://127.0.0.1:{port}/stream/s1/playlist.m3u8"),
+            format!("HTTP://127.0.0.1:{port}/stream/s2/playlist.m3u8"),
+            format!("https://127.0.0.1:{port}/stream/s3/playlist.m3u8"),
+            format!("HTTPS://127.0.0.1:{port}/stream/s4/playlist.m3u8"),
+            format!("http://[::1]:{port}/stream/s5/playlist.m3u8"),
+            format!("HTTP://[::1]:{port}/stream/s6/playlist.m3u8"),
+            format!("https://[::1]:{port}/stream/s7/playlist.m3u8"),
+            format!("http://localhost:{port}/stream/s8/playlist.m3u8"),
+            format!("HTTPS://LOCALHOST:{port}/stream/s9/playlist.m3u8"),
+            format!("http://[::ffff:127.0.0.1]:{port}/stream/s10/playlist.m3u8"),
+            "https://127.0.0.1/stream/x".to_string(),
+            "HTTPS://127.0.0.1:8443/stream/x".to_string(),
+            "https://[::1]/stream/x".to_string(),
+            "HTTPS://[::1]:8443/stream/x".to_string(),
+            "https://localhost/stream/x".to_string(),
+            "HTTPS://LOCALHOST:8443/stream/x".to_string(),
+            "http://127.0.0.1/stream/x".to_string(),
+            "HTTP://127.0.0.2/stream/x".to_string(),
+            "http://[::1]/stream/x".to_string(),
+            "http://localhost/stream/x".to_string(),
+            "http://sub.localhost/stream/x".to_string(),
+            "http://127.0.0.1:19999/stream/other".to_string(),
+            "HTTP://[::1]:19999/stream/other".to_string(),
+        ];
+
+        for raw in &bypass_urls {
+            let stream = PlayableStream {
+                url: raw.clone(),
+                headers: headers.clone(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: true,
+            };
+            let effective = resolve_mpv_effective_url_with(&stream, |u, h, live| {
+                proxy_calls.fetch_add(1, Ordering::SeqCst);
+                proxy.register_stream(u, h, live)
+            });
+            assert_eq!(
+                effective,
+                raw.trim(),
+                "R10-HIG-01/R12-HIG-01/02: mpv must bypass proxy cleanly without panic for: {raw}"
+            );
+            // Direct LocalMediaProxy::register_stream defense-in-depth (excludes explicit non-self plain-HTTP ports like :19999)
+            let is_explicit_non_self_http = crate::proxy::parse_http_or_https_url(raw)
+                .is_some_and(|u| {
+                    crate::proxy::is_loopback_url_host(&u)
+                        && u.scheme() == "http"
+                        && u.port().is_some()
+                        && u.port() != Some(port)
+                });
+            if !is_explicit_non_self_http {
+                let count_before = proxy.registered_stream_count();
+                let direct = proxy.register_stream(raw, headers.clone(), true);
+                assert_eq!(
+                    direct,
+                    raw.trim(),
+                    "R12-HIG-01/02: LocalMediaProxy::register_stream must bypass: {raw}"
+                );
+                assert_eq!(
+                    proxy.registered_stream_count(),
+                    count_before,
+                    "R12-HIG-02: bypassed URL must NOT allocate a proxy token: {raw}"
+                );
+            }
+        }
+        assert_eq!(
+            proxy_calls.load(Ordering::SeqCst),
+            0,
+            "R10-HIG-01/R12-HIG-02: mpv register_stream must NEVER be called for non-HTTP/invalid/loopback URLs"
+        );
+        assert_eq!(
+            proxy.registered_stream_count(),
+            0,
+            "R12-HIG-02: zero proxy tokens should be allocated across all bypassed cases"
+        );
+
+        // Positive control: External HTTP/HTTPS stream carrying headers DOES route through LocalMediaProxy!
+        let http_stream = PlayableStream {
+            url: "https://cdn.example.com/live/ch1.m3u8".to_string(),
+            headers,
+            subtitles: Vec::new(),
+            danmaku: Vec::new(),
+            is_live: true,
+        };
+        let proxied = resolve_mpv_effective_url_with(&http_stream, |u, h, live| {
+            proxy_calls.fetch_add(1, Ordering::SeqCst);
+            proxy.register_stream(u, h, live)
+        });
+        assert_eq!(proxy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.registered_stream_count(), 1);
+        assert!(
+            proxied.starts_with(&proxy.base_url()),
+            "HTTP/HTTPS stream with headers must route via LocalMediaProxy, got {proxied}"
+        );
+    }
 }

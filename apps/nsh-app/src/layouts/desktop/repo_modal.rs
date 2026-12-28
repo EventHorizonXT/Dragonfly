@@ -30,9 +30,9 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
         let inner_r = inner_radius(modal_r, 12.0); // 12
 
         let close_modal = move || {
-            store.app_push_modal_open.set(false);
-            store.app_push_consent_given.set(false);
-            store.app_push_error.set(None);
+            if store.app_push_modal_open.get_untracked() {
+                store.close_app_push_modal();
+            }
             store.repo_modal_error.set(None);
             store.editing_repo_id.set(None);
             store.repo_modal_open.set(false);
@@ -116,9 +116,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                             .cursor_pointer()
                             .on_press(move || {
                                 if store.app_push_modal_open.get_untracked() {
-                                    store.app_push_modal_open.set(false);
-                                    store.app_push_consent_given.set(false);
-                                    store.app_push_error.set(None);
+                                    store.close_app_push_modal();
                                 } else {
                                     store.repo_modal_error.set(None);
                                     store.editing_repo_id.set(None);
@@ -224,7 +222,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                                 .text_xs()
                                                 .line_height(px(18.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(move || theme().destructive),
+                                                .text_color(AdaptiveColor::rgb(0x991b1b, 0xfca5a5)),
                                         ),
                                 )
                             }))
@@ -422,6 +420,7 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                         )
                                         .children(saved.into_iter().map(move |repo| {
                                             let repo_id = repo.id.clone();
+                                            let repo_name_del = repo.name.clone();
                                             let repo_for_edit = repo.clone();
                                             let id_switch = repo_id.clone();
                                             let id_refresh = repo_id.clone();
@@ -610,9 +609,14 @@ pub fn repo_config_modal(store: AppStore) -> impl IntoElement {
                                                                 .justify_center()
                                                                 .cursor_pointer()
                                                                 .on_press(move || {
-                                                                    store.delete_saved_repo(
-                                                                        id_delete.clone(),
-                                                                    )
+                                                                    // HIG-02: Confirm repo deletion with impact disclosure
+                                                                    store
+                                                                        .confirm_delete_repo
+                                                                        .set(Some((
+                                                                            id_delete.clone(),
+                                                                            repo_name_del.clone(),
+                                                                            is_active,
+                                                                        )));
                                                                 })
                                                                 .child(app_icon(
                                                                     AppIcon::Shared(TvIcon::Trash),
@@ -701,7 +705,7 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                     text(err)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().destructive),
+                        .text_color(AdaptiveColor::rgb(0x991b1b, 0xfca5a5)),
                 )
         }))
         .child(loopback_note.then(|| {
@@ -766,7 +770,11 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                                 .flex_wrap()
                                 .gap(px(8.0))
                                 .child(url_opt.map(|copy_url| {
+                                    // HIG-67: Await clipboard result and show inline button feedback inside repo modal
+                                    let copy_label = signal("复制地址".to_string());
+                                    let copy_nonce = signal(0u64);
                                     button()
+                                        .test_id("desktop-push-copy")
                                         .h(px(36.0))
                                         .px_3()
                                         .flex_shrink_0()
@@ -782,10 +790,36 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                                         .cursor_pointer()
                                         .on_press(move || {
                                             let text_to_copy = copy_url.clone();
+                                            let tok = copy_nonce.get_untracked().wrapping_add(1);
+                                            copy_nonce.set(tok);
+                                            copy_label.set("复制中...".to_string());
                                             spawn(async move {
-                                                let _ = set_clipboard_text(text_to_copy).await;
+                                                let msg = match set_clipboard_text(text_to_copy)
+                                                    .await
+                                                {
+                                                    nsh_core::element::ClipboardWrite::Written => {
+                                                        "已复制".to_string()
+                                                    }
+                                                    nsh_core::element::ClipboardWrite::Requested => {
+                                                        "已请求复制".to_string()
+                                                    }
+                                                    nsh_core::element::ClipboardWrite::Failed => {
+                                                        "复制失败，请手动复制".to_string()
+                                                    }
+                                                };
+                                                if copy_nonce.get_untracked() == tok {
+                                                    copy_label.set(msg);
+                                                    set_timeout(
+                                                        std::time::Duration::from_millis(2600),
+                                                        move || {
+                                                            if copy_nonce.get_untracked() == tok {
+                                                                copy_label
+                                                                    .set("复制地址".to_string());
+                                                            }
+                                                        },
+                                                    );
+                                                }
                                             });
-                                            store.show_toast("已复制局域网推送地址");
                                         })
                                         .child(app_icon(
                                             AppIcon::Copy,
@@ -793,7 +827,7 @@ fn lan_push_body(store: AppStore, inner_r: f32, is_dark: bool) -> impl IntoEleme
                                             IconColors::fg(is_dark),
                                         ))
                                         .child(
-                                            text("复制地址")
+                                            text(move || copy_label.get())
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .number_of_lines(1)

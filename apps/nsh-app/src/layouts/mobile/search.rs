@@ -9,9 +9,7 @@ use nsh_core::prelude::*;
 
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{friendly_site, icon_empty_box, media_poster_card_with_menu};
-use crate::design::{
-    GlassConfig, GlassKind, Radius, apply_liquid_glass, hit_slop_touch, is_store_dark,
-};
+use crate::design::{GlassConfig, GlassKind, Radius, apply_liquid_glass, is_store_dark};
 use crate::layouts::mobile::is_ipad_top_tabs_layout;
 use crate::router::Route;
 use crate::state::AppStore;
@@ -90,17 +88,29 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                         button()
                             .test_id("mobile-btn-clear-search")
                             .accessibility_label("清除搜索内容")
-                            .hit_slop(hit_slop_touch())
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .w(px(44.0))
+                            .h(px(44.0))
                             .flex_shrink_0()
                             .rounded(px(Radius::PILL))
-                            .bg(move || theme().secondary)
+                            .bg(AdaptiveColor::TRANSPARENT)
                             .items_center()
                             .justify_center()
                             .active(|s| s.scale(0.90))
                             .on_press(move || store.clear_search_input())
-                            .child(app_icon(AppIcon::Close, 12.0, IconColors::muted(is_dark))),
+                            .child(
+                                view()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(Radius::PILL))
+                                    .bg(move || theme().secondary)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(app_icon(
+                                        AppIcon::Close,
+                                        12.0,
+                                        IconColors::muted(is_dark),
+                                    )),
+                            ),
                     )
                 }))
                 .child(
@@ -295,8 +305,8 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                                         button()
                                             .test_id("mobile-search-open-bridge")
                                             .self_start()
-                                            .h(px(34.0))
-                                            .px_3()
+                                            .h(px(44.0))
+                                            .px_4()
                                             .rounded(px(Radius::PILL))
                                             .bg(move || theme().accent)
                                             .border_1()
@@ -332,6 +342,10 @@ pub fn mobile_search_view(store: AppStore) -> impl IntoElement {
                                             .child(
                                                 button()
                                                     .test_id("mobile-search-clear-recent")
+                                                    .min_h(px(44.0))
+                                                    .px_2()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .on_press(move || {
                                                         store.clear_app_recent_searches();
                                                     })
@@ -422,8 +436,8 @@ fn keyword_pill<L: IntoReactive<SharedString>, F: Fn() + 'static>(
 ) -> impl IntoElement + use<L, F> {
     button()
         .test_id(tid)
-        .min_h(px(36.0))
-        .px_3()
+        .min_h(px(44.0))
+        .px_4()
         .flex_shrink_0()
         .overflow_hidden()
         .rounded(px(Radius::PILL))
@@ -448,9 +462,11 @@ fn filter_pill<L: IntoReactive<SharedString>, F: Fn() + 'static>(
     on_press: F,
 ) -> impl IntoElement + use<L, F> {
     button()
-        .h(px(32.0))
+        .selected(selected)
+        .min_w(px(44.0))
+        .h(px(44.0))
         .max_w(px(180.0))
-        .px_3()
+        .px_4()
         .flex_shrink_0()
         .overflow_hidden()
         .rounded(px(Radius::PILL))

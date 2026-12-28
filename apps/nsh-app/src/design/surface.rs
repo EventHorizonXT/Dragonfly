@@ -35,11 +35,23 @@ pub enum GlassKind {
 /// Computes the adaptive surface fill for a glass element under the active `GlassConfig`.
 pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
     let cfg = cfg.clamped();
+    // HIG-27: MediaGlass floats over video with crisp white transport controls, so it ALWAYS uses
+    // a dedicated dark cinema backing in BOTH Light and Dark appearances (including Reduce Transparency).
+    if matches!(kind, GlassKind::MediaGlass) {
+        if cfg.reduce_transparency {
+            return AdaptiveColor::rgb(0x141926, 0x141926);
+        }
+        let scale = 0.45 + 0.55 * cfg.intensity;
+        let alpha = (0.62 * scale).clamp(0.48, 0.92);
+        let dark_media = rgb(0x0c111d).to_hsla().alpha(alpha);
+        return AdaptiveColor::new(dark_media, dark_media);
+    }
     if cfg.reduce_transparency {
         return match kind {
             GlassKind::Sidebar => theme().sidebar,
             GlassKind::Modal => theme().popover,
-            GlassKind::Toast | GlassKind::Hud | GlassKind::MediaGlass => surface_elevated(),
+            GlassKind::Toast | GlassKind::Hud => surface_elevated(),
+            GlassKind::MediaGlass => AdaptiveColor::rgb(0x141926, 0x141926),
             GlassKind::Badge => theme().card,
             GlassKind::Chrome | GlassKind::Panel => theme().card,
         };
@@ -87,6 +99,10 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
 
 /// Computes the crisp rim border color for a glass element.
 pub fn glass_border(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
+    if matches!(kind, GlassKind::MediaGlass) {
+        let rim = Hsla::from(Rgba::from(Color::rgba(0xff, 0xff, 0xff, if cfg.reduce_transparency { 0x48 } else { 0x3d })));
+        return AdaptiveColor::new(rim, rim);
+    }
     if cfg.reduce_transparency {
         return match kind {
             GlassKind::Sidebar => theme().sidebar_border,
@@ -287,7 +303,8 @@ pub fn apply_flat_tv_surface<E: Styled>(el: E, focused: bool) -> E {
         .shadow_none();
 
     let ease = crate::design::tokens::Motion::EASE_OUT_STRONG;
-    let dur = crate::design::tokens::Motion::DUR_FAST;
+    let dur = crate::design::tokens::Motion::dur(crate::design::tokens::Motion::DUR_FAST);
+    let focus_scale = if reduce_motion() { 1.0 } else { 1.06 };
     if focused {
         base.outline(px(2.5))
             .outline_color(move || theme().primary)
@@ -295,7 +312,7 @@ pub fn apply_flat_tv_surface<E: Styled>(el: E, focused: bool) -> E {
             .transition_transform()
             .duration(dur)
             .ease_bezier(ease.0, ease.1, ease.2, ease.3)
-            .scale(1.06)
+            .scale(focus_scale)
     } else {
         base.transition_transform()
             .duration(dur)

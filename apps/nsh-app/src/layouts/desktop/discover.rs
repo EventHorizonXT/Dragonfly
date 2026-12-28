@@ -189,7 +189,7 @@ fn site_strip(store: AppStore, is_dark: bool) -> impl IntoElement {
                                 .hover(|s| s.bg(move || theme().secondary))
                                 .cursor_pointer()
                                 .transition_colors()
-                                .duration(Motion::DUR_FAST)
+                                .duration(Motion::dur(Motion::DUR_FAST))
                                 .on_press(move || store.select_site(key.clone()))
                                 .child(is_active.then(|| {
                                     view().flex_shrink_0().child(app_icon(
@@ -370,7 +370,6 @@ fn hero_spotlight(store: AppStore, content_w: f32, is_dark: bool) -> impl IntoEl
                                             store.quick_play_vod(
                                                 sk_play.clone(),
                                                 vid_play.clone(),
-                                                None,
                                             );
                                         })
                                         .child(app_icon(
@@ -476,7 +475,6 @@ fn continue_watching_row(store: AppStore, is_dark: bool) -> impl IntoElement {
                                     let vid = hist.vod_id.clone();
                                     let sk_play = hist.site_key.clone();
                                     let vid_play = hist.vod_id.clone();
-                                    let ep_idx = hist.episode_index.max(0) as usize;
                                     let pos = hist.position_ms.max(0) as u64;
                                     let dur = hist.duration_ms.max(0) as u64;
                                     let pct = if dur > 0 {
@@ -585,10 +583,11 @@ fn continue_watching_row(store: AppStore, is_dark: bool) -> impl IntoElement {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .on_press(move || {
+                                                    // R6-HIG-09 + R7-HIG-01: Pure resume intent resolved
+                                                    // strictly via `resolve_detail_resume_target`!
                                                     store.quick_play_vod(
                                                         sk_play.clone(),
                                                         vid_play.clone(),
-                                                        Some(ep_idx),
                                                     );
                                                 })
                                                 .child(app_icon(
@@ -698,7 +697,7 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
         let card_w = ((content_w - gap_x * (cols as f32 - 1.0)) / cols as f32).floor();
 
         if items.is_empty() {
-            if store.loading.get() {
+            if store.discover_loading.get() || store.loading.get() {
                 let reduced = reduce_motion();
                 return Some(
                     view()
@@ -729,6 +728,8 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                 );
             }
             let no_runnable_site = store.active_site_key.with(Option::is_none);
+            let load_err = store.discover_load_error.get();
+            let has_load_err = load_err.is_some();
             return Some(
                 view()
                     .py_8()
@@ -741,9 +742,11 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                     .border_color(move || theme().border)
                     .child(
                         text(if no_runnable_site {
-                            "当前订阅仓不包含可直接运行的 CMS / QuickJS / T4 点播源（可能均为安卓 JAR 源或纯直播源）"
+                            "当前订阅仓不包含可直接运行的 CMS / QuickJS / T4 点播源（可能均为安卓 JAR 源或纯直播源）".to_string()
+                        } else if let Some(err) = load_err.clone() {
+                            format!("片单加载失败：{err}")
                         } else {
-                            "当前分类暂无影片"
+                            "当前分类暂无影片".to_string()
                         })
                         .text_sm()
                         .text_color(move || theme().muted_foreground),
@@ -772,6 +775,11 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                                     )
                             } else {
                                 button()
+                                    .test_id(if has_load_err {
+                                        "desktop-discover-retry-load"
+                                    } else {
+                                        "desktop-discover-back-all"
+                                    })
                                     .h(px(36.0))
                                     .px_4()
                                     .flex_shrink_0()
@@ -781,15 +789,54 @@ fn poster_wall(store: AppStore, content_w: f32) -> impl IntoElement {
                                     .bg(move || theme().secondary)
                                     .border_1()
                                     .border_color(move || theme().border)
-                                    .on_press(move || store.select_category(None))
+                                    .on_press(move || {
+                                        if has_load_err {
+                                            // R2-HIG-14: Retry the exact failed category & site instead of wiping category to home
+                                            store.retry_discover_load();
+                                        } else {
+                                            store.select_category(None);
+                                        }
+                                    })
                                     .child(
-                                        text("返回全部推荐")
+                                        text(if has_load_err {
+                                            "重新加载"
+                                        } else {
+                                            "返回全部推荐"
+                                        })
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .number_of_lines(1)
                                             .text_color(move || theme().secondary_foreground),
                                     )
                             })
+                            .child(
+                                (has_load_err
+                                    && (store.active_category_id.with(Option::is_some)
+                                        || store.failed_discover_category.with(Option::is_some)))
+                                    .then(|| {
+                                        button()
+                                            .test_id("desktop-discover-back-all")
+                                            .h(px(36.0))
+                                            .px_4()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(Radius::CONTROL))
+                                            .bg(move || theme().secondary)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .on_press(move || store.select_category(None))
+                                            .child(
+                                                text("全部推荐")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .number_of_lines(1)
+                                                    .text_color(move || {
+                                                        theme().secondary_foreground
+                                                    }),
+                                            )
+                                    }),
+                            )
                             .child(no_runnable_site.then(|| {
                                 button()
                                     .h(px(36.0))

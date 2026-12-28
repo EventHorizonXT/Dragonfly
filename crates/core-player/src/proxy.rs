@@ -31,6 +31,51 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use url::Url;
 
+/// R10-HIG-01 + R12-HIG-01: Safely parses an HTTP/HTTPS URL via `url::Url::parse` (never
+/// byte-slicing arbitrary UTF-8 strings) and requires a non-empty host.
+pub fn parse_http_or_https_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some() {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// R10-HIG-01 + R12-HIG-01: Returns `true` iff `raw` is a syntactically valid `http://` or
+/// `https://` URL (case-insensitive scheme, panic-free on arbitrary Unicode / malformed input).
+pub fn is_http_or_https_url(raw: &str) -> bool {
+    parse_http_or_https_url(raw).is_some()
+}
+
+/// R12-HIG-02: Returns `true` iff `parsed` targets a loopback host:
+/// - IPv4 loopback (`127.0.0.0/8`, including shorthand forms canonicalized by `url::Url`),
+/// - IPv6 loopback (`[::1]`) or IPv4-mapped loopback (`[::ffff:127.0.0.0/8]`),
+/// - `localhost` or `*.localhost` (ASCII case-insensitive, optional trailing dot).
+pub fn is_loopback_url_host(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback())
+        }
+        Some(url::Host::Domain(dom)) => {
+            let stripped = dom.trim_end_matches('.');
+            stripped.eq_ignore_ascii_case("localhost")
+                || stripped.to_ascii_lowercase().ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// R12-HIG-02: Returns `true` iff `raw` is a valid HTTP/HTTPS URL targeting any loopback host
+/// (HTTP or HTTPS, any scheme case, IPv4/IPv6/localhost, with or without explicit port).
+pub fn is_loopback_http_url(raw: &str) -> bool {
+    parse_http_or_https_url(raw).is_some_and(|u| is_loopback_url_host(&u))
+}
+
 const DEFAULT_MEDIA_UA: &str = "okhttp/3.15";
 const BROWSER_IMG_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const MAX_REGISTERED_STREAMS: usize = 128;
@@ -59,6 +104,10 @@ struct RegisteredStream {
     headers: HashMap<String, String>,
     is_live: bool,
     detected_kind: Option<DetectedStreamKind>,
+    /// R8-HIG-04: When set (`scheme://host:port`), this stream targets a paired Android LAN bridge
+    /// `/proxy` endpoint and MUST bypass repository `hosts` overrides and block cross-authority
+    /// redirects carrying playback tickets (`pt`).
+    pinned_authority: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,9 +165,13 @@ struct ProxyState {
     image_header_order: RwLock<VecDeque<String>>,
     cloud_files: RwLock<HashMap<String, String>>,
     live_hls: AsyncMutex<HashMap<String, LiveHlsSession>>,
+    expired_tokens: RwLock<HashSet<String>>,
+    ticket_expired_tx: tokio::sync::broadcast::Sender<String>,
     client: reqwest::Client,
     insecure_client: reqwest::Client,
     local_client: reqwest::Client,
+    pinned_client: reqwest::Client,
+    pinned_local_client: reqwest::Client,
 }
 
 /// Handle to the running local loopback HTTP media & poster proxy.
@@ -181,7 +234,25 @@ impl LocalMediaProxy {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(|e| format!("build proxy local client failed: {e}"))?;
+        let pinned_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("build proxy pinned client failed: {e}"))?;
+        let pinned_local_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(24)
+            .tcp_nodelay(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("build proxy pinned local client failed: {e}"))?;
 
+        let (ticket_expired_tx, _) = tokio::sync::broadcast::channel(32);
         let state = Arc::new(ProxyState {
             port,
             next_token: AtomicU64::new(1),
@@ -195,9 +266,13 @@ impl LocalMediaProxy {
             image_header_order: RwLock::new(VecDeque::new()),
             cloud_files: RwLock::new(HashMap::new()),
             live_hls: AsyncMutex::new(HashMap::new()),
+            expired_tokens: RwLock::new(HashSet::new()),
+            ticket_expired_tx,
             client,
             insecure_client,
             local_client,
+            pinned_client,
+            pinned_local_client,
         });
 
         let accept_state = Arc::clone(&state);
@@ -226,6 +301,18 @@ impl LocalMediaProxy {
         format!("http://127.0.0.1:{}", self.state.port)
     }
 
+    /// Returns the number of currently registered streams in the proxy table.
+    pub fn registered_stream_count(&self) -> usize {
+        self.state.streams.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// R12-HIG-02: Returns `true` iff `parsed` targets this exact `LocalMediaProxy` instance
+    /// across any loopback host spelling (`127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.0/8]`,
+    /// `localhost`, `*.localhost`) and either `http` or `https` scheme matching `self.state.port`.
+    pub fn is_self_proxy_url(&self, parsed: &url::Url) -> bool {
+        is_loopback_url_host(parsed) && parsed.port_or_known_default() == Some(self.state.port)
+    }
+
     /// Registers a media stream (with optional HTTP headers & live flag) and returns a
     /// localhost proxy URL ready for `AVPlayer` / `MediaFoundation` / `ExoPlayer` / `libmpv`.
     pub fn register_stream(
@@ -234,11 +321,37 @@ impl LocalMediaProxy {
         headers: HashMap<String, String>,
         is_live: bool,
     ) -> String {
+        self.register_stream_with_bridge(url, headers, is_live, None)
+    }
+
+    /// R8-HIG-04 + R8-HIG-05: Registers a media stream with an optional pinned paired-bridge
+    /// authority (`scheme://host:port`). Pinned streams bypass repository `hosts` overrides,
+    /// block cross-authority redirects carrying playback tickets (`pt`), and surface expired
+    /// bridge tickets (`401 X-Dragonfly-Ticket-Expired: 1`) for bounded 1-shot re-resolution.
+    pub fn register_stream_with_bridge(
+        &self,
+        url: &str,
+        mut headers: HashMap<String, String>,
+        is_live: bool,
+        pinned_bridge_authority: Option<String>,
+    ) -> String {
+        // R5-HIG-01 (P0): Never store or forward LAN bridge pairing credentials to media hosts
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
         let trimmed = url.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("file://")
-            || trimmed.starts_with('/')
-            || trimmed.starts_with(&self.base_url())
+        // R10-HIG-01 + R12-HIG-01: Parse via `url::Url` (never byte-slicing UTF-8 strings) so
+        // arbitrary Unicode / malformed inputs and non-HTTP schemes (`rtsp://`, `rtmp://`,
+        // `udp://`, `mms://`, `file://`, etc.) safely bypass the HTTP proxy without panicking.
+        let Some(parsed) = parse_http_or_https_url(trimmed) else {
+            return trimmed.to_string();
+        };
+        // R12-HIG-02: Never self-proxy this LocalMediaProxy instance (case-insensitive scheme,
+        // HTTP/HTTPS, IPv4/IPv6/localhost) and never wrap unpinned HTTPS or portless loopback URLs;
+        // legitimate local HTTP services on explicit non-self ports (e.g. JavaHost :9978 or
+        // pinned local bridges) remain routable.
+        if self.is_self_proxy_url(&parsed)
+            || (is_loopback_url_host(&parsed)
+                && pinned_bridge_authority.is_none()
+                && (parsed.scheme() == "https" || parsed.port().is_none()))
         {
             return trimmed.to_string();
         }
@@ -262,6 +375,10 @@ impl LocalMediaProxy {
             None
         };
 
+        let normalized_pin = pinned_bridge_authority
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
         if let Ok(mut map) = self.state.streams.write() {
             map.insert(
                 token.clone(),
@@ -270,6 +387,7 @@ impl LocalMediaProxy {
                     headers,
                     is_live,
                     detected_kind: initial_kind,
+                    pinned_authority: normalized_pin,
                 },
             );
         }
@@ -279,6 +397,9 @@ impl LocalMediaProxy {
                 if let Some(old) = order.pop_front() {
                     if let Ok(mut map) = self.state.streams.write() {
                         map.remove(&old);
+                    }
+                    if let Ok(mut exp) = self.state.expired_tokens.write() {
+                        exp.remove(&old);
                     }
                 }
             }
@@ -303,6 +424,31 @@ impl LocalMediaProxy {
         };
 
         format!("{}/stream/{token}/{file_name}", self.base_url())
+    }
+
+    /// R8-HIG-05: Returns `true` (and consumes the mark) if the given local proxy URL recently
+    /// encountered an upstream `401 X-Dragonfly-Ticket-Expired: 1` from its paired Android bridge.
+    pub fn take_ticket_expired(&self, proxy_url: &str) -> bool {
+        let Some(token) = extract_token_from_proxy_url(proxy_url) else {
+            return false;
+        };
+        self.state
+            .expired_tokens
+            .write()
+            .ok()
+            .is_some_and(|mut set| set.remove(token))
+    }
+
+    /// R8-HIG-05: Subscribes to verified paired-bridge ticket-expiration events (emitted by ANY
+    /// playback backend: Native `<video>`, FFmpeg compat remux, or `libmpv`!) carrying the stream token.
+    pub fn subscribe_ticket_expired(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.state.ticket_expired_tx.subscribe()
+    }
+
+    /// R8-HIG-05: Extracts the local proxy stream token from a registered `/stream/`, `/seg/`,
+    /// `/remux/`, or `/live-hls/` URL for matching ticket-expiration events.
+    pub fn token_for_proxy_url(proxy_url: &str) -> Option<&str> {
+        extract_token_from_proxy_url(proxy_url)
     }
 
     /// Locates an installed or bundled `ffmpeg` executable on desktop platforms for
@@ -397,12 +543,31 @@ impl LocalMediaProxy {
         is_live: bool,
         start_secs: Option<u64>,
     ) -> String {
+        self.register_remux_stream_with_bridge(url, headers, is_live, start_secs, None)
+    }
+
+    /// R8-HIG-04: Registers a stream for FFmpeg compatibility remuxing while preserving any pinned
+    /// paired-bridge authority so FFmpeg reads via our own pinned `/stream/{token}/media` endpoint
+    /// instead of raw upstream URLs or repository `hosts` overrides!
+    pub fn register_remux_stream_with_bridge(
+        &self,
+        url: &str,
+        mut headers: HashMap<String, String>,
+        is_live: bool,
+        start_secs: Option<u64>,
+        pinned_bridge_authority: Option<String>,
+    ) -> String {
+        // R5-HIG-01 (P0): Never store or forward LAN bridge pairing credentials to FFmpeg/media hosts
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bridge-pin"));
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return String::new();
         }
         let id = self.state.next_token.fetch_add(1, Ordering::Relaxed);
         let token = format!("r{id}");
+        let normalized_pin = pinned_bridge_authority
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         if let Ok(mut map) = self.state.streams.write() {
             map.insert(
                 token.clone(),
@@ -411,6 +576,7 @@ impl LocalMediaProxy {
                     headers,
                     is_live,
                     detected_kind: Some(DetectedStreamKind::DirectMedia),
+                    pinned_authority: normalized_pin,
                 },
             );
         }
@@ -901,6 +1067,54 @@ fn parse_query(q: &str) -> HashMap<String, String> {
         .collect()
 }
 
+fn extract_token_from_proxy_url(proxy_url: &str) -> Option<&str> {
+    let path = proxy_url.split(['?', '#']).next()?;
+    for prefix in ["/stream/", "/seg/", "/remux/", "/live-hls/"] {
+        if let Some((_, rest)) = path.split_once(prefix) {
+            let tok = rest.split('/').next()?;
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn normalized_authority_str(url: &Url) -> Option<String> {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default().unwrap_or(80);
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+fn url_carries_proxy_ticket(url: &Url) -> bool {
+    url.query_pairs().any(|(k, _)| k == "pt")
+}
+
+fn is_upstream_ticket_expired(resp: &reqwest::Response) -> bool {
+    resp.status().as_u16() == 401
+        && resp
+            .headers()
+            .get("x-dragonfly-ticket-expired")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1")
+}
+
+fn mark_token_ticket_expired(state: &ProxyState, token: &str) {
+    if let Ok(mut set) = state.expired_tokens.write() {
+        set.insert(token.to_string());
+    }
+    let _ = state.ticket_expired_tx.send(token.to_string());
+}
+
+async fn send_ticket_expired(socket: &mut TcpStream) -> Result<(), String> {
+    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nX-Dragonfly-Ticket-Expired: 1\r\nContent-Length: 20\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\nproxy ticket expired";
+    socket
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| format!("write ticket-expired response failed: {e}"))
+}
+
 async fn send_upstream_request(
     state: &ProxyState,
     url: &str,
@@ -908,7 +1122,108 @@ async fn send_upstream_request(
     range: Option<&str>,
     default_ua: &str,
 ) -> Result<reqwest::Response, String> {
-    let (rewritten_url, orig_host) = core_model::hosts::resolve_host_override(url);
+    send_upstream_request_pinned(state, url, headers, range, default_ua, None)
+        .await
+        .map(|(resp, _)| resp)
+}
+
+/// R8-HIG-04 + R8-HIG-05: Executes an upstream fetch with optional pinned paired-bridge authority
+/// enforcement and returns `(response, from_pinned_bridge)`. `from_pinned_bridge` is `true` ONLY
+/// when the terminal HTTP response was served directly by `expected_auth` (NEVER when the bridge
+/// legitimately 302-redirected to an unpinned foreign CDN without `pt`, preventing CDN 401s or
+/// spoofed `X-Dragonfly-Ticket-Expired` headers from consuming bridge ticket renewal!).
+async fn send_upstream_request_pinned(
+    state: &ProxyState,
+    url: &str,
+    headers: &HashMap<String, String>,
+    range: Option<&str>,
+    default_ua: &str,
+    pinned_authority: Option<&str>,
+) -> Result<(reqwest::Response, bool), String> {
+    // R8-HIG-04: Paired bridge media URLs MUST bypass repository `hosts` overrides, verify the
+    // exact pinned authority, avoid insecure TLS bypass, and block cross-authority redirects
+    // that carry a short-lived playback ticket (`pt`).
+    let mut effective_url = url.to_string();
+    if let Some(expected_auth) = pinned_authority {
+        let mut current = Url::parse(&effective_url)
+            .map_err(|e| format!("invalid paired bridge media URL '{url}': {e}"))?;
+        let cur_auth = normalized_authority_str(&current).unwrap_or_default();
+        if cur_auth != expected_auth {
+            return Err(format!(
+                "paired bridge media target {cur_auth} deviated from pinned authority {expected_auth}"
+            ));
+        }
+        let mut handoff_to_cdn: Option<String> = None;
+        for _hop in 0..10 {
+            let cur_is_pinned =
+                normalized_authority_str(&current).as_deref() == Some(expected_auth);
+            if !cur_is_pinned {
+                if url_carries_proxy_ticket(&current) {
+                    return Err(
+                        "blocked cross-authority redirect carrying paired bridge playback ticket"
+                            .to_string(),
+                    );
+                }
+                // Bridge legitimately redirected to a foreign CDN without `pt` -> hand off cleanly
+                handoff_to_cdn = Some(current.to_string());
+                break;
+            }
+            let is_local = is_loopback_url(current.as_str());
+            let client = if is_local {
+                &state.pinned_local_client
+            } else {
+                &state.pinned_client
+            };
+            let mut req = client.get(current.clone());
+            let mut has_ua = false;
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                }
+                if k.eq_ignore_ascii_case("host")
+                    || k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("x-bridge-pin")
+                {
+                    continue;
+                }
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if !has_ua {
+                req = req.header("User-Agent", default_ua);
+            }
+            if let Some(r) = range {
+                req = req.header("Range", r);
+            }
+            let resp = req.send().await.map_err(|e| {
+                format!(
+                    "paired bridge media request to {} failed: {}",
+                    current,
+                    format_reqwest_error_chain(&e)
+                )
+            })?;
+            if resp.status().is_redirection() {
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Ok((resp, true));
+                };
+                current = current
+                    .join(loc)
+                    .map_err(|e| format!("invalid bridge media redirect '{loc}': {e}"))?;
+                continue;
+            }
+            return Ok((resp, true));
+        }
+        if let Some(cdn_url) = handoff_to_cdn {
+            effective_url = cdn_url;
+        } else {
+            return Err("too many redirects for paired bridge media URL".to_string());
+        }
+    }
+
+    let (rewritten_url, orig_host) = core_model::hosts::resolve_host_override(&effective_url);
     let is_local = is_loopback_url(&rewritten_url);
     let primary = if is_local {
         &state.local_client
@@ -926,7 +1241,10 @@ async fn send_upstream_request(
             if k.eq_ignore_ascii_case("user-agent") {
                 has_ua = true;
             }
-            if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("x-bridge-pin")
+            {
                 continue;
             }
             req = req.header(k.as_str(), v.as_str());
@@ -941,7 +1259,7 @@ async fn send_upstream_request(
     };
 
     match build(primary).send().await {
-        Ok(resp) => Ok(resp),
+        Ok(resp) => Ok((resp, false)),
         Err(first_err) => {
             let chain = format_reqwest_error_chain(&first_err);
             if !is_local {
@@ -955,7 +1273,7 @@ async fn send_upstream_request(
                     || low.contains("rustls")
                 {
                     if let Ok(resp) = build(&state.insecure_client).send().await {
-                        return Ok(resp);
+                        return Ok((resp, false));
                     }
                 }
             }
@@ -1302,6 +1620,7 @@ async fn read_bounded_range_chunk(
 async fn try_stream_netdisk_multithread(
     socket: &mut TcpStream,
     state: &Arc<ProxyState>,
+    token: &str,
     reg: &RegisteredStream,
     client_range: Option<&str>,
 ) -> Result<bool, String> {
@@ -1324,19 +1643,25 @@ async fn try_stream_netdisk_multithread(
         None => req_start.saturating_add(FIRST_CHUNK_BYTES - 1),
     };
     let probe_hdr = format!("bytes={req_start}-{first_end}");
-    let first_resp = match send_upstream_request(
+    let (first_resp, first_from_pinned) = match send_upstream_request_pinned(
         state,
         &reg.url,
         &reg.headers,
         Some(&probe_hdr),
         DEFAULT_MEDIA_UA,
+        reg.pinned_authority.as_deref(),
     )
     .await
     {
-        Ok(r) => r,
+        Ok(pair) => pair,
         Err(_) => return Ok(false),
     };
 
+    if first_from_pinned && is_upstream_ticket_expired(&first_resp) {
+        mark_token_ticket_expired(state, token);
+        send_ticket_expired(socket).await?;
+        return Ok(true);
+    }
     if first_resp.status().as_u16() != 206 {
         return Ok(false);
     }
@@ -1420,8 +1745,10 @@ async fn try_stream_netdisk_multithread(
 
     let spawn_chunk = |start: u64, end: u64| {
         let st = Arc::clone(state);
+        let tok_owned = token.to_string();
         let url = final_url.clone();
         let headers = reg.headers.clone();
+        let pinned_auth = reg.pinned_authority.clone();
         let permit_sem = Arc::clone(&sem);
         let expected_total = total_size;
         tokio::spawn(async move {
@@ -1434,10 +1761,30 @@ async fn try_stream_netdisk_multithread(
             let range_hdr = format!("bytes={start}-{end}");
             let mut last_err = String::new();
             for attempt in 0..2 {
-                match send_upstream_request(&st, &url, &headers, Some(&range_hdr), DEFAULT_MEDIA_UA)
-                    .await
+                let effective_pin = pinned_auth.as_deref().filter(|auth| {
+                    Url::parse(&url)
+                        .ok()
+                        .and_then(|u| normalized_authority_str(&u))
+                        .as_deref()
+                        == Some(*auth)
+                });
+                match send_upstream_request_pinned(
+                    &st,
+                    &url,
+                    &headers,
+                    Some(&range_hdr),
+                    DEFAULT_MEDIA_UA,
+                    effective_pin,
+                )
+                .await
                 {
-                    Ok(resp) if resp.status().as_u16() == 206 => {
+                    Ok((resp, from_pinned))
+                        if from_pinned && is_upstream_ticket_expired(&resp) =>
+                    {
+                        mark_token_ticket_expired(&st, &tok_owned);
+                        return Err("paired bridge playback ticket expired".to_string());
+                    }
+                    Ok((resp, _)) if resp.status().as_u16() == 206 => {
                         let cr = resp
                             .headers()
                             .get(reqwest::header::CONTENT_RANGE)
@@ -1461,7 +1808,7 @@ async fn try_stream_netdisk_multithread(
                             }
                         }
                     }
-                    Ok(resp) => {
+                    Ok((resp, _)) => {
                         last_err = format!(
                             "range chunk rejected non-206 status HTTP {}",
                             resp.status().as_u16()
@@ -1539,7 +1886,7 @@ async fn handle_stream_proxy(
         && !reg.is_live
         && small_probe.is_none()
         && is_netdisk_acceleratable_url(&reg.url)
-        && try_stream_netdisk_multithread(socket, state, &reg, client_range)
+        && try_stream_netdisk_multithread(socket, state, token, &reg, client_range)
             .await
             .unwrap_or(false)
     {
@@ -1558,16 +1905,17 @@ async fn handle_stream_proxy(
         client_range
     };
 
-    let mut resp = match send_upstream_request(
+    let (mut resp, resp_from_pinned) = match send_upstream_request_pinned(
         state,
         &reg.url,
         &reg.headers,
         upstream_range,
         DEFAULT_MEDIA_UA,
+        reg.pinned_authority.as_deref(),
     )
     .await
     {
-        Ok(r) => r,
+        Ok(pair) => pair,
         Err(err) => {
             warn!(target: "core_player::proxy", error = %err, "stream upstream error");
             return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
@@ -1575,6 +1923,10 @@ async fn handle_stream_proxy(
     };
 
     let status = resp.status();
+    if resp_from_pinned && is_upstream_ticket_expired(&resp) {
+        mark_token_ticket_expired(state, token);
+        return send_ticket_expired(socket).await;
+    }
     let final_url = resp.url().to_string();
     let ct = resp
         .headers()
@@ -1610,11 +1962,29 @@ async fn handle_stream_proxy(
 
     if looks_m3u8 {
         // If our widened `bytes=0-511` probe returned 206 partial of an M3U8, fetch full M3U8 cleanly!
+        let final_pin = reg.pinned_authority.as_deref().filter(|auth| {
+            Url::parse(&final_url)
+                .ok()
+                .and_then(|u| normalized_authority_str(&u))
+                .as_deref()
+                == Some(*auth)
+        });
         let full_resp = if status.as_u16() == 206 {
-            match send_upstream_request(state, &final_url, &reg.headers, None, DEFAULT_MEDIA_UA)
-                .await
+            match send_upstream_request_pinned(
+                state,
+                &final_url,
+                &reg.headers,
+                None,
+                DEFAULT_MEDIA_UA,
+                final_pin,
+            )
+            .await
             {
-                Ok(r) if r.status().is_success() => r,
+                Ok((r, _)) if r.status().is_success() => r,
+                Ok((r, from_pinned)) if from_pinned && is_upstream_ticket_expired(&r) => {
+                    mark_token_ticket_expired(state, token);
+                    return send_ticket_expired(socket).await;
+                }
                 _ => resp,
             }
         } else {
@@ -1681,11 +2051,29 @@ async fn handle_stream_proxy(
         cache_detected_kind(state, token, DetectedStreamKind::Hls);
         let all = if status.as_u16() == 206 {
             // Re-fetch full manifest without Range header!
-            match send_upstream_request(state, &final_url, &reg.headers, None, DEFAULT_MEDIA_UA)
-                .await
+            let final_pin = reg.pinned_authority.as_deref().filter(|auth| {
+                Url::parse(&final_url)
+                    .ok()
+                    .and_then(|u| normalized_authority_str(&u))
+                    .as_deref()
+                    == Some(*auth)
+            });
+            match send_upstream_request_pinned(
+                state,
+                &final_url,
+                &reg.headers,
+                None,
+                DEFAULT_MEDIA_UA,
+                final_pin,
+            )
+            .await
             {
-                Ok(r) if r.status().is_success() => {
+                Ok((r, _)) if r.status().is_success() => {
                     r.bytes().await.map(|b| b.to_vec()).unwrap_or(peek)
+                }
+                Ok((r, from_pinned)) if from_pinned && is_upstream_ticket_expired(&r) => {
+                    mark_token_ticket_expired(state, token);
+                    return send_ticket_expired(socket).await;
                 }
                 _ => peek,
             }
@@ -1849,11 +2237,14 @@ async fn handle_segment_proxy(
     {
         return send_simple(socket, "403 Forbidden", "text/plain", b"forbidden segment").await;
     }
-    let Some(headers) = state
+    let Some((headers, pinned_auth)) = state
         .streams
         .read()
         .ok()
-        .and_then(|m| m.get(token).map(|r| r.headers.clone()))
+        .and_then(|m| {
+            m.get(token)
+                .map(|r| (r.headers.clone(), r.pinned_authority.clone()))
+        })
     else {
         return send_simple(
             socket,
@@ -1864,23 +2255,42 @@ async fn handle_segment_proxy(
         .await;
     };
     let range = req_headers.get("range").map(String::as_str);
+    let seg_pin = pinned_auth.as_deref().filter(|auth| {
+        Url::parse(target_url)
+            .ok()
+            .and_then(|u| normalized_authority_str(&u))
+            .as_deref()
+            == Some(*auth)
+    });
 
-    let mut resp =
-        match send_upstream_request(state, target_url, &headers, range, DEFAULT_MEDIA_UA).await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                return send_simple(
-                    socket,
-                    "502 Bad Gateway",
-                    "text/plain",
-                    format!("upstream segment {}", r.status()).as_bytes(),
-                )
-                .await;
-            }
-            Err(err) => {
-                return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
-            }
-        };
+    let mut resp = match send_upstream_request_pinned(
+        state,
+        target_url,
+        &headers,
+        range,
+        DEFAULT_MEDIA_UA,
+        seg_pin,
+    )
+    .await
+    {
+        Ok((r, _)) if r.status().is_success() => r,
+        Ok((r, from_pinned)) if from_pinned && is_upstream_ticket_expired(&r) => {
+            mark_token_ticket_expired(state, token);
+            return send_ticket_expired(socket).await;
+        }
+        Ok((r, _)) => {
+            return send_simple(
+                socket,
+                "502 Bad Gateway",
+                "text/plain",
+                format!("upstream segment {}", r.status()).as_bytes(),
+            )
+            .await;
+        }
+        Err(err) => {
+            return send_simple(socket, "502 Bad Gateway", "text/plain", err.as_bytes()).await;
+        }
+    };
 
     let status = resp.status();
     let final_url = resp.url().to_string();
@@ -2320,12 +2730,19 @@ async fn handle_ffmpeg_remux(
             return Ok(());
         }
 
+        // R8-HIG-04 + R8-HIG-05: For pinned paired-bridge streams, NEVER hand the raw upstream URL
+        // or repo `hosts`-rewritten URL to FFmpeg! Route FFmpeg through our OWN local pinned
+        // `/stream/{token}/media` endpoint so host-bypass, redirect blocking, AND 401 ticket-expiry
+        // detection apply identically to FFmpeg compat remux!
+        let use_local_pinned_stream = reg.pinned_authority.is_some();
         let input_src = if let Some(stripped) = reg.url.strip_prefix("file://") {
             url::Url::parse(&reg.url)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| stripped.to_string())
+        } else if use_local_pinned_stream {
+            format!("http://127.0.0.1:{}/stream/{token}/media", state.port)
         } else {
             let (rewritten, _) = core_model::hosts::resolve_host_override(&reg.url);
             rewritten
@@ -2339,7 +2756,7 @@ async fn handle_ffmpeg_remux(
             .args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
 
         let is_http = input_src.starts_with("http://") || input_src.starts_with("https://");
-        if is_http {
+        if is_http && !use_local_pinned_stream {
             cmd.args([
                 "-reconnect",
                 "1",
@@ -2353,7 +2770,7 @@ async fn handle_ffmpeg_remux(
             for (k, v) in &reg.headers {
                 let ck = k.replace(['\r', '\n'], "").trim().to_string();
                 let cv = v.replace(['\r', '\n'], "").trim().to_string();
-                if ck.is_empty() || cv.is_empty() {
+                if ck.is_empty() || cv.is_empty() || ck.eq_ignore_ascii_case("x-bridge-pin") {
                     continue;
                 }
                 if ck.eq_ignore_ascii_case("user-agent") {
@@ -2512,21 +2929,29 @@ async fn ensure_live_hls_session_with_initial(
     let ring = Arc::new(AsyncMutex::new(LiveHlsRing::new()));
     let bg_state = Arc::clone(state);
     let bg_ring = Arc::clone(&ring);
+    let bg_token = token.to_string();
 
     let handle = tokio::spawn(async move {
         let (mut resp, mut pending) = match initial_upstream {
             Some((r, seed)) => (r, seed),
             None => {
-                match send_upstream_request(
+                // R8-HIG-04 + R8-HIG-05: Preserve `pinned_authority` when rebuilding a Live TS session!
+                match send_upstream_request_pinned(
                     &bg_state,
                     &reg.url,
                     &reg.headers,
                     None,
                     DEFAULT_MEDIA_UA,
+                    reg.pinned_authority.as_deref(),
                 )
                 .await
                 {
-                    Ok(r) if r.status().is_success() => (r, Vec::with_capacity(65_536)),
+                    Ok((r, _)) if r.status().is_success() => (r, Vec::with_capacity(65_536)),
+                    Ok((r, from_pinned)) if from_pinned && is_upstream_ticket_expired(&r) => {
+                        mark_token_ticket_expired(&bg_state, &bg_token);
+                        bg_ring.lock().await.closed = true;
+                        return;
+                    }
                     _ => {
                         bg_ring.lock().await.closed = true;
                         return;
@@ -3596,5 +4021,316 @@ mod tests {
                 b.len()
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn r5_hig_01_local_media_proxy_strips_bridge_pin_from_upstream_media_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let leaked_pin = Arc::new(AtomicBool::new(false));
+        let saw_referer = Arc::new(AtomicBool::new(false));
+        let leaked_c = Arc::clone(&leaked_pin);
+        let ref_c = Arc::clone(&saw_referer);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = upstream.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("x-bridge-pin") {
+                    leaked_c.store(true, Ordering::Release);
+                }
+                if req.contains("referer: https://media.example/") {
+                    ref_c.store(true, Ordering::Release);
+                }
+                let body = b"ok-video-bytes";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let mut headers = HashMap::new();
+        headers.insert("X-Bridge-Pin".to_string(), "never-leak".to_string());
+        headers.insert("Referer".to_string(), "https://media.example/".to_string());
+        let proxied = proxy.register_stream(
+            &format!("http://127.0.0.1:{up_port}/movie.mp4"),
+            headers,
+            false,
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&proxied).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let _ = resp.bytes().await.unwrap();
+        srv.await.unwrap();
+
+        assert!(
+            !leaked_pin.load(Ordering::Acquire),
+            "LocalMediaProxy must NEVER forward X-Bridge-Pin to upstream media hosts"
+        );
+        assert!(saw_referer.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn r8_hig_04_and_05_paired_bridge_bypasses_hosts_blocks_ticket_redirect_and_surfaces_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Spawn 3 local listeners:
+        // 1) Paired bridge media endpoint (serves valid bytes, cross-origin ticket redirect, and 401 expired)
+        // 2) Hijacked / foreign host (must NEVER receive paired bridge requests or `pt` redirects,
+        //    but SHOULD receive ordinary non-bridge CDN requests rewritten by repo `hosts`!)
+        let bridge_srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_port = bridge_srv_listener.local_addr().unwrap().port();
+        let foreign_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign_port = foreign_listener.local_addr().unwrap().port();
+
+        let bridge_hit = Arc::new(AtomicBool::new(false));
+        let foreign_saw_ticket = Arc::new(AtomicBool::new(false));
+        let foreign_saw_cdn = Arc::new(AtomicBool::new(false));
+
+        let b_hit = Arc::clone(&bridge_hit);
+        let bridge_task = tokio::spawn(async move {
+            for _ in 0..7 {
+                if let Ok((mut s, _)) = bridge_srv_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    b_hit.store(true, Ordering::Release);
+                    if req.contains("case=expired") {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nX-Dragonfly-Ticket-Expired: 1\r\nContent-Type: text/plain\r\nContent-Length: 20\r\nConnection: close\r\n\r\nproxy ticket expired";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.contains("case=hls_206_then_expired") {
+                        if req.to_ascii_lowercase().contains("range:") {
+                            let body = b"#EXTM3U\n#EXT-X-VERSION:3\n";
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Range: bytes 0-{}/100\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len() - 1,
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                            let _ = s.write_all(body).await;
+                        } else {
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nX-Dragonfly-Ticket-Expired: 1\r\nContent-Type: text/plain\r\nContent-Length: 20\r\nConnection: close\r\n\r\nproxy ticket expired";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else if req.contains("case=redirect_ticket") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{foreign_port}/leak?pt=secret_tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.contains("case=redirect_cdn_spoof_401") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{foreign_port}/cdn-spoof-401\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.contains("case=redirect_cdn_plain_401") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{foreign_port}/cdn-plain-401\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"paired-bridge-bytes";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                }
+            }
+        });
+
+        let f_ticket = Arc::clone(&foreign_saw_ticket);
+        let f_cdn = Arc::clone(&foreign_saw_cdn);
+        let foreign_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok(Ok((mut s, _))) =
+                    tokio::time::timeout(Duration::from_secs(2), foreign_listener.accept()).await
+                {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("pt=") {
+                        f_ticket.store(true, Ordering::Release);
+                    }
+                    if req.contains("/cdn-spoof-401") {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nX-Dragonfly-Ticket-Expired: 1\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nspoofed401";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.contains("/cdn-plain-401") {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nplain401";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        if req.contains("/cdn-video.mp4") {
+                            f_cdn.store(true, Ordering::Release);
+                        }
+                        let body = b"ordinary-cdn-bytes";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                }
+            }
+        });
+
+        // Register repo hosts overrides: try hijacking `localhost` -> `10.255.255.1` (without
+        // interfering with parallel `127.0.0.1` tests!) AND map ordinary `cdn.override.test` -> `127.0.0.1`!
+        core_model::hosts::set_host_overrides(&[
+            "localhost=10.255.255.1".to_string(),
+            "cdn.override.test=127.0.0.1".to_string(),
+        ]);
+
+        let proxy = LocalMediaProxy::start().await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pinned_auth = format!("http://localhost:{bridge_port}");
+
+        // 1. Paired bridge media URL MUST bypass `localhost=10.255.255.1` and hit real bridge!
+        let proxied_ok = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=valid_tok&case=ok"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_ok = client.get(&proxied_ok).send().await.unwrap();
+        assert_eq!(r_ok.status().as_u16(), 200);
+        assert_eq!(r_ok.bytes().await.unwrap().as_ref(), b"paired-bridge-bytes");
+        assert!(bridge_hit.load(Ordering::Acquire));
+
+        // 2. Cross-authority redirect carrying `pt=` MUST be blocked without contacting foreign host!
+        let proxied_redir = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=valid_tok&case=redirect_ticket"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_redir = client.get(&proxied_redir).send().await.unwrap();
+        assert_eq!(r_redir.status().as_u16(), 502);
+
+        // 3. R8-HIG-05: Upstream `401 X-Dragonfly-Ticket-Expired: 1` surfaces 401 + broadcasts token!
+        let mut exp_rx = proxy.subscribe_ticket_expired();
+        let proxied_exp = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=old_tok&case=expired"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_exp = client.get(&proxied_exp).send().await.unwrap();
+        assert_eq!(r_exp.status().as_u16(), 401);
+        assert_eq!(
+            r_exp
+                .headers()
+                .get("x-dragonfly-ticket-expired")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let bcast_tok = exp_rx.try_recv().expect("broadcast must emit expired token");
+        assert_eq!(
+            Some(bcast_tok.as_str()),
+            LocalMediaProxy::token_for_proxy_url(&proxied_exp)
+        );
+        assert!(proxy.take_ticket_expired(&proxied_exp));
+        assert!(!proxy.take_ticket_expired(&proxied_exp));
+
+        // 3b. R8-HIG-05: HLS 206 probe followed by full manifest re-fetch returning 401 expired MUST
+        // surface 401 + broadcast expiry (NEVER fall back to truncated 206 manifest bytes)!
+        let proxied_hls_exp = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=old_tok&case=hls_206_then_expired"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_hls_exp = client
+            .get(&proxied_hls_exp)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_hls_exp.status().as_u16(), 401);
+        assert!(proxy.take_ticket_expired(&proxied_hls_exp));
+        let _ = exp_rx.try_recv();
+
+        // 3c. R8-HIG-04: register_remux_stream_with_bridge retains pinned_authority!
+        let remux_u = proxy.register_remux_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=valid_tok&case=ok"),
+            HashMap::new(),
+            false,
+            Some(10),
+            Some(pinned_auth.clone()),
+        );
+        let remux_tok = LocalMediaProxy::token_for_proxy_url(&remux_u).unwrap();
+        assert_eq!(
+            proxy
+                .state
+                .streams
+                .read()
+                .unwrap()
+                .get(remux_tok)
+                .and_then(|r| r.pinned_authority.as_deref()),
+            Some(pinned_auth.as_str())
+        );
+
+        // 3d. R8-HIG-05: Paired bridge 302-redirecting (without `pt`) to a foreign CDN returning
+        // EITHER a spoofed `401 X-Dragonfly-Ticket-Expired: 1` OR plain `401` MUST NOT mark or
+        // broadcast paired-bridge ticket expiration!
+        let proxied_spoof = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=valid_tok&case=redirect_cdn_spoof_401"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_spoof = client.get(&proxied_spoof).send().await.unwrap();
+        assert_eq!(r_spoof.status().as_u16(), 502);
+        assert!(
+            !proxy.take_ticket_expired(&proxied_spoof),
+            "R8-HIG-05: foreign CDN spoofed 401 header MUST NOT mark paired bridge ticket expired"
+        );
+        assert!(
+            exp_rx.try_recv().is_err(),
+            "R8-HIG-05: foreign CDN spoofed 401 MUST NOT broadcast ticket expiry"
+        );
+
+        let proxied_plain401 = proxy.register_stream_with_bridge(
+            &format!("{pinned_auth}/proxy?do=quark&pt=valid_tok&case=redirect_cdn_plain_401"),
+            HashMap::new(),
+            false,
+            Some(pinned_auth.clone()),
+        );
+        let r_plain401 = client.get(&proxied_plain401).send().await.unwrap();
+        assert_eq!(r_plain401.status().as_u16(), 502);
+        assert!(!proxy.take_ticket_expired(&proxied_plain401));
+        assert!(exp_rx.try_recv().is_err());
+
+        // 4. Ordinary non-bridge CDN stream STILL honors repo `hosts` override (`cdn.override.test` -> `127.0.0.1`)!
+        let proxied_cdn = proxy.register_stream(
+            &format!("http://cdn.override.test:{foreign_port}/cdn-video.mp4"),
+            HashMap::new(),
+            false,
+        );
+        let r_cdn = client.get(&proxied_cdn).send().await.unwrap();
+        assert_eq!(r_cdn.status().as_u16(), 200);
+        assert_eq!(r_cdn.bytes().await.unwrap().as_ref(), b"ordinary-cdn-bytes");
+
+        core_model::hosts::set_host_overrides(&[]);
+        let _ = bridge_task.await;
+        let _ = foreign_task.await;
+        assert!(
+            !foreign_saw_ticket.load(Ordering::Acquire),
+            "R8-HIG-04: foreign host must NEVER receive redirected playback ticket"
+        );
+        assert!(
+            foreign_saw_cdn.load(Ordering::Acquire),
+            "R8-HIG-04: ordinary non-bridge CDN must continue honoring repo hosts override"
+        );
     }
 }

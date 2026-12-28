@@ -57,6 +57,10 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
             let h = bounds.size.height.0;
             if w > 100.0 {
                 store.desktop_window_width.set(w);
+                // R2-HIG-09: Auto-dismiss narrow overlay sidebar drawer when crossing >=1100px breakpoint
+                if w >= 1100.0 && store.desktop_sidebar_drawer_open.get_untracked() {
+                    store.desktop_sidebar_drawer_open.set(false);
+                }
             }
             if h > 100.0 {
                 store.window_height.set(h);
@@ -176,11 +180,11 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         )
         // Floating bottom-right Liquid Glass toast (completely clear of Topbar search input!)
         .child(desktop_toast(store))
-        // Narrow-viewport overlay sidebar drawer (< 760px takes 0 layout width)
+        // Narrow/medium-viewport overlay sidebar drawer (< 1100px takes 0 extra layout width — HIG-58)
         .child(when(
             move || {
                 !is_fullscreen_player()
-                    && store.desktop_window_width.get() < 760.0
+                    && store.desktop_window_width.get() < 1100.0
                     && store.desktop_sidebar_drawer_open.get()
             },
             move || {
@@ -265,6 +269,9 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         .child(update_modal(store))
         .child(library::confirm_clear_history_dialog(store))
         .child(library::confirm_delete_item_dialog(store))
+        .child(library::confirm_delete_repo_dialog(store))
+        .child(library::confirm_forget_bridge_dialog(store))
+        .child(library::confirm_clear_bridge_pin_dialog(store))
 }
 
 /// Computes the single source of truth for whether the desktop sidebar is collapsed.
@@ -307,24 +314,35 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
             || msg.contains("错误")
             || msg.contains("出错")
             || msg.contains("异常")
-            || msg.contains("移除");
+            || msg.contains("移除")
+            || msg.contains("暂未保存");
+        let show_retry_save =
+            msg.contains("暂未保存") && !store.pending_unsaved_histories.with(Vec::is_empty);
 
+        let win_w = store.desktop_window_width.get().max(280.0);
+        // HIG-66: Only shift toast for DOCKED sidebars/inspectors (never when inspector floats over narrow stage!)
+        let inspector_docked = route == Route::Player
+            && store.desktop_player_inspector_open.get()
+            && !store.player_fullscreen.get()
+            && desktop_content_width(store) > 780.0;
         let right_offset = if route == Route::Live
             && store.live_sidebar_open.get()
             && !store.player_fullscreen.get()
-            && store.desktop_window_width.get() >= 960.0
+            && win_w >= 960.0
         {
             336.0
-        } else if route == Route::Player && store.desktop_player_inspector_open.get() {
+        } else if inspector_docked {
             360.0
-        } else if route == Route::Player {
-            36.0
         } else {
             24.0
         };
 
-        let toast_max_w =
-            (store.desktop_window_width.get() - right_offset - 24.0).clamp(200.0, 400.0);
+        let centered_narrow = win_w < 760.0 || (win_w - right_offset) < 320.0;
+        let toast_max_w = if centered_narrow {
+            (win_w - 24.0).clamp(180.0, 400.0)
+        } else {
+            (win_w - right_offset - 24.0).clamp(180.0, 400.0)
+        };
 
         let toast_el = view()
             .test_id("status-banner")
@@ -363,6 +381,26 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
                     .min_w(px(0.0))
                     .text_color(move || theme().foreground),
             )
+            .child(show_retry_save.then(|| {
+                button()
+                    .test_id("btn-retry-save-history-toast")
+                    .px(px(10.0))
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .rounded(px(inner_r))
+                    .bg(move || theme().primary)
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || store.retry_save_pending_history(None))
+                    .child(
+                        text("重试保存")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().primary_foreground),
+                    )
+            }))
             .child(
                 button()
                     .test_id("btn-dismiss-toast")
@@ -380,12 +418,23 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
                     .child(app_icon(AppIcon::Close, 16.0, IconColors::muted(is_dark))),
             );
 
-        let host = view()
-            .absolute()
-            .right(px(right_offset))
-            .z_index(60)
-            .pointer_events(PointerEvents::BoxNone)
-            .child(apply_liquid_glass(toast_el, GlassKind::Toast, cfg));
+        let host = if centered_narrow {
+            view()
+                .absolute()
+                .left(px(12.0))
+                .right(px(12.0))
+                .items_center()
+                .z_index(60)
+                .pointer_events(PointerEvents::BoxNone)
+                .child(apply_liquid_glass(toast_el, GlassKind::Toast, cfg))
+        } else {
+            view()
+                .absolute()
+                .right(px(right_offset))
+                .z_index(60)
+                .pointer_events(PointerEvents::BoxNone)
+                .child(apply_liquid_glass(toast_el, GlassKind::Toast, cfg))
+        };
 
         if route == Route::Player {
             let top_offset = if store.player_fullscreen.get() {
@@ -403,6 +452,37 @@ fn desktop_toast(store: AppStore) -> impl IntoElement {
             Some(host.bottom(px(bottom_offset)))
         }
     })
+}
+
+/// Returns true when any blocking modal or confirmation dialog is active on desktop (HIG-22).
+fn desktop_has_blocking_modal(store: AppStore) -> bool {
+    store.update_modal_open.get_untracked()
+        || store.cloud_qr_modal.with_untracked(Option::is_some)
+        || store.pending_jar_qr.with_untracked(Option::is_some)
+        || store.confirm_clear_history_open.get_untracked()
+        || store.confirm_delete_history.with_untracked(Option::is_some)
+        || store.confirm_remove_favorite.with_untracked(Option::is_some)
+        || store.confirm_delete_repo.with_untracked(Option::is_some)
+        || store.confirm_forget_bridge_open.get_untracked()
+        || store.confirm_clear_bridge_pin_open.get_untracked()
+        || store.repo_modal_open.get_untracked()
+}
+
+/// Returns true ONLY when the narrow overlay sidebar drawer is actually visible on screen (R2-HIG-09).
+fn desktop_drawer_visible(store: AppStore) -> bool {
+    let is_fullscreen = store.player_fullscreen.get_untracked()
+        && matches!(store.route.get_untracked(), Route::Player | Route::Live)
+        && !store.player_mini_mode.get_untracked();
+    !is_fullscreen
+        && store.desktop_window_width.get_untracked() < 1100.0
+        && store.desktop_sidebar_drawer_open.get_untracked()
+}
+
+fn desktop_has_any_overlay(store: AppStore) -> bool {
+    desktop_has_blocking_modal(store)
+        || store.poster_context_menu.with_untracked(Option::is_some)
+        || store.desktop_site_picker_open.get_untracked()
+        || desktop_drawer_visible(store)
 }
 
 fn bind_desktop_shortcuts(store: AppStore) {
@@ -424,8 +504,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
                 ..not_editing
             },
             move |_| {
-                if !store.repo_modal_open.get_untracked() {
+                if !desktop_has_blocking_modal(store) {
                     store.desktop_site_picker_open.set(false);
+                    store.desktop_sidebar_drawer_open.set(false);
                     store.poster_context_menu.set(None);
                     store.navigate_root(Route::Search);
                     if let Some(el) = store.desktop_search_input_ref.get_untracked() {
@@ -436,7 +517,7 @@ fn bind_desktop_shortcuts(store: AppStore) {
         );
     }
 
-    // Apple HIG macOS Settings standard shortcut: Cmd+, (Ctrl+,) opens Settings instantly
+    // Apple HIG macOS Settings standard shortcut: Cmd+, (Ctrl+,) opens Settings when no blocking modal is open (HIG-22)
     on_key_with(
         "mod+,",
         KeyOptions {
@@ -444,11 +525,13 @@ fn bind_desktop_shortcuts(store: AppStore) {
             ..not_editing
         },
         move |_| {
-            store.desktop_site_picker_open.set(false);
-            store.poster_context_menu.set(None);
-            store.repo_modal_open.set(false);
-            store.refresh_logs();
-            store.navigate_root(Route::Settings);
+            if !desktop_has_blocking_modal(store) {
+                store.desktop_site_picker_open.set(false);
+                store.desktop_sidebar_drawer_open.set(false);
+                store.poster_context_menu.set(None);
+                store.refresh_logs();
+                store.navigate_root(Route::Settings);
+            }
         },
     );
 
@@ -460,7 +543,7 @@ fn bind_desktop_shortcuts(store: AppStore) {
             ..not_editing
         },
         move |_| {
-            if !store.repo_modal_open.get_untracked() {
+            if !desktop_has_blocking_modal(store) {
                 store.open_local_file_dialog();
             }
         },
@@ -468,7 +551,7 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // Apple HIG standard reload shortcut: Cmd+R refreshes active VOD site
     on_key_with("mod+r", not_editing, move |_| {
-        if store.route.get_untracked() == Route::Discover {
+        if !desktop_has_blocking_modal(store) && store.route.get_untracked() == Route::Discover {
             store.refresh_active_site();
         }
     });
@@ -483,8 +566,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
     ] {
         let route_target = target.clone();
         on_key_with(key, not_editing, move |_| {
-            if !store.repo_modal_open.get_untracked() {
+            if !desktop_has_blocking_modal(store) {
                 store.desktop_site_picker_open.set(false);
+                store.desktop_sidebar_drawer_open.set(false);
                 store.poster_context_menu.set(None);
                 if matches!(route_target, Route::History | Route::Favorites) {
                     store.refresh_library();
@@ -496,7 +580,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // M: Mute / Unmute during playback
     on_key_with("m", not_editing, move |_| {
-        if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
+        if !desktop_has_any_overlay(store)
+            && matches!(store.route.get_untracked(), Route::Player | Route::Live)
+        {
             store.toggle_mute();
             store.flash_desktop_player_hud(true);
         }
@@ -504,13 +590,13 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // [ / ]: Step playback rate down / up in Player
     on_key_with("[", not_editing, move |_| {
-        if store.route.get_untracked() == Route::Player {
+        if !desktop_has_any_overlay(store) && store.route.get_untracked() == Route::Player {
             store.step_playback_rate(-1);
             store.flash_desktop_player_hud(true);
         }
     });
     on_key_with("]", not_editing, move |_| {
-        if store.route.get_untracked() == Route::Player {
+        if !desktop_has_any_overlay(store) && store.route.get_untracked() == Route::Player {
             store.step_playback_rate(1);
             store.flash_desktop_player_hud(true);
         }
@@ -518,6 +604,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // N / P: Next / Previous episode (Player) or channel (Live)
     on_key_with("n", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => store.step_episode(1),
             Route::Live => store.step_live_channel(1),
@@ -525,6 +614,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
         }
     });
     on_key_with("p", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => store.step_episode(-1),
             Route::Live => store.step_live_channel(-1),
@@ -534,7 +626,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // Space: toggle play/pause on Player or Live screens
     on_key_with("space", not_editing, move |_| {
-        if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
+        if !desktop_has_any_overlay(store)
+            && matches!(store.route.get_untracked(), Route::Player | Route::Live)
+        {
             store.toggle_play_pause();
             store.flash_desktop_player_hud(true);
         }
@@ -542,6 +636,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // Left / Right: seek -10s / +10s during VOD playback, or switch backup line in Live
     on_key_with("left", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => {
                 store.seek_relative(-10_000);
@@ -552,6 +649,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
         }
     });
     on_key_with("right", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => {
                 store.seek_relative(10_000);
@@ -564,6 +664,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
 
     // Up / Down: adjust volume in Player, or switch channel in Live
     on_key_with("up", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => {
                 store.adjust_volume(10);
@@ -574,6 +677,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
         }
     });
     on_key_with("down", not_editing, move |_| {
+        if desktop_has_any_overlay(store) {
+            return;
+        }
         match store.route.get_untracked() {
             Route::Player => {
                 store.adjust_volume(-10);
@@ -587,7 +693,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
     // F / Cmd+Shift+F: toggle fullscreen mode (Apple HIG Going Full Screen)
     for key in ["f", "mod+shift+f"] {
         on_key_with(key, not_editing, move |_| {
-            if matches!(store.route.get_untracked(), Route::Player | Route::Live) {
+            if !desktop_has_any_overlay(store)
+                && matches!(store.route.get_untracked(), Route::Player | Route::Live)
+            {
                 let next = !store.player_fullscreen.get_untracked();
                 store.player_fullscreen.set(next);
                 store.flash_desktop_player_hud(true);
@@ -596,7 +704,7 @@ fn bind_desktop_shortcuts(store: AppStore) {
     }
 
     // Escape (When::Always so Esc works even while focused inside modal/filter inputs):
-    // close top-most QR modal/context menu/modal/popover/drawer -> exit fullscreen/mini -> navigate back
+    // strictly closes top-most confirmation/QR/modal/popover/drawer one layer at a time (HIG-22, HIG-24)
     on_key_with(
         "escape",
         KeyOptions {
@@ -604,33 +712,46 @@ fn bind_desktop_shortcuts(store: AppStore) {
             ..not_editing
         },
         move |_| {
-            if store.update_modal_open.get_untracked() {
-                store.close_update_modal();
-            } else if store.cloud_qr_modal.with(Option::is_some) {
-                store.close_cloud_qr_login();
-            } else if store.pending_jar_qr.with(Option::is_some) {
-                store.dismiss_jar_qr();
-            } else if store.poster_context_menu.with(Option::is_some) {
-                store.poster_context_menu.set(None);
+            if store.confirm_delete_repo.with_untracked(Option::is_some) {
+                store.confirm_delete_repo.set(None);
+            } else if store.confirm_forget_bridge_open.get_untracked() {
+                store.confirm_forget_bridge_open.set(false);
+            } else if store.confirm_clear_bridge_pin_open.get_untracked() {
+                store.confirm_clear_bridge_pin_open.set(false);
             } else if store.confirm_clear_history_open.get_untracked() {
                 store.confirm_clear_history_open.set(false);
-            } else if store.confirm_delete_history.with(Option::is_some)
-                || store.confirm_remove_favorite.with(Option::is_some)
+            } else if store.confirm_delete_history.with_untracked(Option::is_some)
+                || store.confirm_remove_favorite.with_untracked(Option::is_some)
             {
                 store.confirm_delete_history.set(None);
                 store.confirm_remove_favorite.set(None);
+            } else if store.update_modal_open.get_untracked() {
+                store.close_update_modal();
+            } else if store.cloud_qr_modal.with_untracked(Option::is_some) {
+                store.close_cloud_qr_login();
+            } else if store.pending_jar_qr.with_untracked(Option::is_some) {
+                store.dismiss_jar_qr();
+            } else if store.poster_context_menu.with_untracked(Option::is_some) {
+                store.poster_context_menu.set(None);
             } else if store.repo_modal_open.get_untracked() {
-                store.app_push_modal_open.set(false);
-                store.app_push_consent_given.set(false);
-                store.app_push_error.set(None);
-                store.repo_modal_error.set(None);
-                store.editing_repo_id.set(None);
-                store.repo_modal_open.set(false);
-            } else if store.desktop_sidebar_drawer_open.get_untracked() {
+                if store.app_push_modal_open.get_untracked() {
+                    store.close_app_push_modal();
+                } else {
+                    store.repo_modal_error.set(None);
+                    store.editing_repo_id.set(None);
+                    store.repo_modal_open.set(false);
+                }
+            } else if desktop_drawer_visible(store) {
                 store.desktop_sidebar_drawer_open.set(false);
             } else if store.desktop_site_picker_open.get_untracked() {
                 store.site_picker_filter.set(String::new());
                 store.desktop_site_picker_open.set(false);
+            } else if store.route.get_untracked() == Route::Live
+                && store.live_sidebar_open.get_untracked()
+                && live::live_overlay_sidebar_untracked(store)
+            {
+                // HIG-24: Dismiss Live overlay channel drawer before exiting fullscreen or navigating back!
+                store.live_sidebar_open.set(false);
             } else if store.desktop_player_inspector_open.get_untracked()
                 && store.route.get_untracked() == Route::Player
             {

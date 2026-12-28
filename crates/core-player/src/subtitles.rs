@@ -324,11 +324,16 @@ pub async fn fetch_subtitle_text(
         let mut req = client.get(trimmed);
         let mut has_ua = false;
         for (k, v) in headers {
-            if !k.trim().is_empty() && !v.trim().is_empty() {
-                if k.trim().eq_ignore_ascii_case("user-agent") {
+            let key = k.trim();
+            if !key.is_empty() && !v.trim().is_empty() {
+                // R5-HIG-01: Never leak bridge credentials to subtitle hosts
+                if key.eq_ignore_ascii_case("x-bridge-pin") {
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("user-agent") {
                     has_ua = true;
                 }
-                req = req.header(k.trim(), v.trim());
+                req = req.header(key, v.trim());
             }
         }
         if !has_ua {
@@ -389,6 +394,134 @@ pub fn active_subtitle_at(cues: &[SubtitleCue], pos_ms: u64) -> Option<String> {
     active_subtitle_at_with_offset(cues, pos_ms, 0)
 }
 
+/// R5-HIG-07: Single active subtitle cue with its own duration and elapsed progress (`0.0..=1.0`),
+/// preventing a long multi-line cue from starving a shorter overlapping cue during pagination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSubtitleCue {
+    pub text: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub progress: f32,
+}
+
+/// R5-HIG-07: Returns ALL active subtitle cues at `pos_ms - offset_ms` with their own independent
+/// start time, duration, and progress (`0.0..=1.0`) — never truncating before duration-priority selection!
+pub fn active_subtitle_cues_with_offset(
+    cues: &[SubtitleCue],
+    pos_ms: u64,
+    offset_ms: i64,
+) -> Vec<ActiveSubtitleCue> {
+    if cues.is_empty() {
+        return Vec::new();
+    }
+    let effective = pos_ms as i64 - offset_ms;
+    if effective < 0 {
+        return Vec::new();
+    }
+    let query_ms = effective as u64;
+    let mut active = Vec::new();
+    for c in cues {
+        if c.start_ms > query_ms {
+            break;
+        }
+        if query_ms >= c.start_ms && query_ms <= c.end_ms && !c.text.is_empty() {
+            let span = c.end_ms.saturating_sub(c.start_ms);
+            let progress = if span == 0 {
+                0.0
+            } else {
+                ((query_ms.saturating_sub(c.start_ms)) as f32 / span as f32).clamp(0.0, 1.0)
+            };
+            active.push(ActiveSubtitleCue {
+                text: c.text.clone(),
+                start_ms: c.start_ms,
+                duration_ms: span,
+                progress,
+            });
+        }
+    }
+    active
+}
+
+/// R5-HIG-07: Returns active subtitle cues with unblocked visibility-window rescaling: if a cue
+/// was completely starved at its start (`count >= max_lines`) by shorter, higher-priority cues
+/// whose overlap with it was too brief (`< 1200ms`) to rotate slots safely across 250ms/2x ticks,
+/// shifts that cue's effective start to the end of those brief saturating cues so Page 1 starts
+/// cleanly once capacity frees up!
+pub fn active_subtitle_cues_with_unblocked_window(
+    cues: &[SubtitleCue],
+    pos_ms: u64,
+    offset_ms: i64,
+    max_lines: usize,
+) -> Vec<ActiveSubtitleCue> {
+    let mut active = active_subtitle_cues_with_offset(cues, pos_ms, offset_ms);
+    if active.is_empty() {
+        return active;
+    }
+    let effective = pos_ms as i64 - offset_ms;
+    if effective < 0 {
+        return active;
+    }
+    let query_ms = effective as u64;
+    let cap = max_lines.max(1);
+    const MIN_SHARED_ROTATION_MS: u64 = 1_200;
+
+    for a in &mut active {
+        let a_end = a.start_ms.saturating_add(a.duration_ms);
+        // Find shorter cues that overlapped `a.start_ms`, already ended by `query_ms`, and had
+        // too brief an overlap with `a` to rotate slots safely (causing `a` to be starved).
+        let mut saturating_ends: Vec<u64> = cues
+            .iter()
+            .filter(|o| {
+                !o.text.is_empty()
+                    && o.start_ms <= a.start_ms
+                    && o.end_ms > a.start_ms
+                    && o.end_ms <= query_ms
+                    && o.end_ms < a_end
+                    && o.end_ms.saturating_sub(o.start_ms) < a.duration_ms
+                    && o.end_ms.saturating_sub(a.start_ms) < MIN_SHARED_ROTATION_MS
+            })
+            .map(|o| o.end_ms)
+            .collect();
+        if saturating_ends.len() >= cap {
+            saturating_ends.sort_unstable();
+            // The instant the `(len - cap + 1)`-th saturating cue ends, at least 1 line opens up!
+            let free_start = saturating_ends[saturating_ends.len() - cap];
+            if free_start > a.start_ms && free_start < a_end {
+                let new_span = a_end.saturating_sub(free_start);
+                a.start_ms = free_start;
+                a.duration_ms = new_span;
+                a.progress = if new_span == 0 {
+                    0.0
+                } else {
+                    (query_ms.saturating_sub(free_start) as f32 / new_span as f32).clamp(0.0, 1.0)
+                };
+            }
+        }
+    }
+    active
+}
+
+/// Returns `(joined_text, progress_0_to_1)` for active cues at `pos_ms - offset_ms`.
+/// `progress_0_to_1` tracks elapsed fraction across the active cue group so multi-line cues
+/// exceeding a compact stage height can paginate over time without truncating trailing lines (HIG-25).
+pub fn active_subtitle_cue_with_offset(
+    cues: &[SubtitleCue],
+    pos_ms: u64,
+    offset_ms: i64,
+) -> Option<(String, f32)> {
+    let active = active_subtitle_cues_with_offset(cues, pos_ms, offset_ms);
+    if active.is_empty() {
+        return None;
+    }
+    let joined = active
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let progress = active.first().map(|c| c.progress).unwrap_or(0.0);
+    Some((joined, progress))
+}
+
 /// Returns the active subtitle text at `pos_ms` shifted by `offset_ms`
 /// (`offset_ms > 0` delays subtitle display; `offset_ms < 0` shows subtitle earlier).
 pub fn active_subtitle_at_with_offset(
@@ -396,31 +529,7 @@ pub fn active_subtitle_at_with_offset(
     pos_ms: u64,
     offset_ms: i64,
 ) -> Option<String> {
-    if cues.is_empty() {
-        return None;
-    }
-    let effective = pos_ms as i64 - offset_ms;
-    if effective < 0 {
-        return None;
-    }
-    let query_ms = effective as u64;
-    let mut lines: Vec<&str> = Vec::new();
-    for c in cues {
-        if c.start_ms > query_ms {
-            break;
-        }
-        if query_ms >= c.start_ms && query_ms <= c.end_ms && !c.text.is_empty() {
-            lines.push(c.text.as_str());
-            if lines.len() >= 3 {
-                break;
-            }
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
+    active_subtitle_cue_with_offset(cues, pos_ms, offset_ms).map(|(text, _)| text)
 }
 
 // -----------------------------------------------------------------------------

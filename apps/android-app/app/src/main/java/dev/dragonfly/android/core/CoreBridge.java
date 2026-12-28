@@ -115,15 +115,40 @@ public final class CoreBridge {
         return callSync(() -> nativeSetHomeSite(repoId, siteKey));
     }
 
-    public static String getKvSync(String key) {
+    /** R5-HIG-03: Distinguishes an absent KV entry (`ok=true, value=null`) from a storage/JNI read failure (`ok=false`). */
+    public static final class KvReadResult {
+        public final boolean ok;
+        public final String value;
+
+        private KvReadResult(boolean ok, String value) {
+            this.ok = ok;
+            this.value = value;
+        }
+
+        public static KvReadResult success(String value) {
+            return new KvReadResult(true, value);
+        }
+
+        public static KvReadResult error() {
+            return new KvReadResult(false, null);
+        }
+    }
+
+    public static KvReadResult getKvResultSync(String key) {
         try {
             JSONObject env = callSync(() -> nativeGetKv(key));
-            if (env.optBoolean("ok", false) && !env.isNull("data")) {
-                return env.optString("data", null);
+            if (env != null && env.optBoolean("ok", false)) {
+                String val = env.isNull("data") ? null : env.optString("data", null);
+                return KvReadResult.success(val);
             }
         } catch (Throwable ignored) {
         }
-        return null;
+        return KvReadResult.error();
+    }
+
+    public static String getKvSync(String key) {
+        KvReadResult res = getKvResultSync(key);
+        return res.ok ? res.value : null;
     }
 
     public static boolean setKvSync(String key, String value) {

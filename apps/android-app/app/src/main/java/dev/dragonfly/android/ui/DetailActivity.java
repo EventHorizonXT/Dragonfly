@@ -91,6 +91,10 @@ public class DetailActivity extends AppCompatActivity {
     private boolean isFavorited = false;
     private int rangeIdx = 0;
     private boolean autoSwitchedFromDouban = false;
+    /** R3-HIG-04 + R4-HIG-02: Separate auto-takeover permission and in-flight candidate state from manual selection. */
+    private boolean altAutoSearchActive = false;
+    private boolean altAutoCandidateInFlight = false;
+    private long altAutoCandidateReqSeq = 0L;
     private Button fullscreenBtnRef;
     private final List<Button> lineButtons = new ArrayList<>();
 
@@ -134,6 +138,7 @@ public class DetailActivity extends AppCompatActivity {
     private boolean previewMuted = false;
     private boolean pausedByLifecycle = false;
     private boolean inForeground = false;
+    private boolean detailLoadInFlight = false;
     private boolean isWideHeroLayout = false;
     private FrameLayout qrOverlayScrim;
     private View qrReturnFocusView;
@@ -160,6 +165,14 @@ public class DetailActivity extends AppCompatActivity {
         }
     };
     private long playReqSeq = 0L;
+    private long detailReqSeq = 0L;
+    private long altSearchSeq = 0L;
+    // R3-HIG-04: Independent same-film alt-source search session so loading candidate A never
+    // drops subsequent candidate batches B/C for the same film!
+    private long altSearchSessionSeq = 0L;
+    private boolean altSearchInFlight = false;
+    private String altSearchKeyword = "";
+    private final java.util.Set<String> attemptedAutoCandidates = new java.util.HashSet<>();
     private WebViewSniffer.CancelHandle activePlayCancel;
 
     private TextView titleView;
@@ -435,8 +448,9 @@ public class DetailActivity extends AppCompatActivity {
         previewHint.setEllipsize(TextUtils.TruncateAt.END);
         previewBotRow.addView(previewHint, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        int iconBtnDp = BuildConfig.IS_TV ? 42 : 48;
         if (!BuildConfig.IS_TV) {
-            previewPlayBtn = Theme.makeIconButton(this, Icons.Name.PAUSE, Theme.TEXT_PRIMARY, 0x80090C12, "暂停或继续预览");
+            previewPlayBtn = Theme.makeIconButton(this, Icons.Name.PAUSE, Theme.TEXT_PRIMARY, 0x80090C12, "暂停预览");
             previewPlayBtn.setOnClickListener(v -> {
                 if (previewPlayer != null) {
                     if (previewPlayer.isPlaying()) {
@@ -450,11 +464,11 @@ public class DetailActivity extends AppCompatActivity {
                     syncPreviewControlIcons();
                 }
             });
-            LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+            LinearLayout.LayoutParams ppLp = new LinearLayout.LayoutParams(Theme.dp(this, iconBtnDp), Theme.dp(this, iconBtnDp));
             ppLp.leftMargin = Theme.dp(this, 6);
             previewBotRow.addView(previewPlayBtn, ppLp);
 
-            previewMuteBtn = Theme.makeIconButton(this, Icons.Name.VOLUME_ON, Theme.TEXT_PRIMARY, 0x80090C12, "静音或取消静音");
+            previewMuteBtn = Theme.makeIconButton(this, Icons.Name.VOLUME_ON, Theme.TEXT_PRIMARY, 0x80090C12, "静音");
             previewMuteBtn.setOnClickListener(v -> {
                 previewMuted = !previewMuted;
                 if (previewPlayer != null) {
@@ -462,7 +476,7 @@ public class DetailActivity extends AppCompatActivity {
                 }
                 syncPreviewControlIcons();
             });
-            LinearLayout.LayoutParams pmLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+            LinearLayout.LayoutParams pmLp = new LinearLayout.LayoutParams(Theme.dp(this, iconBtnDp), Theme.dp(this, iconBtnDp));
             pmLp.leftMargin = Theme.dp(this, 6);
             previewBotRow.addView(previewMuteBtn, pmLp);
         }
@@ -470,7 +484,7 @@ public class DetailActivity extends AppCompatActivity {
         ImageView expandBtn = Theme.makeIconButton(this, Icons.Name.FULLSCREEN, Theme.TEXT_PRIMARY, 0x80090C12, "全屏播放");
         if (BuildConfig.IS_TV) expandBtn.setFocusable(false);
         expandBtn.setOnClickListener(v -> openFullscreenPlayer());
-        LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40));
+        LinearLayout.LayoutParams exLp = new LinearLayout.LayoutParams(Theme.dp(this, iconBtnDp), Theme.dp(this, iconBtnDp));
         exLp.leftMargin = Theme.dp(this, 6);
         previewBotRow.addView(expandBtn, exLp);
 
@@ -484,7 +498,7 @@ public class DetailActivity extends AppCompatActivity {
         topSafeOverlayRef.setPadding(Theme.dp(this, 12), Theme.dp(this, 10), Theme.dp(this, 12), Theme.dp(this, 8));
         ImageView backBtn = Theme.makeIconButton(this, Icons.Name.CHEVRON_LEFT, Theme.TEXT_PRIMARY, 0x99090C12, "返回");
         backBtn.setOnClickListener(v -> finish());
-        topSafeOverlayRef.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, 40), Theme.dp(this, 40)));
+        topSafeOverlayRef.addView(backBtn, new LinearLayout.LayoutParams(Theme.dp(this, iconBtnDp), Theme.dp(this, iconBtnDp)));
         previewFrame.addView(topSafeOverlayRef, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
@@ -597,13 +611,18 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void syncPreviewControlIcons() {
+        // HIG-79: Expose dynamic next-action contentDescription & selected state for TalkBack
         if (previewPlayBtn != null && previewPlayer != null) {
             boolean playing = previewPlayer.isPlaying();
             previewPlayBtn.setImageDrawable(Icons.of(this, playing ? Icons.Name.PAUSE : Icons.Name.PLAY, 18f, Theme.TEXT_PRIMARY));
+            previewPlayBtn.setContentDescription(playing ? "暂停预览" : "继续预览");
+            previewPlayBtn.setSelected(playing);
         }
         if (previewMuteBtn != null) {
             previewMuteBtn.setImageDrawable(Icons.of(this, previewMuted ? Icons.Name.VOLUME_OFF : Icons.Name.VOLUME_ON, 18f,
                     previewMuted ? Theme.ACCENT_AMBER : Theme.TEXT_PRIMARY));
+            previewMuteBtn.setContentDescription(previewMuted ? "取消静音" : "静音");
+            previewMuteBtn.setSelected(previewMuted);
         }
     }
 
@@ -623,7 +642,11 @@ public class DetailActivity extends AppCompatActivity {
             if (topSafeOverlayRef != null) topSafeOverlayRef.setVisibility(View.GONE);
             ViewCompat.setOnApplyWindowInsetsListener(bodyLayoutRef, null);
             bodyLayoutRef.setPadding(0, 0, 0, 0);
-            Theme.applyAllInsetsPadding(outerLayoutRef, BuildConfig.IS_TV ? 26 : 18, 12, BuildConfig.IS_TV ? 26 : 18, 24);
+            Theme.applyAllInsetsPadding(outerLayoutRef,
+                    BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 18,
+                    BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 12,
+                    BuildConfig.IS_TV ? Theme.tvSafeHDp(this) : 18,
+                    BuildConfig.IS_TV ? Theme.tvSafeVDp(this) : 24);
             ViewCompat.requestApplyInsets(outerLayoutRef);
 
             heroRowRef.setOrientation(LinearLayout.HORIZONTAL);
@@ -774,6 +797,20 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void loadDetailFor(String siteKey, String vodId) {
+        loadDetailForInternal(siteKey, vodId, false);
+    }
+
+    private void loadDetailForInternal(String siteKey, String vodId, final boolean isAutoCandidate) {
+        // HIG-38: Monotonic generation token ensures stale responses from rapid source switches are discarded!
+        final long mySeq = ++detailReqSeq;
+        if (isAutoCandidate) {
+            altAutoCandidateInFlight = true;
+            altAutoCandidateReqSeq = mySeq;
+        } else {
+            // R4-HIG-02: Any manual selection immediately disables automatic takeover for this session!
+            altAutoSearchActive = false;
+            altAutoCandidateInFlight = false;
+        }
         currentSiteKey = siteKey;
         currentVodId = vodId;
         refreshFavoriteState(siteKey, vodId);
@@ -787,24 +824,37 @@ public class DetailActivity extends AppCompatActivity {
             synopsisView.setText("正在全站聚合搜索「" + searchTitle + "」并自动接入首个可播放源...");
             previewLoading.setVisibility(View.VISIBLE);
             previewHint.setText("正在全站自动匹配可播放片源...");
-            startCrossSiteSearch(searchTitle, siteKey, true);
+            attemptedAutoCandidates.clear();
+            autoSwitchedFromDouban = false;
+            altAutoCandidateInFlight = false;
+            startCrossSiteSearch(searchTitle, siteKey, true, ++altSearchSessionSeq);
             return;
         }
 
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
         Models.SiteItem site = repo != null ? repo.findSite(siteKey) : null;
         if (site == null) {
-            metaView.setText("未找到对应站点：" + siteKey);
+            detailLoadInFlight = false;
+            if (isAutoCandidate && mySeq == altAutoCandidateReqSeq) {
+                altAutoCandidateInFlight = false;
+            }
+            metaView.setText("未找到对应视频源，请返回首页切换其他站点");
             previewLoading.setVisibility(View.GONE);
             return;
         }
+        detailLoadInFlight = true;
         previewLoading.setVisibility(View.VISIBLE);
         previewHint.setText("正在加载「" + Theme.cleanCompactSiteLabel(site.name) + "」...");
+        previewHint.setOnClickListener(null);
 
         HybridSpiderService.get().loadDetail(this, site, vodId, new HybridSpiderService.ResultCallback<Models.VodDetailItem>() {
             @Override
             public void onSuccess(Models.VodDetailItem data) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != detailReqSeq) return;
+                detailLoadInFlight = false;
+                if (isAutoCandidate && mySeq == altAutoCandidateReqSeq) {
+                    altAutoCandidateInFlight = false;
+                }
                 detail = data;
                 if (detail.title.isEmpty()) detail.title = initialTitle;
                 if (detail.poster.isEmpty()) detail.poster = initialPoster;
@@ -817,7 +867,7 @@ public class DetailActivity extends AppCompatActivity {
                     preferredEpIndex = -1;
                 } else {
                     CoreBridge.listHistory(40, 0, (hOk, hEnv, hErr) -> {
-                        if (!hOk || hEnv == null || isFinishing() || detail == null) return;
+                        if (!hOk || hEnv == null || isFinishing() || detail == null || mySeq != detailReqSeq) return;
                         // Never overwrite active selection if live ExoPlayer was already reclaimed on recreate
                         if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
                             return;
@@ -852,15 +902,20 @@ public class DetailActivity extends AppCompatActivity {
                 renderPlayLines();
                 renderEpisodes();
 
-                if (altSources.isEmpty()) {
-                    startCrossSiteSearch(detail.title, siteKey, detail.playLines.isEmpty());
+                boolean launchedAltSearch = false;
+                if (altSources.isEmpty() && !altSearchInFlight) {
+                    launchedAltSearch = true;
+                    attemptedAutoCandidates.clear();
+                    attemptedAutoCandidates.add(siteKey + "::" + vodId);
+                    startCrossSiteSearch(detail.title, siteKey, detail.playLines.isEmpty(), ++altSearchSessionSeq);
                 } else {
                     renderAltSources();
                 }
 
                 if (!detail.playLines.isEmpty()) {
+                    // Found playable lines: stop automatic takeover so later batches only enrich chips!
+                    altAutoSearchActive = false;
                     if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
-                        // Already reclaimed live ExoPlayer (e.g. after low-memory recreate): sync UI without reloading!
                         ActivePlaybackSession live = ActivePlaybackSession.get();
                         selectedLineIdx = Math.max(0, Math.min(live.getLineIndex(), detail.playLines.size() - 1));
                         Models.PlayLine curLine = detail.playLines.get(selectedLineIdx);
@@ -873,41 +928,108 @@ public class DetailActivity extends AppCompatActivity {
                     } else {
                         resolveAndStartPreview();
                     }
-                } else {
+                } else if (altAutoSearchActive && tryNextUnattemptedAutoCandidate("当前候选无播放线路")) {
+                    // R3-HIG-04: Dequeue next queued candidate ONLY now that the prior candidate finished empty!
+                } else if (altAutoSearchActive && (launchedAltSearch || altSearchInFlight)) {
                     showPreviewLoadingImmediate();
-                    previewHint.setText("正在全站自动匹配可播放片源...");
+                    previewHint.setText("当前站点无直接线路，正在继续接收全站可播源...");
+                } else {
+                    // HIG-38: Do not claim an active search when reusing existing candidates!
+                    previewLoading.setVisibility(View.GONE);
+                    previewHint.setText("当前源暂无播放线路，请选择下方其他站点或点此重新全站搜源");
+                    previewHint.setOnClickListener(v -> {
+                        String kw = !detail.title.isEmpty() ? detail.title : initialTitle;
+                        if (!kw.isEmpty()) {
+                            attemptedAutoCandidates.clear();
+                            autoSwitchedFromDouban = false;
+                            startCrossSiteSearch(kw, siteKey, true, ++altSearchSessionSeq);
+                        } else {
+                            loadDetailFor(siteKey, vodId);
+                        }
+                    });
                 }
             }
 
             @Override
             public void onError(String message) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySeq != detailReqSeq) return;
+                detailLoadInFlight = false;
+                if (isAutoCandidate && mySeq == altAutoCandidateReqSeq) {
+                    altAutoCandidateInFlight = false;
+                }
                 previewLoading.setVisibility(View.GONE);
-                // If auto-switched from Douban failed on candidate #1, automatically failover to next candidate!
-                if (autoSwitchedFromDouban && doubanCandidateIndex + 1 < altSources.size()) {
-                    doubanCandidateIndex++;
-                    Models.VodItem next = altSources.get(doubanCandidateIndex);
-                    previewHint.setText("当前源加载失败，自动尝试：" + Theme.cleanCompactSiteLabel(next.siteName));
-                    loadDetailFor(next.siteKey, next.vodId);
+                if (altAutoSearchActive && tryNextUnattemptedAutoCandidate("当前候选加载失败")) {
                     return;
                 }
-                previewHint.setText("详情加载失败，正在自动搜索其他源");
-                if (altSources.isEmpty() && !initialTitle.isEmpty()) {
-                    startCrossSiteSearch(initialTitle, siteKey, true);
+                if (altAutoSearchActive && altSearchInFlight) {
+                    showPreviewLoadingImmediate();
+                    previewHint.setText("当前候选加载失败，正在等待其他站点返回可播源...");
+                    return;
+                }
+                // HIG-38: Only claim auto-search when we actually launch one; otherwise offer Retry & manual source pick!
+                if (altSources.isEmpty() && !altSearchInFlight && !initialTitle.isEmpty()) {
+                    previewHint.setText("详情加载失败，正在自动搜索其他源...");
+                    attemptedAutoCandidates.clear();
+                    attemptedAutoCandidates.add(siteKey + "::" + vodId);
+                    startCrossSiteSearch(initialTitle, siteKey, true, ++altSearchSessionSeq);
+                } else {
+                    String friendly = Theme.humanizeError(message, "详情加载失败");
+                    previewHint.setText(friendly + "（点此重试或选择下方其他源）");
+                    previewHint.setOnClickListener(v -> loadDetailFor(siteKey, vodId));
                 }
             }
         });
     }
 
-    private void startCrossSiteSearch(String keyword, String excludeSite, boolean autoPickFirst) {
+    /** R3-HIG-04: Dequeues the next unattempted candidate ONLY when no candidate is already in flight. */
+    private boolean tryNextUnattemptedAutoCandidate(String reason) {
+        if (!altAutoSearchActive || altAutoCandidateInFlight) {
+            return false;
+        }
+        Models.VodItem best = null;
+        int bestIdx = -1;
+        String kw = altSearchKeyword != null ? altSearchKeyword.trim().toLowerCase() : "";
+        for (int i = 0; i < altSources.size(); i++) {
+            Models.VodItem cand = altSources.get(i);
+            String key = cand.siteKey + "::" + cand.vodId;
+            if (attemptedAutoCandidates.contains(key)) continue;
+            if (best == null || (!kw.isEmpty() && cand.title.trim().toLowerCase().equals(kw)
+                    && !best.title.trim().toLowerCase().equals(kw))) {
+                best = cand;
+                bestIdx = i;
+            }
+        }
+        if (best != null) {
+            attemptedAutoCandidates.add(best.siteKey + "::" + best.vodId);
+            doubanCandidateIndex = bestIdx;
+            if (!autoSwitchedFromDouban) {
+                autoSwitchedFromDouban = true;
+                Toast.makeText(DetailActivity.this, "已自动匹配：" + Theme.cleanCompactSiteLabel(best.siteName), Toast.LENGTH_SHORT).show();
+            }
+            previewHint.setText(reason + "，自动尝试：" + Theme.cleanCompactSiteLabel(best.siteName));
+            loadDetailForInternal(best.siteKey, best.vodId, true);
+            return true;
+        }
+        return false;
+    }
+
+    private void startCrossSiteSearch(String keyword, String excludeSite, boolean autoPickFirst, final long sessionSeq) {
+        final long mySearchSeq = ++altSearchSeq;
+        altSearchInFlight = true;
+        altAutoSearchActive = autoPickFirst;
+        altAutoCandidateInFlight = false;
+        altSearchKeyword = keyword != null ? keyword : "";
         altSourcesStatus.setText("全站换源 · 检索中...");
+        altSourcesStatus.setOnClickListener(null);
         altSources.clear();
         renderAltSources();
 
         HybridSpiderService.get().searchAllSites(this, keyword, excludeSite, false, new HybridSpiderService.SearchStreamCallback() {
             @Override
             public void onBatch(List<Models.VodItem> newItems, int doneSites, int totalSites) {
-                if (isFinishing()) return;
+                // R3-HIG-04: Bind batches to the same-film search session so auto-loading candidate A
+                // NEVER drops subsequent batches B/C for the same film!
+                if (isFinishing() || mySearchSeq != altSearchSeq || sessionSeq != altSearchSessionSeq) return;
                 List<Models.VodItem> added = new ArrayList<>();
                 for (Models.VodItem item : newItems) {
                     boolean dup = false;
@@ -923,42 +1045,56 @@ public class DetailActivity extends AppCompatActivity {
                     }
                 }
                 altSourcesStatus.setText("全站换源 · 已匹配 " + altSources.size() + " 源");
-                // Append incrementally so TV D-Pad focus in episode grid is NEVER stolen!
                 for (Models.VodItem item : added) {
                     appendAltSourceChip(item);
                 }
 
-                if (autoPickFirst && !autoSwitchedFromDouban && !altSources.isEmpty()) {
-                    autoSwitchedFromDouban = true;
-                    Models.VodItem best = pickBestMatch(altSources, keyword);
-                    doubanCandidateIndex = Math.max(0, altSources.indexOf(best));
-                    Toast.makeText(DetailActivity.this, "已自动匹配：" + Theme.cleanCompactSiteLabel(best.siteName), Toast.LENGTH_SHORT).show();
-                    loadDetailFor(best.siteKey, best.vodId);
+                // R3-HIG-04 + R4-HIG-02: Only dequeue a new candidate if auto-takeover is still active
+                // (not cancelled by manual pick) AND no earlier candidate detail is currently in flight!
+                boolean needsPlayable = detail == null || detail.playLines.isEmpty();
+                if (altAutoSearchActive && !altAutoCandidateInFlight && needsPlayable && !added.isEmpty()) {
+                    tryNextUnattemptedAutoCandidate(autoSwitchedFromDouban ? "发现新可播候选" : "正在接入候选源");
                 }
             }
 
             @Override
             public void onComplete(int totalItems, int doneSites, int totalSites) {
-                if (isFinishing()) return;
+                if (isFinishing() || mySearchSeq != altSearchSeq || sessionSeq != altSearchSessionSeq) return;
+                altSearchInFlight = false;
                 if (altSources.isEmpty()) {
-                    altSourcesStatus.setText("全站换源 · 暂无其他同名源");
-                    if (detail == null || detail.playLines.isEmpty()) {
+                    altSourcesStatus.setText("全站换源 · 暂无其他同名源（点此重搜）");
+                    // R5-HIG-06: Never dismiss loading or declare failure while a manual or auto detail request is still in flight!
+                    if (altAutoSearchActive && !detailLoadInFlight && !altAutoCandidateInFlight
+                            && (detail == null || detail.playLines.isEmpty())) {
                         previewLoading.setVisibility(View.GONE);
-                        previewHint.setText("暂未搜到可播源，请切换其他首页源");
+                        previewHint.setText("暂未搜到可播源，请点击重试或切换首页源");
+                        previewHint.setOnClickListener(v -> loadDetailFor(currentSiteKey, currentVodId));
                     }
                 } else {
-                    altSourcesStatus.setText("全站换源 · " + altSources.size() + " 个可播源");
+                    altSourcesStatus.setText("全站换源 · " + altSources.size() + " 个可播源（点此重搜）");
+                    // R3-HIG-04 + R5-HIG-06: Only report auto-search exhaustion when auto mode is still
+                    // active AND neither an auto candidate nor a manual detail load is in flight!
+                    if (altAutoSearchActive
+                            && !detailLoadInFlight
+                            && !altAutoCandidateInFlight
+                            && (detail == null || detail.playLines.isEmpty())
+                            && !tryNextUnattemptedAutoCandidate("尝试剩余候选")) {
+                        previewLoading.setVisibility(View.GONE);
+                        previewHint.setText("自动尝试的候选均无播放线路，请手动点选下方站点或重搜");
+                    }
                 }
+                altSourcesStatus.setOnClickListener(v -> {
+                    String kw = !altSearchKeyword.isEmpty()
+                            ? altSearchKeyword
+                            : (detail != null && !detail.title.isEmpty() ? detail.title : initialTitle);
+                    if (!kw.isEmpty()) {
+                        attemptedAutoCandidates.clear();
+                        autoSwitchedFromDouban = false;
+                        startCrossSiteSearch(kw, currentSiteKey, detail == null || detail.playLines.isEmpty(), ++altSearchSessionSeq);
+                    }
+                });
             }
         });
-    }
-
-    private Models.VodItem pickBestMatch(List<Models.VodItem> list, String keyword) {
-        String kw = keyword.trim().toLowerCase();
-        for (Models.VodItem item : list) {
-            if (item.title.trim().toLowerCase().equals(kw)) return item;
-        }
-        return list.get(0);
     }
 
     private void appendAltSourceChip(Models.VodItem item) {
@@ -969,6 +1105,12 @@ public class DetailActivity extends AppCompatActivity {
         btn.setMaxWidth(Theme.dp(this, 220));
         btn.setTag(item.siteKey + "::" + item.vodId);
         btn.setOnClickListener(v -> {
+            // R4-HIG-02: Manual selection cancels auto-takeover for the rest of this search session
+            // while letting remaining batches continue enriching selectable chips!
+            altAutoSearchActive = false;
+            altAutoCandidateInFlight = false;
+            autoSwitchedFromDouban = false;
+            attemptedAutoCandidates.add(item.siteKey + "::" + item.vodId);
             releasePreviewPlayer();
             loadDetailFor(item.siteKey, item.vodId);
         });

@@ -2,6 +2,7 @@
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
+use nsh_core::Checked;
 
 use crate::design::surface::{GlassKind, apply_liquid_glass};
 use crate::design::tokens::{
@@ -46,16 +47,64 @@ pub fn app_button<L: IntoReactive<SharedString>, F: Fn() + 'static>(
     )
 }
 
+/// Touch-target guaranteed (`>= 44×44 pt`, Apple HIG / R4-HIG-09) button variant for mobile
+/// controls, confirmation dialogs, and narrow touch surfaces regardless of preview platform.
+pub fn app_button_touch<L: IntoReactive<SharedString>, F: Fn() + 'static>(
+    tid: &str,
+    variant: ButtonVariant,
+    label: L,
+    on_press: F,
+) -> impl IntoElement + use<L, F> {
+    let text_color = move || match variant {
+        ButtonVariant::Primary => theme().primary_foreground,
+        ButtonVariant::Secondary => theme().secondary_foreground,
+        ButtonVariant::Ghost => theme().muted_foreground,
+        ButtonVariant::Glass => theme().foreground,
+        ButtonVariant::Destructive => AdaptiveColor::rgb(0xffffff, 0xffffff),
+    };
+    app_button_content_sized(
+        tid,
+        variant,
+        44.0,
+        text(label)
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .number_of_lines(1)
+            .text_color(text_color),
+        on_press,
+    )
+}
+
 /// Styled pressable button accepting custom content children.
+/// Automatically upgrades minimum hit target to `44×44 pt` on touch platforms (iOS / iPadOS / Android).
 pub fn app_button_content<C: IntoElement, F: Fn() + 'static>(
     tid: &str,
     variant: ButtonVariant,
     child: C,
     on_press: F,
 ) -> impl IntoElement + use<C, F> {
+    let min_h = if matches!(
+        nsh_core::element::try_os(),
+        Some(nsh_core::platform::Os::Ios | nsh_core::platform::Os::Android)
+    ) {
+        44.0
+    } else {
+        36.0
+    };
+    app_button_content_sized(tid, variant, min_h, child, on_press)
+}
+
+fn app_button_content_sized<C: IntoElement, F: Fn() + 'static>(
+    tid: &str,
+    variant: ButtonVariant,
+    min_h_px: f32,
+    child: C,
+    on_press: F,
+) -> impl IntoElement + use<C, F> {
     let base = button()
         .test_id(tid)
-        .min_h(px(36.0))
+        .min_h(px(min_h_px))
+        .min_w(px(min_h_px))
         .px_3()
         .py_2()
         .flex_shrink_0()
@@ -99,8 +148,8 @@ pub fn app_button_content<C: IntoElement, F: Fn() + 'static>(
             .hover(|s| s.bg(move || theme().accent.opacity(0.72))),
         ButtonVariant::Destructive => base
             .bg(move || theme().destructive)
-            .border_color(move || theme().destructive.opacity(0.4))
-            .hover(|s| s.bg(move || theme().destructive.map(|c| c.lighten(0.08)))),
+            .border_color(move || theme().destructive.opacity(0.45))
+            .hover(|s| s.bg(move || theme().destructive.map(|c| c.darken(0.06)))),
     };
 
     styled.child(child)
@@ -155,6 +204,7 @@ fn segmented_control_inner(
     };
 
     track
+        .role(AccessibilityRole::Radiogroup)
         .p(px(pad))
         .gap_1()
         .rounded(px(track_r))
@@ -165,12 +215,21 @@ fn segmented_control_inner(
         .children(options.into_iter().map(move |(val, label, tid)| {
             let active_fn = active_value.clone();
             let active_fn_text = active_value.clone();
+            let active_fn_a11y = active_value.clone();
             let select_fn = on_select.clone();
             let val_cmp = val.clone();
             let val_cmp_text = val.clone();
+            let val_cmp_a11y = val.clone();
             let val_click = val;
+            let a11y_label = label.clone();
             let mut seg = button()
                 .test_id(&tid)
+                .accessibility_label(a11y_label)
+                .accessibility_state(move || AccessibilityState {
+                    selected: active_fn_a11y() == val_cmp_a11y,
+                    disabled,
+                    ..Default::default()
+                })
                 .disabled(disabled)
                 .py(px(6.0))
                 .items_center()
@@ -224,13 +283,15 @@ fn segmented_control_inner(
 }
 
 /// Kubai 020 immediate toggle switch (saves on its own, no Save button needed).
+/// Exposes full native `AccessibilityRole::Switch` + label + description + `Checked` state (HIG-17).
 pub fn toggle_switch(
     tid: &str,
     checked: impl Fn() -> bool + Copy + 'static,
     label: &'static str,
     description: &'static str,
-    on_toggle: impl Fn(bool) + 'static,
+    on_toggle: impl Fn(bool) + Clone + 'static,
 ) -> impl IntoElement {
+    let on_toggle_key = on_toggle.clone();
     view()
         .flex_row()
         .items_center()
@@ -253,8 +314,21 @@ pub fn toggle_switch(
                 ),
         )
         .child(
-            button()
+            view()
                 .test_id(tid)
+                .accessible(true)
+                .focusable(true)
+                .role(AccessibilityRole::Switch)
+                .label(label)
+                .accessibility_description(description)
+                .accessibility_state(move || AccessibilityState {
+                    checked: Some(if checked() {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                })
                 .hit_slop(Edges::all(px(9.0)))
                 .w(px(44.0))
                 .h(px(26.0))
@@ -284,6 +358,12 @@ pub fn toggle_switch(
                     Motion::EASE_OUT_STRONG.2,
                     Motion::EASE_OUT_STRONG.3,
                 )
+                .on_key_down(move |ev: &KeyEvent| {
+                    if matches!(ev.key.as_str(), " " | "Space" | "Enter") {
+                        haptic(Haptic::Selection);
+                        on_toggle_key(!checked());
+                    }
+                })
                 .on_press(move || {
                     haptic(Haptic::Selection);
                     on_toggle(!checked());

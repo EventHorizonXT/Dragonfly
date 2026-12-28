@@ -71,6 +71,16 @@ public class MainActivity extends Activity {
     private final List<JSONObject> gridItems = new ArrayList<JSONObject>();
     private VodGridAdapter discoverAdapter;
 
+    // HIG-30 / HIG-31 / HIG-44 / HIG-81: Library cache, pagination, search seq & focus memory
+    private final List<JSONObject> cachedHistoryItems = new ArrayList<JSONObject>();
+    private final List<JSONObject> cachedFavoriteItems = new ArrayList<JSONObject>();
+    private int historyLimit = 20;
+    private int favoritesLimit = 30;
+    private int libraryReqSeq = 0;
+    private int searchReqSeq = 0;
+    private View lastFocusBeforeDetail = null;
+    private Object lastFocusTagBeforeDetail = null;
+
     // Detail overlay state
     private ScrollView detailOverlay;
 
@@ -122,12 +132,14 @@ public class MainActivity extends Activity {
         mainShellCol = col;
         col.setOrientation(LinearLayout.VERTICAL);
 
-        // Top 10-foot TV navigation bar
+        // Top 10-foot TV navigation bar (HIG-15: 5% TV overscan safe area)
+        int safeH = TvTheme.safeH(this);
+        int safeV = TvTheme.safeV(this);
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(TvTheme.BG_SURFACE);
-        topBar.setPadding(TvTheme.dp(this, 24), TvTheme.dp(this, 12), TvTheme.dp(this, 24), TvTheme.dp(this, 12));
+        topBar.setPadding(safeH, safeV, safeH, TvTheme.dp(this, 12));
 
         TextView brand = new TextView(this);
         brand.setText("Dragonfly TV");
@@ -170,7 +182,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         contentHost = new FrameLayout(this);
-        contentHost.setPadding(TvTheme.dp(this, 24), TvTheme.dp(this, 14), TvTheme.dp(this, 24), TvTheme.dp(this, 14));
+        contentHost.setPadding(safeH, TvTheme.dp(this, 14), safeH, safeV);
         col.addView(contentHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -205,9 +217,9 @@ public class MainActivity extends Activity {
                 if (legacyDestroyed) return;
                 if (!ok) {
                     coreInitFailed = true;
-                    coreInitError = (error != null && error.length() > 0) ? error : "核心初始化异常";
-                    headerStatus.setText("核心启动失败: " + coreInitError);
-                    toast("核心初始化失败: " + coreInitError);
+                    coreInitError = TvTheme.humanizeError(error, "核心初始化异常，请稍后重试");
+                    headerStatus.setText("核心启动失败：" + coreInitError);
+                    toast("核心启动失败：" + coreInitError);
                     if (activeTab == TAB_SETTINGS) {
                         renderActiveTab();
                     }
@@ -776,20 +788,51 @@ public class MainActivity extends Activity {
         final List<JSONObject> results = new ArrayList<JSONObject>();
         final VodGridAdapter searchAdapter = new VodGridAdapter(results);
 
-        searchBtn.setOnClickListener(new View.OnClickListener() {
+        // HIG-44: Dedicated inline status + focusable Retry row
+        final LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setVisibility(View.GONE);
+        final TextView searchStatusTv = makeMutedLine("");
+        final Button retrySearchBtn = makeChipButton("重试搜索", false);
+        retrySearchBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stLp.rightMargin = TvTheme.dp(this, 12);
+        statusRow.addView(searchStatusTv, stLp);
+        statusRow.addView(retrySearchBtn);
+
+        final Runnable executeSearch = new Runnable() {
             @Override
-            public void onClick(View v) {
-                String kw = kwInput.getText().toString().trim();
+            public void run() {
+                final String kw = kwInput.getText().toString().trim();
                 if (kw.length() == 0) {
                     toast("请输入搜索关键词");
                     return;
                 }
+                final int seq = ++searchReqSeq;
+                // HIG-44: Clear stale results immediately when starting a new search
+                results.clear();
+                searchAdapter.notifyDataSetChanged();
+                statusRow.setVisibility(View.VISIBLE);
+                searchStatusTv.setTextColor(TvTheme.ACCENT_AMBER);
+                searchStatusTv.setText("正在聚合搜索「" + kw + "」...");
+                retrySearchBtn.setVisibility(View.GONE);
                 headerStatus.setText("正在聚合搜索「" + kw + "」...");
                 CoreBridge.searchJson(kw, 1, new CoreBridge.JsonCallback() {
                     @Override
                     public void onResult(boolean ok, JSONObject env, String error) {
+                        if (seq != searchReqSeq || legacyDestroyed) {
+                            return;
+                        }
                         if (!ok || env == null) {
-                            toast("搜索失败: " + error);
+                            String friendly = TvTheme.humanizeError(error, "搜索失败，请检查网络或切换站点后重试");
+                            headerStatus.setText("搜索失败");
+                            statusRow.setVisibility(View.VISIBLE);
+                            searchStatusTv.setTextColor(TvTheme.LIVE_RED);
+                            searchStatusTv.setText("搜索失败：" + friendly);
+                            retrySearchBtn.setVisibility(View.VISIBLE);
+                            retrySearchBtn.requestFocus();
+                            toast("搜索失败：" + friendly);
                             return;
                         }
                         JSONObject data = env.optJSONObject("data");
@@ -805,8 +848,30 @@ public class MainActivity extends Activity {
                         }
                         searchAdapter.notifyDataSetChanged();
                         headerStatus.setText("搜索完成，找到 " + results.size() + " 条结果");
+                        if (results.isEmpty()) {
+                            statusRow.setVisibility(View.VISIBLE);
+                            searchStatusTv.setTextColor(TvTheme.TEXT_MUTED);
+                            searchStatusTv.setText("未找到与「" + kw + "」相关的影片，可更换关键词或重试");
+                            retrySearchBtn.setVisibility(View.VISIBLE);
+                        } else {
+                            statusRow.setVisibility(View.GONE);
+                            retrySearchBtn.setVisibility(View.GONE);
+                        }
                     }
                 });
+            }
+        };
+
+        searchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                executeSearch.run();
+            }
+        });
+        retrySearchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                executeSearch.run();
             }
         });
 
@@ -816,8 +881,13 @@ public class MainActivity extends Activity {
         row.addView(searchBtn);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = TvTheme.dp(this, 14);
+        rlp.bottomMargin = TvTheme.dp(this, 10);
         box.addView(row, rlp);
+
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        srlp.bottomMargin = TvTheme.dp(this, 10);
+        box.addView(statusRow, srlp);
 
         GridView grid = new GridView(this);
         grid.setNumColumns(5);
@@ -835,7 +905,20 @@ public class MainActivity extends Activity {
         contentHost.addView(box);
     }
 
+    private static String formatLegacyDuration(long ms) {
+        if (ms <= 0) return "00:00";
+        long sec = ms / 1000L;
+        long h = sec / 3600L;
+        long m = (sec % 3600L) / 60L;
+        long s = sec % 60L;
+        if (h > 0) {
+            return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        }
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
     private void renderLibraryTab() {
+        final int seq = ++libraryReqSeq;
         ScrollView sv = new ScrollView(this);
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -850,74 +933,242 @@ public class MainActivity extends Activity {
         favBox.setOrientation(LinearLayout.VERTICAL);
         box.addView(favBox);
 
-        CoreBridge.listHistory(20, 0, new CoreBridge.JsonCallback() {
-            @Override
-            public void onResult(boolean ok, JSONObject env, String error) {
-                historyBox.removeAllViews();
-                JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
-                if (arr == null || arr.length() == 0) {
-                    historyBox.addView(makeMutedLine("暂无观看记录"));
-                    return;
-                }
-                for (int i = 0; i < arr.length(); i++) {
-                    final JSONObject h = arr.optJSONObject(i);
-                    if (h == null) continue;
-                    String label = h.optString("title", "影片") + " · " + h.optString("episode_name", "")
-                            + "  (" + (h.optLong("position_ms", 0) / 1000) + "s)";
-                    Button b = makeChipButton(label, false);
-                    b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-                    b.setOnClickListener(new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            JSONObject stub = new JSONObject();
-                            try {
-                                stub.put("site_key", h.optString("site_key"));
-                                stub.put("vod_id", h.optString("vod_id"));
-                                stub.put("title", h.optString("title"));
-                                stub.put("poster", h.optString("poster"));
-                                stub.put("play_flag", h.optString("play_flag", ""));
-                                stub.put("episode_index", h.optInt("episode_index", 0));
-                                stub.put("resume_ms", h.optLong("position_ms", 0));
-                            } catch (Throwable ignored) {}
-                            openDetail(stub);
-                        }
-                    });
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
-                    historyBox.addView(b, lp);
-                }
-            }
-        });
-
-        CoreBridge.listFavorites(30, 0, new CoreBridge.JsonCallback() {
-            @Override
-            public void onResult(boolean ok, JSONObject env, String error) {
-                favBox.removeAllViews();
-                JSONArray arr = (ok && env != null) ? env.optJSONArray("data") : null;
-                if (arr == null || arr.length() == 0) {
-                    favBox.addView(makeMutedLine("暂无收藏影片"));
-                    return;
-                }
-                for (int i = 0; i < arr.length(); i++) {
-                    final JSONObject f = arr.optJSONObject(i);
-                    if (f == null) continue;
-                    Button b = makeChipButton("★ " + f.optString("title", "收藏"), false);
-                    b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-                    b.setOnClickListener(new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) { openDetail(f); }
-                    });
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                    lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
-                    favBox.addView(b, lp);
-                }
-            }
-        });
+        loadLegacyHistorySection(historyBox, seq, null);
+        loadLegacyFavoritesSection(favBox, seq, null);
 
         sv.addView(box);
         contentHost.addView(sv);
+    }
+
+    private void loadLegacyHistorySection(final LinearLayout historyBox, final int seq, final Object restoreTag) {
+        if (cachedHistoryItems.isEmpty()) {
+            historyBox.removeAllViews();
+            historyBox.addView(makeMutedLine("正在加载观看记录..."));
+        }
+        CoreBridge.listHistory(historyLimit + 1, 0, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (seq != libraryReqSeq || legacyDestroyed || activeTab != TAB_LIBRARY) return;
+                Object focusTag = restoreTag;
+                View cur = getCurrentFocus();
+                if (focusTag == null && cur != null && cur.getTag() instanceof String
+                        && ((String) cur.getTag()).startsWith("hist:")) {
+                    focusTag = cur.getTag();
+                }
+                historyBox.removeAllViews();
+                if (!ok || env == null) {
+                    // HIG-30: Preserve cached history & show retry banner instead of pretending empty
+                    String msg = TvTheme.humanizeError(error, "读取观看记录失败，请重试");
+                    historyBox.addView(makeLibraryErrorRow(msg, "hist:retry", new Runnable() {
+                        @Override
+                        public void run() {
+                            loadLegacyHistorySection(historyBox, seq, "hist:retry");
+                        }
+                    }));
+                    renderHistoryItemsInto(historyBox, cachedHistoryItems, false, seq);
+                    restoreFocusByTagIn(historyBox, focusTag);
+                    return;
+                }
+                JSONArray arr = env.optJSONArray("data");
+                cachedHistoryItems.clear();
+                boolean hasMore = false;
+                if (arr != null) {
+                    hasMore = arr.length() > historyLimit;
+                    int count = Math.min(arr.length(), historyLimit);
+                    for (int i = 0; i < count; i++) {
+                        JSONObject h = arr.optJSONObject(i);
+                        if (h != null) cachedHistoryItems.add(h);
+                    }
+                }
+                if (cachedHistoryItems.isEmpty()) {
+                    historyBox.addView(makeMutedLine("暂无观看记录"));
+                    return;
+                }
+                renderHistoryItemsInto(historyBox, cachedHistoryItems, hasMore, seq);
+                restoreFocusByTagIn(historyBox, focusTag);
+            }
+        });
+    }
+
+    private void renderHistoryItemsInto(final LinearLayout historyBox, List<JSONObject> items,
+                                        boolean hasMore, final int seq) {
+        for (int i = 0; i < items.size(); i++) {
+            final JSONObject h = items.get(i);
+            String epName = h.optString("episode_name", "");
+            String timeStr = formatLegacyDuration(h.optLong("position_ms", 0));
+            String label = h.optString("title", "影片")
+                    + (epName.length() > 0 ? " · " + epName : "")
+                    + "  (" + timeStr + ")";
+            Button b = makeChipButton(label, false);
+            b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            b.setTag("hist:" + h.optString("site_key", "") + "::" + h.optString("vod_id", ""));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    JSONObject stub = new JSONObject();
+                    try {
+                        stub.put("site_key", h.optString("site_key"));
+                        stub.put("vod_id", h.optString("vod_id"));
+                        stub.put("title", h.optString("title"));
+                        stub.put("poster", h.optString("poster"));
+                        stub.put("play_flag", h.optString("play_flag", ""));
+                        stub.put("episode_index", h.optInt("episode_index", 0));
+                        stub.put("resume_ms", h.optLong("position_ms", 0));
+                    } catch (Throwable ignored) {}
+                    openDetail(stub);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
+            historyBox.addView(b, lp);
+        }
+        if (hasMore) {
+            // HIG-31: Pagination for older history items preserving focus
+            final String anchorTag = !items.isEmpty()
+                    ? ("hist:" + items.get(items.size() - 1).optString("site_key", "")
+                    + "::" + items.get(items.size() - 1).optString("vod_id", ""))
+                    : "hist:more";
+            Button moreBtn = makeChipButton("加载更多历史（当前显示 " + items.size() + " 条）", false);
+            moreBtn.setTag("hist:more");
+            moreBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    historyLimit += 20;
+                    loadLegacyHistorySection(historyBox, seq, anchorTag);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = TvTheme.dp(MainActivity.this, 10);
+            historyBox.addView(moreBtn, lp);
+        }
+    }
+
+    private void loadLegacyFavoritesSection(final LinearLayout favBox, final int seq, final Object restoreTag) {
+        if (cachedFavoriteItems.isEmpty()) {
+            favBox.removeAllViews();
+            favBox.addView(makeMutedLine("正在加载我的收藏..."));
+        }
+        CoreBridge.listFavorites(favoritesLimit + 1, 0, new CoreBridge.JsonCallback() {
+            @Override
+            public void onResult(boolean ok, JSONObject env, String error) {
+                if (seq != libraryReqSeq || legacyDestroyed || activeTab != TAB_LIBRARY) return;
+                Object focusTag = restoreTag;
+                View cur = getCurrentFocus();
+                if (focusTag == null && cur != null && cur.getTag() instanceof String
+                        && ((String) cur.getTag()).startsWith("fav:")) {
+                    focusTag = cur.getTag();
+                }
+                favBox.removeAllViews();
+                if (!ok || env == null) {
+                    // HIG-30: Preserve cached favorites & show retry banner
+                    String msg = TvTheme.humanizeError(error, "读取收藏列表失败，请重试");
+                    favBox.addView(makeLibraryErrorRow(msg, "fav:retry", new Runnable() {
+                        @Override
+                        public void run() {
+                            loadLegacyFavoritesSection(favBox, seq, "fav:retry");
+                        }
+                    }));
+                    renderFavoriteItemsInto(favBox, cachedFavoriteItems, false, seq);
+                    restoreFocusByTagIn(favBox, focusTag);
+                    return;
+                }
+                JSONArray arr = env.optJSONArray("data");
+                cachedFavoriteItems.clear();
+                boolean hasMore = false;
+                if (arr != null) {
+                    hasMore = arr.length() > favoritesLimit;
+                    int count = Math.min(arr.length(), favoritesLimit);
+                    for (int i = 0; i < count; i++) {
+                        JSONObject f = arr.optJSONObject(i);
+                        if (f != null) cachedFavoriteItems.add(f);
+                    }
+                }
+                if (cachedFavoriteItems.isEmpty()) {
+                    favBox.addView(makeMutedLine("暂无收藏影片"));
+                    return;
+                }
+                renderFavoriteItemsInto(favBox, cachedFavoriteItems, hasMore, seq);
+                restoreFocusByTagIn(favBox, focusTag);
+            }
+        });
+    }
+
+    private void renderFavoriteItemsInto(final LinearLayout favBox, List<JSONObject> items,
+                                         boolean hasMore, final int seq) {
+        for (int i = 0; i < items.size(); i++) {
+            final JSONObject f = items.get(i);
+            Button b = makeChipButton("★ " + f.optString("title", "收藏"), false);
+            b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            b.setTag("fav:" + f.optString("site_key", "") + "::" + f.optString("vod_id", ""));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { openDetail(f); }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = TvTheme.dp(MainActivity.this, 8);
+            favBox.addView(b, lp);
+        }
+        if (hasMore) {
+            // HIG-31: Pagination for older favorites preserving focus
+            final String anchorTag = !items.isEmpty()
+                    ? ("fav:" + items.get(items.size() - 1).optString("site_key", "")
+                    + "::" + items.get(items.size() - 1).optString("vod_id", ""))
+                    : "fav:more";
+            Button moreBtn = makeChipButton("加载更多收藏（当前显示 " + items.size() + " 条）", false);
+            moreBtn.setTag("fav:more");
+            moreBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    favoritesLimit += 30;
+                    loadLegacyFavoritesSection(favBox, seq, anchorTag);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = TvTheme.dp(MainActivity.this, 10);
+            favBox.addView(moreBtn, lp);
+        }
+    }
+
+    private LinearLayout makeLibraryErrorRow(String msg, String retryTag, final Runnable onRetry) {
+        LinearLayout errRow = new LinearLayout(this);
+        errRow.setOrientation(LinearLayout.HORIZONTAL);
+        errRow.setGravity(Gravity.CENTER_VERTICAL);
+        errRow.setBackgroundColor(TvTheme.BG_SURFACE);
+        errRow.setPadding(TvTheme.dp(this, 12), TvTheme.dp(this, 10), TvTheme.dp(this, 12), TvTheme.dp(this, 10));
+        TextView tv = makeMutedLine(msg);
+        tv.setTextColor(TvTheme.LIVE_RED);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.rightMargin = TvTheme.dp(this, 12);
+        errRow.addView(tv, tlp);
+        Button retryBtn = makeChipButton("重试加载", false);
+        retryBtn.setTag(retryTag);
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { onRetry.run(); }
+        });
+        errRow.addView(retryBtn);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.bottomMargin = TvTheme.dp(this, 10);
+        errRow.setLayoutParams(elp);
+        return errRow;
+    }
+
+    private void restoreFocusByTagIn(View container, Object tag) {
+        if (container == null || tag == null) return;
+        final View target = container.findViewWithTag(tag);
+        if (target != null && target.isFocusable()) {
+            target.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (target.isShown()) target.requestFocus();
+                }
+            });
+        }
     }
 
     private void renderSettingsTab() {
@@ -1004,7 +1255,7 @@ public class MainActivity extends Activity {
                                 @Override
                                 public void onResult(boolean ok, JSONObject env, String error) {
                                     if (!ok) {
-                                        toast("切换失败: " + error);
+                                        toast("切换失败：" + TvTheme.humanizeError(error, "切换配置失败，请重试"));
                                         return;
                                     }
                                     toast("已切换到「" + rname + "」");
@@ -1047,17 +1298,35 @@ public class MainActivity extends Activity {
                 delBtn.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
-                        CoreBridge.deleteRepo(rid, new CoreBridge.JsonCallback() {
-                            @Override
-                            public void onResult(boolean ok, JSONObject env, String error) {
-                                if (!ok) {
-                                    toast("删除失败: " + error);
-                                    return;
-                                }
-                                toast("已删除配置「" + rname + "」");
-                                refreshCoreState(true);
-                            }
-                        });
+                        // HIG-02: Confirm destructive repo deletion with repo name, impact, and Cancel-default focus
+                        String impact = isCurrent
+                                ? "将删除当前正在使用的配置「" + rname + "」。删除后将自动切换至其他已保存配置，若无其他配置则清空首页片单。"
+                                : "将删除已保存配置「" + rname + "」，此操作无法撤销。";
+                        AlertDialog dlg = new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("确认删除配置")
+                                .setMessage(impact)
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("确认删除", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        CoreBridge.deleteRepo(rid, new CoreBridge.JsonCallback() {
+                                            @Override
+                                            public void onResult(boolean ok, JSONObject env, String error) {
+                                                if (!ok) {
+                                                    toast("删除失败：" + TvTheme.humanizeError(error, "删除配置失败，请重试"));
+                                                    return;
+                                                }
+                                                toast("已删除配置「" + rname + "」");
+                                                refreshCoreState(true);
+                                            }
+                                        });
+                                    }
+                                })
+                                .show();
+                        Button cancelBtn = dlg.getButton(DialogInterface.BUTTON_NEGATIVE);
+                        if (cancelBtn != null) {
+                            cancelBtn.requestFocus();
+                        }
                     }
                 });
                 LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
@@ -1295,7 +1564,7 @@ public class MainActivity extends Activity {
                             @Override
                             public void onResult(boolean ok, JSONObject env, String error) {
                                 if (!ok) {
-                                    toast("重命名失败: " + error);
+                                    toast("重命名失败：" + TvTheme.humanizeError(error, "保存名称失败，请重试"));
                                     return;
                                 }
                                 toast("已重命名为「" + nextName + "」");
@@ -1314,8 +1583,9 @@ public class MainActivity extends Activity {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
                 if (!ok || env == null) {
-                    toast("导入失败: " + error);
-                    headerStatus.setText("导入失败: " + error);
+                    String friendly = TvTheme.humanizeError(error, "导入失败，请检查配置地址或网络后重试");
+                    toast("导入失败：" + friendly);
+                    headerStatus.setText("导入失败：" + friendly);
                     return;
                 }
                 JSONObject data = env.optJSONObject("data");
@@ -1469,11 +1739,14 @@ public class MainActivity extends Activity {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
                 if (!ok || env == null) {
-                    toast("详情加载失败: " + error);
+                    String friendly = TvTheme.humanizeError(error, "无法获取影片详情，请重试或换源");
+                    headerStatus.setText("详情加载失败");
+                    toast("详情加载失败：" + friendly);
                     return;
                 }
                 JSONObject detail = env.optJSONObject("data");
                 if (detail != null) {
+                    headerStatus.setText(activeRepoName);
                     showDetailOverlay(detail, preferredFlag, preferredEp, resumeMs);
                 }
             }
@@ -1485,10 +1758,39 @@ public class MainActivity extends Activity {
         if (mainShellCol != null) {
             mainShellCol.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         }
+        // HIG-81: Restore focus to the launching item (or tag / active nav tab fallback)
+        final View prevView = lastFocusBeforeDetail;
+        final Object prevTag = lastFocusTagBeforeDetail;
+        lastFocusBeforeDetail = null;
+        lastFocusTagBeforeDetail = null;
+        uiHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (legacyDestroyed) return;
+                if (prevView != null && prevView.isShown() && prevView.isFocusable()) {
+                    prevView.requestFocus();
+                    return;
+                }
+                if (prevTag != null && contentHost != null) {
+                    View byTag = contentHost.findViewWithTag(prevTag);
+                    if (byTag != null && byTag.isShown() && byTag.isFocusable()) {
+                        byTag.requestFocus();
+                        return;
+                    }
+                }
+                if (activeTab >= 0 && activeTab < navButtons.size()) {
+                    navButtons.get(activeTab).requestFocus();
+                }
+            }
+        });
     }
 
     private void showDetailOverlay(final JSONObject detail, final String preferredFlag,
                                    final int preferredEp, final long resumeMs) {
+        if (detailOverlay.getVisibility() != View.VISIBLE) {
+            lastFocusBeforeDetail = getCurrentFocus();
+            lastFocusTagBeforeDetail = lastFocusBeforeDetail != null ? lastFocusBeforeDetail.getTag() : null;
+        }
         detailOverlay.removeAllViews();
         final JSONObject sum = detail.optJSONObject("summary");
         final String siteKey = sum != null ? sum.optString("site_key", "") : "";
@@ -1498,7 +1800,10 @@ public class MainActivity extends Activity {
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(TvTheme.dp(this, 32), TvTheme.dp(this, 24), TvTheme.dp(this, 32), TvTheme.dp(this, 24));
+        // HIG-15: 5% TV overscan safe padding
+        int safeH = TvTheme.safeH(this);
+        int safeV = TvTheme.safeV(this);
+        page.setPadding(safeH, safeV, safeH, safeV);
 
         // Top action row
         LinearLayout top = new LinearLayout(this);
@@ -1714,7 +2019,7 @@ public class MainActivity extends Activity {
             @Override
             public void onResult(boolean ok, JSONObject env, String error) {
                 if (!ok || env == null) {
-                    toast("解析失败: " + error);
+                    toast("播放地址解析失败：" + TvTheme.humanizeError(error, "请稍后重试或切换其他线路"));
                     return;
                 }
                 JSONObject data = env.optJSONObject("data");

@@ -698,4 +698,91 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[test]
+    fn r12_hig_01_and_02_ffi_proxy_stream_rejects_unicode_non_http_and_all_loopback_variants() {
+        use std::ffi::{CStr, CString};
+
+        let call_proxy = |raw_url: &str, headers: &str| -> String {
+            let c_url = CString::new(raw_url).unwrap();
+            let c_hdr = CString::new(headers).unwrap();
+            let ptr = unsafe { omnibox_proxy_stream(c_url.as_ptr(), c_hdr.as_ptr(), true) };
+            assert!(!ptr.is_null());
+            let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            unsafe { omnibox_free_string(ptr) };
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["ok"], true, "expected ok FFI envelope for {raw_url}: {json}");
+            v["data"].as_str().unwrap().to_string()
+        };
+
+        let hdrs = r#"{"User-Agent":"VLC/3.0","Referer":"https://iptv.example.com/"}"#;
+        // Start global proxy first by proxying one valid external URL so we know its exact port
+        let first_proxied = call_proxy("https://cdn.example.com/live/init.m3u8", hdrs);
+        let proxy = core_player::LocalMediaProxy::global_if_started()
+            .expect("global proxy should be running");
+        let port = proxy.port();
+        assert!(
+            first_proxied.starts_with(&proxy.base_url()),
+            "valid external HTTPS URL must be proxied, got {first_proxied}"
+        );
+        let count_baseline = proxy.registered_stream_count();
+
+        let bypass_cases = vec![
+            // R12-HIG-01: Multibyte Unicode / emoji / whitespace / malformed
+            "😀😀http://cdn.example/live".to_string(),
+            "中文网址://10.0.0.1/a".to_string(),
+            "   ".to_string(),
+            "".to_string(),
+            "http://".to_string(),
+            "https://".to_string(),
+            // Non-HTTP protocols
+            "rtsp://10.0.0.5:554/live".to_string(),
+            "rtmp://10.0.0.5:1935/live".to_string(),
+            "udp://239.0.0.1:1234".to_string(),
+            "file:///tmp/a.mp4".to_string(),
+            // R12-HIG-02: All loopback HTTP/HTTPS variants (case, IPv4, IPv6, localhost, port & portless)
+            format!("http://127.0.0.1:{port}/stream/x"),
+            format!("HTTP://127.0.0.1:{port}/stream/x"),
+            format!("https://127.0.0.1:{port}/stream/x"),
+            format!("HTTPS://127.0.0.1:{port}/stream/x"),
+            format!("http://[::1]:{port}/stream/x"),
+            format!("HTTP://[::1]:{port}/stream/x"),
+            format!("https://[::1]:{port}/stream/x"),
+            format!("http://localhost:{port}/stream/x"),
+            format!("HTTPS://LOCALHOST:{port}/stream/x"),
+            "https://127.0.0.1/stream/x".to_string(),
+            "HTTPS://127.0.0.1:8443/stream/x".to_string(),
+            "https://[::1]/stream/x".to_string(),
+            "HTTPS://[::1]:8443/stream/x".to_string(),
+            "https://localhost/stream/x".to_string(),
+            "http://127.0.0.1/stream/x".to_string(),
+            "http://127.0.0.2:8080/stream/x".to_string(),
+            "http://[::1]/stream/x".to_string(),
+            "http://[::ffff:127.0.0.1]:8080/stream/x".to_string(),
+            "http://localhost/stream/x".to_string(),
+            "http://sub.localhost:9000/stream/x".to_string(),
+        ];
+
+        for raw in &bypass_cases {
+            let out = call_proxy(raw, hdrs);
+            assert_eq!(
+                out,
+                raw.trim(),
+                "R12-HIG-01/02: FFI omnibox_proxy_stream must return original untouched URL for: {raw}"
+            );
+            assert_eq!(
+                proxy.registered_stream_count(),
+                count_baseline,
+                "R12-HIG-02: FFI bypassed URL must NEVER allocate a proxy token: {raw}"
+            );
+        }
+
+        // Positive control: valid external HTTP URL still allocates & returns proxy URL
+        let ext_out = call_proxy("HTTP://media.example.org/live/ch2.m3u8", hdrs);
+        assert!(
+            ext_out.starts_with(&proxy.base_url()),
+            "valid uppercase external HTTP URL must be proxied, got {ext_out}"
+        );
+        assert_eq!(proxy.registered_stream_count(), count_baseline + 1);
+    }
 }

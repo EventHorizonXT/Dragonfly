@@ -450,10 +450,10 @@ pub fn format_epg_time_range(program: &EpgProgram, is_demo: bool) -> String {
     format!("{s}–{e}")
 }
 
-/// Extracts a clean episode number while ignoring resolution/codec tokens like `4K`, `1080P`, `2160P`, `60FPS`.
-pub fn extract_episode_number_strict(name: &str) -> Option<u32> {
+/// Extracts an optional `(season, episode)` pair while ignoring resolution/codec tokens like
+/// `4K`, `1080P`, `2160P`, `60FPS` (HIG-37 parity with Android & HarmonyOS).
+pub fn extract_season_and_episode(name: &str) -> (Option<u32>, Option<u32>) {
     let upper = name.to_ascii_uppercase();
-    // Strip common quality/codec tokens first so e.g. `4K HDR` or `第01集 1080P` never misreads `1080` or `4`.
     let mut cleaned = upper;
     for token in [
         "2160P", "1440P", "1080P", "1080I", "720P", "480P", "360P", "120FPS", "60FPS", "30FPS",
@@ -461,28 +461,211 @@ pub fn extract_episode_number_strict(name: &str) -> Option<u32> {
     ] {
         cleaned = cleaned.replace(token, " ");
     }
-    // Check explicit patterns like `第21集` or `EP21` / `E21` first.
-    if let Some(pos) = cleaned.find('第') {
-        let after = &cleaned[pos + '第'.len_utf8()..];
-        let digits: String = after
-            .chars()
-            .skip_while(|c| c.is_whitespace())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(n) = digits.parse::<u32>()
-            && n > 0
+
+    let mut season: Option<u32> = None;
+    let mut episode: Option<u32> = None;
+
+    // 1) Explicit S02E03 / S2 EP3 / S2-E3
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'S'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
         {
-            return Some(n);
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Ok(s_num) = cleaned[i + 1..j].parse::<u32>()
+                && s_num > 0
+            {
+                let mut k = j;
+                while k < bytes.len()
+                    && (bytes[k] == b' ' || bytes[k] == b'-' || bytes[k] == b'_')
+                {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'E' {
+                    let mut e_start = k + 1;
+                    if e_start < bytes.len() && bytes[e_start] == b'P' {
+                        e_start += 1;
+                    }
+                    let mut e_end = e_start;
+                    while e_end < bytes.len() && bytes[e_end].is_ascii_digit() {
+                        e_end += 1;
+                    }
+                    if e_end > e_start
+                        && let Ok(e_num) = cleaned[e_start..e_end].parse::<u32>()
+                        && e_num > 0
+                    {
+                        return (Some(s_num), Some(e_num));
+                    }
+                }
+                season = Some(s_num);
+            }
         }
+        i += 1;
     }
-    // Otherwise collect standalone numeric tokens; only accept when there is a single unambiguous number.
+
+    // 2) Chinese `第N季` / `第N部`
+    let mut search_from = 0usize;
+    while let Some(rel) = cleaned[search_from..].find('第') {
+        let start = search_from + rel + '第'.len_utf8();
+        let after = &cleaned[start..];
+        let trimmed_start = after.len() - after.trim_start().len();
+        let digits_slice = &after[trimmed_start..];
+        let digits_len = digits_slice
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len > 0
+            && let Ok(num) = digits_slice[..digits_len].parse::<u32>()
+            && num > 0
+        {
+            let suffix = digits_slice[digits_len..].trim_start();
+            if suffix.starts_with('季') || suffix.starts_with('部') {
+                if season.is_none() {
+                    season = Some(num);
+                }
+            } else if suffix.starts_with('集') || suffix.starts_with('话') || suffix.starts_with('期')
+            {
+                if episode.is_none() {
+                    episode = Some(num);
+                }
+            } else if episode.is_none() {
+                episode = Some(num);
+            }
+        }
+        search_from = start;
+    }
+
+    if episode.is_some() {
+        return (season, episode);
+    }
+
+    // 3) Explicit `EP05` / `E05`
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'E' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut e_start = i + 1;
+            if e_start < bytes.len() && bytes[e_start] == b'P' {
+                e_start += 1;
+            }
+            let mut e_end = e_start;
+            while e_end < bytes.len() && bytes[e_end].is_ascii_digit() {
+                e_end += 1;
+            }
+            if e_end > e_start
+                && (e_end == bytes.len() || !bytes[e_end].is_ascii_alphanumeric())
+                && let Ok(e_num) = cleaned[e_start..e_end].parse::<u32>()
+                && e_num > 0
+            {
+                return (season, Some(e_num));
+            }
+        }
+        i += 1;
+    }
+
+    // 4) Single unambiguous standalone number
     let nums: Vec<u32> = cleaned
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<u32>().ok())
         .filter(|&n| n > 0)
         .collect();
-    if nums.len() == 1 { Some(nums[0]) } else { None }
+    if nums.len() == 1 {
+        (season, Some(nums[0]))
+    } else {
+        (season, None)
+    }
+}
+
+/// Extracts a clean episode number while ignoring resolution/codec tokens like `4K`, `1080P`, `2160P`, `60FPS`.
+pub fn extract_episode_number_strict(name: &str) -> Option<u32> {
+    extract_season_and_episode(name).1
+}
+
+/// Two-pass strict episode matcher across play sources (HIG-37):
+/// 1) Exact normalized title match
+/// 2) Unique exact `(season, episode)` match across the full target list BEFORE any unknown-season fallback
+/// 3) Unique unambiguous unknown-season episode match (only when target has no multi-season conflict)
+/// 4) Never falls back to raw index for distinct non-numeric titles or empty names.
+pub fn match_episode_across_sources(
+    cur_ep_name: &str,
+    target_episodes: &[core_model::Episode],
+) -> Option<usize> {
+    let cur_norm = cur_ep_name.trim().to_ascii_lowercase();
+    if cur_norm.is_empty() || target_episodes.is_empty() {
+        return None;
+    }
+    let exact_title_hits: Vec<usize> = target_episodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.name.trim().to_ascii_lowercase() == cur_norm).then_some(i))
+        .collect();
+    if exact_title_hits.len() == 1 {
+        return Some(exact_title_hits[0]);
+    }
+    if exact_title_hits.len() > 1 {
+        return None;
+    }
+
+    let (cur_season, cur_ep) = extract_season_and_episode(cur_ep_name);
+    let cur_ep = cur_ep?;
+
+    let mut exact_season_hits = Vec::new();
+    let mut unknown_season_hits = Vec::new();
+    // HIG-37: Collect ALL known seasons across the ENTIRE target list BEFORE filtering by episode
+    // number so S01E02 against [S02E01, 第2集, S02E03] detects the Season 2 conflict!
+    let mut all_known_seasons = Vec::new();
+    for (idx, ep) in target_episodes.iter().enumerate() {
+        let (t_season, t_ep) = extract_season_and_episode(&ep.name);
+        if let Some(ts) = t_season
+            && !all_known_seasons.contains(&ts)
+        {
+            all_known_seasons.push(ts);
+        }
+        if t_ep != Some(cur_ep) {
+            continue;
+        }
+        match (cur_season, t_season) {
+            (Some(cs), Some(ts)) if cs == ts => exact_season_hits.push(idx),
+            (Some(_), None) | (None, None) => unknown_season_hits.push(idx),
+            (None, Some(_)) => exact_season_hits.push(idx),
+            _ => {}
+        }
+    }
+
+    if let Some(cs) = cur_season {
+        if exact_season_hits.len() == 1 {
+            return Some(exact_season_hits[0]);
+        }
+        if exact_season_hits.len() > 1 {
+            return None;
+        }
+        // Reject unknown-season fallback whenever ANY conflicting known season exists in the line!
+        let any_other_season = all_known_seasons.iter().any(|&s| s != cs);
+        if !any_other_season && unknown_season_hits.len() == 1 {
+            return Some(unknown_season_hits[0]);
+        }
+        return None;
+    }
+
+    // Current episode has unknown season
+    if all_known_seasons.len() > 1 {
+        return None;
+    }
+    let total_hits = exact_season_hits.len() + unknown_season_hits.len();
+    if total_hits == 1 {
+        exact_season_hits
+            .first()
+            .or_else(|| unknown_season_hits.first())
+            .copied()
+    } else {
+        None
+    }
 }
 
 /// Formats `year · area · remarks` omitting empty segments.
@@ -777,8 +960,17 @@ pub fn media_poster_card(
         None
     };
 
+    let a11y_title = title.clone();
+    let on_open_key_sk = site_key.clone();
+    let on_open_key_vid = vod_id.clone();
+    let on_open = std::rc::Rc::new(on_open);
+    let on_open_key = std::rc::Rc::clone(&on_open);
     view()
         .test_id(&test_id_str)
+        .accessible(true)
+        .focusable(true)
+        .role(AccessibilityRole::Button)
+        .label(a11y_title)
         .w(px(card_width))
         .gap(px(8.0))
         .cursor_pointer()
@@ -790,8 +982,13 @@ pub fn media_poster_card(
             Motion::EASE_OUT_STRONG.2,
             Motion::EASE_OUT_STRONG.3,
         )
-        .hover(|s| s.scale(1.018))
-        .active(|s| s.scale(0.97).opacity(0.88))
+        .hover(|s| s.scale(if reduce_motion() { 1.0 } else { 1.018 }))
+        .active(|s| s.scale(if reduce_motion() { 1.0 } else { 0.97 }).opacity(0.88))
+        .on_key_down(move |ev: &KeyEvent| {
+            if matches!(ev.key.as_str(), "Enter" | " " | "Space") {
+                on_open_key(on_open_key_sk.clone(), on_open_key_vid.clone());
+            }
+        })
         .on_press(move || on_open(site_key.clone(), vod_id.clone()))
         .child(art)
         .child(
@@ -811,8 +1008,8 @@ pub fn media_poster_card(
         .into_element()
 }
 
-/// Poster card wrapper adding Apple HIG right-click / long-press context menu
-/// (`立即播放` / `查看详情` / `收藏或取消收藏` / `跨源搜片`) without adding visual chrome to the card.
+/// Poster card wrapper adding Apple HIG right-click / long-press context menu AND an accessible
+/// visible "更多" button (`HIG-55`) so keyboard and VoiceOver users have full parity.
 #[allow(clippy::too_many_arguments)]
 pub fn media_poster_card_with_menu(
     store: AppStore,
@@ -838,7 +1035,16 @@ pub fn media_poster_card_with_menu(
     let lp_poster = ctx_poster.clone();
     let lp_remarks = ctx_remarks.clone();
 
+    let more_sk = ctx_sk.clone();
+    let more_vid = ctx_vid.clone();
+    let more_title = ctx_title.clone();
+    let more_poster = ctx_poster.clone();
+    let more_remarks = ctx_remarks.clone();
+    let more_a11y_label = format!("{} 更多操作", ctx_title);
+    let more_tid = format!("{test_id_str}-more");
+
     view()
+        .relative()
         .on_context_menu(move |ev: &ContextMenuEvent| {
             store.poster_context_menu.set(Some(PosterContextMenu {
                 site_key: ctx_sk.clone(),
@@ -880,6 +1086,51 @@ pub fn media_poster_card_with_menu(
             show_year_below,
             on_open,
         ))
+        .child(
+            button()
+                .test_id(&more_tid)
+                .accessibility_label(more_a11y_label)
+                .absolute()
+                .top(px(6.0))
+                .right(px(6.0))
+                .w(px(32.0))
+                .h(px(32.0))
+                .hit_slop(Edges::all(px(6.0)))
+                .rounded(px(Radius::PILL))
+                .bg(rgba(0x0a0d16b8))
+                .border_1()
+                .border_color(rgba(0xffffff28))
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0x0a0d16e6)))
+                .on_press(move || {
+                    trigger_haptic(Haptic::Selection);
+                    let win_w = store
+                        .desktop_window_width
+                        .get_untracked()
+                        .clamp(280.0, 1440.0);
+                    let win_h = store.window_height.get_untracked().clamp(280.0, 1200.0);
+                    let menu_w = 220.0;
+                    let menu_h = 208.0;
+                    store.poster_context_menu.set(Some(PosterContextMenu {
+                        site_key: more_sk.clone(),
+                        vod_id: more_vid.clone(),
+                        title: more_title.clone(),
+                        poster: more_poster.clone(),
+                        remarks: more_remarks.clone(),
+                        page_x: ((win_w - menu_w) * 0.5).max(12.0),
+                        page_y: ((win_h - menu_h) * 0.5)
+                            .clamp(16.0, (win_h - menu_h - 16.0).max(16.0)),
+                    }));
+                })
+                .child(
+                    text("⋯")
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AdaptiveColor::rgb(0xffffff, 0xffffff)),
+                ),
+        )
         .into_element()
 }
 
@@ -992,7 +1243,7 @@ pub fn poster_context_menu_overlay(store: AppStore) -> impl IntoElement {
                             AppIcon::Shared(TvIcon::Play),
                             "立即播放",
                             Box::new(move || {
-                                store.quick_play_vod(sk_play.clone(), vid_play.clone(), None)
+                                store.quick_play_vod(sk_play.clone(), vid_play.clone())
                             }),
                         ))
                         .child(item_row(
@@ -1184,6 +1435,75 @@ mod tests {
         assert_eq!(extract_episode_number_strict("第05集 1080P"), Some(5));
         assert_eq!(extract_episode_number_strict("4K HDR"), None);
         assert_eq!(extract_episode_number_strict("花絮特辑"), None);
+
+        // HIG-37: Exact (season, episode) must win over an earlier unknown-season candidate;
+        // distinct non-numeric titles must NEVER fall back by index!
+        let eps = vec![
+            core_model::Episode {
+                name: "第2集".to_string(),
+                url: "u1".to_string(),
+            },
+            core_model::Episode {
+                name: "第2季 第2集".to_string(),
+                url: "u2".to_string(),
+            },
+        ];
+        assert_eq!(match_episode_across_sources("S02E02", &eps), Some(1));
+        let non_num = vec![
+            core_model::Episode {
+                name: "预告片".to_string(),
+                url: "u1".to_string(),
+            },
+            core_model::Episode {
+                name: "幕后花絮".to_string(),
+                url: "u2".to_string(),
+            },
+        ];
+        assert_eq!(match_episode_across_sources("正片", &non_num), None);
+
+        // HIG-37 Round 5: Duplicate identical normalized titles must return None (ambiguous),
+        // and S01E02 against [S02E02, 第2集] must reject unknown-season fallback on season conflict!
+        let dup_titles = vec![
+            core_model::Episode {
+                name: "第2集".to_string(),
+                url: "u1".to_string(),
+            },
+            core_model::Episode {
+                name: "第2集".to_string(),
+                url: "u2".to_string(),
+            },
+        ];
+        assert_eq!(match_episode_across_sources("第2集", &dup_titles), None);
+        let s1_conflict = vec![
+            core_model::Episode {
+                name: "S02E02".to_string(),
+                url: "u1".to_string(),
+            },
+            core_model::Episode {
+                name: "第2集".to_string(),
+                url: "u2".to_string(),
+            },
+        ];
+        assert_eq!(match_episode_across_sources("S01E02", &s1_conflict), None);
+        // HIG-37 Round 6: Whole-line season evidence ([S02E01, 第2集, S02E03]) must also block S01E02!
+        let s2_line_with_bare2 = vec![
+            core_model::Episode {
+                name: "S02E01".to_string(),
+                url: "u1".to_string(),
+            },
+            core_model::Episode {
+                name: "第2集".to_string(),
+                url: "u2".to_string(),
+            },
+            core_model::Episode {
+                name: "S02E03".to_string(),
+                url: "u3".to_string(),
+            },
+        ];
+        assert_eq!(
+            match_episode_across_sources("S01E02", &s2_line_with_bare2),
+            None
+        );
     }
 
     #[test]

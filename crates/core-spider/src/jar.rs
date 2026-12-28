@@ -59,6 +59,77 @@ fn pending_qr_slot() -> &'static RwLock<Option<PendingJarQr>> {
     SLOT.get_or_init(|| RwLock::new(None))
 }
 
+#[derive(Default)]
+struct JarQrScopeState {
+    qr: Option<PendingJarQr>,
+    req_ids: Vec<String>,
+}
+
+tokio::task_local! {
+    static REQUEST_JAR_QR_SCOPE: std::sync::Mutex<JarQrScopeState>;
+}
+
+/// R2-HIG-05: Executes an async spider call inside an isolated per-request JAR QR attribution scope.
+/// Only a QR payload emitted by RPC responses inside `fut` is returned alongside `T`; unrelated
+/// concurrent requests never steal or overwrite each other's QR retry targets.
+pub async fn with_jar_qr_scope<F, T>(fut: F) -> (T, Option<PendingJarQr>)
+where
+    F: std::future::Future<Output = T>,
+{
+    let (out, qr, _ids) = with_jar_qr_scope_tracked(fut).await;
+    (out, qr)
+}
+
+/// R2-HIG-05: Same as `with_jar_qr_scope`, also returning the JavaHost `req_ids` invoked inside
+/// `fut` so callers can perform bounded delayed-QR polling (or explicit cancellation cleanup)
+/// when a JAR spider posts a delayed `Handler.postDelayed` QR dialog after the RPC returns.
+pub async fn with_jar_qr_scope_tracked<F, T>(fut: F) -> (T, Option<PendingJarQr>, Vec<String>)
+where
+    F: std::future::Future<Output = T>,
+{
+    REQUEST_JAR_QR_SCOPE
+        .scope(std::sync::Mutex::new(JarQrScopeState::default()), async move {
+            let out = fut.await;
+            let (qr, ids) = REQUEST_JAR_QR_SCOPE
+                .try_with(|slot| {
+                    slot.lock()
+                        .ok()
+                        .map(|mut g| (g.qr.take(), std::mem::take(&mut g.req_ids)))
+                })
+                .ok()
+                .flatten()
+                .unwrap_or((None, Vec::new()));
+            (out, qr, ids)
+        })
+        .await
+}
+
+/// Polls JavaHost for a delayed QR prompt strictly attributed to `target_req_id` (R2-HIG-05).
+pub async fn poll_jar_qr_for_request(target_req_id: &str) -> Option<PendingJarQr> {
+    if target_req_id.trim().is_empty() || !is_local_jar_runtime_available() {
+        return None;
+    }
+    let req = json!({
+        "cmd": "poll_qr",
+        "target_req_id": target_req_id,
+    });
+    let data = call_java_host(req, Duration::from_secs(2)).await.ok()?;
+    parse_qr_from_data(&data)
+}
+
+/// Explicitly cancels & cleans up a JavaHost delayed-QR window when the originating UI request is
+/// superseded, closed, or times out (R2-HIG-05).
+pub async fn cancel_jar_qr_request(target_req_id: &str) {
+    if target_req_id.trim().is_empty() || !is_local_jar_runtime_available() {
+        return;
+    }
+    let req = json!({
+        "cmd": "cancel_qr",
+        "target_req_id": target_req_id,
+    });
+    let _ = call_java_host(req, Duration::from_secs(2)).await;
+}
+
 fn default_runtime_base_dir() -> PathBuf {
     #[cfg(windows)]
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -197,42 +268,63 @@ fn next_req_id() -> String {
     format!("df-{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
+fn parse_qr_from_data(data: &Value) -> Option<PendingJarQr> {
+    let qr = data.get("qr").and_then(Value::as_object)?;
+    let id = qr
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let data_uri = qr
+        .get("data_uri")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let image_url = qr
+        .get("image_url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if data_uri.is_empty() && image_url.is_empty() {
+        return None;
+    }
+    Some(PendingJarQr {
+        id,
+        title: qr
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("扫码登录网盘")
+            .to_string(),
+        message: qr
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("请使用对应网盘 App 扫描下方二维码完成授权")
+            .to_string(),
+        data_uri,
+        image_url,
+    })
+}
+
 fn capture_qr_from_response(data: &Value) {
-    if let Some(qr) = data.get("qr").and_then(Value::as_object) {
-        let id = qr
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let data_uri = qr
-            .get("data_uri")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let image_url = qr
-            .get("image_url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if !data_uri.is_empty() || !image_url.is_empty() {
-            let prompt = PendingJarQr {
-                id,
-                title: qr
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("扫码登录网盘")
-                    .to_string(),
-                message: qr
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("请使用对应网盘 App 扫描下方二维码完成授权")
-                    .to_string(),
-                data_uri,
-                image_url,
-            };
-            if let Ok(mut guard) = pending_qr_slot().write() {
-                *guard = Some(prompt);
+    if let Some(scope_id) = data
+        .get("scope_req_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = REQUEST_JAR_QR_SCOPE.try_with(|slot| {
+            if let Ok(mut guard) = slot.lock() {
+                guard.req_ids.push(scope_id.to_string());
             }
+        });
+    }
+    if let Some(prompt) = parse_qr_from_data(data) {
+        let _ = REQUEST_JAR_QR_SCOPE.try_with(|slot| {
+            if let Ok(mut guard) = slot.lock() {
+                guard.qr = Some(prompt.clone());
+            }
+        });
+        if let Ok(mut guard) = pending_qr_slot().write() {
+            *guard = Some(prompt);
         }
     }
 }
@@ -1172,5 +1264,35 @@ mod tests {
             &stream.url[..stream.url.len().min(80)]
         );
         set_active_spider_jar(None);
+    }
+
+    #[tokio::test]
+    async fn with_jar_qr_scope_isolates_concurrent_requests() {
+        let play_fut = with_jar_qr_scope(async {
+            capture_qr_from_response(&json!({
+                "qr": {
+                    "id": "qr-play-ep3",
+                    "title": "夸克授权",
+                    "message": "扫码播放第3集",
+                    "data_uri": "data:image/png;base64,AAAA",
+                    "image_url": "http://127.0.0.1:9978/qr/qr-play-ep3.png"
+                }
+            }));
+            "play-done"
+        });
+        let home_fut = with_jar_qr_scope(async {
+            tokio::task::yield_now().await;
+            capture_qr_from_response(&json!({"raw": "{}"}));
+            "home-done"
+        });
+        let ((p_res, p_qr), (h_res, h_qr)) = tokio::join!(play_fut, home_fut);
+        assert_eq!(p_res, "play-done");
+        assert_eq!(h_res, "home-done");
+        assert_eq!(p_qr.as_ref().map(|q| q.id.as_str()), Some("qr-play-ep3"));
+        assert!(
+            h_qr.is_none(),
+            "Concurrent home call must NOT claim play call's global QR"
+        );
+        clear_pending_jar_qr();
     }
 }

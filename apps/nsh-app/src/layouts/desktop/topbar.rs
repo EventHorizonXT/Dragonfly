@@ -30,6 +30,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
         let collapsed = is_sidebar_collapsed(store);
         let win_w = store.desktop_window_width.get();
         let narrow = win_w < 760.0;
+        let uses_overlay_drawer = win_w < 1100.0;
         let compact = win_w < 1080.0;
         let pad_x = if narrow { 12.0 } else { 24.0 };
         let chrome_r = Radius::DOCK; // 20
@@ -38,7 +39,9 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
 
         let k_hint_inner = k_hint.clone();
         let o_hint_inner = o_hint.clone();
-        let sidebar_tip = if narrow {
+        // HIG-58: On <1100px (narrow or medium auto-collapsed band), toggle the overlay sidebar drawer
+        // instead of mutating wide-window `sidebar_collapsed` without visible feedback!
+        let sidebar_tip = if uses_overlay_drawer {
             if store.desktop_sidebar_drawer_open.get() {
                 "收起侧栏"
             } else {
@@ -58,7 +61,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
             .gap(px(if narrow { 6.0 } else { 8.0 }))
             .rounded(px(chrome_r))
             .pointer_events(PointerEvents::Auto)
-            // 1. Sidebar collapse/expand button (single source of truth for auto-collapse label!)
+            // 1. Sidebar collapse/expand button (single source of truth for auto-collapse & drawer!)
             .child(
                 button()
                     .test_id("btn-toggle-sidebar")
@@ -75,7 +78,7 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                     .cursor_pointer()
                     .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
                     .on_press(move || {
-                        if store.desktop_window_width.get_untracked() < 760.0 {
+                        if store.desktop_window_width.get_untracked() < 1100.0 {
                             store.desktop_sidebar_drawer_open.update(|v| *v = !*v);
                         } else {
                             store.sidebar_collapsed.update(|c| *c = !*c);
@@ -84,6 +87,12 @@ pub fn desktop_topbar(store: AppStore) -> impl IntoElement {
                     .child(app_icon(
                         if narrow {
                             AppIcon::Shared(TvIcon::Menu)
+                        } else if uses_overlay_drawer {
+                            if store.desktop_sidebar_drawer_open.get() {
+                                AppIcon::SidebarCollapse
+                            } else {
+                                AppIcon::SidebarExpand
+                            }
                         } else if collapsed {
                             AppIcon::SidebarExpand
                         } else {
@@ -545,7 +554,7 @@ pub fn site_picker_popover(store: AppStore) -> impl IntoElement {
                                         .opacity(if supported { 1.0 } else { 0.45 })
                                         .cursor_pointer()
                                         .transition_colors()
-                                        .duration(Motion::DUR_FAST)
+                                        .duration(Motion::dur(Motion::DUR_FAST))
                                         .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
                                         .on_press(move || {
                                             store.desktop_site_picker_open.set(false);

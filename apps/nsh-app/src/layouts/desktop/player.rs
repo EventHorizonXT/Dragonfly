@@ -14,8 +14,7 @@ use crate::components::media_art::{
 };
 use crate::components::{
     danmaku_panel_section, danmaku_stage_overlay, native_video_surface,
-    online_subtitle_search_section, player_overlay, styled_subtitle_overlay,
-    subtitle_style_controls,
+    online_subtitle_search_section, styled_subtitle_overlay_cues, subtitle_style_controls,
 };
 use crate::design::{
     GlassConfig, GlassKind, Motion, Radius, apply_liquid_glass, is_store_dark,
@@ -223,16 +222,25 @@ pub fn persistent_desktop_vod_host(
                     if store.route.get() != Route::Player {
                         return None;
                     }
-                    let line = store.active_subtitle_line()?;
+                    let cues = store.active_subtitle_cues();
+                    if cues.is_empty() {
+                        return None;
+                    }
                     let style = store.subtitle_style.get();
                     let is_fullscreen = store.player_fullscreen.get();
-                    let stage_w = layout_memo.get().stage_w;
+                    let layout = layout_memo.get();
+                    let stage_w = layout.stage_w;
+                    let stage_h = layout.stage_h;
                     let wrapped_hud = stage_w < 780.0;
                     let has_sources_row = store
                         .current_detail
                         .with(|d| d.as_ref().is_some_and(|x| x.play_sources.len() > 1))
-                        && !store.player_is_live.get();
-                    let bottom_pad = if store.desktop_player_hud_visible.get() {
+                        && !store.player_is_live.get()
+                        && (is_fullscreen || stage_h >= 240.0);
+                    // HIG-25: Pass measured (stage_w, stage_h) into styled_subtitle_overlay so
+                    // style.bottom_position (+26 high shift), multi-line wrapping, and font scaling
+                    // are ALL clamped inside the visible stage bounds!
+                    let desired_pad: f32 = if store.desktop_player_hud_visible.get() {
                         match (wrapped_hud, has_sources_row) {
                             (true, true) => 226.0,
                             (true, false) => 192.0,
@@ -244,15 +252,22 @@ pub fn persistent_desktop_vod_host(
                     } else {
                         26.0
                     };
-                    let side_pad = if is_fullscreen { 44.0 } else { 36.0 };
-                    let base_size = if is_fullscreen { 18.0 } else { 15.5 };
-                    Some(styled_subtitle_overlay(
+                    let side_pad = if is_fullscreen { 44.0 } else { (stage_w * 0.06).clamp(16.0, 36.0) };
+                    let base_size = if is_fullscreen {
+                        18.0
+                    } else if stage_h < 260.0 {
+                        13.5
+                    } else {
+                        15.5
+                    };
+                    Some(styled_subtitle_overlay_cues(
                         "desktop-subtitle-overlay",
-                        line,
+                        &cues,
                         style,
                         base_size,
                         side_pad,
-                        bottom_pad,
+                        desired_pad,
+                        Some((stage_w, stage_h)),
                     ))
                 }))
                 // Stage click hitbox (placed behind HUD so HUD button clicks never hide HUD)
@@ -325,7 +340,13 @@ pub fn persistent_desktop_vod_host(
                                         px((sw - 28.0).clamp(260.0, 920.0))
                                     })
                                     .pointer_events(PointerEvents::Auto)
-                                    .child(player_overlay(store)),
+                                    .child(crate::components::player_overlay::player_overlay_with_stage_h(
+                                        store,
+                                        move || {
+                                            compute_desktop_vod_layout(store, pane_w_sig, pane_h_sig)
+                                                .stage_h
+                                        },
+                                    )),
                             )
                     },
                 ))
@@ -725,11 +746,9 @@ fn mini_player_overlay(store: AppStore) -> impl IntoElement {
                             .border_color(rgba(0xffffff2e))
                             .cursor_pointer()
                             .transition_colors()
-                            .duration(Motion::DUR_FAST)
+                            .duration(Motion::dur(Motion::DUR_FAST))
                             .on_press(move || {
-                                // Navigate FIRST so (route == Player || player_mini_mode) NEVER dips false!
-                                store.navigate(Route::Player);
-                                store.player_mini_mode.set(false);
+                                store.restore_mini_player_to_full_window();
                             })
                             .child(
                                 text("恢复窗口")
@@ -944,7 +963,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                         )),
                                 )
                                 .child(subtitle_style_controls(store))
-                                .child(online_subtitle_search_section(store, "desktop")),
+                                .child(online_subtitle_search_section(store, "desktop", false)),
                         ),
                     )
                     .into_element()
@@ -954,7 +973,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                 scroll()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(danmaku_panel_section(store, "desktop", is_dark))
+                    .child(danmaku_panel_section(store, "desktop", is_dark, false))
                     .into_element()
             }
             3 => {
@@ -1100,7 +1119,8 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                         .text_color(move || theme().muted_foreground),
                                     ),
                             )
-                            .child(
+                            // HIG-59: Only display Auto-PiP preference when host actually supports system PiP
+                            .child(store.supports_system_pip().then(|| {
                                 button()
                                     .test_id("inspector-auto-pip")
                                     .h(px(36.0))
@@ -1136,8 +1156,8 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                                     theme().muted_foreground
                                                 }
                                             }),
-                                    ),
-                            ),
+                                    )
+                            })),
                     )
                     .into_element()
             }

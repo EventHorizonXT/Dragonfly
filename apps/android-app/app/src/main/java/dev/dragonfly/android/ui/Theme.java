@@ -175,6 +175,93 @@ public final class Theme {
         return resId > 0 ? ctx.getResources().getDimensionPixelSize(resId) : 0;
     }
 
+    /** HIG-15: 5% TV overscan safe insets in dp (at least 48dp horizontal, 27dp vertical). */
+    public static int tvSafeHDp(Context ctx) {
+        if (!dev.dragonfly.android.BuildConfig.IS_TV) return 14;
+        return Math.max(48, Math.round(screenWidthDp(ctx) * 0.05f));
+    }
+
+    public static int tvSafeVDp(Context ctx) {
+        if (!dev.dragonfly.android.BuildConfig.IS_TV) return 10;
+        return Math.max(27, Math.round(screenHeightDp(ctx) * 0.05f));
+    }
+
+    /** HIG-40: Converts raw exception / proxy / engine codes into user-facing cause + next step. */
+    public static String humanizeError(String raw, String fallback) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return fallback != null ? fallback : "操作失败，请稍后重试";
+        }
+        String t = raw.trim();
+        String low = t.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("timeout") || low.contains("timed out") || low.contains("sockettimeout")) {
+            return "连接超时，请检查网络或切换线路后重试";
+        }
+        if (low.contains("unknownhost") || low.contains("dns") || low.contains("unreachable")
+                || low.contains("connectexception") || low.contains("failed to connect")
+                || low.contains("network")) {
+            return "网络连接异常，请检查网络或代理设置后重试";
+        }
+        if (low.contains("ssl") || low.contains("tls") || low.contains("cert") || low.contains("handshake")) {
+            return "安全连接握手失败，请检查系统时间或更换源";
+        }
+        if (low.contains("403") || low.contains("forbidden") || low.contains("401") || low.contains("unauthorized")) {
+            return "该资源暂不可访问或需要重新授权";
+        }
+        if (low.contains("404") || low.contains("not found")) {
+            return "资源地址已失效，请切换其他线路或片源";
+        }
+        if (low.contains("500") || low.contains("502") || low.contains("503") || low.contains("504")) {
+            return "源站服务器暂时不可用，请稍后重试或切换站点";
+        }
+        if (low.contains("decoder") || low.contains("codec") || low.contains("unrecognized")
+                || low.contains("source_error") || low.contains("playbackexception")) {
+            return "视频格式或解码异常，请点击「播放器·解码」切换软解或外部播放器";
+        }
+        if (low.contains("json") || low.contains("parse") || low.contains("syntax") || low.contains("malformed")) {
+            return "配置或数据格式无法识别，请确认地址有效后重试";
+        }
+        String safeFallback = (fallback != null && !fallback.trim().isEmpty())
+                ? fallback.trim()
+                : "请求未能完成，请切换线路或稍后重试";
+        boolean looksTechnical = low.contains("exception") || low.contains("java.") || low.contains("androidx.")
+                || low.contains("error") || low.contains("errno") || low.contains("failed")
+                || low.contains("null") || low.contains("eof") || low.contains("127.0.0.1")
+                || low.contains("localhost") || low.contains("http") || low.contains("://")
+                || t.contains("{") || t.contains("}") || t.length() > 64;
+        // HIG-40: Never pass arbitrary unlocalized/ASCII exception messages directly to users
+        boolean hasCjk = false;
+        for (int i = 0; i < t.length(); i++) {
+            char ch = t.charAt(i);
+            if (ch >= '\u4E00' && ch <= '\u9FFF') {
+                hasCjk = true;
+                break;
+            }
+        }
+        if (looksTechnical || !hasCjk) {
+            return safeFallback;
+        }
+        return t;
+    }
+
+    /** HIG-35: Applies horizontal systemBars + displayCutout + optional bottom IME insets to middle content. */
+    public static void applyContentInsetsPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp, boolean includeIme) {
+        Context ctx = view.getContext();
+        int l = dp(ctx, extraLeftDp);
+        int t = dp(ctx, extraTopDp);
+        int r = dp(ctx, extraRightDp);
+        int b = dp(ctx, extraBottomDp);
+        view.setPadding(l, t, r, b);
+        int mask = WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                | (includeIme ? WindowInsetsCompat.Type.ime() : 0);
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
+            Insets sys = insets.getInsets(mask);
+            int imeBottom = includeIme ? insets.getInsets(WindowInsetsCompat.Type.ime()).bottom : 0;
+            v.setPadding(l + sys.left, t, r + sys.right, b + imeBottom);
+            return insets;
+        });
+        requestApplyInsetsWhenAttached(view);
+    }
+
     /** Adds status-bar + display-cutout top inset to a header container without compounding on re-dispatch. */
     public static void applyTopInsetPadding(View view, int extraLeftDp, int extraTopDp, int extraRightDp, int extraBottomDp) {
         Context ctx = view.getContext();
@@ -397,8 +484,9 @@ public final class Theme {
         int ph = dp(ctx, 13);
         int pv = dp(ctx, 8);
         b.setPadding(ph, pv, ph, pv);
-        b.setMinHeight(dp(ctx, 40));
-        b.setMinimumHeight(dp(ctx, 40));
+        int minH = dp(ctx, dev.dragonfly.android.BuildConfig.IS_TV ? 42 : 48);
+        b.setMinHeight(minH);
+        b.setMinimumHeight(minH);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         styleChip(ctx, b, active);
@@ -407,6 +495,7 @@ public final class Theme {
     }
 
     public static void styleChip(Context ctx, Button b, boolean active) {
+        b.setSelected(active);
         b.setBackground(focusableCardBg(ctx, BG_PILL_SUBTLE, active, 18f));
         b.setTextColor(active ? ACCENT_AMBER : TEXT_SECONDARY);
         b.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
@@ -428,22 +517,26 @@ public final class Theme {
         int ph = dp(ctx, 18);
         int pv = dp(ctx, 10);
         b.setPadding(ph, pv, ph, pv);
-        b.setMinHeight(dp(ctx, 42));
-        b.setMinimumHeight(dp(ctx, 42));
+        int minH = dp(ctx, dev.dragonfly.android.BuildConfig.IS_TV ? 44 : 48);
+        b.setMinHeight(minH);
+        b.setMinimumHeight(minH);
         attachPressFeedback(b, 0.97f);
         return b;
     }
 
-    /** Crisp translucent icon-only circular/pill button (40x40dp touch target). */
+    /** Crisp translucent icon-only circular/pill button (48x48dp touch target on mobile, HIG-34). */
     public static ImageView makeIconButton(Context ctx, Icons.Name icon, int iconColor, int bgFill, String contentDesc) {
         ImageView iv = new ImageView(ctx);
         iv.setImageDrawable(Icons.of(ctx, icon, 19f, iconColor));
         iv.setScaleType(ImageView.ScaleType.CENTER);
-        iv.setBackground(focusableCardBg(ctx, bgFill, false, 20f));
+        iv.setBackground(focusableCardBg(ctx, bgFill, false, 24f));
         iv.setFocusable(true);
         iv.setClickable(true);
         iv.setContentDescription(contentDesc);
-        int pad = dp(ctx, 9);
+        int minSize = dp(ctx, dev.dragonfly.android.BuildConfig.IS_TV ? 42 : 48);
+        iv.setMinimumWidth(minSize);
+        iv.setMinimumHeight(minSize);
+        int pad = dp(ctx, dev.dragonfly.android.BuildConfig.IS_TV ? 9 : 12);
         iv.setPadding(pad, pad, pad, pad);
         attachPressFeedback(iv, 0.93f);
         return iv;
@@ -461,8 +554,9 @@ public final class Theme {
         pill.setFocusable(true);
         pill.setClickable(true);
         pill.setBackground(focusableCardBg(ctx, BG_PILL_SUBTLE, active, 20f));
+        pill.setSelected(active);
         pill.setPadding(dp(ctx, 12), dp(ctx, 9), dp(ctx, 10), dp(ctx, 9));
-        pill.setMinimumHeight(dp(ctx, 40));
+        pill.setMinimumHeight(dp(ctx, dev.dragonfly.android.BuildConfig.IS_TV ? 42 : 48));
 
         int fg = active ? ACCENT_AMBER : TEXT_PRIMARY;
         if (leftIcon != null) {
@@ -509,7 +603,16 @@ public final class Theme {
         int ph = dp(ctx, 14);
         int pv = dp(ctx, 10);
         et.setPadding(ph, pv, ph, pv);
-        et.setMinHeight(dp(ctx, 44));
+        et.setMinHeight(dp(ctx, 48));
+        return et;
+    }
+
+    /** HIG-54: Masked password-style input for secrets (Cloud cookies / Tokens / Bridge PIN). */
+    public static EditText makeSecretInput(Context ctx, String hint) {
+        EditText et = makeInput(ctx, hint);
+        et.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        et.setTypeface(Typeface.DEFAULT);
         return et;
     }
 
