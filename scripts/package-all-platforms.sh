@@ -10,10 +10,36 @@ set -euo pipefail
 #   6. Dragonfly-TV-${VER}-android-universal.apk (Android TV 4.4-15 API 19+, arm64-v8a + armeabi-v7a)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VER="${1:-v26.12.28}"
-VER_CODE="${2:-2612281}"
+VER="${1:-v26.12.29}"
+VER_CODE="${2:-2612291}"
 TARGET="${3:-all}"
-OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist/native-jar}"
+APPLE_SELF_SIGN="${DRAGONFLY_APPLE_SELF_SIGN:-0}"
+if [[ "${DRAGONFLY_ALLOW_UNSIGNED:-0}" == 1 && ( "$TARGET" == all || "$TARGET" == android ) ]]; then
+  echo "ERROR: Unsigned Android validation is isolated. Run apps/android-app/scripts/build_native_apks.sh directly." >&2
+  exit 2
+fi
+if [[ "${RELEASE_PRODUCTION:-0}" == 1 ]]; then
+  if [[ "$TARGET" != all ]]; then
+    echo "ERROR: RELEASE_PRODUCTION=1 requires the complete six-package build (all)." >&2
+    exit 2
+  fi
+  if [[ "${APPLE_SELF_SIGN}" != "1" ]]; then
+    if [[ "${MACOS_SIGN_IDENTITY:--}" == "-" || ! "${MACOS_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "ERROR: Set DRAGONFLY_APPLE_SELF_SIGN=1 for user-self-signed Apple assets, or provide MACOS_SIGN_IDENTITY and MACOS_TEAM_ID." >&2
+      exit 2
+    fi
+  fi
+  android_pin="${ANDROID_CERT_SHA256:-}"
+  if [[ ! "${android_pin//:/}" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "ERROR: Production requires ANDROID_CERT_SHA256." >&2
+    exit 2
+  fi
+fi
+if [[ ! "${VER}" =~ ^v[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(_fix[1-9][0-9]*)?$ || ! "${VER_CODE}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: Invalid release tag or version code." >&2
+  exit 2
+fi
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist/native-jar/${VER}}"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 JAVAHOST_FAT_JAR="${REPO_ROOT}/runtime/java-host/build/libs/dragonfly-javahost.jar"
@@ -22,6 +48,9 @@ MAC_JRE_DIR="${REPO_ROOT}/third_party/desktop-jre/macos-arm64/jre"
 WIN_JRE_DIR="${REPO_ROOT}/third_party/desktop-jre/windows-x64/jre"
 
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+STAGING="$(mktemp -d "${TMPDIR:-/tmp}/dragonfly-build.XXXXXXXX")"
+trap 'rm -rf "${STAGING}"' EXIT
 
 if [ ! -f "${JAVAHOST_FAT_JAR}" ]; then
   echo "ERROR: Missing ${JAVAHOST_FAT_JAR}; run gradle fatJar first." >&2
@@ -29,7 +58,11 @@ if [ ! -f "${JAVAHOST_FAT_JAR}" ]; then
 fi
 
 package_ios() {
-  echo "=== [1/4] Packaging iOS / iPadOS universal IPA (in-process OpenJDK Zero + Unicorn TCI) ==="
+  if [[ "${APPLE_SELF_SIGN}" == "1" ]]; then
+    echo "=== [1/4] Packaging iOS / iPadOS universal IPA (user-self-sign candidate) ==="
+  else
+    echo "=== [1/4] Packaging iOS / iPadOS universal IPA (signed build) ==="
+  fi
   if [ ! -f "${IOS_RUNTIME_DIR}/jre/lib/modules" ]; then
     echo "ERROR: Missing ${IOS_RUNTIME_DIR}/jre/lib/modules" >&2
     exit 1
@@ -54,8 +87,7 @@ with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zip
 print(f"Prepared iOS lean JAR: {os.path.getsize(dst)/1048576:.1f} MB")
 PY
 
-  local stage="/tmp/df-stage-ios"
-  rm -rf "${stage}"
+  local stage="${STAGING}/ios"
   mkdir -p "${stage}/out" "${stage}/ipa/Payload"
 
   nsh package --target ios -o "${stage}/out" "${REPO_ROOT}/apps/nsh-app"
@@ -129,17 +161,34 @@ PY
 }
 
 package_macos() {
-  echo "=== [2/4] Packaging macOS arm64 DMG (bundled 39MB Zulu 21 jlink JRE + JavaHost) ==="
+  if [[ "${APPLE_SELF_SIGN}" == "1" ]]; then
+    echo "=== [2/4] Packaging macOS arm64 DMG (user-self-sign candidate) ==="
+  else
+    echo "=== [2/4] Packaging macOS arm64 DMG (bundled 39MB Zulu 21 jlink JRE + JavaHost) ==="
+  fi
   if [ ! -x "${MAC_JRE_DIR}/bin/java" ]; then
     echo "ERROR: Missing macOS jlink JRE at ${MAC_JRE_DIR}" >&2
     exit 1
   fi
 
-  local stage="/tmp/df-stage-macos"
-  rm -rf "${stage}"
+  local stage="${STAGING}/macos"
   mkdir -p "${stage}/out" "${stage}/dmg"
 
-  nsh package --target macos --arch arm64 --sign - -o "${stage}/out" "${REPO_ROOT}/apps/nsh-app"
+  local mac_sign_identity="${MACOS_SIGN_IDENTITY:--}"
+  if [[ "${APPLE_SELF_SIGN}" == "1" ]]; then
+    mac_sign_identity="-"
+  fi
+  local sign_options=(--force --sign "${mac_sign_identity}")
+  local verify_options=(--verify --strict)
+  if [[ "${mac_sign_identity}" != "-" ]]; then
+    sign_options+=(--timestamp)
+    if [[ ! "${MACOS_TEAM_ID:-}" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "ERROR: Set MACOS_TEAM_ID for Developer ID signing." >&2
+      exit 2
+    fi
+    verify_options+=("-R=anchor apple generic and certificate leaf[subject.OU] = \"${MACOS_TEAM_ID}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+  fi
+  nsh package --target macos --arch arm64 --sign "${mac_sign_identity}" -o "${stage}/out" "${REPO_ROOT}/apps/nsh-app"
   cp -R "${stage}/out/Dragonfly.app" "${stage}/dmg/Dragonfly.app"
 
   local rt="${stage}/dmg/Dragonfly.app/Contents/Resources/runtime"
@@ -147,14 +196,25 @@ package_macos() {
   cp "${JAVAHOST_FAT_JAR}" "${rt}/dragonfly-javahost.jar"
   cp -R "${MAC_JRE_DIR}" "${rt}/jre"
 
-  # Re-sign embedded JRE Mach-O binaries + app bundle ad-hoc so macOS executes cleanly
-  find "${rt}/jre" -type f \( -name "*.dylib" -o -perm +111 \) -exec codesign --force --sign - {} \; 2>/dev/null || true
-  codesign --force --sign - "${stage}/dmg/Dragonfly.app"
+  # Seal the embedded runtime before signing the app and its disk image.
+  find "${rt}/jre" -type f \( -name "*.dylib" -o -perm +111 \) -print0 |
+    while IFS= read -r -d '' binary; do
+      kind="$(file -b "${binary}")"
+      if [[ "${kind}" == *Mach-O* ]]; then
+        codesign "${sign_options[@]}" "${binary}"
+      fi
+    done
+  codesign "${sign_options[@]}" "${stage}/dmg/Dragonfly.app"
+  codesign "${verify_options[@]}" --deep "${stage}/dmg/Dragonfly.app"
 
   ln -s /Applications "${stage}/dmg/Applications"
   local dmg_out="${OUT_DIR}/Dragonfly-${VER}-macos-arm64.dmg"
   rm -f "${dmg_out}"
   hdiutil create -volname "Dragonfly" -srcfolder "${stage}/dmg" -ov -format UDZO "${dmg_out}"
+  if [[ "${mac_sign_identity}" != "-" ]]; then
+    codesign "${sign_options[@]}" "${dmg_out}"
+    codesign "${verify_options[@]}" "${dmg_out}"
+  fi
   ls -lh "${dmg_out}"
 }
 
@@ -165,8 +225,7 @@ package_windows() {
     exit 1
   fi
 
-  local stage="/tmp/df-stage-windows"
-  rm -rf "${stage}"
+  local stage="${STAGING}/windows"
   mkdir -p "${stage}/out" "${stage}/pkg/Dragonfly"
 
   nsh package --target windows -o "${stage}/out" "${REPO_ROOT}/apps/nsh-app"
@@ -249,5 +308,17 @@ case "${TARGET}" in
     ;;
 esac
 
-echo "=== SHA-256 Checksums ==="
-(cd "${OUT_DIR}" && shasum -a 256 Dragonfly-* | tee SHA256SUMS.txt)
+echo "=== Deterministic release metadata ==="
+options=(--write)
+if [[ "${TARGET}" == all ]]; then
+  options+=(--require-complete)
+fi
+"${REPO_ROOT}/scripts/verify-release-artifacts.sh" "${options[@]}" "${OUT_DIR}" "${VER}"
+if [[ "${RELEASE_PRODUCTION:-0}" == 1 ]]; then
+  "${REPO_ROOT}/scripts/verify-release-artifacts.sh" --require-complete --require-signatures android "${OUT_DIR}" "${VER}"
+  if [[ "${APPLE_SELF_SIGN}" == "1" ]]; then
+    echo "Apple DMG/IPA are explicitly marked as user-self-sign candidates and require signing by each user."
+  fi
+else
+  echo "Candidate only. After signing, regenerate metadata and run the final checks in RELEASING.md."
+fi

@@ -81,7 +81,13 @@ pub fn compose_paginated_subtitles(
         return (String::new(), 0);
     }
     if cues.len() == 1 {
-        return paginate_subtitle_text(&cues[0].text, max_lines, avail_w, font_px, cues[0].progress);
+        return paginate_subtitle_text(
+            &cues[0].text,
+            max_lines,
+            avail_w,
+            font_px,
+            cues[0].progress,
+        );
     }
     let cap = max_lines.max(1);
     let wrapped_per_cue: Vec<Vec<String>> = cues
@@ -115,7 +121,8 @@ pub fn compose_paginated_subtitles(
             .then_with(|| a.cmp(&b))
     });
 
-    let mut effective_progress: Vec<f32> = cues.iter().map(|c| c.progress.clamp(0.0, 1.0)).collect();
+    let mut effective_progress: Vec<f32> =
+        cues.iter().map(|c| c.progress.clamp(0.0, 1.0)).collect();
     let mut budgets = vec![0usize; cues.len()];
     let mut remaining = cap;
     let mut pass2_priority: Vec<usize> = Vec::with_capacity(non_empty_order.len());
@@ -136,7 +143,8 @@ pub fn compose_paginated_subtitles(
             .iter()
             .map(|&i| cues[i].start_ms.saturating_add(cues[i].duration_ms))
             .min()
-            .unwrap_or(ref_cue.start_ms.saturating_add(ref_cue.duration_ms)) as f64;
+            .unwrap_or(ref_cue.start_ms.saturating_add(ref_cue.duration_ms))
+            as f64;
         if overlap_end > overlap_start {
             (
                 ((now_ms - overlap_start) / (overlap_end - overlap_start)).clamp(0.0, 0.9999)
@@ -410,14 +418,16 @@ pub fn styled_subtitle_overlay_cues(
             eff_font_px = scaled;
             raw_lines = estimate_lines(eff_font_px);
         }
-        let fit_lines = (((max_box_h - pad_y * 2.0 - 4.0) / (eff_font_px * 1.42)).floor() as u32)
-            .max(1);
+        let fit_lines =
+            (((max_box_h - pad_y * 2.0 - 4.0) / (eff_font_px * 1.42)).floor() as u32).max(1);
         let (paged, paged_lines) =
             compose_paginated_subtitles(cues, fit_lines as usize, avail_w, eff_font_px);
         rendered_text = paged;
         max_fit_lines = Some(fit_lines);
         max_pill_h = Some(max_box_h);
-        let rendered_lines = (paged_lines as f32).max(1.0).min(raw_lines.min(fit_lines as f32));
+        let rendered_lines = (paged_lines as f32)
+            .max(1.0)
+            .min(raw_lines.min(fit_lines as f32));
         let est_box_h = (eff_font_px * 1.42 * rendered_lines + pad_y * 2.0 + 4.0)
             .ceil()
             .min(max_box_h);
@@ -511,7 +521,13 @@ pub fn danmaku_stage_overlay(
         let est_w = dm
             .text
             .chars()
-            .map(|c| if c.is_ascii() { font_px * 0.6 } else { font_px * 1.05 })
+            .map(|c| {
+                if c.is_ascii() {
+                    font_px * 0.6
+                } else {
+                    font_px * 1.05
+                }
+            })
             .sum::<f32>()
             + 20.0;
         let pill = view()
@@ -535,9 +551,11 @@ pub fn danmaku_stage_overlay(
                 let frac = (elapsed / scroll_dur_ms).clamp(0.0, 1.05);
                 let x = stage_w - frac * travel;
                 let x_right = x + est_w + 24.0;
-                if let Some((lane, spans)) = lane_occupied.iter_mut().enumerate().find(|(_, spans)| {
-                    spans.iter().all(|&(l, r)| x_right <= l || x >= r)
-                }) {
+                if let Some((lane, spans)) = lane_occupied
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, spans)| spans.iter().all(|&(l, r)| x_right <= l || x >= r))
+                {
                     spans.push((x, x_right));
                     let y = top_pad + lane as f32 * lane_h;
                     placed.push(
@@ -1447,8 +1465,7 @@ mod tests {
         // At t=1.5s, both A (10 lines, 0..10s) and B (1 line, 1..2s) are active on a 10-line stage:
         // B MUST be visible immediately, not pushed to a page that never arrives before 2s!
         let active_mid = core_player::active_subtitle_cues_with_offset(&cues, 1_500, 0);
-        let (rendered_mid, count_mid) =
-            compose_paginated_subtitles(&active_mid, 10, 520.0, 11.0);
+        let (rendered_mid, count_mid) = compose_paginated_subtitles(&active_mid, 10, 520.0, 11.0);
         assert!(count_mid <= 10);
         assert!(
             rendered_mid.contains("短字幕B"),

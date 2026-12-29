@@ -88,19 +88,22 @@ where
     F: std::future::Future<Output = T>,
 {
     REQUEST_JAR_QR_SCOPE
-        .scope(std::sync::Mutex::new(JarQrScopeState::default()), async move {
-            let out = fut.await;
-            let (qr, ids) = REQUEST_JAR_QR_SCOPE
-                .try_with(|slot| {
-                    slot.lock()
-                        .ok()
-                        .map(|mut g| (g.qr.take(), std::mem::take(&mut g.req_ids)))
-                })
-                .ok()
-                .flatten()
-                .unwrap_or((None, Vec::new()));
-            (out, qr, ids)
-        })
+        .scope(
+            std::sync::Mutex::new(JarQrScopeState::default()),
+            async move {
+                let out = fut.await;
+                let (qr, ids) = REQUEST_JAR_QR_SCOPE
+                    .try_with(|slot| {
+                        slot.lock()
+                            .ok()
+                            .map(|mut g| (g.qr.take(), std::mem::take(&mut g.req_ids)))
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or((None, Vec::new()));
+                (out, qr, ids)
+            },
+        )
         .await
 }
 
@@ -305,6 +308,7 @@ fn parse_qr_from_data(data: &Value) -> Option<PendingJarQr> {
     })
 }
 
+#[cfg(any(test, not(target_os = "android")))]
 fn capture_qr_from_response(data: &Value) {
     if let Some(scope_id) = data
         .get("scope_req_id")
@@ -374,6 +378,15 @@ pub fn local_jar_runtime_summary() -> String {
     }
 }
 
+#[cfg(target_os = "android")]
+async fn call_java_host(_req: Value, _timeout: Duration) -> Result<Value, AppError> {
+    Err(AppError::Spider {
+        site_key: "jar".to_string(),
+        message: "Android uses native ART DexClassLoader".to_string(),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 async fn call_java_host(mut req: Value, timeout: Duration) -> Result<Value, AppError> {
     let req_id = next_req_id();
     if let Some(obj) = req.as_object_mut() {
@@ -390,16 +403,7 @@ async fn call_java_host(mut req: Value, timeout: Duration) -> Result<Value, AppE
         crate::ios_jvm::call_handle_json_async(req.to_string(), effective_timeout).await?
     };
 
-    #[cfg(target_os = "android")]
-    let resp_str: String = {
-        let _ = (req, timeout);
-        return Err(AppError::Spider {
-            site_key: "jar".to_string(),
-            message: "Android uses native ART DexClassLoader".to_string(),
-        });
-    };
-
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(not(target_os = "ios"))]
     let resp_str = desktop_host::send_request(&req_id, &req.to_string(), timeout).await?;
 
     let resp: Value = serde_json::from_str(&resp_str).map_err(|e| AppError::Spider {

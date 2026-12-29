@@ -9,6 +9,7 @@
 //! - Supports `;aes_key` after URL query strings, Windows `USERPROFILE`, and percent-decoded `file://` paths.
 
 use std::error::Error;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ use crate::parser::{parse_subscription_bytes_with_key, ParsedPayload, ParsedSubs
 
 /// TVBox / FongMi compatible User-Agent expected by mainstream subscription hosts.
 pub const DEFAULT_USER_AGENT: &str = "okhttp/3.15";
+/// Hard upper bound on downloaded or local subscription config size (16 MiB).
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const FALLBACK_USER_AGENTS: [&str; 4] = [
     "okhttp/3.12.11",
     "okhttp/5.0.0-alpha.14",
@@ -55,6 +58,7 @@ pub struct ConfigFetcher {
     insecure_client: Option<reqwest::Client>,
     local_client: reqwest::Client,
     custom_client: bool,
+    timeout: Duration,
 }
 
 impl ConfigFetcher {
@@ -87,16 +91,18 @@ impl ConfigFetcher {
             insecure_client,
             local_client,
             custom_client: false,
+            timeout,
         })
     }
 
-    /// Creates a `ConfigFetcher` using a custom `reqwest::Client`.
+    /// Uses the client's per-request timeout and a 30-second overall budget.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             local_client: client.clone(),
             insecure_client: None,
             client,
             custom_client: true,
+            timeout: Duration::from_secs(30),
         }
     }
 
@@ -149,16 +155,34 @@ impl ConfigFetcher {
 
         // 3. Remote HTTP(S) subscription URL (auto-normalizing missing `http://` scheme)
         let normalized_url = normalize_http_url(target_spec)?;
-        debug!(target: "core_config", url = %normalized_url, "Fetching subscription config");
-
-        let first_attempt = self
-            .fetch_and_parse_once(
-                self.client_for(&normalized_url),
+        debug!(target: "core_config", "Fetching subscription config");
+        core_network::within(
+            self.timeout,
+            self.fetch_remote(
                 &normalized_url,
-                DEFAULT_USER_AGENT,
                 repo_name,
                 filter_options,
                 aes_key.as_deref(),
+            ),
+        )
+        .await
+    }
+
+    async fn fetch_remote(
+        &self,
+        normalized_url: &str,
+        repo_name: Option<&str>,
+        filter_options: &ConfigFilterOptions,
+        aes_key: Option<&str>,
+    ) -> Result<ParsedPayload, AppError> {
+        let first_attempt = self
+            .fetch_and_parse_once(
+                self.client_for(normalized_url),
+                normalized_url,
+                DEFAULT_USER_AGENT,
+                repo_name,
+                filter_options,
+                aes_key,
             )
             .await;
 
@@ -169,26 +193,28 @@ impl ConfigFetcher {
                     return Err(first_err);
                 }
 
-                let mut active_client = self.client_for(&normalized_url);
+                let mut active_client = self.client_for(normalized_url);
                 let mut latest_err = first_err;
 
                 // Retry with relaxed TLS if the error chain indicates a certificate/handshake issue.
-                if !is_loopback_url(&normalized_url) && is_tls_error(&latest_err) {
+                if !is_loopback_url(normalized_url)
+                    && is_tls_error(&latest_err)
+                    && core_network::anonymous_url(normalized_url)
+                {
                     if let Some(ref insecure) = self.insecure_client {
                         warn!(
                             target: "core_config",
-                            url = %normalized_url,
                             "TLS handshake failed; retrying subscription fetch with relaxed cert check"
                         );
                         active_client = insecure;
                         match self
                             .fetch_and_parse_once(
                                 active_client,
-                                &normalized_url,
+                                normalized_url,
                                 DEFAULT_USER_AGENT,
                                 repo_name,
                                 filter_options,
-                                aes_key.as_deref(),
+                                aes_key,
                             )
                             .await
                         {
@@ -200,21 +226,23 @@ impl ConfigFetcher {
 
                 // If server rejected UA (HTTP 403/406) or served HTML/decoy body, retry with fallback UAs
                 // using `active_client` (preserving relaxed TLS when needed!).
-                if should_retry_with_fallback_ua(&latest_err) && !is_loopback_url(&normalized_url) {
+                if should_retry_with_fallback_ua(&latest_err) && !is_loopback_url(normalized_url) {
                     for ua in FALLBACK_USER_AGENTS {
-                        debug!(target: "core_config", url = %normalized_url, ua = %ua, "Retrying subscription with fallback UA");
-                        if let Ok(parsed) = self
+                        debug!(target: "core_config", ua = %ua, "Retrying subscription with fallback UA");
+                        match self
                             .fetch_and_parse_once(
                                 active_client,
-                                &normalized_url,
+                                normalized_url,
                                 ua,
                                 repo_name,
                                 filter_options,
-                                aes_key.as_deref(),
+                                aes_key,
                             )
                             .await
                         {
-                            return Ok(parsed);
+                            Ok(parsed) => return Ok(parsed),
+                            Err(err) if should_retry_with_fallback_ua(&err) => latest_err = err,
+                            Err(err) => return Err(err),
                         }
                     }
                 }
@@ -233,23 +261,24 @@ impl ConfigFetcher {
         filter_options: &ConfigFilterOptions,
         aes_key: Option<&str>,
     ) -> Result<ParsedPayload, AppError> {
-        let resp = client
-            .get(url)
-            .header(USER_AGENT, user_agent)
-            .header(ACCEPT, "*/*")
-            .send()
-            .await
-            .map_err(|e| {
-                let chain = format_reqwest_error_chain(&e);
-                warn!(target: "core_config", url = %url, error = %chain, "Failed to fetch subscription");
-                AppError::Network(format!("Request to {url} failed: {chain}"))
-            })?;
+        let resp = core_network::send_read(
+            client
+                .get(url)
+                .header(USER_AGENT, user_agent)
+                .header(ACCEPT, "*/*"),
+        )
+        .await
+        .map_err(|e| {
+            let kind = core_network::error_kind(&e);
+            warn!(target: "core_config", kind, "Failed to fetch subscription");
+            AppError::Network(format!("Subscription request failed [{kind}]"))
+        })?;
 
         let status = resp.status();
         let final_url = resp.url().to_string();
         if !status.is_success() {
             return Err(AppError::Network(format!(
-                "Subscription HTTP error {status} for {final_url}"
+                "Subscription HTTP error {status}"
             )));
         }
 
@@ -259,12 +288,15 @@ impl ConfigFetcher {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        let bytes = resp.bytes().await.map_err(|e| {
-            let chain = format_reqwest_error_chain(&e);
-            AppError::Network(format!(
-                "Failed to read subscription body from {final_url}: {chain}"
-            ))
-        })?;
+        if let Some(len) = resp.content_length() {
+            if len > MAX_CONFIG_BYTES as u64 {
+                return Err(AppError::Network(format!(
+                    "Subscription response exceeds size limit ({len} bytes > {MAX_CONFIG_BYTES} bytes)"
+                )));
+            }
+        }
+
+        let bytes = read_bounded_response(resp).await?;
 
         // CRITICAL: resolve all relative `./`, `../`, `/`, `clan://` URLs against post-redirect `final_url`!
         let mut parsed = parse_subscription_bytes_with_key(
@@ -360,15 +392,54 @@ fn looks_like_inline_payload(trimmed: &str) -> bool {
     false
 }
 
+async fn read_bounded_response(mut resp: reqwest::Response) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        AppError::Network(format!(
+            "Subscription body read failed [{}]",
+            core_network::error_kind(&e)
+        ))
+    })? {
+        if out.len().saturating_add(chunk.len()) > MAX_CONFIG_BYTES {
+            return Err(AppError::Network(format!(
+                "Subscription response exceeds size limit ({MAX_CONFIG_BYTES} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 fn read_local_subscription(
     path: &Path,
     repo_name: Option<&str>,
     filter_options: &ConfigFilterOptions,
     aes_key: Option<&str>,
 ) -> Result<ParsedPayload, AppError> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let meta = std::fs::metadata(path).map_err(|e| {
         AppError::ConfigParse(format!("读取本地配置文件 '{}' 失败: {e}", path.display()))
     })?;
+    if meta.len() > MAX_CONFIG_BYTES as u64 {
+        return Err(AppError::ConfigParse(format!(
+            "本地配置文件 '{}' 超出大小上限 ({MAX_CONFIG_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        AppError::ConfigParse(format!("读取本地配置文件 '{}' 失败: {e}", path.display()))
+    })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            AppError::ConfigParse(format!("读取本地配置文件 '{}' 失败: {e}", path.display()))
+        })?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(AppError::ConfigParse(format!(
+            "本地配置文件 '{}' 超出大小上限 ({MAX_CONFIG_BYTES} bytes)",
+            path.display()
+        )));
+    }
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let source_url = url::Url::from_file_path(&abs)
         .map(|u| u.to_string())
@@ -412,6 +483,7 @@ fn split_optional_aes_key(input: &str) -> (&str, Option<String>) {
             && !key.contains('=')
             && !key.contains('&')
             && !key.eq_ignore_ascii_case("md5")
+            && !before_t.to_ascii_lowercase().ends_with(";md5")
         {
             return (before_t, Some(key.to_string()));
         }
@@ -474,7 +546,15 @@ fn percent_decode_path(s: &str) -> String {
 
 fn normalize_http_url(input: &str) -> Result<String, AppError> {
     let trimmed = input.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    // Use checked byte-prefix access because `str` slicing must land on a UTF-8 boundary.
+    // Malformed or non-ASCII user input must return `AppError`, never panic at this boundary.
+    let is_http = trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    let is_https = trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+    if is_http || is_https {
         url::Url::parse(trimmed)
             .map(|u| u.to_string())
             .map_err(|e| AppError::ConfigParse(format!("无效的订阅 URL '{trimmed}': {e}")))
@@ -491,28 +571,15 @@ fn normalize_http_url(input: &str) -> Result<String, AppError> {
 }
 
 fn is_tls_error(err: &AppError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("tls")
-        || msg.contains("ssl")
-        || msg.contains("cert")
-        || msg.contains("handshake")
-        || msg.contains("invalidpeer")
-        || msg.contains("unknownissuer")
-        || msg.contains("expired")
-        || msg.contains("notvalidforname")
-        || msg.contains("rustls")
+    matches!(err, AppError::Network(msg) if msg == "Subscription request failed [tls]")
 }
 
 fn should_retry_with_fallback_ua(err: &AppError) -> bool {
     match err {
         AppError::ConfigParse(_) => true,
-        AppError::Network(msg) => {
-            msg.contains("403")
-                || msg.contains("406")
-                || msg.contains("412")
-                || msg.contains("503")
-                || msg.contains("404")
-        }
+        AppError::Network(msg) => ["403", "406", "412"]
+            .iter()
+            .any(|status| msg.starts_with(&format!("Subscription HTTP error {status} "))),
         _ => false,
     }
 }
@@ -522,4 +589,15 @@ fn is_loopback_url(raw: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
+}
+
+#[test]
+fn unicode_subscription_input_is_normalized_without_network_access() {
+    // Both 7- and 8-byte prefix checks would slice inside a code point.
+    let idn = normalize_http_url("配置地址").unwrap();
+    assert!(idn.starts_with("http://xn--"));
+    assert!(matches!(
+        normalize_http_url("配置地址://invalid"),
+        Err(AppError::ConfigParse(_))
+    ));
 }

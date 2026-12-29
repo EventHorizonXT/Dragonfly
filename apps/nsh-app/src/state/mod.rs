@@ -3,6 +3,7 @@
 
 pub mod demo;
 pub mod lan_push;
+pub mod privacy;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,9 +17,9 @@ use core_config::{
     parse_subscription_bytes,
 };
 use core_live::{
-    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, ParsedXmltv,
-    fetch_epg_for_channel, fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url,
-    parse_playlist, probe_channels_with_headers,
+    DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT, EpgCache, ParsedXmltv, fetch_epg_for_channel,
+    fetch_playlist_with_headers, fetch_xmltv_epg, is_per_channel_epg_url, parse_playlist,
+    probe_channels_with_headers,
 };
 use core_model::{
     Category, EpgProgram, Episode, FavoriteItem, LiveChannel, LiveGroup, LiveSourceConfig,
@@ -138,13 +139,7 @@ impl UnsavedHistoryStore {
         if expected_ver <= self.clear_epoch {
             return None;
         }
-        if self
-            .deleted_at_ver
-            .get(media_id)
-            .copied()
-            .unwrap_or(0)
-            >= expected_ver
-        {
+        if self.deleted_at_ver.get(media_id).copied().unwrap_or(0) >= expected_ver {
             return None;
         }
         self.entries
@@ -593,12 +588,14 @@ fn format_live_auto_play_kv(enabled: bool) -> &'static str {
 /// RAII guard ensuring every Live catalog loader (cascade, single-source, or local import)
 /// releases `live_catalog_loading` on EVERY exit path when it is still the active catalog seq (R3-02).
 struct CatalogLoadGuard {
+    cancel: core_live::Cancellation,
     rt: Arc<StoreRuntime>,
     seq: u64,
 }
 
 impl Drop for CatalogLoadGuard {
     fn drop(&mut self) {
+        self.cancel.cancel();
         self.rt.finish_live_catalog_load(self.seq);
     }
 }
@@ -620,27 +617,33 @@ type BridgeDiskState = (String, Option<String>, Option<String>);
 
 #[derive(Debug, Clone)]
 enum BridgeLoadOutcome {
-    Connected { url: String, has_pin: bool },
-    Empty { has_orphan_pin: bool },
-    NeedsLegacyBinding { url: String },
+    Connected {
+        url: String,
+        has_pin: bool,
+    },
+    Empty {
+        has_orphan_pin: bool,
+    },
+    NeedsLegacyBinding {
+        url: String,
+    },
     /// R5-HIG-02: Non-empty `remote_jar_bridge_pin_url` conflicts with `remote_jar_bridge_url` ->
     /// distinct from legacy missing binding (never expose dead "确认绑定当前节点" button!).
-    BindingConflict { url: String },
+    BindingConflict {
+        url: String,
+    },
     ReadFailed(String),
     Superseded,
 }
 
 type BridgeSavePrep =
     Result<(Vec<KvBatchOp>, Option<String>), (String, bool, Result<BridgeDiskState, String>)>;
-type BridgeSaveReply = Result<
-    (String, bool, bool, bool),
-    (String, bool, bool, Result<BridgeDiskState, String>),
->;
-type BridgeConfirmBindReply = Result<
-    (String, bool, bool),
-    (String, bool, bool, Result<BridgeDiskState, String>),
->;
-type BridgeClearPinReply = Result<(bool, bool, Option<String>), (String, bool, Result<BridgeDiskState, String>)>;
+type BridgeSaveReply =
+    Result<(String, bool, bool, bool), (String, bool, bool, Result<BridgeDiskState, String>)>;
+type BridgeConfirmBindReply =
+    Result<(String, bool, bool), (String, bool, bool, Result<BridgeDiskState, String>)>;
+type BridgeClearPinReply =
+    Result<(bool, bool, Option<String>), (String, bool, Result<BridgeDiskState, String>)>;
 type BridgeForgetReply = Result<(), (String, bool, Result<BridgeDiskState, String>)>;
 
 enum BridgeOp {
@@ -674,9 +677,7 @@ enum BridgeOp {
         reply: oneshot::Sender<BridgeForgetReply>,
     },
     #[cfg(test)]
-    Barrier {
-        reply: oneshot::Sender<()>,
-    },
+    Barrier { reply: oneshot::Sender<()> },
 }
 
 struct StoreRuntime {
@@ -685,6 +686,7 @@ struct StoreRuntime {
     epg_cache: Arc<EpgCache>,
     epg_templates: std::sync::Mutex<Vec<String>>,
     epg_commit_lock: std::sync::Mutex<()>,
+    channel_lookup: std::sync::Mutex<core_live::Cancellation>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     playback_cmd_tx: mpsc::UnboundedSender<PlaybackCommand>,
     playback_op_seq: std::sync::atomic::AtomicU64,
@@ -724,6 +726,7 @@ struct StoreRuntime {
     play_seq: std::sync::atomic::AtomicU64,
     live_lifecycle: std::sync::Mutex<LiveLifecycleState>,
     live_catalog_seq: std::sync::atomic::AtomicU64,
+    catalog_cancel: std::sync::Mutex<core_live::Cancellation>,
     live_source_epoch: std::sync::atomic::AtomicU64,
     live_nav_intent_seq: std::sync::atomic::AtomicU64,
     live_catalog_loading: std::sync::atomic::AtomicBool,
@@ -1509,10 +1512,12 @@ impl StoreRuntime {
     /// Fetches EPG sources into an isolated snapshot WITHOUT mutating shared `epg_templates` or
     /// `epg_cache` until the caller validates `repo_gen`, `live_catalog_seq`, and `live_source_epoch` (H07).
     async fn fetch_epg_snapshot(
+        &self,
         src_epg: Option<&str>,
         parsed_epg_urls: &[String],
         is_demo: bool,
         epg_date: &str,
+        cancel: &core_live::Cancellation,
     ) -> PreparedEpgSnapshot {
         let mut all_urls: Vec<String> = Vec::new();
         if let Some(raw) = src_epg {
@@ -1551,12 +1556,26 @@ impl StoreRuntime {
 
         let mut xmltv_payload = None;
         for epg_u in bulk_urls {
-            if let Ok(xmltv) = fetch_xmltv_epg(&epg_u, Duration::from_secs(10)).await
+            if let Ok(xmltv) = cancel
+                .run(fetch_xmltv_epg(&epg_u, Duration::from_secs(10)))
+                .await
                 && !xmltv.programs.is_empty()
             {
-                xmltv_payload = Some((is_demo, epg_date.to_string(), tz_offset_secs, keep_dates, xmltv));
+                xmltv_payload = Some((
+                    is_demo,
+                    epg_date.to_string(),
+                    tz_offset_secs,
+                    keep_dates,
+                    xmltv,
+                ));
                 break;
             }
+            if cancel.is_cancelled() {
+                break;
+            }
+            let _ = self
+                .logs
+                .record("WARN", "epg", "无法获取或解析 XMLTV 节目单，尝试备用来源");
         }
         PreparedEpgSnapshot {
             templates,
@@ -1579,19 +1598,43 @@ impl StoreRuntime {
     /// H07: Does NOT prematurely advance `live_source_epoch` (the committed catalog/EPG epoch) so
     /// channels still visible from the prior committed source cannot inherit a pending source's epoch!
     fn begin_live_catalog_load(self: &Arc<Self>) -> (u64, CatalogLoadGuard) {
+        let mut cancel = self
+            .catalog_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancel.cancel();
+        *cancel = core_live::Cancellation::default();
         let catalog_seq = self.bump_live_catalog_seq();
         self.live_catalog_loading
             .store(true, std::sync::atomic::Ordering::Release);
         (
             catalog_seq,
             CatalogLoadGuard {
+                cancel: cancel.clone(),
                 rt: Arc::clone(self),
                 seq: catalog_seq,
             },
         )
     }
 
+    // Repository changes also invalidate any queued source retries. Leaving the
+    // live view alone preserves the background catalog used on the next visit.
+    fn cancel_live_catalog(&self) {
+        let cancel = self
+            .catalog_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.bump_live_catalog_seq();
+        cancel.cancel();
+        self.live_catalog_loading
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     fn finish_live_catalog_load(&self, seq: u64) {
+        let _guard = self
+            .catalog_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self
             .live_catalog_seq
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1696,6 +1739,7 @@ impl StoreRuntime {
             .epg_commit_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.cancel_channel_lookup();
         self.epg_cache.clear_all();
         self.set_epg_templates(snapshot.templates);
         if let Some((is_demo, epg_date, tz_offset_secs, keep_dates, xmltv)) = snapshot.xmltv_payload
@@ -1709,6 +1753,23 @@ impl StoreRuntime {
             }
         }
         self.bump_live_source_epoch()
+    }
+
+    fn cancel_channel_lookup(&self) {
+        self.channel_lookup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
+
+    fn begin_channel_lookup(&self) -> core_live::Cancellation {
+        let mut current = self
+            .channel_lookup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        current.cancel();
+        *current = core_live::Cancellation::default();
+        current.clone()
     }
 
     async fn query_channel_epg(
@@ -1767,7 +1828,7 @@ impl StoreRuntime {
                     return (None, None);
                 }
                 for name in &candidates {
-                    if let Ok(progs) = fetch_epg_for_channel(
+                    let progs = match fetch_epg_for_channel(
                         &tpl,
                         name,
                         epg_date,
@@ -1775,8 +1836,14 @@ impl StoreRuntime {
                         Duration::from_secs(5),
                     )
                     .await
-                        && !progs.is_empty()
                     {
+                        Ok(progs) => progs,
+                        Err(_) => {
+                            let _ = self.logs.record("WARN", "epg", "频道节目单请求或解析失败");
+                            continue;
+                        }
+                    };
+                    if !progs.is_empty() {
                         let _commit_guard = self
                             .epg_commit_lock
                             .lock()
@@ -1826,11 +1893,7 @@ impl StoreRuntime {
     /// pinned `LocalMediaProxy` URL (with raw headers cleared) whenever `media_proxy` registered
     /// a local loopback stream, ensuring `libmpv` inherits the EXACT same pinned proxy & expiry
     /// broadcast instead of registering a separate unpinned proxy stream in `mpv.rs`!
-    fn stream_for_backend(
-        &self,
-        original: &PlayableStream,
-        proxied_url: &str,
-    ) -> PlayableStream {
+    fn stream_for_backend(&self, original: &PlayableStream, proxied_url: &str) -> PlayableStream {
         if self.media_proxy.is_some()
             && (proxied_url.starts_with("http://127.0.0.1:")
                 || proxied_url.starts_with("https://127.0.0.1:"))
@@ -2305,6 +2368,7 @@ impl StoreRuntime {
             epg_cache: Arc::new(EpgCache::new()),
             epg_templates: std::sync::Mutex::new(Vec::new()),
             epg_commit_lock: std::sync::Mutex::new(()),
+            channel_lookup: std::sync::Mutex::default(),
             player,
             playback_cmd_tx,
             playback_op_seq: std::sync::atomic::AtomicU64::new(0),
@@ -2332,6 +2396,7 @@ impl StoreRuntime {
             play_seq: std::sync::atomic::AtomicU64::new(0),
             live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
             live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+            catalog_cancel: std::sync::Mutex::default(),
             live_source_epoch: std::sync::atomic::AtomicU64::new(0),
             live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
             live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
@@ -2669,6 +2734,7 @@ pub struct AppStore {
     pub webdav_username: Signal<String>,
     pub webdav_password: Signal<String>,
     pub webdav_remote_path: Signal<String>,
+    pub privacy: privacy::PrivacyState,
     pub webdav_sync_status: Signal<String>,
     // Pre-configured cloud drive credentials (Quark / UC / Aliyun / 115 / Bili)
     pub cloud_quark_cookie: Signal<String>,
@@ -2695,6 +2761,7 @@ pub struct AppStore {
     pub update_error: Signal<Option<String>>,
     pub update_modal_open: Signal<bool>,
     pub update_download_progress: Signal<Option<UpdateDownloadProgress>>,
+    opening_installer: Signal<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2967,6 +3034,7 @@ impl AppStore {
             webdav_username: signal(String::new()),
             webdav_password: signal(String::new()),
             webdav_remote_path: signal("omnibox/sync_snapshot.json".to_string()),
+            privacy: privacy::PrivacyState::new(),
             webdav_sync_status: signal("尚未配置 WebDAV 跨端同步".to_string()),
             cloud_quark_cookie: signal(String::new()),
             cloud_uc_cookie: signal(String::new()),
@@ -2991,6 +3059,7 @@ impl AppStore {
             update_error: signal(None),
             update_modal_open: signal(false),
             update_download_progress: signal(None),
+            opening_installer: signal(false),
         };
 
         store.bind_system_media_session();
@@ -3142,7 +3211,8 @@ impl AppStore {
             return true;
         }
         if self.player_ticket_refresh_attempted.get_untracked() {
-            let msg = "播放票据已过期，自动续签已用尽，请检查配对安卓节点连接后重新播放".to_string();
+            let msg =
+                "播放票据已过期，自动续签已用尽，请检查配对安卓节点连接后重新播放".to_string();
             self.player_pending_renewal_notice.set(None);
             self.reset_buffering_indicator();
             self.player_state.set(PlayerState::Error(msg.clone()));
@@ -3494,6 +3564,14 @@ impl AppStore {
             || self.tv_live_drawer_open.get_untracked()
     }
 
+    // Never include a subtitle URL, search term or local filename in the log.
+    fn record_subtitle_failure(&self, stage: &'static str) {
+        let rt = self.rt();
+        tokio_rt().spawn(async move {
+            let _ = rt.logs.record("WARN", "subtitle", stage);
+        });
+    }
+
     fn log_error(&self, category: &str, message: &str) {
         let rt = self.rt();
         let cat = category.to_string();
@@ -3501,15 +3579,16 @@ impl AppStore {
         tokio_rt().spawn(async move {
             let _ = rt.logs.record("ERROR", &cat, &msg);
         });
-        let sanitized_detail: String = message
+        let redacted = core_storage::logger::redact_secrets(message);
+        let sanitized_detail: String = redacted
             .lines()
             .next()
-            .unwrap_or(message)
+            .unwrap_or_default()
             .chars()
             .take(160)
             .collect();
         self.last_error_detail.set(Some(sanitized_detail));
-        let friendly = Self::humanize_error_message(message);
+        let friendly = Self::humanize_error_message(&redacted);
         self.show_toast(friendly);
     }
 
@@ -3804,7 +3883,13 @@ impl AppStore {
                     .map(|v| v == "true" || v == "1")
                     .unwrap_or(false);
                 let logs = rt.logs.read_recent(40).unwrap_or_default();
-                let webdav_cfg = load_webdav_config(&rt.storage).await.ok().flatten();
+                let webdav_cfg = (
+                    load_webdav_config(&rt.storage).await.ok().flatten(),
+                    rt.storage
+                        .diagnostics_sharing_enabled()
+                        .await
+                        .unwrap_or(false),
+                );
                 let cloud_creds = (
                     rt.storage
                         .get_secret_or_migrate_plain_kv("cloud_quark_cookie")
@@ -3868,9 +3953,9 @@ impl AppStore {
                     })
                     .is_ok()
                 {
-                    bridge_rx
-                        .await
-                        .unwrap_or_else(|_| BridgeLoadOutcome::ReadFailed("配置通道已关闭".to_string()))
+                    bridge_rx.await.unwrap_or_else(|_| {
+                        BridgeLoadOutcome::ReadFailed("配置通道已关闭".to_string())
+                    })
                 } else {
                     BridgeLoadOutcome::ReadFailed("配置队列不可用".to_string())
                 };
@@ -3925,22 +4010,8 @@ impl AppStore {
                 let update_prefs = load_update_preferences(&rt.storage)
                     .await
                     .unwrap_or_default();
-                let subtitle_style = rt
-                    .storage
-                    .get_kv("player_subtitle_style")
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|s| serde_json::from_str::<core_model::SubtitleStyleConfig>(&s).ok())
-                    .unwrap_or_default();
-                let danmaku_settings = rt
-                    .storage
-                    .get_kv("player_danmaku_settings")
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|s| serde_json::from_str::<core_model::DanmakuSettings>(&s).ok())
-                    .unwrap_or_default();
+                let subtitle_style = rt.storage.load_subtitle_style().await.unwrap_or_default();
+                let danmaku_settings = rt.storage.load_danmaku_settings().await.unwrap_or_default();
                 let auto_pip_enabled = rt
                     .storage
                     .get_kv("player_auto_pip_enabled")
@@ -4017,6 +4088,9 @@ impl AppStore {
                 store.glass_intensity.set(glass_intensity);
                 store.reduce_transparency.set(reduce_transparency);
                 store.recent_logs.set(logs);
+                let (webdav_cfg, sharing) = webdav_cfg;
+                store.privacy.saved_account(webdav_cfg.as_ref(), sharing);
+                store.privacy.busy.set(false);
                 if let Some(cfg) = webdav_cfg {
                     store.webdav_endpoint.set(cfg.endpoint_url);
                     store.webdav_username.set(cfg.username);
@@ -4170,7 +4244,9 @@ impl AppStore {
             if store.history_read_in_flight.get_untracked() == h_seq {
                 store.history_read_in_flight.set(0);
                 store.history_loading.set(false);
-                store.library_loading.set(store.favorites_loading.get_untracked());
+                store
+                    .library_loading
+                    .set(store.favorites_loading.get_untracked());
             }
             if store.history_req_seq.get_untracked() != h_seq {
                 return;
@@ -4181,7 +4257,9 @@ impl AppStore {
                     let has_more = page.len() > 50;
                     page.truncate(50);
                     let db_fetched = page.len();
-                    store.history_db_loaded_count.set(offset.saturating_add(db_fetched));
+                    store
+                        .history_db_loaded_count
+                        .set(offset.saturating_add(db_fetched));
                     store.history_page_limit.set(next_limit);
                     store.history_has_more.set(has_more);
                     store.history_items.update(|list| {
@@ -4229,7 +4307,9 @@ impl AppStore {
             if store.favorites_read_in_flight.get_untracked() == f_seq {
                 store.favorites_read_in_flight.set(0);
                 store.favorites_loading.set(false);
-                store.library_loading.set(store.history_loading.get_untracked());
+                store
+                    .library_loading
+                    .set(store.history_loading.get_untracked());
             }
             if store.favorites_req_seq.get_untracked() != f_seq {
                 return;
@@ -4733,11 +4813,11 @@ impl AppStore {
         self.search_all_sites_failed.set(false);
         self.search_no_searchable_sites.set(false);
         self.search_results.set(Vec::new());
-        self.search_status
-            .set("输入片名并发起全源搜索".to_string());
+        self.search_status.set("输入片名并发起全源搜索".to_string());
     }
 
     fn clear_active_repo_state(&self) {
+        self.rt().cancel_live_catalog();
         self.repo_gen.update(|g| *g = g.wrapping_add(1));
         self.rt().repo_gen.store(
             self.repo_gen.get_untracked(),
@@ -4875,6 +4955,7 @@ impl AppStore {
 
     fn apply_loaded_repo(&self, repo: RepoConfig) {
         // Bump repo generation to invalidate every in-flight old-repo request (P1 #1)
+        self.rt().cancel_live_catalog();
         self.repo_gen.update(|g| *g = g.wrapping_add(1));
         self.rt().repo_gen.store(
             self.repo_gen.get_untracked(),
@@ -5049,41 +5130,47 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
-                    match rt.get_or_create_spider(site, Duration::from_secs(10)) {
-                        Ok(spider) => match spider.home().await {
-                            Ok((cats, mut items)) => {
-                                // Just like FongMi TV: if a site's home() only returns categories
-                                // with an empty poster list, automatically populate from the first
-                                // non-empty category (trying up to 2 categories before surfacing error).
-                                let mut cat_fallback_err: Option<String> = None;
-                                if items.is_empty() {
-                                    for cat in cats.iter().take(2) {
-                                        match spider.category(&cat.type_id, 1, &HashMap::new()).await {
-                                            Ok(cat_items) if !cat_items.is_empty() => {
-                                                items = cat_items;
-                                                cat_fallback_err = None;
-                                                break;
-                                            }
-                                            Ok(_) => {}
-                                            Err(e) => {
-                                                cat_fallback_err = Some(e.to_string());
+                let (res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(10)) {
+                            Ok(spider) => match spider.home().await {
+                                Ok((cats, mut items)) => {
+                                    // Just like FongMi TV: if a site's home() only returns categories
+                                    // with an empty poster list, automatically populate from the first
+                                    // non-empty category (trying up to 2 categories before surfacing error).
+                                    let mut cat_fallback_err: Option<String> = None;
+                                    if items.is_empty() {
+                                        for cat in cats.iter().take(2) {
+                                            match spider
+                                                .category(&cat.type_id, 1, &HashMap::new())
+                                                .await
+                                            {
+                                                Ok(cat_items) if !cat_items.is_empty() => {
+                                                    items = cat_items;
+                                                    cat_fallback_err = None;
+                                                    break;
+                                                }
+                                                Ok(_) => {}
+                                                Err(e) => {
+                                                    cat_fallback_err = Some(e.to_string());
+                                                }
                                             }
                                         }
                                     }
+                                    if items.is_empty()
+                                        && let Some(err_msg) = cat_fallback_err
+                                    {
+                                        Ok((cats, items, Some(err_msg)))
+                                    } else {
+                                        Ok((cats, items, None))
+                                    }
                                 }
-                                if items.is_empty() && let Some(err_msg) = cat_fallback_err {
-                                    Ok((cats, items, Some(err_msg)))
-                                } else {
-                                    Ok((cats, items, None))
-                                }
-                            }
+                                Err(e) => Err(e.to_string()),
+                            },
                             Err(e) => Err(e.to_string()),
-                        },
-                        Err(e) => Err(e.to_string()),
-                    }
-                })
-                .await;
+                        }
+                    })
+                    .await;
                 let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
@@ -5172,16 +5259,17 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
-                    match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                        Ok(spider) => spider
-                            .category(&tid_val, 1, &HashMap::new())
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                })
-                .await;
+                let (res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                            Ok(spider) => spider
+                                .category(&tid_val, 1, &HashMap::new())
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                    .await;
                 let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
@@ -5304,16 +5392,17 @@ impl AppStore {
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
-                let (res, produced_qr, jar_req_ids) = core_spider::with_jar_qr_scope_tracked(async {
-                    match rt.get_or_create_spider(site, Duration::from_secs(8)) {
-                        Ok(spider) => spider
-                            .category(&tid_val, next_page, &HashMap::new())
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                })
-                .await;
+                let (res, produced_qr, jar_req_ids) =
+                    core_spider::with_jar_qr_scope_tracked(async {
+                        match rt.get_or_create_spider(site, Duration::from_secs(8)) {
+                            Ok(spider) => spider
+                                .category(&tid_val, next_page, &HashMap::new())
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    })
+                    .await;
                 let _ = tx.send((res, produced_qr, jar_req_ids));
             });
 
@@ -5583,8 +5672,7 @@ impl AppStore {
     /// in-flight `refresh_detail_resume_hint` callback cannot revert the user's choice, AND clamps
     /// `active_episode_index` to `0` if the newly selected line is shorter than the prior index!
     pub fn select_detail_play_flag(&self, flag: String) {
-        self.detail_selection_seq
-            .update(|s| *s = s.wrapping_add(1));
+        self.detail_selection_seq.update(|s| *s = s.wrapping_add(1));
         self.selected_play_flag.set(flag.clone());
         let cur_idx = self.active_episode_index.get_untracked();
         let new_len = self.current_detail.with(|d| {
@@ -5602,8 +5690,7 @@ impl AppStore {
     /// R10-HIG-11: Records an explicit user episode-range tab click on Detail so a late
     /// `refresh_detail_resume_hint` callback cannot yank the user back to the history range!
     pub fn select_detail_episode_range(&self, range_idx: usize) {
-        self.detail_selection_seq
-            .update(|s| *s = s.wrapping_add(1));
+        self.detail_selection_seq.update(|s| *s = s.wrapping_add(1));
         self.tv_episode_range_idx.set(range_idx);
     }
 
@@ -5846,7 +5933,10 @@ impl AppStore {
                                 format_duration_ms(h.position_ms.max(0) as u64)
                             )
                         } else {
-                            format!("上次观看：{line} · {}（当前线路未匹配到原剧集，将从头播放）", h.episode_name)
+                            format!(
+                                "上次观看：{line} · {}（当前线路未匹配到原剧集，将从头播放）",
+                                h.episode_name
+                            )
                         }
                     });
 
@@ -6276,8 +6366,10 @@ impl AppStore {
                         || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
                 {
                     let _ = tx.send((
-                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
-                            .to_string()),
+                        Err(
+                            "局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                                .to_string(),
+                        ),
                         produced_qr,
                         jar_req_ids,
                     ));
@@ -6333,7 +6425,8 @@ impl AppStore {
                     let _ = tx.send((Err(e.to_string()), produced_qr, jar_req_ids));
                     return;
                 }
-                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
+                let new_stream_gen =
+                    committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let state = ctrl.state();
                 let pos = ctrl.position_ms();
                 let dur = ctrl.duration_ms();
@@ -6683,8 +6776,10 @@ impl AppStore {
                         || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
                 {
                     let _ = tx.send((
-                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
-                            .to_string()),
+                        Err(
+                            "局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                                .to_string(),
+                        ),
                         produced_qr,
                         jar_req_ids,
                     ));
@@ -6735,7 +6830,8 @@ impl AppStore {
                     );
                     return;
                 }
-                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
+                let new_stream_gen =
+                    committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let confirmed_state = ctrl.state();
                 let confirmed_rate = ctrl.rate();
                 drop(ctrl);
@@ -6837,7 +6933,9 @@ impl AppStore {
                             bridge_origin_at_resolve,
                             bridge_gen: bridge_gen_at_resolve,
                         }));
-                        store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
+                        store
+                            .pending_unsaved_histories
+                            .set(store.rt().snapshot_unsaved_histories());
                         store.selected_play_flag.set(flag.clone());
                         store.active_episode_index.set(idx);
                         store.sync_episode_range_for_active();
@@ -6888,10 +6986,7 @@ impl AppStore {
                         let switched_msg = if flush_err.is_some() {
                             format!("已切换至「{flag}」（观看历史暂未保存，可稍后重试）")
                         } else {
-                            format!(
-                                "已切换至「{flag}」并续播 {}",
-                                format_duration_ms(pos)
-                            )
+                            format!("已切换至「{flag}」并续播 {}", format_duration_ms(pos))
                         };
                         if store.is_tv_active() {
                             store.set_tv_transient_notice(switched_msg);
@@ -7022,8 +7117,10 @@ impl AppStore {
                         || core_spider::active_bridge_gen() != bridge_gen_at_resolve)
                 {
                     let _ = tx.send((
-                        Err("局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
-                            .to_string()),
+                        Err(
+                            "局域网安卓爬虫桥已断开或配对已变更，已取消取流，请重新连接后再试"
+                                .to_string(),
+                        ),
                         produced_qr,
                         jar_req_ids,
                     ));
@@ -7069,7 +7166,8 @@ impl AppStore {
                     );
                     return;
                 }
-                let new_stream_gen = committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
+                let new_stream_gen =
+                    committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 drop(ctrl);
                 let history = rt
                     .storage
@@ -7166,7 +7264,9 @@ impl AppStore {
                         bridge_origin_at_resolve,
                         bridge_gen: bridge_gen_at_resolve,
                     }));
-                    store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
+                    store
+                        .pending_unsaved_histories
+                        .set(store.rt().snapshot_unsaved_histories());
                     store.selected_play_flag.set(flag.clone());
                     store.active_episode_index.set(0);
                     store.player_subtitle.set(format!("{flag} · {ep_name}"));
@@ -7214,10 +7314,7 @@ impl AppStore {
                     store.player_notice.set(if flush_err.is_some() {
                         format!("已切换至「{flag}」（观看历史暂未保存，可稍后重试）")
                     } else {
-                        format!(
-                            "已切换至「{flag}」并续播 {}",
-                            format_duration_ms(pos)
-                        )
+                        format!("已切换至「{flag}」并续播 {}", format_duration_ms(pos))
                     });
                 }
                 Ok(Err(err)) => store.log_error("player", &format!("换源失败: {err}")),
@@ -7352,7 +7449,9 @@ impl AppStore {
                 _snap,
             )) = rx.await
             {
-                store.pending_unsaved_histories.set(rt.snapshot_unsaved_histories());
+                store
+                    .pending_unsaved_histories
+                    .set(rt.snapshot_unsaved_histories());
                 let is_latest_op = rt
                     .playback_op_seq
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -7404,10 +7503,8 @@ impl AppStore {
                     }
                     store.show_toast(notice);
                 } else if was_paused && flushed_saved && is_latest_op && same_stream {
-                    let confirmed = format!(
-                        "已暂停 · 进度已保存 ({})",
-                        format_duration_ms(saved_pos)
-                    );
+                    let confirmed =
+                        format!("已暂停 · 进度已保存 ({})", format_duration_ms(saved_pos));
                     if store.is_tv_active() {
                         store.set_tv_transient_notice(confirmed);
                     } else {
@@ -7501,7 +7598,9 @@ impl AppStore {
                 _snap,
             )) = rx.await
             {
-                store.pending_unsaved_histories.set(rt.snapshot_unsaved_histories());
+                store
+                    .pending_unsaved_histories
+                    .set(rt.snapshot_unsaved_histories());
                 let is_latest_op = rt
                     .playback_op_seq
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -7676,10 +7775,7 @@ impl AppStore {
                     format_duration_ms(confirmed_ms)
                 )
             } else if target_converged {
-                format!(
-                    "已续签播放票据并续播 {}",
-                    format_duration_ms(confirmed_ms)
-                )
+                format!("已续签播放票据并续播 {}", format_duration_ms(confirmed_ms))
             } else {
                 format!(
                     "播放票据已更新，当前从 {} 播放",
@@ -7708,13 +7804,17 @@ impl AppStore {
     /// or flash standby overlays.
     pub fn on_native_video_buffer(&self, buffering: bool) {
         if self.player_user_paused.get_untracked() {
-            self.buffering_debounce_nonce.update(|n| *n = n.wrapping_add(1));
+            self.buffering_debounce_nonce
+                .update(|n| *n = n.wrapping_add(1));
             self.player_buffering_visible.set(false);
             return;
         }
         if buffering {
             self.player_state.set(PlayerState::Buffering);
-            let nonce = self.buffering_debounce_nonce.get_untracked().wrapping_add(1);
+            let nonce = self
+                .buffering_debounce_nonce
+                .get_untracked()
+                .wrapping_add(1);
             self.buffering_debounce_nonce.set(nonce);
             let store = *self;
             self.root_owner.run(move || {
@@ -7728,7 +7828,8 @@ impl AppStore {
                 });
             });
         } else {
-            self.buffering_debounce_nonce.update(|n| *n = n.wrapping_add(1));
+            self.buffering_debounce_nonce
+                .update(|n| *n = n.wrapping_add(1));
             self.player_buffering_visible.set(false);
             if matches!(self.player_state.get_untracked(), PlayerState::Buffering) {
                 self.player_state.set(PlayerState::Playing);
@@ -8313,7 +8414,12 @@ impl AppStore {
                             (proxied, live_pos_ms, false, live_pos_ms)
                         };
 
-                    store.prepare_for_new_stream(&url, &final_proxy_url, prepare_resume_ms, live_paused);
+                    store.prepare_for_new_stream(
+                        &url,
+                        &final_proxy_url,
+                        prepare_resume_ms,
+                        live_paused,
+                    );
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(final_proxy_url);
                     store.player_stream_headers.set(headers);
@@ -8416,7 +8522,8 @@ impl AppStore {
 
     /// Returns the currently active external subtitle line synced to `player_position_ms` and user offset.
     pub fn active_subtitle_line(&self) -> Option<String> {
-        self.active_subtitle_line_with_progress().map(|(line, _)| line)
+        self.active_subtitle_line_with_progress()
+            .map(|(line, _)| line)
     }
 
     /// HIG-25 + R4-HIG-06: Returns `(joined_text, progress_0_to_1)` across the active cue span so
@@ -8455,10 +8562,7 @@ impl AppStore {
             tokio_rt().spawn(async move {
                 let _guard = rt_bg.kv_save_lock.lock().await;
                 let latest = {
-                    let map = rt_bg
-                        .kv_save_seqs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let map = rt_bg.kv_save_seqs.lock().unwrap_or_else(|e| e.into_inner());
                     map.get(key).copied().unwrap_or(0)
                 };
                 if latest != seq {
@@ -8498,8 +8602,8 @@ impl AppStore {
     /// Updates persisted subtitle visual styling (font family, bold, color, edge, bg opacity, position, offset).
     pub fn set_subtitle_style(&self, style: core_model::SubtitleStyleConfig) {
         self.subtitle_style.set(style);
-        if let Ok(json) = serde_json::to_string(&style) {
-            self.persist_kv_serialized("player_subtitle_style", json);
+        if let Ok(json) = core_storage::encode_subtitle_style(&style) {
+            self.persist_kv_serialized(core_storage::KV_SUBTITLE_STYLE, json);
         }
     }
 
@@ -8570,6 +8674,7 @@ impl AppStore {
                     }
                     store.online_subtitle_loading.set(false);
                     store.online_subtitle_results.set(Vec::new());
+                    store.record_subtitle_failure("字幕搜索失败");
                     store
                         .online_subtitle_error
                         .set(Some(Self::humanize_error_message(&format!(
@@ -8630,6 +8735,7 @@ impl AppStore {
                     if store.online_sub_apply_seq.get_untracked() == apply_seq
                         && rt.current_stream_gen() == stream_gen
                     {
+                        store.record_subtitle_failure("在线字幕解析失败");
                         store.show_toast(Self::humanize_error_message(&format!(
                             "在线字幕解析失败：{err}"
                         )));
@@ -8746,8 +8852,8 @@ impl AppStore {
     pub fn set_danmaku_settings(&self, settings: core_model::DanmakuSettings) {
         let turning_on = settings.enabled && !self.danmaku_settings.with(|s| s.enabled);
         self.danmaku_settings.set(settings);
-        if let Ok(json) = serde_json::to_string(&settings) {
-            self.persist_kv_serialized("player_danmaku_settings", json);
+        if let Ok(json) = core_storage::encode_danmaku_settings(&settings) {
+            self.persist_kv_serialized(core_storage::KV_DANMAKU_SETTINGS, json);
         }
         if turning_on
             && self.player_danmaku_comments.with(Vec::is_empty)
@@ -8840,7 +8946,8 @@ impl AppStore {
         {
             let (anchor_pos, anchor_at) = self.danmaku_pos_anchor.get_untracked();
             let rate = self.player_rate.get_untracked().clamp(0.25, 4.0) as f64;
-            let elapsed_ms = (anchor_at.elapsed().as_millis().min(320) as f64 * rate).round() as u64;
+            let elapsed_ms =
+                (anchor_at.elapsed().as_millis().min(320) as f64 * rate).round() as u64;
             return anchor_pos.saturating_add(elapsed_ms).max(base_pos);
         }
         base_pos
@@ -8945,9 +9052,7 @@ impl AppStore {
             self.mobile_landscape.set(true);
         } else {
             let started_wide = self.mobile_pre_landscape_was_wide.get_untracked();
-            let started_compact_phone = self
-                .mobile_pre_landscape_is_compact_phone
-                .get_untracked();
+            let started_compact_phone = self.mobile_pre_landscape_is_compact_phone.get_untracked();
             let w = self.desktop_window_width.get_untracked();
             let h = self.window_height.get_untracked();
             let is_tablet = !started_compact_phone || !Self::is_compact_phone_idiom(w, h);
@@ -8956,7 +9061,10 @@ impl AppStore {
             self.mobile_screen_locked.set(false);
             self.mobile_landscape.set(false);
             let is_ios = cfg!(target_os = "ios")
-                || matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios));
+                || matches!(
+                    nsh_core::element::try_os(),
+                    Some(nsh_core::platform::Os::Ios)
+                );
             if was_landscape && is_ios {
                 // HIG-26: Only request transient Portrait restore on compact portrait phones
                 // (cleared immediately in `mobile/mod.rs` `on_layout` once `h > w` is observed,
@@ -9060,9 +9168,14 @@ impl AppStore {
             let name = track.name.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio_rt().spawn(async move {
-                let res = core_player::fetch_subtitle_text(&url, &headers)
-                    .await
-                    .map(|raw| core_player::parse_subtitle_cues(&raw));
+                let stream_origin = store.player_stream_url.get_untracked();
+                let res = core_player::fetch_subtitle_text_with_origin(
+                    &url,
+                    &headers,
+                    Some(&stream_origin),
+                )
+                .await
+                .map(|raw| core_player::parse_subtitle_cues(&raw));
                 let _ = tx.send(res);
             });
             match rx.await {
@@ -9081,6 +9194,7 @@ impl AppStore {
                         return;
                     }
                     store.player_subtitle_cues.set(Vec::new());
+                    store.record_subtitle_failure("字幕加载失败");
                     store.show_toast(Self::humanize_error_message(&format!(
                         "字幕加载失败：{err}"
                     )));
@@ -9573,7 +9687,9 @@ impl AppStore {
 
         self.spawn_app(async move {
             let _load_guard = load_guard;
+            let cancel = _load_guard.cancel.clone();
             let (tx, rx) = oneshot::channel();
+            let rt_bg = Arc::clone(&rt);
             tokio_rt().spawn(async move {
                 let mut last_err = String::new();
                 for (offset, src) in sources.iter().enumerate().skip(start_idx) {
@@ -9588,22 +9704,25 @@ impl AppStore {
                     } else {
                         Utc::now().timestamp()
                     };
-                    match fetch_playlist_with_headers(
-                        &src.url,
-                        src.ua.as_deref(),
-                        &src.headers,
-                        Duration::from_secs(10),
-                    )
-                    .await
+                    match cancel
+                        .run(fetch_playlist_with_headers(
+                            &src.url,
+                            src.ua.as_deref(),
+                            &src.headers,
+                            Duration::from_secs(10),
+                        ))
+                        .await
                     {
                         Ok(parsed) if !parsed.groups.is_empty() => {
-                            let epg_snap = StoreRuntime::fetch_epg_snapshot(
-                                src.epg.as_deref(),
-                                &parsed.epg_urls,
-                                is_demo,
-                                &epg_date,
-                            )
-                            .await;
+                            let epg_snap = rt_bg
+                                .fetch_epg_snapshot(
+                                    src.epg.as_deref(),
+                                    &parsed.epg_urls,
+                                    is_demo,
+                                    &epg_date,
+                                    &cancel,
+                                )
+                                .await;
                             let _ = tx.send(Ok((
                                 offset,
                                 parsed.groups,
@@ -9614,6 +9733,7 @@ impl AppStore {
                             )));
                             return;
                         }
+                        Err(_) if cancel.is_cancelled() => return,
                         Ok(_) => last_err = format!("直播源「{}」无可用频道", src.name),
                         Err(e) => last_err = format!("直播源「{}」失败: {e}", src.name),
                     }
@@ -9657,6 +9777,7 @@ impl AppStore {
     /// with `live_auto_play == false` never keeps playing the previous channel under a new label, H07/H08).
     fn stop_live_to_standby(&self) {
         self.reset_buffering_indicator();
+        self.rt().cancel_channel_lookup();
         self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
@@ -9697,14 +9818,21 @@ impl AppStore {
         let target_name = ch.name.clone();
         let store = *self;
         let rt_epg = self.rt();
+        let lookup = rt_epg.begin_channel_lookup();
         self.spawn_app(async move {
             let (etx, erx) = oneshot::channel();
             let rt_bg = Arc::clone(&rt_epg);
             tokio_rt().spawn(async move {
-                let pair = rt_bg
-                    .query_channel_epg(&ch, is_demo, &epg_date, epg_ts, source_epoch)
-                    .await;
-                let _ = etx.send(pair);
+                if let Ok(pair) = lookup
+                    .run(async {
+                        Ok(rt_bg
+                            .query_channel_epg(&ch, is_demo, &epg_date, epg_ts, source_epoch)
+                            .await)
+                    })
+                    .await
+                {
+                    let _ = etx.send(pair);
+                }
             });
             if let Ok((curr, next)) = erx.await
                 && store.repo_gen.get_untracked() == cur_repo_gen
@@ -9800,16 +9928,19 @@ impl AppStore {
 
         self.spawn_app(async move {
             let _load_guard = load_guard;
+            let cancel = _load_guard.cancel.clone();
             let (tx, rx) = oneshot::channel();
             let epg_date_bg = epg_date.clone();
+            let rt_bg = Arc::clone(&rt);
             tokio_rt().spawn(async move {
-                let parsed = match fetch_playlist_with_headers(
-                    &source.url,
-                    source.ua.as_deref(),
-                    &source.headers,
-                    Duration::from_secs(10),
-                )
-                .await
+                let parsed = match cancel
+                    .run(fetch_playlist_with_headers(
+                        &source.url,
+                        source.ua.as_deref(),
+                        &source.headers,
+                        Duration::from_secs(10),
+                    ))
+                    .await
                 {
                     Ok(p) => p,
                     Err(e) => {
@@ -9818,13 +9949,15 @@ impl AppStore {
                     }
                 };
 
-                let epg_snap = StoreRuntime::fetch_epg_snapshot(
-                    source.epg.as_deref(),
-                    &parsed.epg_urls,
-                    is_demo,
-                    &epg_date_bg,
-                )
-                .await;
+                let epg_snap = rt_bg
+                    .fetch_epg_snapshot(
+                        source.epg.as_deref(),
+                        &parsed.epg_urls,
+                        is_demo,
+                        &epg_date_bg,
+                        &cancel,
+                    )
+                    .await;
 
                 let _ = tx.send(Ok((parsed.groups, epg_snap)));
             });
@@ -9992,6 +10125,7 @@ impl AppStore {
     pub fn leave_live_view(&self) {
         self.reset_buffering_indicator();
         // Always bump live playback/EPG/probe generations & nav intent (never live_catalog_seq, H08/H07)
+        self.rt().cancel_channel_lookup();
         self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
         self.probe_req_seq.update(|s| *s = s.wrapping_add(1));
         self.live_probe_pending.set(false);
@@ -10114,9 +10248,8 @@ impl AppStore {
                 .next()
                 .unwrap_or("非HTTP")
                 .to_ascii_uppercase();
-            let msg = format!(
-                "当前原生播放器暂不支持 {scheme} 协议直播流，请切换其他线路或使用外部播放"
-            );
+            let msg =
+                format!("当前原生播放器暂不支持 {scheme} 协议直播流，请切换其他线路或使用外部播放");
             self.player_notice.set(msg.clone());
             self.show_toast(msg);
             return;
@@ -10225,7 +10358,6 @@ impl AppStore {
                         store.live_epg_current.set(None);
                         store.live_epg_next.set(None);
                         store.live_probe_results.set(Vec::new());
-                        store.mobile_live_drawer_open.set(false);
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.player_is_live.set(true);
@@ -10417,13 +10549,15 @@ impl AppStore {
                         }
                         let epg_date = Local::now().format("%Y-%m-%d").to_string();
                         let epg_ts = Utc::now().timestamp();
-                        let epg_snap = StoreRuntime::fetch_epg_snapshot(
-                            None,
-                            &parsed.epg_urls,
-                            false,
-                            &epg_date,
-                        )
-                        .await;
+                        let epg_snap = rt
+                            .fetch_epg_snapshot(
+                                None,
+                                &parsed.epg_urls,
+                                false,
+                                &epg_date,
+                                &_load_guard.cancel,
+                            )
+                            .await;
                         if store.repo_gen.get_untracked() != cur_repo_gen
                             || rt
                                 .live_catalog_seq
@@ -10550,7 +10684,9 @@ impl AppStore {
                     store.player_ticket_refresh_in_flight.set(false);
                     store.player_ticket_refresh_attempted.set(false);
                     store.player_user_compat_remux.set(false);
-                    store.pending_unsaved_histories.set(store.rt().snapshot_unsaved_histories());
+                    store
+                        .pending_unsaved_histories
+                        .set(store.rt().snapshot_unsaved_histories());
                     store.current_detail.set(None);
                     store.selected_play_flag.set(String::new());
                     store.active_episode_index.set(0);
@@ -11252,8 +11388,7 @@ impl AppStore {
     /// Toggles episode sort order on the detail page (正序 / 倒序).
     /// R10-HIG-11: Bumps `detail_selection_seq` so a late history refresh cannot revert user's sort/range!
     pub fn toggle_episode_reverse(&self) {
-        self.detail_selection_seq
-            .update(|s| *s = s.wrapping_add(1));
+        self.detail_selection_seq.update(|s| *s = s.wrapping_add(1));
         let next = !self.tv_episode_reverse.get_untracked();
         self.tv_episode_reverse.set(next);
         self.tv_episode_range_idx.set(0);
@@ -11734,6 +11869,8 @@ impl AppStore {
     }
 
     pub fn refresh_logs(&self) {
+        let read = self.privacy.log_read.get_untracked().wrapping_add(1);
+        self.privacy.log_read.set(read);
         let store = *self;
         let rt = self.rt();
         self.spawn_app(async move {
@@ -11742,7 +11879,9 @@ impl AppStore {
                 let lines = rt.logs.read_recent(60).unwrap_or_default();
                 let _ = tx.send(lines);
             });
-            if let Ok(lines) = rx.await {
+            if let Ok(lines) = rx.await
+                && store.privacy.log_read.get_untracked() == read
+            {
                 store.recent_logs.set(lines);
             }
         });
@@ -12308,8 +12447,11 @@ impl AppStore {
             // refuse to guess by raw index so playback starts cleanly from 0!
             return None;
         }
-        crate::components::match_episode_across_sources(saved_name, episodes)
-            .filter(|&idx| episodes.get(idx).is_some_and(|ep| !ep.name.trim().is_empty()))
+        crate::components::match_episode_across_sources(saved_name, episodes).filter(|&idx| {
+            episodes
+                .get(idx)
+                .is_some_and(|ep| !ep.name.trim().is_empty())
+        })
     }
 
     /// R6-HIG-09: Resolves saved playback resume position using the EXACT same strict identity
@@ -12371,7 +12513,8 @@ impl AppStore {
             return (first_src.flag.clone(), 0, false);
         };
         if let Some(src) = play_sources.iter().find(|s| s.flag == h.play_flag) {
-            if let Some(matched) = Self::resolve_episode_index_strict(&h.episode_name, &src.episodes)
+            if let Some(matched) =
+                Self::resolve_episode_index_strict(&h.episode_name, &src.episodes)
             {
                 return (src.flag.clone(), matched, true);
             }
@@ -12830,9 +12973,7 @@ impl AppStore {
                 cat_seq,
             }) => {
                 self.show_toast(format!("已关闭扫码窗口，正在重试加载第 {page} 页..."));
-                self.load_category_page_internal(
-                    site_key, tid, page, repo_gen, site_seq, cat_seq,
-                );
+                self.load_category_page_internal(site_key, tid, page, repo_gen, site_seq, cat_seq);
                 true
             }
             _ => false,
@@ -12924,7 +13065,9 @@ impl AppStore {
                 self.remote_jar_bridge_status.set(if verified {
                     format!("已连接局域网安卓爬虫节点：{url}")
                 } else {
-                    format!("已保存并启用局域网安卓爬虫桥：{url}（待验证，将在加载 JAR 站点时连接验证）")
+                    format!(
+                        "已保存并启用局域网安卓爬虫桥：{url}（待验证，将在加载 JAR 站点时连接验证）"
+                    )
                 });
             }
             BridgeLoadOutcome::Empty { has_orphan_pin } => {
@@ -13114,7 +13257,9 @@ impl AppStore {
 
     /// HIG-23 + R5-HIG-02: Re-reads actual persisted bridge KV state using `get_secret_kv_strict`
     /// so undecryptable PINs and SQLite errors BOTH return `Err(...)` instead of appearing absent!
-    async fn read_persisted_bridge_state_from(storage: &Storage) -> Result<BridgeDiskState, String> {
+    async fn read_persisted_bridge_state_from(
+        storage: &Storage,
+    ) -> Result<BridgeDiskState, String> {
         let url = storage
             .get_kv("remote_jar_bridge_url")
             .await
@@ -13237,7 +13382,10 @@ impl AppStore {
         let (tx, rx) = oneshot::channel();
         if rt
             .bridge_op_tx
-            .send(BridgeOp::Forget { conn_gen, reply: tx })
+            .send(BridgeOp::Forget {
+                conn_gen,
+                reply: tx,
+            })
             .is_err()
         {
             self.show_toast("配置队列不可用，请稍后重试");
@@ -13493,6 +13641,11 @@ impl AppStore {
             return;
         }
 
+        if self.privacy.busy.get_untracked() {
+            self.show_toast("请等待当前操作完成");
+            return;
+        }
+        self.privacy.busy.set(true);
         let store = *self;
         let rt = self.rt();
         store
@@ -13503,36 +13656,44 @@ impl AppStore {
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 if let Err(e) = save_webdav_config(&rt.storage, &cfg).await {
-                    let _ = tx.send(Err(e.to_string()));
+                    let _ = tx.send((None, Err(e.to_string())));
                     return;
                 }
+                let enabled = rt
+                    .storage
+                    .diagnostics_sharing_enabled()
+                    .await
+                    .unwrap_or(false);
                 let client = WebDavSyncClient::default();
                 let res = client
                     .sync_bidirectional(&rt.storage, &cfg, "omnibox-desktop")
                     .await
                     .map_err(|e| e.to_string());
-                let _ = tx.send(res);
+                let _ = tx.send((Some((cfg, enabled)), res));
             });
 
-            match rx.await {
-                Ok(Ok(report)) => {
-                    let msg = format!(
-                        "WebDAV 同步完成：仓库 {} · 历史 {} · 收藏 {} · 规则 {}",
-                        report.merged_repos,
-                        report.merged_history,
-                        report.merged_favorites,
-                        report.merged_site_rules
-                    );
+            let response = rx.await;
+            store.privacy.busy.set(false);
+            let Ok((saved, result)) = response else {
+                store.privacy.saved_account(None, false);
+                store.webdav_sync_status.set("同步中断，请重试".into());
+                return;
+            };
+            if let Some((cfg, enabled)) = saved {
+                store.privacy.saved_account(Some(&cfg), enabled);
+            }
+            match result {
+                Ok(report) => {
+                    let msg = privacy::sync_summary(&report);
                     store.webdav_sync_status.set(msg.clone());
                     store.show_toast(msg);
                     store.refresh_library();
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     let friendly = Self::humanize_error_message(&format!("WebDAV 同步失败：{err}"));
                     store.webdav_sync_status.set(friendly);
                     store.log_error("storage", &format!("WebDAV sync failed: {err}"));
                 }
-                Err(_) => {}
             }
         });
     }
@@ -13955,23 +14116,24 @@ impl AppStore {
         ) {
             Ok(init) => init,
             Err(err) => {
-                self.update_download_progress.set(Some(UpdateDownloadProgress {
-                    task_id: 0,
-                    state: UpdateDownloadState::Failed,
-                    selected_route,
-                    active_route: selected_route,
-                    asset_name: asset.name,
-                    downloaded_bytes: 0,
-                    total_bytes: asset.size,
-                    speed_bytes_per_sec: 0,
-                    saved_path: None,
-                    computed_sha256: None,
-                    verified_sha256: None,
-                    cache_hit: false,
-                    status_message: format!("启动下载失败：{err}"),
-                    error: Some(err.to_string()),
-                    attempts: Vec::new(),
-                }));
+                self.update_download_progress
+                    .set(Some(UpdateDownloadProgress {
+                        task_id: 0,
+                        state: UpdateDownloadState::Failed,
+                        selected_route,
+                        active_route: selected_route,
+                        asset_name: asset.name,
+                        downloaded_bytes: 0,
+                        total_bytes: asset.size,
+                        speed_bytes_per_sec: 0,
+                        saved_path: None,
+                        computed_sha256: None,
+                        verified_sha256: None,
+                        cache_hit: false,
+                        status_message: format!("启动下载失败：{err}"),
+                        error: Some(err.to_string()),
+                        attempts: Vec::new(),
+                    }));
                 return;
             }
         };
@@ -13996,6 +14158,13 @@ impl AppStore {
                 }
                 let is_completed = snapshot.state == UpdateDownloadState::Completed;
                 let is_verified = snapshot.verified_sha256.is_some();
+                // A recheck can finish while the previous download is still in flight.
+                if is_completed && store.update_check_result.with(|result| {
+                    result.as_ref().is_some_and(|check| should_clear_download_progress_for_check(&snapshot, check))
+                }) {
+                    store.update_download_progress.set(None);
+                    break;
+                }
                 store.update_download_progress.set(Some(snapshot));
                 if is_completed && !notified_complete {
                     notified_complete = true;
@@ -14298,25 +14467,44 @@ impl AppStore {
         self.show_toast("已取消更新安装包下载");
     }
 
+    fn invalidate_installer(&self, progress: &UpdateDownloadProgress) {
+        let mut failed = progress.clone();
+        mark_installer_invalid(&mut failed);
+        self.update_download_progress.set(Some(failed));
+        self.log_error("update", INSTALLER_INVALID);
+    }
+
+    fn installer_is_current(&self, progress: &UpdateDownloadProgress) -> bool {
+        self.update_check_result.with(|result| {
+            result
+                .as_ref()
+                .is_some_and(|check| !should_clear_download_progress_for_check(progress, check))
+        })
+    }
+
     /// Launches the downloaded & SHA-256-verified installer package via the OS default handler
     /// (macOS `.dmg` mount, Windows `.exe`/`.zip` open, Linux open).
     /// B02 security gate: refuses to launch any package without a trusted verified SHA-256 digest!
     pub fn open_downloaded_update(&self) {
-        let info = self.update_download_progress.with(|p| {
-            p.as_ref().map(|x| {
-                (
-                    x.state,
-                    x.saved_path.clone(),
-                    x.verified_sha256.is_some(),
-                )
-            })
-        });
-        let Some((state, Some(saved_path), is_verified)) = info else {
+        if self.opening_installer.get_untracked() {
+            return;
+        }
+        let Some(progress) = self.update_download_progress.get_untracked() else {
             self.show_toast("尚未找到已下载的安装包");
             return;
         };
-        if state != UpdateDownloadState::Completed || !is_verified {
-            self.show_toast("安装包未通过官方 SHA-256 校验，已禁止自动打开，请前往 GitHub Releases 核验");
+        if progress.state != UpdateDownloadState::Completed || progress.verified_sha256.is_none() {
+            self.show_toast(
+                "安装包未通过官方 SHA-256 校验，已禁止自动打开，请前往 GitHub Releases 核验",
+            );
+            return;
+        }
+        let Some(saved_path) = progress.saved_path.clone() else {
+            self.invalidate_installer(&progress);
+            return;
+        };
+        if !self.installer_is_current(&progress) {
+            self.invalidate_installer(&progress);
             return;
         }
         if self.is_headless_runtime.get_untracked() {
@@ -14324,7 +14512,24 @@ impl AppStore {
             return;
         }
         let store = *self;
+        store.opening_installer.set(true);
+        store.show_toast("正在重新校验安装包…");
         self.spawn_app(async move {
+            let to_verify = progress.clone();
+            let verified = tokio_rt()
+                .spawn(async move { core_update::verify_downloaded_installer(&to_verify).await })
+                .await;
+            store.opening_installer.set(false);
+            if !store
+                .update_download_progress
+                .with(|current| current.as_ref() == Some(&progress))
+            {
+                return;
+            }
+            if !matches!(verified, Ok(Ok(()))) || !store.installer_is_current(&progress) {
+                store.invalidate_installer(&progress);
+                return;
+            }
             match open_path(PathBuf::from(&saved_path)).await {
                 Ok(()) => store.show_toast("已打开安装包，请按系统提示完成更新"),
                 Err(err) => {
@@ -14387,7 +14592,10 @@ impl AppStore {
         let selected_route = self.update_prefs.get_untracked().download_route;
         let url = self
             .update_check_result
-            .with(|r| r.as_ref().map(|info| resolve_routed_browser_url(info, selected_route)))
+            .with(|r| {
+                r.as_ref()
+                    .map(|info| resolve_routed_browser_url(info, selected_route))
+            })
             .unwrap_or_else(|| "https://github.com/EventHorizonXT/Dragonfly/releases".to_string());
 
         if self.is_headless_runtime.get_untracked() {
@@ -14418,9 +14626,7 @@ fn resolve_routed_browser_url(
         .and_then(|a| a.sha256.as_deref())
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if has_trusted_sha
-        && let Some(ref asset) = info.asset
-    {
+    if has_trusted_sha && let Some(ref asset) = info.asset {
         return selected_route.rewrite_github_url(&asset.download_url);
     }
     if !info.html_url.trim().is_empty() {
@@ -14491,6 +14697,18 @@ pub fn format_update_speed(bytes_per_sec: u64) -> String {
 
 const AUTO_UPDATE_COOLDOWN_SECS: i64 = 21_600; // 6 hours
 
+const INSTALLER_INVALID: &str = "安装包已丢失、变更或校验失败，请重新下载";
+
+fn mark_installer_invalid(progress: &mut UpdateDownloadProgress) {
+    progress.state = UpdateDownloadState::Failed;
+    progress.saved_path = None;
+    progress.computed_sha256 = None;
+    progress.verified_sha256 = None;
+    progress.cache_hit = false;
+    progress.status_message = INSTALLER_INVALID.into();
+    progress.error = Some(INSTALLER_INVALID.into());
+}
+
 fn should_clear_download_progress_for_check(
     existing: &UpdateDownloadProgress,
     new_result: &UpdateCheckResult,
@@ -14498,8 +14716,18 @@ fn should_clear_download_progress_for_check(
     match existing.state {
         UpdateDownloadState::Failed | UpdateDownloadState::Cancelled => true,
         UpdateDownloadState::Completed => {
-            let new_asset_name = new_result.asset.as_ref().map(|a| a.name.as_str());
-            new_asset_name != Some(existing.asset_name.as_str())
+            let Some(asset) = &new_result.asset else {
+                return true;
+            };
+            if asset.name != existing.asset_name {
+                return true;
+            }
+            match (&asset.sha256, &existing.verified_sha256) {
+                (Some(expected), Some(verified)) => !core_update::normalize_sha256_hex(expected)
+                    .is_ok_and(|digest| digest.eq_ignore_ascii_case(verified)),
+                (None, None) => false,
+                _ => true,
+            }
         }
         UpdateDownloadState::Queued
         | UpdateDownloadState::Downloading
@@ -14897,11 +15125,23 @@ mod update_state_tests {
         let completed_same = UpdateDownloadProgress {
             state: UpdateDownloadState::Completed,
             asset_name: matching_name,
+            verified_sha256: newer_result.asset.as_ref().unwrap().sha256.clone(),
             ..Default::default()
         };
         assert!(!should_clear_download_progress_for_check(
             &completed_same,
             &newer_result
+        ));
+        let mut replaced = newer_result.clone();
+        replaced.asset.as_mut().unwrap().sha256 = Some("f".repeat(64));
+        assert!(should_clear_download_progress_for_check(
+            &completed_same,
+            &replaced
+        ));
+        replaced.asset.as_mut().unwrap().sha256 = None;
+        assert!(should_clear_download_progress_for_check(
+            &completed_same,
+            &replaced
         ));
 
         let failed = UpdateDownloadProgress {
@@ -14923,6 +15163,23 @@ mod update_state_tests {
             &active,
             &newer_result
         ));
+    }
+
+    #[test]
+    fn invalid_installer_releases_the_completed_state_for_retry() {
+        let mut progress = UpdateDownloadProgress {
+            state: UpdateDownloadState::Completed,
+            saved_path: Some("deleted.dmg".into()),
+            computed_sha256: Some("d".repeat(64)),
+            verified_sha256: Some("d".repeat(64)),
+            cache_hit: true,
+            ..Default::default()
+        };
+        mark_installer_invalid(&mut progress);
+        assert_eq!(progress.state, UpdateDownloadState::Failed);
+        assert!(progress.saved_path.is_none() && progress.verified_sha256.is_none());
+        assert!(!progress.cache_hit && progress.computed_sha256.is_none());
+        assert_eq!(progress.error.as_deref(), Some(INSTALLER_INVALID));
     }
 
     #[test]
@@ -15024,6 +15281,7 @@ mod update_state_tests {
                 epg_cache: Arc::new(EpgCache::new()),
                 epg_templates: std::sync::Mutex::new(Vec::new()),
                 epg_commit_lock: std::sync::Mutex::new(()),
+            channel_lookup: std::sync::Mutex::default(),
                 player,
                 playback_cmd_tx: tx,
                 playback_op_seq: std::sync::atomic::AtomicU64::new(0),
@@ -15051,6 +15309,7 @@ mod update_state_tests {
                 play_seq: std::sync::atomic::AtomicU64::new(0),
                 live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
                 live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+            catalog_cancel: std::sync::Mutex::default(),
                 live_source_epoch: std::sync::atomic::AtomicU64::new(0),
                 live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
                 live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
@@ -15354,10 +15613,15 @@ mod update_state_tests {
                     let _ = s.write_all(resp.as_bytes()).await;
                 }
             });
+            let first_lookup = runtime.begin_channel_lookup();
+            let superseded = runtime.begin_channel_lookup();
+            assert!(first_lookup.is_cancelled());
+            assert!(!superseded.is_cancelled());
             let epoch_a = runtime.commit_epg_snapshot(PreparedEpgSnapshot {
                 templates: vec![format!("http://{epg_addr}/epg?ch={{name}}&date={{date}}")],
                 xmltv_payload: None,
             });
+            assert!(superseded.is_cancelled());
             // Source B starts fetching -> committed epoch MUST STILL equal epoch_a!
             let (cat_seq_b, guard_b) = runtime.begin_live_catalog_load();
             assert_eq!(runtime.current_live_source_epoch(), epoch_a);
@@ -15426,8 +15690,7 @@ mod update_state_tests {
             let (remote_seq, remote_guard) = runtime.begin_live_catalog_load();
             let remote_url = format!("http://{pl_addr}/live.m3u");
             let remote_fetch = tokio::spawn(async move {
-                let _g = remote_guard;
-                fetch_playlist_with_headers(&remote_url, None, &HashMap::new(), Duration::from_secs(5)).await
+                remote_guard.cancel.run(fetch_playlist_with_headers(&remote_url, None, &HashMap::new(), Duration::from_secs(5))).await
             });
             tokio::time::timeout(Duration::from_secs(3), pl_entered.notified())
                 .await
@@ -15457,8 +15720,14 @@ mod update_state_tests {
                     .load(std::sync::atomic::Ordering::Acquire),
                 "R3-02: real empty local M3U import error must release live_catalog_loading so re-entry retries"
             );
+            let cancelled = tokio::time::timeout(Duration::from_secs(1), remote_fetch)
+                .await.expect("superseded request should stop before the server responds").unwrap();
+            assert!(cancelled.unwrap_err().to_string().contains("cancelled"));
             pl_release.notify_waiters();
-            assert!(remote_fetch.await.unwrap().is_ok());
+            let (_, pending) = runtime.begin_live_catalog_load();
+            runtime.cancel_live_catalog();
+            assert!(pending.cancel.is_cancelled());
+            assert!(!runtime.live_catalog_loading.load(std::sync::atomic::Ordering::Acquire));
             pl_srv.abort();
 
             // L03: Exercise REAL production KV key (`KV_LIVE_AUTO_PLAY` = "live_auto_play") and
@@ -15513,12 +15782,8 @@ mod update_state_tests {
             "返回内容格式异常，请尝试切换其他来源或检查配置地址"
         );
         // Recognized network / timeout / DNS / TLS categories still yield helpful Chinese guidance.
-        assert!(
-            AppStore::humanize_error_message("request timed out after 10s").contains("超时")
-        );
-        assert!(
-            AppStore::humanize_error_message("HTTP 502 Bad Gateway").contains("暂时不可用")
-        );
+        assert!(AppStore::humanize_error_message("request timed out after 10s").contains("超时"));
+        assert!(AppStore::humanize_error_message("HTTP 502 Bad Gateway").contains("暂时不可用"));
         // Clean Chinese user messages pass through unchanged.
         assert_eq!(
             AppStore::humanize_error_message("读取观看历史失败，请检查存储后重试"),
@@ -15613,6 +15878,7 @@ mod update_state_tests {
                 epg_cache: Arc::new(EpgCache::new()),
                 epg_templates: std::sync::Mutex::new(Vec::new()),
                 epg_commit_lock: std::sync::Mutex::new(()),
+            channel_lookup: std::sync::Mutex::default(),
                 player,
                 playback_cmd_tx: tx,
                 playback_op_seq: std::sync::atomic::AtomicU64::new(0),
@@ -15640,6 +15906,7 @@ mod update_state_tests {
                 play_seq: std::sync::atomic::AtomicU64::new(0),
                 live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
                 live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
+            catalog_cancel: std::sync::Mutex::default(),
                 live_source_epoch: std::sync::atomic::AtomicU64::new(0),
                 live_nav_intent_seq: std::sync::atomic::AtomicU64::new(0),
                 live_catalog_loading: std::sync::atomic::AtomicBool::new(false),
@@ -16162,9 +16429,18 @@ mod update_state_tests {
             updated_at: 1000,
         };
         let line_b_eps = vec![
-            Episode { name: "S02E01".to_string(), url: "u1".to_string() },
-            Episode { name: "第2集".to_string(), url: "u2".to_string() },
-            Episode { name: "S02E03".to_string(), url: "u3".to_string() },
+            Episode {
+                name: "S02E01".to_string(),
+                url: "u1".to_string(),
+            },
+            Episode {
+                name: "第2集".to_string(),
+                url: "u2".to_string(),
+            },
+            Episode {
+                name: "S02E03".to_string(),
+                url: "u3".to_string(),
+            },
         ];
         // Same index (1) on Line B where Line B is Season 2 -> MUST start from 0ms, NOT 420_000ms!
         assert_eq!(
@@ -16179,8 +16455,14 @@ mod update_state_tests {
         );
         // Same line & exact matching episode -> resumes 420_000ms!
         let line_a_eps = vec![
-            Episode { name: "S01E01".to_string(), url: "a1".to_string() },
-            Episode { name: "S01E02".to_string(), url: "a2".to_string() },
+            Episode {
+                name: "S01E01".to_string(),
+                url: "a1".to_string(),
+            },
+            Episode {
+                name: "S01E02".to_string(),
+                url: "a2".to_string(),
+            },
         ];
         assert_eq!(
             AppStore::resolve_episode_resume_position_ms(
@@ -16195,9 +16477,18 @@ mod update_state_tests {
         // R6-HIG-09 (Round 8): Same line with a prepended intro item shifting `S01E02` from idx 1 -> idx 2:
         // BOTH Detail target AND playback position MUST agree on idx 2 & 420_000ms!
         let line_a_reordered = vec![
-            Episode { name: "先导片".to_string(), url: "a0".to_string() },
-            Episode { name: "S01E01".to_string(), url: "a1".to_string() },
-            Episode { name: "S01E02".to_string(), url: "a2".to_string() },
+            Episode {
+                name: "先导片".to_string(),
+                url: "a0".to_string(),
+            },
+            Episode {
+                name: "S01E01".to_string(),
+                url: "a1".to_string(),
+            },
+            Episode {
+                name: "S01E02".to_string(),
+                url: "a2".to_string(),
+            },
         ];
         let (reord_flag, reord_idx, reord_ok) = AppStore::resolve_detail_resume_target(
             Some(&saved),
@@ -16206,7 +16497,10 @@ mod update_state_tests {
                 episodes: line_a_reordered.clone(),
             }],
         );
-        assert_eq!((reord_flag.as_str(), reord_idx, reord_ok), ("线路A", 2, true));
+        assert_eq!(
+            (reord_flag.as_str(), reord_idx, reord_ok),
+            ("线路A", 2, true)
+        );
         assert_eq!(
             AppStore::resolve_episode_resume_position_ms(
                 Some(&saved),
@@ -16247,8 +16541,14 @@ mod update_state_tests {
             ..saved.clone()
         };
         let dup_eps = vec![
-            Episode { name: "正片".to_string(), url: "d1".to_string() },
-            Episode { name: "正片".to_string(), url: "d2".to_string() },
+            Episode {
+                name: "正片".to_string(),
+                url: "d1".to_string(),
+            },
+            Episode {
+                name: "正片".to_string(),
+                url: "d2".to_string(),
+            },
         ];
         let (_, dup_idx, dup_ok) = AppStore::resolve_detail_resume_target(
             Some(&dup_saved),
@@ -16327,8 +16627,14 @@ mod update_state_tests {
             play_sources: vec![core_model::PlaySource {
                 flag: "线路A".to_string(),
                 episodes: vec![
-                    Episode { name: "第1集".to_string(), url: "url_ep_a".to_string() },
-                    Episode { name: "第2集".to_string(), url: "url_ep_b".to_string() },
+                    Episode {
+                        name: "第1集".to_string(),
+                        url: "url_ep_a".to_string(),
+                    },
+                    Episode {
+                        name: "第2集".to_string(),
+                        url: "url_ep_b".to_string(),
+                    },
                 ],
             }],
         };
@@ -16447,7 +16753,8 @@ mod update_state_tests {
             AppStore::format_unsaved_progress_notice(321_000),
             "05:21 处的观看进度暂未保存，请稍后重试"
         );
-        let humanized = AppStore::humanize_error_message("退出播放时保存进度（05:21）失败：disk i/o error");
+        let humanized =
+            AppStore::humanize_error_message("退出播放时保存进度（05:21）失败：disk i/o error");
         assert!(
             humanized.contains("05:21"),
             "R7-HIG-05: humanize_error_message must NOT split on timestamp colon: {humanized}"
@@ -16911,7 +17218,11 @@ mod update_state_tests {
 
             let mut ustore = UnsavedHistoryStore::default();
             // Two unsaved-only films never persisted to SQLite + one unsaved update to db_05
-            for (vid, ts) in [("unsaved_a", 20_001), ("unsaved_b", 20_002), ("db_05", 20_003)] {
+            for (vid, ts) in [
+                ("unsaved_a", 20_001),
+                ("unsaved_b", 20_002),
+                ("db_05", 20_003),
+            ] {
                 ustore.record_failed_flush(WatchHistory {
                     id: core_model::media_record_id("demo", vid),
                     site_key: "demo".to_string(),
@@ -16959,7 +17270,11 @@ mod update_state_tests {
                     visible.push(item);
                 }
             }
-            assert_eq!(visible.len(), 53, "All 51 DB rows + 2 unsaved-only items must be present");
+            assert_eq!(
+                visible.len(),
+                53,
+                "All 51 DB rows + 2 unsaved-only items must be present"
+            );
             for i in 1..=51usize {
                 let id = format!("db_{i:02}");
                 assert_eq!(
@@ -17128,7 +17443,10 @@ mod update_state_tests {
                 reply: rep_tx,
             })
             .unwrap();
-            let err = rep_rx.await.unwrap().expect_err("mismatched node must fail");
+            let err = rep_rx
+                .await
+                .unwrap()
+                .expect_err("mismatched node must fail");
             assert!(
                 err.1,
                 "R8-HIG-08: ConfirmLegacyBind URL mismatch MUST set is_validation_conflict = true"
@@ -17152,8 +17470,7 @@ mod update_state_tests {
     #[test]
     fn r9_hig_01_02_03_renewal_intent_reconciliation_and_bridge_gen_fence() {
         // 1. Mid-flight Pause overrides initial Playing state while preserving position
-        let (pos, paused) =
-            AppStore::reconcile_renewal_intent(120_000, false, 1, 2, true, 5, 5, 0);
+        let (pos, paused) = AppStore::reconcile_renewal_intent(120_000, false, 1, 2, true, 5, 5, 0);
         assert_eq!((pos, paused), (120_000, true));
         // 2. Mid-flight repeated Seeks override initial position
         let (pos, paused) =

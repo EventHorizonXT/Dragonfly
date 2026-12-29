@@ -3,17 +3,18 @@
 //! concurrent stream probing / speed testing.
 
 pub mod epg;
+mod epg_http;
 pub mod playlist;
 pub mod probe;
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_model::{AppError, EpgProgram};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, HOST};
 
+pub use core_network::Cancellation;
 pub use epg::{
     normalize_channel_key, parse_epg_json, parse_xmltv, parse_xmltv_timestamp, EpgCache,
     ParsedXmltv,
@@ -24,7 +25,8 @@ pub use probe::{
     DEFAULT_PROBE_CONCURRENCY, DEFAULT_PROBE_TIMEOUT,
 };
 
-const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LIVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_LIVE_BYTES as u64;
 
 /// Fetches and parses a remote M3U, TXT, or JSON IPTV playlist asynchronously.
 pub async fn fetch_playlist(
@@ -42,15 +44,19 @@ pub async fn fetch_playlist_with_headers(
     headers: &HashMap<String, String>,
     timeout: Duration,
 ) -> Result<ParsedPlaylist, AppError> {
-    let body = fetch_text_resource(url, user_agent, headers, timeout).await?;
+    let (body, _) = fetch_text_resource(url, user_agent, headers, timeout).await?;
     parse_playlist(&body)
 }
 
 /// Fetches and parses a remote XMLTV EPG feed (supports plain `.xml`, `.xml.gz` raw GZIP,
 /// and Zlib-compressed payloads).
 pub async fn fetch_xmltv_epg(url: &str, timeout: Duration) -> Result<ParsedXmltv, AppError> {
-    let body = fetch_text_resource(url, None, &HashMap::new(), timeout).await?;
-    parse_xmltv(&body)
+    epg_http::fetch(url, timeout, |body| {
+        let xml = parse_xmltv(body)?;
+        let nonempty = !xml.programs.is_empty();
+        Ok((xml, nonempty))
+    })
+    .await
 }
 
 /// Returns true when an EPG URL is a per-channel template (DIYP / TVBox style with
@@ -87,8 +93,12 @@ pub async fn fetch_epg_for_channel(
         format!("{epg_template}?ch={enc_name}&date={enc_date}")
     };
 
-    let body = fetch_text_resource(&resolved_url, None, &HashMap::new(), timeout).await?;
-    let mut programs = parse_epg_json(&body, tz_offset_secs)?;
+    let mut programs = epg_http::fetch(&resolved_url, timeout, |body| {
+        let programs = parse_epg_json(body, tz_offset_secs)?;
+        let nonempty = !programs.is_empty();
+        Ok((programs, nonempty))
+    })
+    .await?;
     for prog in &mut programs {
         if prog.channel.trim().is_empty() {
             prog.channel = channel_name.trim().to_string();
@@ -102,34 +112,65 @@ async fn fetch_text_resource(
     user_agent: Option<&str>,
     headers: &HashMap<String, String>,
     timeout: Duration,
-) -> Result<String, AppError> {
+) -> Result<(String, Option<Instant>), AppError> {
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("data:") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
             use base64::Engine;
+            let max_encoded = MAX_LIVE_BYTES.div_ceil(3) * 4;
+            if b64.trim().len() > max_encoded {
+                return Err(AppError::ConfigParse(format!(
+                    "Inline live payload exceeds {MAX_LIVE_BYTES} bytes limit"
+                )));
+            }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64.trim())
                 .map_err(|e| AppError::Network(format!("Invalid inline live data: {e}")))?;
-            return decode_live_bytes(&bytes);
+            return decode_live_bytes(&bytes).map(|text| (text, None));
         }
     }
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let decoded = rest.replace("%20", " ");
         let local_path = std::path::PathBuf::from(decoded);
-        let bytes = std::fs::read(&local_path).map_err(|e| {
+        let file = std::fs::File::open(&local_path).map_err(|e| {
             AppError::Network(format!(
                 "Failed to read local live resource '{}': {e}",
                 local_path.display()
             ))
         })?;
-        return decode_live_bytes(&bytes);
+        let mut bytes = Vec::new();
+        file.take((MAX_LIVE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                AppError::Network(format!(
+                    "Failed to read local live resource '{}': {e}",
+                    local_path.display()
+                ))
+            })?;
+        if bytes.len() > MAX_LIVE_BYTES {
+            return Err(AppError::ConfigParse(format!(
+                "Local live payload exceeds {MAX_LIVE_BYTES} bytes limit"
+            )));
+        }
+        return decode_live_bytes(&bytes).map(|text| (text, None));
     }
 
     let (target_url, host_override) = core_model::hosts::resolve_host_override(trimmed);
-    let lower = target_url.to_ascii_lowercase();
-    let is_local = lower.contains("://127.0.0.1")
-        || lower.contains("://localhost")
-        || lower.contains("://[::1]");
+    let is_local = reqwest::Url::parse(&target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(v4) = trimmed_host.parse::<std::net::Ipv4Addr>() {
+                return v4.is_loopback();
+            }
+            if let Ok(v6) = trimmed_host.parse::<std::net::Ipv6Addr>() {
+                return v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+            }
+            let dom = trimmed_host.trim_end_matches('.');
+            dom.eq_ignore_ascii_case("localhost")
+                || dom.to_ascii_lowercase().ends_with(".localhost")
+        });
 
     let ua = headers
         .iter()
@@ -163,7 +204,7 @@ async fn fetch_text_resource(
     let build_client = |insecure: bool| {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(core_network::redirect_policy(10, !req_headers.is_empty()))
             .user_agent(ua);
         if is_local {
             builder = builder.no_proxy();
@@ -174,59 +215,80 @@ async fn fetch_text_resource(
         builder.build()
     };
 
-    let client = build_client(false)
-        .map_err(|e| AppError::Network(format!("Live HTTP client error: {e}")))?;
-
-    let send_once = |c: reqwest::Client| {
-        let u = target_url.clone();
-        let hdrs = req_headers.clone();
-        async move {
-            let resp = c.get(&u).headers(hdrs).send().await?;
-            let status = resp.status();
-            let bytes = resp.bytes().await?;
-            Ok::<(reqwest::StatusCode, Vec<u8>), reqwest::Error>((status, bytes.to_vec()))
-        }
-    };
-
-    let (status, bytes) = match send_once(client).await {
-        Ok(res) => res,
-        Err(first_err) => {
-            if !is_local && is_tls_error(&first_err) {
-                if let Ok(insecure) = build_client(true) {
-                    match send_once(insecure).await {
-                        Ok(res) => res,
-                        Err(second_err) => {
-                            return Err(AppError::Network(format!(
-                                "Failed to fetch {trimmed}: {second_err}"
-                            )));
-                        }
-                    }
-                } else {
-                    return Err(AppError::Network(format!(
-                        "Failed to fetch {trimmed}: {first_err}"
-                    )));
-                }
-            } else {
-                return Err(AppError::Network(format!(
-                    "Failed to fetch {trimmed}: {first_err}"
-                )));
+    core_network::within(timeout, async {
+        let send = |client: reqwest::Client| {
+            core_network::send_read(client.get(&target_url).headers(req_headers.clone()))
+        };
+        let network_error = |err: reqwest::Error| {
+            AppError::Network(format!(
+                "Live resource request failed [{}]",
+                core_network::error_kind(&err)
+            ))
+        };
+        let client = build_client(false).map_err(network_error)?;
+        let (mut response, relaxed) = match send(client).await {
+            Ok(resp) => (resp, false),
+            Err(err)
+                if !is_local
+                    && req_headers.is_empty()
+                    && core_network::anonymous_url(&target_url)
+                    && core_network::error_kind(&err) == "tls" =>
+            {
+                let insecure = build_client(true).map_err(network_error)?;
+                (send(insecure).await.map_err(network_error)?, true)
             }
+            Err(err) => return Err(network_error(err)),
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::Network(format!("Live resource HTTP {status}")));
         }
-    };
+        let expires = if !relaxed
+            && status == reqwest::StatusCode::OK
+            && headers.is_empty()
+            && user_agent.is_none()
+            && req_headers.is_empty()
+            && target_url == trimmed
+            && response.url().as_str() == trimmed
+        {
+            epg_http::lifetime(response.headers()).map(|ttl| Instant::now() + ttl)
+        } else {
+            None
+        };
 
-    if !status.is_success() {
-        return Err(AppError::Network(format!(
-            "Live resource HTTP {status} for {trimmed}"
-        )));
-    }
-
-    decode_live_bytes(&bytes)
+        let too_large = || {
+            AppError::ConfigParse(format!(
+                "Live resource exceeds {MAX_LIVE_BYTES} bytes limit"
+            ))
+        };
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_LIVE_BYTES as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_LIVE_BYTES {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((decode_live_bytes(&bytes)?, expires))
+    })
+    .await
 }
 
 /// Decompresses raw GZIP/Zlib payloads if present (such as `.xml.gz` EPG feeds)
 /// and decodes bytes as UTF-8 with automatic GB18030/GBK fallback.
 pub fn decode_live_bytes(raw: &[u8]) -> Result<String, AppError> {
-    let decompressed = maybe_decompress_bytes(raw);
+    if raw.len() > MAX_LIVE_BYTES {
+        return Err(AppError::ConfigParse(format!(
+            "Live payload exceeds {MAX_LIVE_BYTES} bytes limit"
+        )));
+    }
+    let decompressed = maybe_decompress_bytes(raw)?;
     let slice = decompressed
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(&decompressed);
@@ -239,42 +301,34 @@ pub fn decode_live_bytes(raw: &[u8]) -> Result<String, AppError> {
     Ok(cow.strip_prefix('\u{FEFF}').unwrap_or(&cow).to_string())
 }
 
-fn maybe_decompress_bytes(raw: &[u8]) -> Vec<u8> {
+fn maybe_decompress_bytes(raw: &[u8]) -> Result<Vec<u8>, AppError> {
     // Raw GZIP magic: 1f 8b
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let mut decoder = flate2::read::GzDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES);
+        let mut decoder = flate2::read::GzDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES + 1);
         let mut out = Vec::new();
         if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            return out;
+            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+                return Err(AppError::ConfigParse(format!(
+                    "Decompressed GZIP live payload exceeds {MAX_DECOMPRESSED_BYTES} bytes limit"
+                )));
+            }
+            return Ok(out);
         }
     }
     // Raw Zlib magic: 78 (01 | 5e | 9c | da)
     if raw.len() >= 2 && raw[0] == 0x78 && matches!(raw[1], 0x01 | 0x5e | 0x9c | 0xda) {
-        let mut decoder = flate2::read::ZlibDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES);
+        let mut decoder = flate2::read::ZlibDecoder::new(raw).take(MAX_DECOMPRESSED_BYTES + 1);
         let mut out = Vec::new();
         if decoder.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            return out;
+            if out.len() as u64 > MAX_DECOMPRESSED_BYTES {
+                return Err(AppError::ConfigParse(format!(
+                    "Decompressed Zlib live payload exceeds {MAX_DECOMPRESSED_BYTES} bytes limit"
+                )));
+            }
+            return Ok(out);
         }
     }
-    raw.to_vec()
-}
-
-fn is_tls_error(err: &reqwest::Error) -> bool {
-    let mut cur: Option<&(dyn Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        let msg = e.to_string().to_ascii_lowercase();
-        if msg.contains("tls")
-            || msg.contains("ssl")
-            || msg.contains("cert")
-            || msg.contains("handshake")
-            || msg.contains("unknown issuer")
-            || msg.contains("bad certificate")
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
+    Ok(raw.to_vec())
 }
 
 fn percent_encode_query(input: &str) -> String {
@@ -762,5 +816,17 @@ http://live.example.com/c1.m3u8?tok=a$b&x=1$高清线路
             cache.get_programs("2026-12-21", "CompletelyDifferentChannel")[0].title,
             "New Source Show"
         );
+    }
+
+    #[test]
+    fn decode_live_bytes_rejects_oversized_gzip_payload_instead_of_truncating() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let zeros = vec![b'A'; 1024 * 1024];
+        for _ in 0..65 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let compressed = enc.finish().unwrap();
+        let err = decode_live_bytes(&compressed).expect_err("oversized gzip must error");
+        assert!(matches!(err, AppError::ConfigParse(_)));
     }
 }

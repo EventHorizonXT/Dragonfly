@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/core-model",
+    "crates/core-network",
     "crates/core-config",
     "crates/core-spider",
     "crates/core-live",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "26.12.28"
+version = "26.12.29"
 edition = "2021"
 license-file = "LICENSE"
 authors = ["Dragonfly Contributors"]
@@ -21,6 +22,7 @@ authors = ["Dragonfly Contributors"]
 [workspace.dependencies]
 # Workspace crates
 core-model = { path = "crates/core-model" }
+core-network = { path = "crates/core-network" }
 core-config = { path = "crates/core-config" }
 core-spider = { path = "crates/core-spider" }
 core-live = { path = "crates/core-live" }

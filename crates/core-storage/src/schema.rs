@@ -1,7 +1,13 @@
 //! SQLite schema initialization and PRAGMA configuration (Section 4 of SPEC).
 
 use core_model::AppError;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+/// Version of the on-disk SQLite schema managed by this crate.
+///
+/// SQLite's `user_version` pragma is used as the durable marker so existing
+/// databases can be upgraded in place without changing any public storage APIs.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 /// Complete DDL matching Section 4 of `SPEC.md`.
 pub const SCHEMA_SQL: &str = r#"
@@ -48,7 +54,8 @@ CREATE TABLE IF NOT EXISTS favorites (
 CREATE TABLE IF NOT EXISTS site_rules (
     site_key TEXT PRIMARY KEY,
     is_hidden INTEGER NOT NULL DEFAULT 0,
-    custom_weight INTEGER NOT NULL DEFAULT 0
+    custom_weight INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
 );
 
 -- 5. 全局键值对配置（WebDAV 凭证、UI 模式覆盖、播放器偏好等，敏感字段加密存储）
@@ -68,6 +75,9 @@ CREATE TABLE IF NOT EXISTS sync_tombstones (
 
 /// Applies WAL journal mode, foreign key enforcement, busy timeout, and creates tables.
 pub fn initialize_connection(conn: &Connection) -> Result<(), AppError> {
+    // PRAGMA journal_mode persists even if a subsequent migration fails.
+    // An unsupported database must be left entirely untouched.
+    supported_version(conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -76,27 +86,79 @@ pub fn initialize_connection(conn: &Connection) -> Result<(), AppError> {
     )
     .map_err(|e| AppError::Storage(format!("Failed to configure SQLite PRAGMAs: {e}")))?;
 
-    conn.execute_batch(SCHEMA_SQL)
-        .map_err(|e| AppError::Storage(format!("Failed to initialize SQLite schema: {e}")))?;
+    migrate_schema(conn)
+}
 
-    // Forward-compatible migration: track updated_at on site_rules for WebDAV LWW merging.
-    let has_site_rules_updated_at = conn
-        .prepare("PRAGMA table_info(site_rules);")
-        .and_then(|mut stmt| {
-            let cols = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(cols.iter().any(|c| c == "updated_at"))
-        })
-        .map_err(|e| AppError::Storage(format!("Failed inspecting site_rules schema: {e}")))?;
+/// Returns the durable schema version stored by [`initialize_connection`].
+pub fn schema_version(conn: &Connection) -> Result<u32, AppError> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .map_err(|e| AppError::Storage(format!("Failed reading SQLite schema version: {e}")))?;
+    u32::try_from(version).map_err(|_| {
+        AppError::Storage(format!(
+            "SQLite schema version is outside the supported range: {version}"
+        ))
+    })
+}
 
-    if !has_site_rules_updated_at {
-        conn.execute(
-            "ALTER TABLE site_rules ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;",
-            [],
-        )
-        .map_err(|e| AppError::Storage(format!("Failed migrating site_rules.updated_at: {e}")))?;
+fn supported_version(conn: &Connection) -> Result<u32, AppError> {
+    let version = schema_version(conn)?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(AppError::Storage(format!(
+            "SQLite schema version {version} is newer than this application supports ({CURRENT_SCHEMA_VERSION})"
+        )));
     }
+    Ok(version)
+}
 
-    Ok(())
+fn migrate_schema(conn: &Connection) -> Result<(), AppError> {
+    // Read again after obtaining the write lock in case another opener ran an
+    // upgrade. DDL and user_version must commit or roll back together.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| AppError::Storage(format!("Failed to begin SQLite schema migration: {e}")))?;
+    let mut version = supported_version(&tx)?;
+    tx.execute_batch(SCHEMA_SQL)
+        .map_err(|e| AppError::Storage(format!("Failed to initialize SQLite schema: {e}")))?;
+    while version < CURRENT_SCHEMA_VERSION {
+        match version {
+            0 => {
+                // Unversioned installations may already have this column.
+                let has_timestamp: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('site_rules')
+                                   WHERE name = 'updated_at' COLLATE NOCASE)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| {
+                        AppError::Storage(format!(
+                            "Failed inspecting legacy site_rules schema: {e}"
+                        ))
+                    })?;
+                if !has_timestamp {
+                    tx.execute(
+                        "ALTER TABLE site_rules ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;",
+                        [],
+                    )
+                    .map_err(|e| {
+                        AppError::Storage(format!("Failed migrating site_rules.updated_at: {e}"))
+                    })?;
+                }
+                version = 1;
+            }
+            unsupported => {
+                return Err(AppError::Storage(format!(
+                    "No migration is defined for SQLite schema version {unsupported}"
+                )));
+            }
+        }
+        tx.pragma_update(None, "user_version", version)
+            .map_err(|e| {
+                AppError::Storage(format!(
+                    "Failed recording SQLite schema version {version}: {e}"
+                ))
+            })?;
+    }
+    tx.commit()
+        .map_err(|e| AppError::Storage(format!("Failed to commit SQLite schema migration: {e}")))
 }

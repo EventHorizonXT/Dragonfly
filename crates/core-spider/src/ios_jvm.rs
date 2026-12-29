@@ -533,10 +533,7 @@ mod native {
         call_handle_json_timeout(req_json, DEFAULT_SYNC_TIMEOUT)
     }
 
-    pub fn call_handle_json_timeout(
-        req_json: &str,
-        timeout: Duration,
-    ) -> Result<String, AppError> {
+    pub fn call_handle_json_timeout(req_json: &str, timeout: Duration) -> Result<String, AppError> {
         let tx = ensure_worker()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let canceled = Arc::new(AtomicBool::new(false));

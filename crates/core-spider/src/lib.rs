@@ -37,10 +37,12 @@ pub use jar::{
     active_spider_jar, cancel_jar_qr_request, clear_pending_jar_qr, effective_jar_for_site,
     is_local_jar_runtime_available, jar_runtime_dirs, local_jar_runtime_summary,
     parse_jar_player_response, pending_jar_qr, poll_jar_qr_for_request, set_active_spider_jar,
-    set_jar_runtime_dirs, sync_jar_cloud_credentials, with_jar_qr_scope,
-    with_jar_qr_scope_tracked, JarSpider, PendingJarQr,
+    set_jar_runtime_dirs, sync_jar_cloud_credentials, with_jar_qr_scope, with_jar_qr_scope_tracked,
+    JarSpider, PendingJarQr,
 };
-pub use js::{JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT};
+pub use js::{
+    JsPermissions, JsSandboxConfig, JsSpider, DEFAULT_JS_EXEC_TIMEOUT, DEFAULT_JS_MEMORY_LIMIT,
+};
 pub use netdisk::{
     global_cloud_credentials, resolve_quark_uc_share_detail, sanitize_header_secret,
     set_global_cloud_credentials, CloudDriveCredentials, NetDiskProvider, NetDiskSpider,
@@ -104,16 +106,16 @@ pub fn parse_and_normalize_bridge_url(raw: &str) -> Result<(String, String), Str
     } else {
         if !trimmed.starts_with('[') {
             if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
-                let port_token = after_colon
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or("");
+                let port_token = after_colon.split(['/', '?', '#']).next().unwrap_or("");
                 if before_colon.is_empty()
                     || before_colon.contains('/')
                     || port_token.is_empty()
                     || port_token.parse::<u16>().is_err()
                 {
-                    return Err("安卓节点地址格式无效，请填写 http:// 或 https:// 开头的有效地址".to_string());
+                    return Err(
+                        "安卓节点地址格式无效，请填写 http:// 或 https:// 开头的有效地址"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -141,7 +143,9 @@ pub fn parse_and_normalize_bridge_url(raw: &str) -> Result<(String, String), Str
         && !host_low.contains('.')
         && !host_low.starts_with('[')
     {
-        return Err("安卓节点地址格式无效，请填写完整 IP 或域名（如 http://192.168.1.8:9978）".to_string());
+        return Err(
+            "安卓节点地址格式无效，请填写完整 IP 或域名（如 http://192.168.1.8:9978）".to_string(),
+        );
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
     let raw_path = parsed.path().trim_end_matches('/');
@@ -511,9 +515,37 @@ pub fn is_searchable_for_aggregate(site: &SiteConfig) -> bool {
     true
 }
 
+/// Explicit QuickJS manifests cannot silently fall back to a different, unrestricted engine.
+fn validate_js_manifest(site: &SiteConfig) -> Result<(), AppError> {
+    if site.site_type != SiteType::Js
+        || site.ext.as_ref().and_then(|v| v.get("dragonfly")).is_none()
+    {
+        return Ok(());
+    }
+    let permissions = JsPermissions::for_site(site)?;
+    let api = site.api.trim();
+    let message = if is_android_only_jar_site(site) || detect_native_csp(site).is_some() {
+        "QuickJS 权限声明不适用于 JAR 或原生站点"
+    } else if api.starts_with("file://") && !permissions.file_source {
+        "QuickJS 缺少 source.file 权限"
+    } else if !permissions.network && (api.starts_with("http://") || api.starts_with("https://")) {
+        "QuickJS 缺少 network 权限"
+    } else {
+        return Ok(());
+    };
+    Err(AppError::Spider {
+        site_key: site.key.clone(),
+        message: message.into(),
+    })
+}
+
 /// Returns `true` if Dragonfly's native Rust / QuickJS engine (or configured LAN Android T4 Bridge)
 /// can execute this site directly.
 pub fn is_site_runnable(site: &SiteConfig) -> bool {
+    validate_js_manifest(site).is_ok() && has_runnable_engine(site)
+}
+
+fn has_runnable_engine(site: &SiteConfig) -> bool {
     let api = site.api.trim();
     if api.is_empty() {
         return false;
@@ -575,7 +607,8 @@ pub fn create_spider(
     site: SiteConfig,
     client: reqwest::Client,
 ) -> Result<Arc<dyn SpiderEngine>, AppError> {
-    if !is_site_runnable(&site) {
+    validate_js_manifest(&site)?;
+    if !has_runnable_engine(&site) {
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
@@ -697,7 +730,8 @@ pub fn create_spider_with_storage(
     timeout: Duration,
     storage: Option<Storage>,
 ) -> Result<Arc<dyn SpiderEngine>, AppError> {
-    if !is_site_runnable(&site) {
+    validate_js_manifest(&site)?;
+    if !has_runnable_engine(&site) {
         return Err(AppError::Spider {
             site_key: site.key,
             message: format!(
@@ -829,6 +863,152 @@ mod tests {
             filterable: true,
             weight: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn quickjs_manifest_rejects_invalid_declarations_before_loading() {
+        for manifest in [
+            serde_json::json!(null),
+            serde_json::json!({"version": 2, "permissions": []}),
+            serde_json::json!({"version": 1, "permissions": ["filesystem"]}),
+            serde_json::json!({"version": 1, "permissions": [], "extra": true}),
+            serde_json::json!({"version": 1}),
+        ] {
+            let mut site = test_site("bad", SiteType::Js, "inline://bad.js", true);
+            site.ext = Some(serde_json::json!({"dragonfly": manifest}));
+            assert!(!is_site_runnable(&site));
+            assert!(create_spider(site.clone(), reqwest::Client::new()).is_err());
+            let spider = JsSpider::from_source(site, "throw 42;", JsSandboxConfig::default(), None);
+            let error = spider.eval_script_for_test("''".into()).await.unwrap_err();
+            assert!(error.to_string().contains("声明不兼容"));
+        }
+    }
+
+    #[tokio::test]
+    async fn quickjs_permissions_apply_at_native_bridges_and_host_can_restrict_a_clone() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut site = test_site("caps", SiteType::Js, "inline://caps.js", true);
+        site.ext = Some(
+            serde_json::json!({"dragonfly":{"version":1, "permissions":["local.read","local.write"]}}),
+        );
+        assert!(is_site_runnable(&site));
+        let spider = JsSpider::from_source(
+            site.clone(),
+            "var rule = {};",
+            JsSandboxConfig::default(),
+            Some(storage.clone()),
+        );
+        let eval = r#"__omnibox_local_set("i","k","kept"); __omnibox_local_delete("i","k"); local.get("i","k")"#;
+        assert_eq!(
+            spider.eval_script_for_test(eval.into()).await.unwrap(),
+            "kept"
+        );
+        let denied = r#"JSON.parse(__omnibox_req("https://example.invalid/","{}")).error"#;
+        assert_eq!(
+            spider.eval_script_for_test(denied.into()).await.unwrap(),
+            "network permission denied"
+        );
+        let mut remote_site = site.clone();
+        remote_site.api = "https://example.invalid/rule.js".into();
+        assert!(!is_site_runnable(&remote_site));
+        let remote = JsSpider::new(remote_site, JsSandboxConfig::default(), None);
+        assert!(remote
+            .eval_script_for_test("''".into())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("缺少 network 权限"));
+        let mut delete_site = site.clone();
+        delete_site.ext = Some(
+            serde_json::json!({"dragonfly":{"version":1,"permissions":["local.read","local.write","local.delete"]}}),
+        );
+        let delete_spider = JsSpider::from_source(
+            delete_site,
+            "var rule = {};",
+            JsSandboxConfig::default(),
+            Some(storage.clone()),
+        );
+        assert_eq!(delete_spider
+            .eval_script_for_test(r#"local.set("i","gone","1"); local.delete("i","gone"); __omnibox_local_get("i","gone")"#.into())
+            .await
+            .unwrap(), "");
+        assert!(storage
+            .get_kv("spider_local::caps::i::gone")
+            .await
+            .unwrap()
+            .is_none());
+        let restricted = spider
+            .clone()
+            .with_permission_limit(JsPermissions::default())
+            .with_permission_limit(JsPermissions::LEGACY);
+        assert_eq!(
+            restricted
+                .eval_script_for_test(
+                    r#"local.set("i","k","bad"); __omnibox_local_get("i","k")"#.into()
+                )
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            storage
+                .get_kv("spider_local::caps::i::k")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("kept")
+        );
+        site.api = "file:///example.js".into();
+        assert!(!is_site_runnable(&site));
+        site.api = "csp_Test".into();
+        assert!(!is_site_runnable(&site));
+    }
+
+    #[tokio::test]
+    async fn quickjs_local_keys_keep_legacy_percent_literals_isolated() {
+        let storage = Storage::open_in_memory().unwrap();
+        let legacy = "spider_local::a%3Ab::i::k";
+        storage.set_kv(legacy, "original").await.unwrap();
+        let spider = |site_key| {
+            JsSpider::from_source(
+                test_site(site_key, SiteType::Js, "inline://caps.js", true),
+                "var rule = {};",
+                JsSandboxConfig::default(),
+                Some(storage.clone()),
+            )
+        };
+        let read = r#"local.get("i","k")"#;
+        let other = spider("a:b");
+        assert_eq!(other.eval_script_for_test(read.into()).await.unwrap(), "");
+        other
+            .eval_script_for_test(r#"local.set("i","k","other"); "" "#.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            spider("a:b")
+                .eval_script_for_test(read.into())
+                .await
+                .unwrap(),
+            "other"
+        );
+        other
+            .eval_script_for_test(r#"__omnibox_local_delete("i","k"); "" "#.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            spider("a:b")
+                .eval_script_for_test(read.into())
+                .await
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            spider("a%3Ab")
+                .eval_script_for_test(read.into())
+                .await
+                .unwrap(),
+            "original"
+        );
     }
 
     #[test]
@@ -2357,5 +2537,92 @@ mod tests {
             !should_run_via_local_jar(&douban_guard),
             "csp_DouDouGuard must use fast native Rust DoubanSpider as primary (with JarSpider fallback)"
         );
+    }
+
+    #[tokio::test]
+    async fn webdav_prevents_cross_origin_basic_auth_leak() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+
+        let origin_server = tokio::spawn(async move {
+            let (mut stream, _) = origin_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req.contains("authorization: basic "),
+                "expected Basic auth on same-origin request"
+            );
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{other_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let other_server = tokio::spawn(async move {
+            let (mut stream, _) = other_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                !req.contains("authorization:"),
+                "Authorization header must NEVER be sent to a cross-origin target!"
+            );
+            let body = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>"#;
+            let resp = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let mut site = test_site(
+            "dav_sec",
+            SiteType::WebDav,
+            &format!("http://{origin_addr}/dav/"),
+            false,
+        );
+        site.ext = Some(serde_json::json!({
+            "username": "alice",
+            "password": "secret"
+        }));
+
+        let mut invalid_root = site.clone();
+        invalid_root.ext.as_mut().unwrap()["root"] =
+            serde_json::json!(format!("http://{other_addr}/"));
+        let invalid = WebDavSpider::new(invalid_root, Duration::from_secs(1)).unwrap();
+        assert!(invalid
+            .home()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("configured server"));
+
+        let spider = WebDavSpider::new(site, Duration::from_secs(5)).unwrap();
+
+        // 1. Cross-origin redirect from origin server must be blocked.
+        let redir_err = spider.home().await.unwrap_err();
+        assert!(
+            redir_err
+                .to_string()
+                .contains("blocked cross-origin redirect"),
+            "unexpected redirect error: {redir_err}"
+        );
+
+        // 2. Cross-origin play URL must NOT receive Authorization header.
+        let stream = spider
+            .resolve_play_url("WebDAV直连", &format!("http://{other_addr}/movie.mp4"))
+            .await
+            .unwrap();
+        assert!(
+            !stream.headers.contains_key("Authorization"),
+            "Authorization must not be attached to cross-origin play URL"
+        );
+
+        origin_server.await.unwrap();
+        other_server.await.unwrap();
     }
 }

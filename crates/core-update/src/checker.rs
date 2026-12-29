@@ -111,7 +111,13 @@ pub async fn check_update(
         for asset in &mut meta.assets {
             asset.sha256 = None;
         }
-        match fetch_sha256sums(config, UpdateDownloadRoute::GithubDirect, &meta.tag_name, false).await
+        match fetch_sha256sums(
+            config,
+            UpdateDownloadRoute::GithubDirect,
+            &meta.tag_name,
+            false,
+        )
+        .await
         {
             Ok(origin_sums) if !origin_sums.is_empty() => {
                 if meta.assets.is_empty() {
@@ -245,16 +251,18 @@ async fn fetch_api_json(
         .build_route_url(route, &canonical)
         .map_err(|e| ApiFetchError::Other(e.to_string()))?;
 
+    let started = tokio::time::Instant::now();
     let resp = tokio::time::timeout(
         timeout,
-        client
-            .get(&req_url)
-            .header("Accept", "application/vnd.github+json")
-            .send(),
+        core_network::send_read(
+            client
+                .get(&req_url)
+                .header("Accept", "application/vnd.github+json"),
+        ),
     )
     .await
     .map_err(|_| ApiFetchError::Other("请求 GitHub API 超时".to_string()))?
-    .map_err(|e| ApiFetchError::Other(format!("请求失败: {e}")))?;
+    .map_err(|e| ApiFetchError::Other(format!("请求失败 [{}]", core_network::error_kind(&e))))?;
 
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
@@ -267,9 +275,14 @@ async fn fetch_api_json(
         return Err(ApiFetchError::Other(format!("HTTP {}", status.as_u16())));
     }
 
-    let body = read_response_text_bounded(resp, MAX_RELEASE_API_BYTES, timeout, "GitHub API")
-        .await
-        .map_err(ApiFetchError::Other)?;
+    let body = read_response_text_bounded(
+        resp,
+        MAX_RELEASE_API_BYTES,
+        timeout.saturating_sub(started.elapsed()),
+        "GitHub API",
+    )
+    .await
+    .map_err(ApiFetchError::Other)?;
 
     serde_json::from_str::<GitHubReleaseApiResponse>(&body)
         .map_err(|e| ApiFetchError::Other(format!("解析 Release JSON 失败: {e}")))
@@ -346,11 +359,11 @@ async fn fetch_via_redirect_and_sums(
 
     let resp = tokio::time::timeout(
         config.metadata_timeout,
-        no_redir_client.get(&req_url).send(),
+        core_network::send_read(no_redir_client.get(&req_url)),
     )
     .await
     .map_err(|_| "获取最新版本重定向超时".to_string())?
-    .map_err(|e| format!("请求最新版本失败: {e}"))?;
+    .map_err(|e| format!("请求最新版本失败 [{}]", core_network::error_kind(&e)))?;
 
     if !resp.status().is_redirection() {
         return Err(format!(
@@ -414,10 +427,19 @@ async fn fetch_sha256sums(
         .build_route_url(route, &canonical)
         .map_err(|e| e.to_string())?;
 
-    let resp = tokio::time::timeout(config.metadata_timeout, client.get(&req_url).send())
-        .await
-        .map_err(|_| "获取 SHA256SUMS.txt 超时".to_string())?
-        .map_err(|e| format!("获取 SHA256SUMS.txt 失败: {e}"))?;
+    let started = tokio::time::Instant::now();
+    let resp = tokio::time::timeout(
+        config.metadata_timeout,
+        core_network::send_read(client.get(&req_url)),
+    )
+    .await
+    .map_err(|_| "获取 SHA256SUMS.txt 超时".to_string())?
+    .map_err(|e| {
+        format!(
+            "获取 SHA256SUMS.txt 失败 [{}]",
+            core_network::error_kind(&e)
+        )
+    })?;
 
     let status = resp.status();
     if status.as_u16() == 404 && !required {
@@ -430,7 +452,7 @@ async fn fetch_sha256sums(
     let body = read_response_text_bounded(
         resp,
         MAX_SHA256SUMS_BYTES,
-        config.metadata_timeout,
+        config.metadata_timeout.saturating_sub(started.elapsed()),
         "SHA256SUMS.txt",
     )
     .await?;
@@ -473,7 +495,12 @@ async fn read_response_text_bounded(
                 buf.extend_from_slice(&chunk);
             }
             Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(format!("读取 {label} 响应失败: {e}")),
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "读取 {label} 响应失败 [{}]",
+                    core_network::error_kind(&e)
+                ))
+            }
             Err(_) => return Err(format!("读取 {label} 响应超时")),
         }
     }

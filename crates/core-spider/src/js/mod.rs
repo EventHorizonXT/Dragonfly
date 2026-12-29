@@ -14,6 +14,8 @@
 
 pub mod crypto;
 pub mod html;
+mod permissions;
+pub use permissions::JsPermissions;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +62,7 @@ impl Default for JsSandboxConfig {
 /// Site-scoped local KV bridge shared between QuickJS and optional SQLite `Storage`.
 #[derive(Clone)]
 struct LocalKvBridge {
+    permissions: JsPermissions,
     site_key: String,
     memory: Arc<Mutex<HashMap<String, String>>>,
     storage: Option<Storage>,
@@ -68,10 +71,23 @@ struct LocalKvBridge {
 
 impl LocalKvBridge {
     fn key_for(&self, id: &str, key: &str) -> String {
-        format!("spider_local::{}::{id}::{key}", self.site_key)
+        // Preserve unambiguous legacy keys (including literal "%3A"). Never interpret
+        // a legacy delimiter as part of a site name, or read another site's old key.
+        if ![&self.site_key, id, key].iter().any(|s| s.contains(':')) {
+            return format!("spider_local::{}::{id}::{key}", self.site_key);
+        }
+        format!(
+            "spider_local_v2::{}:{}{}:{id}{key}",
+            self.site_key.len(),
+            self.site_key,
+            id.len()
+        )
     }
 
     fn get(&self, id: &str, key: &str) -> String {
+        if !self.permissions.local_read {
+            return String::new();
+        }
         let full_key = self.key_for(id, key);
         if let Ok(guard) = self.memory.lock() {
             if let Some(val) = guard.get(&full_key) {
@@ -92,6 +108,9 @@ impl LocalKvBridge {
     }
 
     fn set(&self, id: &str, key: &str, value: &str) {
+        if !self.permissions.local_write {
+            return;
+        }
         let full_key = self.key_for(id, key);
         if let Ok(mut guard) = self.memory.lock() {
             guard.insert(full_key.clone(), value.to_string());
@@ -104,15 +123,16 @@ impl LocalKvBridge {
     }
 
     fn delete(&self, id: &str, key: &str) {
+        if !self.permissions.local_delete {
+            return;
+        }
         let full_key = self.key_for(id, key);
         if let Ok(mut guard) = self.memory.lock() {
             guard.remove(&full_key);
         }
         if let Some(storage) = &self.storage {
             let storage = storage.clone();
-            let _ = self
-                .rt_handle
-                .block_on(storage.set_kv(full_key, String::new()));
+            let _ = self.rt_handle.block_on(storage.delete_kv(&full_key));
         }
     }
 }
@@ -136,6 +156,7 @@ enum JsCommand {
 /// across calls while remaining 100% `Send + Sync` and non-blocking for Tokio.
 #[derive(Clone)]
 pub struct JsSpider {
+    host_permissions: JsPermissions,
     site: SiteConfig,
     inline_script: Option<String>,
     config: JsSandboxConfig,
@@ -149,6 +170,7 @@ impl JsSpider {
     pub fn new(site: SiteConfig, config: JsSandboxConfig, storage: Option<Storage>) -> Self {
         Self {
             site,
+            host_permissions: JsPermissions::LEGACY,
             inline_script: None,
             config,
             storage,
@@ -166,12 +188,21 @@ impl JsSpider {
     ) -> Self {
         Self {
             site,
+            host_permissions: JsPermissions::LEGACY,
             inline_script: Some(script_source.into()),
             config,
             storage,
             actor_tx: Arc::new(AsyncMutex::new(None)),
             local_memory: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Tighten host permissions, even for legacy sites. A running clone must never
+    /// supply its already initialized, more privileged actor to the restricted copy.
+    pub fn with_permission_limit(mut self, limit: JsPermissions) -> Self {
+        self.host_permissions = self.host_permissions.restricted_by(limit);
+        self.actor_tx = Arc::new(AsyncMutex::new(None));
+        self
     }
 
     /// Evaluates a raw JS expression inside this spider's isolated sandbox (useful for diagnostics/tests).
@@ -192,7 +223,7 @@ impl JsSpider {
         })?
     }
 
-    async fn resolve_script_source(&self) -> Result<String, AppError> {
+    async fn resolve_script_source(&self, permissions: JsPermissions) -> Result<String, AppError> {
         if let Some(src) = &self.inline_script {
             return Ok(src.clone());
         }
@@ -220,6 +251,12 @@ impl JsSpider {
         };
 
         if target_url.starts_with("http://") || target_url.starts_with("https://") {
+            if !permissions.network {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "QuickJS 缺少 network 权限".into(),
+                });
+            }
             let (rewritten_url, orig_host) = core_model::hosts::resolve_host_override(target_url);
             let client = build_http_client(&rewritten_url, self.config.exec_timeout, true)?;
             let mut req = client.get(&rewritten_url);
@@ -255,6 +292,12 @@ impl JsSpider {
         }
 
         if let Some(local_path) = target_url.strip_prefix("file://") {
+            if !permissions.file_source {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "QuickJS 缺少 source.file 权限".into(),
+                });
+            }
             let resolved_path = Url::parse(target_url)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
@@ -281,7 +324,8 @@ impl JsSpider {
             return Ok(existing.clone());
         }
 
-        let script = self.resolve_script_source().await?;
+        let permissions = JsPermissions::for_site(&self.site)?.restricted_by(self.host_permissions);
+        let script = self.resolve_script_source(permissions).await?;
         let normalized_script = normalize_es_module_script(&script);
         let site_key = self.site.key.clone();
         let site_type_code = self.site.site_type.as_code();
@@ -294,6 +338,7 @@ impl JsSpider {
         let config = self.config.clone();
         let rt_handle = tokio::runtime::Handle::current();
         let local_bridge = LocalKvBridge {
+            permissions,
             site_key: site_key.clone(),
             memory: Arc::clone(&self.local_memory),
             storage: self.storage.clone(),
@@ -873,12 +918,16 @@ fn install_bridges<'js>(
     let globals = ctx.globals();
 
     // 1. req(url, options) -> JSON string { code, headers, content }
+    let network = local_bridge.permissions.network;
     let req_handle = rt_handle.clone();
     let req_deadline = Arc::clone(deadline_ms);
     let req_defaults = default_headers.clone();
     let req_fn = Function::new(
         ctx.clone(),
         move |url: String, options_json: String| -> String {
+            if !network {
+                return r#"{"code":0,"headers":{},"content":"","error":"network permission denied"}"#.into();
+            }
             execute_js_http_req(
                 &req_handle,
                 &req_deadline,

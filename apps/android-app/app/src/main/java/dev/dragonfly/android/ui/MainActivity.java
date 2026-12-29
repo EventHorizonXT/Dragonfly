@@ -221,8 +221,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean updateCheckInFlight = false;
     private boolean autoUpdateCheckAttempted = false;
     private boolean autoUpdateBannerDismissed = false;
-    private File pendingInstallApkFile;
-    private static final String STATE_PENDING_INSTALL_APK = "state_pending_install_apk";
+    private int verifyingInstallGeneration = -1;
     private static final String UPDATE_PREFS_STORE = "dragonfly_update_runtime";
     private static final String KEY_PENDING_INSTALL_APK = "dragonfly_update_pending_apk";
     private ActivityResultLauncher<Intent> installPermissionLauncher;
@@ -297,16 +296,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         installPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
-                result -> {
-                    File pending = loadValidatedPendingInstallApk(null);
-                    clearPendingInstallApk();
-                    if (pending == null || activityDestroyed.get()) return;
-                    if (!AppUpdater.needsUnknownSourcesPermission(this)) {
-                        launchApkInstaller(pending);
-                    } else {
-                        Toast.makeText(this, "尚未授予「安装未知应用」权限，请开启后重试安装", Toast.LENGTH_LONG).show();
-                    }
-                });
+                result -> resumePendingApkInstallIfReady(false));
         Theme.setupEdgeToEdge(this);
         if (BuildConfig.IS_TV) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -315,20 +305,15 @@ public class MainActivity extends AppCompatActivity {
         setupBackNavigation();
         setupLanPushListener();
         bootstrapCore();
-        resumePendingApkInstallIfReady(savedInstanceState);
-    }
-
-    @Override
-    protected void onSaveInstanceState(@NonNull Bundle outState) {
-        super.onSaveInstanceState(outState);
-        if (pendingInstallApkFile != null) {
-            outState.putString(STATE_PENDING_INSTALL_APK, pendingInstallApkFile.getAbsolutePath());
-        }
+        resumePendingApkInstallIfReady(savedInstanceState != null);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (!AppUpdater.needsUnknownSourcesPermission(this)) {
+            resumePendingApkInstallIfReady(false);
+        }
         // R4-01 + R8-01: Always sync unified custom live source AND live autoplay preference in place
         // on return from LiveActivity (protecting unsaved Settings drafts without rebuilding the tab!).
         refreshCustomLiveSourceAsync();
@@ -4545,8 +4530,7 @@ public class MainActivity extends AppCompatActivity {
                     inlineTaskActionBtnRef.setText(matchesCurrentCheck || taskTagLabel.isEmpty()
                             ? "立即安装"
                             : ("立即安装 " + taskTagLabel));
-                    final File apk = new File(p.savedPath);
-                    inlineTaskActionBtnRef.setOnClickListener(v -> installDownloadedApk(apk));
+                    inlineTaskActionBtnRef.setOnClickListener(v -> installDownloadedApk(p));
                 } else {
                     inlineTaskActionBtnRef.setText("前往官方发布页");
                     final String releaseUrl = (sharedUpdateTargetInfo != null && !sharedUpdateTargetInfo.htmlUrl.isEmpty())
@@ -4658,6 +4642,7 @@ public class MainActivity extends AppCompatActivity {
             }
             return;
         }
+        clearPendingInstallApk();
         stopSharedUpdatePolling(false);
         final int dlGen = sharedUpdateGen.incrementAndGet();
         sharedUpdateTargetInfo = info;
@@ -4756,7 +4741,7 @@ public class MainActivity extends AppCompatActivity {
                             ? activeUpdateDialogInfo
                             : null;
                     if (AppUpdater.shouldAutoLaunchInstaller(sharedUpdateTargetInfo, prog, cachedUpdateCheck, dialogInfo)) {
-                        installDownloadedApk(saved);
+                        installDownloadedApk(prog);
                     }
                 }
             }
@@ -5390,7 +5375,7 @@ public class MainActivity extends AppCompatActivity {
                 // R3-01 + R5-04: ONLY install if the completed & verified APK strictly matches THIS dialog's
                 // release tag, asset & official SHA-256 AND physically exists on disk!
                 if (AppUpdater.matchesCompletedProgressOnDisk(sharedUpdateTargetInfo, sharedUpdateProgress, info)) {
-                    installDownloadedApk(new File(sharedUpdateProgress.savedPath));
+                    installDownloadedApk(sharedUpdateProgress);
                     return;
                 }
                 if (sharedUpdateProgress != null
@@ -5434,102 +5419,97 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void savePendingInstallApk(File apkFile) {
-        pendingInstallApkFile = apkFile;
-        try {
-            getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_PENDING_INSTALL_APK, apkFile != null ? apkFile.getAbsolutePath() : null)
-                    .apply();
-        } catch (Throwable ignored) {
-        }
-    }
-
     private void clearPendingInstallApk() {
-        pendingInstallApkFile = null;
-        try {
-            getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
-                    .edit()
-                    .remove(KEY_PENDING_INSTALL_APK)
-                    .apply();
-        } catch (Throwable ignored) {
-        }
+        getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE).edit().remove(KEY_PENDING_INSTALL_APK).apply();
     }
 
-    private File loadValidatedPendingInstallApk(Bundle savedInstanceState) {
-        File candidate = pendingInstallApkFile;
-        if (candidate == null && savedInstanceState != null) {
-            String fromState = savedInstanceState.getString(STATE_PENDING_INSTALL_APK, null);
-            if (fromState != null && !fromState.trim().isEmpty()) {
-                candidate = new File(fromState.trim());
-            }
-        }
-        if (candidate == null) {
-            try {
-                String fromPrefs = getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE)
-                        .getString(KEY_PENDING_INSTALL_APK, null);
-                if (fromPrefs != null && !fromPrefs.trim().isEmpty()) {
-                    candidate = new File(fromPrefs.trim());
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-        if (candidate == null) {
-            return null;
-        }
-        File updateDir = AppUpdater.resolveUpdateDownloadDir(this);
-        if (!AppUpdater.isSafePendingApkPath(updateDir, candidate)) {
-            clearPendingInstallApk();
-            return null;
-        }
-        return candidate;
-    }
-
-    private void resumePendingApkInstallIfReady(Bundle savedInstanceState) {
-        File pending = loadValidatedPendingInstallApk(savedInstanceState);
-        if (pending == null) return;
-        if (!AppUpdater.needsUnknownSourcesPermission(this)) {
-            clearPendingInstallApk();
-            handler.post(() -> {
-                if (!activityDestroyed.get() && !isFinishing()) {
-                    launchApkInstaller(pending);
-                }
-            });
-        } else if (savedInstanceState != null) {
-            // Activity was recreated while Settings was open; keep in-memory so installPermissionLauncher consumes it.
-            pendingInstallApkFile = pending;
+    private void resumePendingApkInstallIfReady(boolean waitingForResult) {
+        if (activityDestroyed.get() || isFinishing()) return;
+        String saved = getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE).getString(KEY_PENDING_INSTALL_APK, null);
+        if (saved == null) return;
+        boolean needsPermission = AppUpdater.needsUnknownSourcesPermission(this);
+        if (needsPermission && waitingForResult) return; // Settings is still open during recreation.
+        AppUpdater.PendingInstall install = AppUpdater.PendingInstall.restore(saved);
+        if (install == null) {
+            rejectCachedInstaller();
+        } else if (needsPermission) {
+            Toast.makeText(this, "尚未授予「安装未知应用」权限，请开启后重试安装", Toast.LENGTH_LONG).show();
         } else {
-            // Cold restart with permission still denied: discard stale pending path.
-            clearPendingInstallApk();
+            verifyAndLaunchInstaller(install);
         }
     }
 
-    private void installDownloadedApk(File apkFile) {
-        if (apkFile == null || !apkFile.isFile()) {
-            if (sharedUpdateTaskTerminal
-                    && sharedUpdateProgress != null
-                    && AppUpdater.STATE_COMPLETED.equals(sharedUpdateProgress.state)
-                    && !AppUpdater.isVerifiedApkFileReady(sharedUpdateProgress)) {
-                sharedUpdateProgress = null;
-                sharedUpdateTargetInfo = null;
-                notifyUpdateDownloadObservers();
-            }
-            Toast.makeText(this, "安装包文件不存在，请重新下载", Toast.LENGTH_SHORT).show();
+    private void installDownloadedApk(AppUpdater.UpdateProgressInfo progress) {
+        if (progress != sharedUpdateProgress || !sharedUpdateTaskTerminal) return;
+        AppUpdater.PendingInstall install = AppUpdater.PendingInstall.forDownload(
+                AppUpdater.resolveUpdateDownloadDir(this), sharedUpdateTargetInfo, progress);
+        if (install == null || !matchesCurrentInstall(install)) {
+            rejectCachedInstaller();
             return;
         }
         if (AppUpdater.needsUnknownSourcesPermission(this)) {
-            savePendingInstallApk(apkFile);
-            Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续安装", Toast.LENGTH_LONG).show();
             try {
+                getSharedPreferences(UPDATE_PREFS_STORE, MODE_PRIVATE).edit()
+                        .putString(KEY_PENDING_INSTALL_APK, install.serialize()).apply();
+                Toast.makeText(this, "请先开启「允许安装未知应用」，返回后将自动继续安装", Toast.LENGTH_LONG).show();
                 installPermissionLauncher.launch(AppUpdater.buildUnknownSourcesSettingsIntent(this));
-            } catch (ActivityNotFoundException e) {
+            } catch (ActivityNotFoundException | SecurityException | org.json.JSONException e) {
                 clearPendingInstallApk();
-                launchApkInstaller(apkFile);
+                Toast.makeText(this, "无法打开安装权限设置，请手动授权后重试", Toast.LENGTH_LONG).show();
             }
             return;
         }
+        verifyAndLaunchInstaller(install);
+    }
+
+    private boolean matchesCurrentInstall(AppUpdater.PendingInstall install) {
+        if (!sharedUpdateTaskTerminal || (cachedUpdateCheck != null && !install.matches(cachedUpdateCheck))
+                || (activeUpdateDialogInfo != null && !install.matches(activeUpdateDialogInfo))) return false;
+        // A cold start has only the private persisted record. An existing task must also match it.
+        if (sharedUpdateTargetInfo == null && sharedUpdateProgress == null) return true;
+        return install.matches(sharedUpdateTargetInfo)
+                && AppUpdater.matchesCompletedProgressOnDisk(
+                        sharedUpdateTargetInfo, sharedUpdateProgress, sharedUpdateTargetInfo);
+    }
+
+    private void verifyAndLaunchInstaller(AppUpdater.PendingInstall install) {
+        int generation = sharedUpdateGen.get();
+        if (generation == verifyingInstallGeneration) return;
+        if (!matchesCurrentInstall(install)) {
+            rejectCachedInstaller();
+            return;
+        }
+        AppUpdater.UpdateProgressInfo progress = sharedUpdateProgress;
+        verifyingInstallGeneration = generation;
+        updateExecutor.execute(() -> {
+            File apk = install.verifyFile(AppUpdater.resolveUpdateDownloadDir(this));
+            handler.post(() -> {
+                if (generation != verifyingInstallGeneration) return;
+                verifyingInstallGeneration = -1;
+                if (activityDestroyed.get() || isFinishing() || generation != sharedUpdateGen.get()
+                        || progress != sharedUpdateProgress) return;
+                if (apk == null || !apk.isFile() || !matchesCurrentInstall(install)) {
+                    rejectCachedInstaller();
+                    return;
+                }
+                if (AppUpdater.needsUnknownSourcesPermission(this)) {
+                    Toast.makeText(this, "安装权限已变化，请重试安装", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                clearPendingInstallApk();
+                launchApkInstaller(apk);
+            });
+        });
+    }
+
+    private void rejectCachedInstaller() {
         clearPendingInstallApk();
-        launchApkInstaller(apkFile);
+        if (sharedUpdateTaskTerminal) {
+            sharedUpdateProgress = null;
+            sharedUpdateTargetInfo = null;
+            notifyUpdateDownloadObservers();
+        }
+        Toast.makeText(this, "安装包已失效或校验失败，请重新检查更新并下载", Toast.LENGTH_LONG).show();
     }
 
     private void launchApkInstaller(File apkFile) {

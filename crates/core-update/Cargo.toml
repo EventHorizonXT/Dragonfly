@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 chrono = { workspace = true }
 core-model = { workspace = true }
+core-network = { workspace = true }
 core-storage = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

@@ -47,97 +47,95 @@ pub fn tv_settings_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                     .flex_row()
                     .gap(px(28.0))
                     // Left column: Dynamic D-Pad Focusable Action Rows
-                    .child(
-                        scroll().flex_1().min_w(px(0.0)).child(
-                            view().gap(px(10.0)).pb(px(36.0)).children(
-                                actions.into_iter().enumerate().map(move |(idx, action)| {
-                                    match action {
-                                        TvSettingsAction::ExitLayoutPreview => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "btn-tv-exit-layout-preview",
-                                            TvIcon::SwitchSource,
-                                            "#F59E0B",
-                                            "退出布局预览（恢复默认）",
-                                            "当前为临时 TV 布局预览，按确认立即切回当前设备默认界面",
-                                            true,
-                                        )
-                                        .into_element(),
-                                        TvSettingsAction::PushModal => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "tv-settings-push",
-                                            TvIcon::PushQr,
-                                            "#22D3EE",
-                                            "手机扫码推送配置与搜片",
-                                            "打开局域网二维码推送服务（推荐，无需遥控器打字）",
-                                            false,
-                                        )
-                                        .into_element(),
-                                        TvSettingsAction::RepoModal => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "tv-settings-repo",
-                                            TvIcon::Folder,
-                                            "#7CC0FF",
-                                            "手动配置订阅接口",
-                                            "输入 TVBox / CatVod JSON 仓库地址或切换多仓",
-                                            false,
-                                        )
-                                        .into_element(),
-                                        TvSettingsAction::LoadDemo => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "tv-settings-demo",
-                                            TvIcon::Sparkles,
-                                            "#34D399",
-                                            "载入内置测试订阅片库",
-                                            "一键加载多协议点播与央视卫视直播演示数据",
-                                            false,
-                                        )
-                                        .into_element(),
-                                        TvSettingsAction::CheckUpdate => {
-                                            tv_update_check_row(store, focus, idx).into_element()
-                                        }
-                                        TvSettingsAction::UpdateRoute => {
-                                            tv_update_route_row(store, focus, idx).into_element()
-                                        }
-                                        TvSettingsAction::LiveAutoPlay => {
-                                            tv_live_autoplay_row(store, focus, idx).into_element()
-                                        }
-                                        TvSettingsAction::ExportLogs => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "tv-settings-export-logs",
-                                            TvIcon::Clock,
-                                            "#CBD5E1",
-                                            "导出脱敏运行日志",
-                                            "导出本地滚动日志便于排查接口或播放问题",
-                                            false,
-                                        )
-                                        .into_element(),
-                                        TvSettingsAction::BackHome => simple_settings_row(
-                                            store,
-                                            focus,
-                                            idx,
-                                            "tv-settings-back",
-                                            TvIcon::Back,
-                                            "#E2E8F0",
-                                            "返回首页",
-                                            "回到 Dragonfly TV 首页",
-                                            false,
-                                        )
-                                        .into_element(),
+                    .child(scroll().flex_1().min_w(px(0.0)).child(
+                        view().gap(px(10.0)).pb(px(36.0)).children(
+                            actions.into_iter().enumerate().map(move |(idx, action)| {
+                                match action {
+                                    TvSettingsAction::ExitLayoutPreview => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "btn-tv-exit-layout-preview",
+                                        TvIcon::SwitchSource,
+                                        "#F59E0B",
+                                        "退出布局预览（恢复默认）",
+                                        "当前为临时 TV 布局预览，按确认立即切回当前设备默认界面",
+                                        true,
+                                    )
+                                    .into_element(),
+                                    TvSettingsAction::PushModal => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "tv-settings-push",
+                                        TvIcon::PushQr,
+                                        "#22D3EE",
+                                        "手机扫码推送配置与搜片",
+                                        "打开局域网二维码推送服务（推荐，无需遥控器打字）",
+                                        false,
+                                    )
+                                    .into_element(),
+                                    TvSettingsAction::RepoModal => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "tv-settings-repo",
+                                        TvIcon::Folder,
+                                        "#7CC0FF",
+                                        "手动配置订阅接口",
+                                        "输入 TVBox / CatVod JSON 仓库地址或切换多仓",
+                                        false,
+                                    )
+                                    .into_element(),
+                                    TvSettingsAction::LoadDemo => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "tv-settings-demo",
+                                        TvIcon::Sparkles,
+                                        "#34D399",
+                                        "载入内置测试订阅片库",
+                                        "一键加载多协议点播与央视卫视直播演示数据",
+                                        false,
+                                    )
+                                    .into_element(),
+                                    TvSettingsAction::CheckUpdate => {
+                                        tv_update_check_row(store, focus, idx).into_element()
                                     }
-                                }),
-                            ),
+                                    TvSettingsAction::UpdateRoute => {
+                                        tv_update_route_row(store, focus, idx).into_element()
+                                    }
+                                    TvSettingsAction::LiveAutoPlay => {
+                                        tv_live_autoplay_row(store, focus, idx).into_element()
+                                    }
+                                    TvSettingsAction::ExportLogs => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "tv-settings-export-logs",
+                                        TvIcon::Clock,
+                                        "#CBD5E1",
+                                        "导出脱敏运行日志",
+                                        "导出本地滚动日志便于排查接口或播放问题",
+                                        false,
+                                    )
+                                    .into_element(),
+                                    TvSettingsAction::BackHome => simple_settings_row(
+                                        store,
+                                        focus,
+                                        idx,
+                                        "tv-settings-back",
+                                        TvIcon::Back,
+                                        "#E2E8F0",
+                                        "返回首页",
+                                        "回到 Dragonfly TV 首页",
+                                        false,
+                                    )
+                                    .into_element(),
+                                }
+                            }),
                         ),
-                    )
+                    ))
                     // Right column: System Info & Runtime Status Card (hidden on narrow TV preview windows <780px so action rows keep full width, HIG-71)
                     .child(show_info_column.then(|| {
                         view()

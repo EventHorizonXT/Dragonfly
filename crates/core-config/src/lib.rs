@@ -696,4 +696,67 @@ mod tests {
         };
         assert_eq!(img_repo.sites[0].key, "img_cbc");
     }
+
+    #[tokio::test]
+    async fn fetcher_rejects_oversized_response_and_handles_uppercase_scheme_and_md5_suffix() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ok_body =
+            br#"{"sites":[{"key":"upper_s","name":"OK","type":1,"api":"https://a.test/vod"}]}"#;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                if path == "/huge.json" {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(header.as_bytes()).await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_body.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(ok_body).await.unwrap();
+                }
+            }
+        });
+
+        let fetcher = ConfigFetcher::new(Duration::from_secs(5)).unwrap();
+        let opts = ConfigFilterOptions::default();
+
+        // Oversized Content-Length must fail closed with size limit error
+        let huge_err = fetcher
+            .fetch_subscription(&format!("http://{addr}/huge.json"), None, &opts)
+            .await
+            .unwrap_err();
+        assert!(
+            huge_err.to_string().contains("size limit"),
+            "unexpected error: {huge_err}"
+        );
+
+        // Uppercase scheme + `;md5;<hash>` suffix must not be rejected or misparsed as an AES key
+        let parsed = fetcher
+            .fetch_subscription(
+                &format!("HTTP://{addr}/cfg.json;md5;abcdef0123456789"),
+                None,
+                &opts,
+            )
+            .await
+            .expect("uppercase HTTP scheme with ;md5; suffix");
+        let ParsedSubscription::SingleRepo(repo) = parsed.subscription else {
+            panic!("expected SingleRepo");
+        };
+        assert_eq!(repo.sites[0].key, "upper_s");
+
+        server.await.unwrap();
+    }
 }

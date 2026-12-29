@@ -466,7 +466,12 @@ mod tests {
         let asset = check.asset.unwrap();
 
         // H04: check_update is side-effect-free until the owning UI accepts the check & commits cooldown!
-        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+        assert!(core
+            .get_update_preferences()
+            .await
+            .unwrap()
+            .last_checked_at
+            .is_none());
         let accepted = core
             .set_update_preferences(UpdatePreferences {
                 download_route: UpdateDownloadRoute::GithubDirect,
@@ -476,9 +481,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let recorded_ts = accepted
-            .last_checked_at
-            .expect("recorded last_checked_at");
+        let recorded_ts = accepted.last_checked_at.expect("recorded last_checked_at");
 
         // Concurrent set_update_preferences with last_checked_at=None must serialize cleanly and
         // preserve the recorded last_checked_at cooldown timestamp!
@@ -610,7 +613,12 @@ mod tests {
             .await
             .unwrap();
         let core = std::sync::Arc::new(core);
-        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+        assert!(core
+            .get_update_preferences()
+            .await
+            .unwrap()
+            .last_checked_at
+            .is_none());
 
         // Start a slow check on default GhProxyCom route
         let c_slow = std::sync::Arc::clone(&core);
@@ -632,8 +640,16 @@ mod tests {
             .expect("slow check should hit mock server");
         release_gate.notify_waiters();
         let discarded_res = slow_check.await.unwrap().unwrap();
-        assert_eq!(discarded_res.selected_route, UpdateDownloadRoute::GhProxyCom);
-        assert!(core.get_update_preferences().await.unwrap().last_checked_at.is_none());
+        assert_eq!(
+            discarded_res.selected_route,
+            UpdateDownloadRoute::GhProxyCom
+        );
+        assert!(core
+            .get_update_preferences()
+            .await
+            .unwrap()
+            .last_checked_at
+            .is_none());
 
         // Delayed route-B save commits AFTER slow check finished
         core.set_update_preferences(UpdatePreferences {
@@ -694,7 +710,10 @@ mod tests {
             reopened_prefs.download_route,
             UpdateDownloadRoute::GithubDirect
         );
-        assert_eq!(reopened_prefs.last_checked_at, Some(accepted_res.checked_at));
+        assert_eq!(
+            reopened_prefs.last_checked_at,
+            Some(accepted_res.checked_at)
+        );
 
         server_task.abort();
     }
@@ -711,7 +730,10 @@ mod tests {
             let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
             unsafe { omnibox_free_string(ptr) };
             let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(v["ok"], true, "expected ok FFI envelope for {raw_url}: {json}");
+            assert_eq!(
+                v["ok"], true,
+                "expected ok FFI envelope for {raw_url}: {json}"
+            );
             v["data"].as_str().unwrap().to_string()
         };
 

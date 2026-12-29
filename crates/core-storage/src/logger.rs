@@ -125,6 +125,26 @@ impl RollingLogStore {
         Ok(lines[start..].to_vec())
     }
 
+    /// Remove the active and rotated logs under the same lock used by writers.
+    /// Deliberately preserve any files previously exported by the user.
+    pub fn clear(&self) -> Result<usize, AppError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Storage("Log store mutex poisoned".into()))?;
+        let mut removed = 0;
+        for path in std::iter::once(guard.path.clone())
+            .chain((1..=guard.max_files).map(|idx| rotated_path(&guard.path, idx)))
+        {
+            match fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AppError::Storage(format!("Failed clearing logs: {e}"))),
+            }
+        }
+        Ok(removed)
+    }
+
     /// Exports all rotated + current logs into `dest_path` in chronological order.
     pub fn export_to(&self, dest_path: impl AsRef<Path>) -> Result<usize, AppError> {
         let guard = self

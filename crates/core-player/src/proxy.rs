@@ -56,10 +56,7 @@ pub fn is_loopback_url_host(parsed: &Url) -> bool {
     match parsed.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
         Some(url::Host::Ipv6(v6)) => {
-            v6.is_loopback()
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback())
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
         Some(url::Host::Domain(dom)) => {
             let stripped = dom.trim_end_matches('.');
@@ -742,9 +739,10 @@ impl LocalMediaProxy {
     /// Builds a localhost anti-hotlink image proxy URL for remote movie posters (e.g., Douban).
     pub fn image_proxy_url(&self, url: &str, referer: Option<&str>) -> String {
         let (clean_url, embedded_ref, extra_headers) = split_tvbox_image_spec_full(url);
-        if !(clean_url.starts_with("http://") || clean_url.starts_with("https://"))
-            || clean_url.starts_with(&self.base_url())
-        {
+        let Some(parsed) = parse_http_or_https_url(&clean_url) else {
+            return clean_url;
+        };
+        if self.is_self_proxy_url(&parsed) {
             return clean_url;
         }
         if let (Ok(mut allowed), Ok(mut order)) = (
@@ -883,10 +881,7 @@ fn infer_image_referer(url: &str) -> Option<String> {
 }
 
 fn is_loopback_url(u: &str) -> bool {
-    Url::parse(u)
-        .ok()
-        .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1")
+    is_loopback_http_url(u)
 }
 
 /// Detects HLS playlists signalled via query parameters (e.g. TVBox JavaHost local proxy
@@ -1091,6 +1086,22 @@ fn url_carries_proxy_ticket(url: &Url) -> bool {
     url.query_pairs().any(|(k, _)| k == "pt")
 }
 
+fn has_upstream_credentials(headers: &HashMap<String, String>) -> bool {
+    headers.keys().any(|key| {
+        key.eq_ignore_ascii_case("authorization")
+            || key.eq_ignore_ascii_case("proxy-authorization")
+            || key.eq_ignore_ascii_case("cookie")
+            || key.eq_ignore_ascii_case("set-cookie")
+            || key.to_ascii_lowercase().starts_with("x-auth-")
+            || key.to_ascii_lowercase().contains("token")
+            || key.to_ascii_lowercase().contains("cookie")
+    })
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.origin() == b.origin()
+}
+
 fn is_upstream_ticket_expired(resp: &reqwest::Response) -> bool {
     resp.status().as_u16() == 401
         && resp
@@ -1158,9 +1169,9 @@ async fn send_upstream_request_pinned(
             let cur_is_pinned =
                 normalized_authority_str(&current).as_deref() == Some(expected_auth);
             if !cur_is_pinned {
-                if url_carries_proxy_ticket(&current) {
+                if url_carries_proxy_ticket(&current) || has_upstream_credentials(headers) {
                     return Err(
-                        "blocked cross-authority redirect carrying paired bridge playback ticket"
+                        "blocked cross-authority redirect carrying paired bridge credentials"
                             .to_string(),
                     );
                 }
@@ -1221,6 +1232,66 @@ async fn send_upstream_request_pinned(
         } else {
             return Err("too many redirects for paired bridge media URL".to_string());
         }
+    }
+
+    let credentialed = has_upstream_credentials(headers);
+    // Authenticated streams must use their actual URL. A repository hosts override can point
+    // the request at a different service and would turn the following Authorization/Cookie into
+    // a credential leak. The no-redirect client below also lets us enforce same-origin hops.
+    if credentialed {
+        let initial = Url::parse(&effective_url)
+            .map_err(|_| "credentialed upstream URL is invalid".to_string())?;
+        let mut current = initial.clone();
+        for _hop in 0..10 {
+            let is_local = is_loopback_url(current.as_str());
+            let client = if is_local {
+                &state.pinned_local_client
+            } else {
+                &state.pinned_client
+            };
+            let mut req = client.get(current.clone());
+            let mut has_ua = false;
+            for (key, value) in headers {
+                if key.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                }
+                if key.eq_ignore_ascii_case("host")
+                    || key.eq_ignore_ascii_case("content-length")
+                    || key.eq_ignore_ascii_case("x-bridge-pin")
+                {
+                    continue;
+                }
+                req = req.header(key.as_str(), value.as_str());
+            }
+            if !has_ua {
+                req = req.header("User-Agent", default_ua);
+            }
+            if let Some(r) = range {
+                req = req.header("Range", r);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|_| "credentialed upstream request failed".to_string())?;
+            if !resp.status().is_redirection() {
+                return Ok((resp, false));
+            }
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+            else {
+                return Ok((resp, false));
+            };
+            let next = current
+                .join(location)
+                .map_err(|_| "invalid credentialed upstream redirect".to_string())?;
+            if !same_origin(&initial, &next) {
+                return Err("blocked cross-origin redirect carrying upstream credentials".into());
+            }
+            current = next;
+        }
+        return Err("too many redirects for credentialed upstream request".into());
     }
 
     let (rewritten_url, orig_host) = core_model::hosts::resolve_host_override(&effective_url);
@@ -1337,6 +1408,20 @@ async fn handle_image_proxy(
     let Ok(target_url) = String::from_utf8(url_bytes) else {
         return send_simple(socket, "400 Bad Request", "text/plain", b"invalid utf8").await;
     };
+    let Some(parsed_target) = parse_http_or_https_url(&target_url) else {
+        return send_simple(
+            socket,
+            "403 Forbidden",
+            "text/plain",
+            b"forbidden image url",
+        )
+        .await;
+    };
+    if is_loopback_url_host(&parsed_target)
+        && parsed_target.port_or_known_default() == Some(state.port)
+    {
+        return send_simple(socket, "403 Forbidden", "text/plain", b"self-proxy blocked").await;
+    }
     let is_registered = state
         .registered_images
         .read()
@@ -1778,9 +1863,7 @@ async fn try_stream_netdisk_multithread(
                 )
                 .await
                 {
-                    Ok((resp, from_pinned))
-                        if from_pinned && is_upstream_ticket_expired(&resp) =>
-                    {
+                    Ok((resp, from_pinned)) if from_pinned && is_upstream_ticket_expired(&resp) => {
                         mark_token_ticket_expired(&st, &tok_owned);
                         return Err("paired bridge playback ticket expired".to_string());
                     }
@@ -2232,20 +2315,19 @@ async fn handle_segment_proxy(
     req_headers: &HashMap<String, String>,
     head_only: bool,
 ) -> Result<(), String> {
+    let Some(parsed_target) = parse_http_or_https_url(target_url) else {
+        return send_simple(socket, "403 Forbidden", "text/plain", b"forbidden segment").await;
+    };
     if token.is_empty()
-        || !(target_url.starts_with("http://") || target_url.starts_with("https://"))
+        || (is_loopback_url_host(&parsed_target)
+            && parsed_target.port_or_known_default() == Some(state.port))
     {
         return send_simple(socket, "403 Forbidden", "text/plain", b"forbidden segment").await;
     }
-    let Some((headers, pinned_auth)) = state
-        .streams
-        .read()
-        .ok()
-        .and_then(|m| {
-            m.get(token)
-                .map(|r| (r.headers.clone(), r.pinned_authority.clone()))
-        })
-    else {
+    let Some((headers, pinned_auth)) = state.streams.read().ok().and_then(|m| {
+        m.get(token)
+            .map(|r| (r.headers.clone(), r.pinned_authority.clone()))
+    }) else {
         return send_simple(
             socket,
             "403 Forbidden",
@@ -2734,7 +2816,11 @@ async fn handle_ffmpeg_remux(
         // or repo `hosts`-rewritten URL to FFmpeg! Route FFmpeg through our OWN local pinned
         // `/stream/{token}/media` endpoint so host-bypass, redirect blocking, AND 401 ticket-expiry
         // detection apply identically to FFmpeg compat remux!
-        let use_local_pinned_stream = reg.pinned_authority.is_some();
+        // Credentialed streams must also enter the local proxy. Passing a raw URL and
+        // `-headers` to FFmpeg would restore its permissive redirect/TLS behavior and bypass
+        // the same-origin checks above. Anonymous streams retain the direct fast path.
+        let use_local_pinned_stream =
+            reg.pinned_authority.is_some() || has_upstream_credentials(&reg.headers);
         let input_src = if let Some(stripped) = reg.url.strip_prefix("file://") {
             url::Url::parse(&reg.url)
                 .ok()
@@ -3636,6 +3722,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ssrf_seg.status(), 403);
+
+        // Even with a valid registered stream token, /seg and /img must block self-proxy requests
+        // (including localhost and IPv6 loopback aliases) to prevent exfiltrating /file/*.
+        let valid_stream =
+            proxy.register_stream("https://example.com/live.m3u8", HashMap::new(), false);
+        let valid_token = LocalMediaProxy::token_for_proxy_url(&valid_stream).unwrap();
+        for self_target in [
+            format!("http://127.0.0.1:{}/file/tokenm.json", proxy.port()),
+            format!("http://localhost:{}/file/tokenm.json", proxy.port()),
+            format!("http://[::1]:{}/file/tokenm.json", proxy.port()),
+        ] {
+            let enc_self = URL_SAFE_NO_PAD.encode(self_target.as_bytes());
+            let self_seg = client
+                .get(format!(
+                    "{}/seg/{valid_token}/segment.ts?u={enc_self}",
+                    proxy.base_url()
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(self_seg.status(), 403, "expected 403 for {self_target}");
+            assert_eq!(proxy.image_proxy_url(&self_target, None), self_target);
+        }
     }
 
     #[test]
@@ -3680,7 +3789,7 @@ mod tests {
 
         let tmp_mkv =
             std::env::temp_dir().join(format!("dragonfly_remux_test_{}.mkv", std::process::id()));
-        let gen = std::process::Command::new(&ffmpeg_bin)
+        let generated = std::process::Command::new(&ffmpeg_bin)
             .args([
                 "-y",
                 "-f",
@@ -3701,7 +3810,10 @@ mod tests {
             ])
             .output()
             .unwrap();
-        assert!(gen.status.success(), "failed generating synthetic ac3 mkv");
+        assert!(
+            generated.status.success(),
+            "failed generating synthetic ac3 mkv"
+        );
 
         let remux_url = proxy.register_remux_stream(
             &format!("file://{}", tmp_mkv.display()),
@@ -3864,9 +3976,15 @@ mod tests {
         );
 
         for (raw_url, expected_suffix) in [
-            ("https://cdn.example.com/movie.mp4?ref=m3u8&do=m3u8", "/video.mp4"),
+            (
+                "https://cdn.example.com/movie.mp4?ref=m3u8&do=m3u8",
+                "/video.mp4",
+            ),
             ("https://cdn.example.com/movie.mkv?type=m3u8", "/video.mkv"),
-            ("https://cdn.example.com/movie.flv?src=master%2em3u8", "/video.flv"),
+            (
+                "https://cdn.example.com/movie.flv?src=master%2em3u8",
+                "/video.flv",
+            ),
         ] {
             let direct = proxy.register_stream(raw_url, HashMap::new(), false);
             assert!(
@@ -3901,9 +4019,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let payload: Arc<Vec<u8>> = Arc::new(
-                (0..total_size).map(|i| (i % 251) as u8).collect(),
-            );
+            let payload: Arc<Vec<u8>> =
+                Arc::new((0..total_size).map(|i| (i % 251) as u8).collect());
 
             tokio::spawn(async move {
                 loop {
@@ -3922,7 +4039,9 @@ mod tests {
                             .and_then(|l| l.split_once(':'))
                             .map(|(_, v)| v.trim().to_string());
                         let (start, end) = match parse_client_byte_range(range_line.as_deref()) {
-                            Some((st, Some(en))) => (st as usize, (en as usize).min(total_size - 1)),
+                            Some((st, Some(en))) => {
+                                (st as usize, (en as usize).min(total_size - 1))
+                            }
                             Some((st, None)) => (st as usize, total_size - 1),
                             None => (0, total_size - 1),
                         };
@@ -4079,7 +4198,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r8_hig_04_and_05_paired_bridge_bypasses_hosts_blocks_ticket_redirect_and_surfaces_expiry() {
+    async fn r8_hig_04_and_05_paired_bridge_bypasses_hosts_blocks_ticket_redirect_and_surfaces_expiry(
+    ) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4234,7 +4354,9 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
-        let bcast_tok = exp_rx.try_recv().expect("broadcast must emit expired token");
+        let bcast_tok = exp_rx
+            .try_recv()
+            .expect("broadcast must emit expired token");
         assert_eq!(
             Some(bcast_tok.as_str()),
             LocalMediaProxy::token_for_proxy_url(&proxied_exp)

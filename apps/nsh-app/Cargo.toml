@@ -19,7 +19,6 @@ env_logger = "0.11"
 nsh-base = "0.11"
 nsh-core = "0.11"
 qrcode = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

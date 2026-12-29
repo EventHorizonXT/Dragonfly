@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      harmony:
+        description: Build HarmonyOS core on the trusted DevEco runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,15 +27,101 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace unit & integration tests
-        run: cargo test --workspace
-      - name: Verify UI layering redline (no reqwest/serde_json in UI crate)
+      - name: Check UI crate dependencies
         run: |
-          if grep -rn "reqwest\|serde_json" apps/nsh-app/Cargo.toml apps/nsh-app/src/; then
-            echo "Redline #1 violation detected in apps/nsh-app" >&2
-            exit 1
-          fi
+          python3 -B scripts/test_ui_dependencies.py
+          python3 scripts/check_ui_dependencies.py
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p omnibox-nsh
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Build device library
+        run: |
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          cargo build --locked -p core-ffi --target aarch64-apple-ios
+          test -s target/aarch64-apple-ios/debug/libcore_ffi.a
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install SDKs and host dependencies
+        run: |
+          python3 -m pip install Pillow
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev llvm
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.2.9519653' 'ndk;27.2.12479018'
+      - name: Build and verify Mobile and TV APKs for API 21 and 19
+        run: |
+          export DRAGONFLY_ALLOW_UNSIGNED=1
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          export ANDROID_NDK25_HOME="$ANDROID_HOME/ndk/25.2.9519653"
+          export LIBCLANG_PATH="$(llvm-config --libdir)"
+          export GRADLE_BIN="$(command -v gradle)"
+          bash apps/android-app/scripts/build_native_apks.sh
+
+  harmony:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.harmony
+    runs-on: [self-hosted, harmonyos]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build DevEco native library
+        run: |
+          bash apps/harmony-app/scripts/build_ohos_core.sh
+          test -s apps/harmony-app/entry/libs/arm64-v8a/libcore_ffi.so
+
+  release-artifact-audit:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check each script and test the artifact verifier
+        shell: bash
+        run: |
+          for script in scripts/*.sh apps/{android-app,harmony-app}/scripts/*.sh; do
+            bash -n "$script"
+          done
+          python3 scripts/test-release-artifacts.py

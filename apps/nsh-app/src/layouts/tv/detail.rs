@@ -15,8 +15,8 @@ use crate::design::Motion;
 use crate::state::AppStore;
 
 use super::focus::{
-    EPISODE_RANGE_SIZE, TvFocus, TvZone, active_play_flag, compute_grid_cols,
-    episode_range_count, tv_focus_ref, visible_detail_episodes,
+    EPISODE_RANGE_SIZE, TvFocus, TvZone, active_play_flag, compute_grid_cols, episode_range_count,
+    tv_focus_ref, visible_detail_episodes,
 };
 use super::poster::cinema_poster_art_svg;
 use super::tv_safe_insets;

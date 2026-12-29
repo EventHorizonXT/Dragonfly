@@ -367,7 +367,10 @@ fn attach_stage_gestures(
         }
         match m {
             GestureMode::Seek => {
-                if commit_seek && !terminated && let Some(target_ms) = preview {
+                if commit_seek
+                    && !terminated
+                    && let Some(target_ms) = preview
+                {
                     let cur = store.player_position_ms.get_untracked();
                     let delta = target_ms as i64 - cur as i64;
                     if delta != 0 {
@@ -523,12 +526,7 @@ fn scrub_bar(
                 max: Some((dur as f32 / 1000.0).max(0.0)),
                 now: Some((pos as f32 / 1000.0).max(0.0)),
                 text: Some(
-                    format!(
-                        "{} / {}",
-                        format_duration_ms(pos),
-                        format_duration_ms(dur)
-                    )
-                    .into(),
+                    format!("{} / {}", format_duration_ms(pos), format_duration_ms(dur)).into(),
                 ),
                 ..Default::default()
             })

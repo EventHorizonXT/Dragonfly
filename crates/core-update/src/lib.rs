@@ -13,7 +13,7 @@ pub mod routes;
 pub mod version;
 
 pub use checker::check_update;
-pub use downloader::download_asset_with_fallback;
+pub use downloader::{download_asset_with_fallback, verify_downloaded_installer};
 pub use manager::UpdateDownloadManager;
 pub use prefs::{
     load_update_preferences, record_last_checked_at, save_update_preferences, KV_UPDATE_AUTO_CHECK,

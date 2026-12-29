@@ -1284,7 +1284,8 @@ async fn mirror_only_metadata_with_unavailable_origin_disables_direct_download_b
     })
     .await;
     let proxy_net = spawn_mock_server(RouteBehavior::Status(500, "unused".into())).await;
-    let github_down = spawn_mock_server(RouteBehavior::Status(503, "origin unavailable".into())).await;
+    let github_down =
+        spawn_mock_server(RouteBehavior::Status(503, "origin unavailable".into())).await;
 
     let cfg = make_test_config(&github_down, &proxy_com, &proxy_net);
     let res = check_update(
@@ -1407,9 +1408,15 @@ async fn absent_sha256sums_404_on_official_origin_disables_direct_download_b02()
             let apk_name_req = apk_name_bg.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                let Ok(n) = stream.read(&mut buf).await else { return };
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
                 if path.contains("/releases/latest") {
                     let body = serde_json::json!({
                         "tag_name": "v26.12.25_fix1",
@@ -1483,7 +1490,11 @@ async fn cancel_racing_against_real_commit_and_cache_hit_never_returns_verifying
             std::fs::write(temp.0.join(&asset.name), &payload).unwrap();
         }
         let started = mgr
-            .start_download(asset.clone(), temp.0.clone(), UpdateDownloadRoute::GhProxyCom)
+            .start_download(
+                asset.clone(),
+                temp.0.clone(),
+                UpdateDownloadRoute::GhProxyCom,
+            )
             .unwrap();
         if i % 3 == 0 {
             tokio::time::sleep(Duration::from_millis((i % 5) + 1)).await;
@@ -1502,4 +1513,164 @@ async fn cancel_racing_against_real_commit_and_cache_hit_never_returns_verifying
             assert!(temp.0.join(&asset.name).exists());
         }
     }
+}
+
+async fn direct_download(
+    cfg: &UpdateServiceConfig,
+    asset: &UpdateAsset,
+    dest: &std::path::Path,
+) -> Result<UpdateDownloadProgress, core_model::AppError> {
+    download_asset_with_fallback(
+        cfg,
+        asset,
+        dest,
+        UpdateDownloadRoute::GithubDirect,
+        15,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        |_| {},
+    )
+    .await
+}
+
+#[tokio::test]
+async fn restart_recovers_only_a_complete_verified_interrupted_download() {
+    let payload = valid_apk_payload(1024);
+    let offline = spawn_mock_server(RouteBehavior::Status(500, "offline".into())).await;
+    let cfg = make_test_config(&offline, &offline, &offline);
+    let asset = make_sample_asset(&cfg, &payload, Some(sha256_hex(&payload)));
+    let temp = TempDir::new("restart");
+    let complete = temp.0.join(format!("{}.part.75", asset.name));
+    let truncated = temp.0.join(format!("{}.part.15", asset.name));
+    let unrelated = temp.0.join(format!("{}.part.other", asset.name));
+    std::fs::write(&complete, &payload).unwrap();
+    std::fs::write(&truncated, &payload[..200]).unwrap();
+    std::fs::write(&unrelated, &payload).unwrap();
+
+    let result = direct_download(&cfg, &asset, &temp.0).await.unwrap();
+    assert!(result.cache_hit);
+    assert_eq!(result.verified_sha256, asset.sha256);
+    assert_eq!(std::fs::read(temp.0.join(&asset.name)).unwrap(), payload);
+    assert!(!complete.exists());
+    assert!(truncated.exists() && unrelated.exists());
+    assert_eq!(offline.hit_count(), 0);
+}
+
+#[tokio::test]
+async fn failed_or_unverified_refresh_preserves_previous_installer_and_sibling() {
+    let old = valid_apk_payload(2048);
+    let new = valid_apk_payload(1024);
+    let mut bad = new.clone();
+    bad[40] ^= 1;
+    let origin = spawn_mock_server(RouteBehavior::ServeBinary {
+        body: bad.clone(),
+        content_type: "application/octet-stream",
+    })
+    .await;
+    let cfg = make_test_config(&origin, &origin, &origin);
+    let mut asset = make_sample_asset(&cfg, &new, Some(sha256_hex(&new)));
+    let temp = TempDir::new("preserve");
+    let previous = temp.0.join(&asset.name);
+    let sibling = temp.0.join(format!("{}.part.15", asset.name));
+    std::fs::write(&previous, &old).unwrap();
+    std::fs::write(&sibling, &bad).unwrap();
+
+    let error = direct_download(&cfg, &asset, &temp.0).await.unwrap_err();
+    assert!(error.to_string().contains("SHA-256"));
+    assert_eq!(std::fs::read(&previous).unwrap(), old);
+    asset.sha256 = None;
+    let error = direct_download(&cfg, &asset, &temp.0).await.unwrap_err();
+    assert!(matches!(error, core_model::AppError::Storage(_)));
+    assert_eq!(std::fs::read(&previous).unwrap(), old);
+    assert_eq!(std::fs::read(&sibling).unwrap(), bad);
+    assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn aborting_an_active_stream_cleans_the_detached_writers_part() {
+    let payload = valid_apk_payload(1024);
+    let origin = spawn_mock_server(RouteBehavior::StallMidStream {
+        total_len: payload.len(),
+        prefix: payload[..64].to_vec(),
+        pause: Duration::from_secs(10),
+    })
+    .await;
+    let mut cfg = make_test_config(&origin, &origin, &origin);
+    cfg.stall_timeout = Duration::from_secs(10);
+    let asset = make_sample_asset(&cfg, &payload, Some(sha256_hex(&payload)));
+    let temp = TempDir::new("abort");
+    let part = temp.0.join(format!("{}.part.15", asset.name));
+    let dest = temp.0.clone();
+    let task = tokio::spawn(async move { direct_download(&cfg, &asset, &dest).await });
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !part.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        while part.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn installer_handoff_rechecks_disk_and_requires_a_verified_completed_snapshot() {
+    use core_update::verify_downloaded_installer;
+    let mut payload = valid_apk_payload(4096);
+    let origin = spawn_mock_server(RouteBehavior::ServeBinary {
+        body: payload.clone(),
+        content_type: "application/octet-stream",
+    })
+    .await;
+    let cfg = make_test_config(&origin, &origin, &origin);
+    let asset = make_sample_asset(&cfg, &payload, Some(sha256_hex(&payload)));
+    let temp = TempDir::new("handoff");
+    let progress = direct_download(&cfg, &asset, &temp.0).await.unwrap();
+    verify_downloaded_installer(&progress).await.unwrap();
+
+    let mut untrusted = progress.clone();
+    untrusted.verified_sha256 = None;
+    assert!(verify_downloaded_installer(&untrusted).await.is_err());
+    for bad in [
+        UpdateDownloadProgress {
+            state: UpdateDownloadState::Cancelled,
+            ..progress.clone()
+        },
+        UpdateDownloadProgress {
+            total_bytes: 2048,
+            ..progress.clone()
+        },
+        UpdateDownloadProgress {
+            asset_name: "another.apk".into(),
+            ..progress.clone()
+        },
+        UpdateDownloadProgress {
+            computed_sha256: None,
+            ..progress.clone()
+        },
+    ] {
+        assert!(verify_downloaded_installer(&bad).await.is_err());
+    }
+
+    let path = temp.0.join(&asset.name);
+    payload[200] ^= 1;
+    std::fs::write(&path, &payload).unwrap();
+    assert!(verify_downloaded_installer(&progress).await.is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(verify_downloaded_installer(&progress).await.is_err());
+
+    #[cfg(unix)]
+    {
+        payload[200] ^= 1;
+        let target = temp.0.join("outside.apk");
+        std::fs::write(&target, payload).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+        assert!(verify_downloaded_installer(&progress).await.is_err());
+    }
+    assert_eq!(origin.hit_count(), 1);
 }

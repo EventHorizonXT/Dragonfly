@@ -482,8 +482,7 @@ pub fn extract_season_and_episode(name: &str) -> (Option<u32>, Option<u32>) {
                 && s_num > 0
             {
                 let mut k = j;
-                while k < bytes.len()
-                    && (bytes[k] == b' ' || bytes[k] == b'-' || bytes[k] == b'_')
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'-' || bytes[k] == b'_')
                 {
                     k += 1;
                 }
@@ -529,7 +528,9 @@ pub fn extract_season_and_episode(name: &str) -> (Option<u32>, Option<u32>) {
                 if season.is_none() {
                     season = Some(num);
                 }
-            } else if suffix.starts_with('集') || suffix.starts_with('话') || suffix.starts_with('期')
+            } else if suffix.starts_with('集')
+                || suffix.starts_with('话')
+                || suffix.starts_with('期')
             {
                 if episode.is_none() {
                     episode = Some(num);
@@ -983,7 +984,10 @@ pub fn media_poster_card(
             Motion::EASE_OUT_STRONG.3,
         )
         .hover(|s| s.scale(if reduce_motion() { 1.0 } else { 1.018 }))
-        .active(|s| s.scale(if reduce_motion() { 1.0 } else { 0.97 }).opacity(0.88))
+        .active(|s| {
+            s.scale(if reduce_motion() { 1.0 } else { 0.97 })
+                .opacity(0.88)
+        })
         .on_key_down(move |ev: &KeyEvent| {
             if matches!(ev.key.as_str(), "Enter" | " " | "Space") {
                 on_open_key(on_open_key_sk.clone(), on_open_key_vid.clone());

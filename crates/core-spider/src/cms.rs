@@ -376,12 +376,10 @@ impl CmsSpider {
         // object `{"error":{"message":"..."}}`, array, bool `true`, or numeric error values!)
         if let Some(ref binding) = self.bridge_binding {
             if binding.require_live_slot {
-                let val: serde_json::Value =
-                    serde_json::from_str(extract_json_slice(&decoded)).map_err(|_| {
-                        AppError::Spider {
-                            site_key: self.site.key.clone(),
-                            message: "安卓爬虫桥返回了非 JSON 内容，请确认节点地址指向 /t4".into(),
-                        }
+                let val: serde_json::Value = serde_json::from_str(extract_json_slice(&decoded))
+                    .map_err(|_| AppError::Spider {
+                        site_key: self.site.key.clone(),
+                        message: "安卓爬虫桥返回了非 JSON 内容，请确认节点地址指向 /t4".into(),
                     })?;
                 if let Some(err_val) = val.get("error") {
                     let err_msg_opt: Option<String> = match err_val {
@@ -400,13 +398,17 @@ impl CmsSpider {
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(ToOwned::to_owned);
-                            Some(extracted.unwrap_or_else(|| "安卓爬虫节点返回异常状态".to_string()))
+                            Some(
+                                extracted.unwrap_or_else(|| "安卓爬虫节点返回异常状态".to_string()),
+                            )
                         }
                         serde_json::Value::Array(arr) if arr.is_empty() => None,
                         _ => Some("安卓爬虫节点返回异常状态".to_string()),
                     };
                     if let Some(err_str) = err_msg_opt {
-                        let guidance = if err_str.contains("订阅仓") || err_str.contains("未找到站点") {
+                        let guidance = if err_str.contains("订阅仓")
+                            || err_str.contains("未找到站点")
+                        {
                             format!("{err_str}（请先在安卓端激活对应订阅仓或选择已同步的站点）")
                         } else {
                             format!("安卓爬虫节点返回错误：{err_str}")
@@ -485,9 +487,9 @@ impl CmsSpider {
         for &key in required_any_keys {
             if let Some(field) = obj.get(key) {
                 let valid = match key {
-                    "class" => field
-                        .as_array()
-                        .is_some_and(|a| a.is_empty() || a.iter().any(Self::is_valid_t4_class_entry)),
+                    "class" => field.as_array().is_some_and(|a| {
+                        a.is_empty() || a.iter().any(Self::is_valid_t4_class_entry)
+                    }),
                     "list" => field
                         .as_array()
                         .is_some_and(|a| a.is_empty() || a.iter().any(Self::is_valid_t4_vod_entry)),
@@ -623,7 +625,12 @@ impl SpiderEngine for CmsSpider {
                 // TVBox T4 servers accept bare URL or `?ac=list`
                 let body = match self.fetch_text(&[]).await {
                     Ok(b) if !b.trim().is_empty() => b,
-                    Err(e) if self.bridge_binding.as_ref().is_some_and(|b| b.require_live_slot) => {
+                    Err(e)
+                        if self
+                            .bridge_binding
+                            .as_ref()
+                            .is_some_and(|b| b.require_live_slot) =>
+                    {
                         return Err(e);
                     }
                     _ => self.fetch_text(&[("ac", "list".to_string())]).await?,
@@ -774,7 +781,10 @@ impl SpiderEngine for CmsSpider {
         // For TVBox T4 servers, ALWAYS call `?play=...&flag=...` first so signed URLs,
         // per-stream headers, multi-quality arrays, and subtitles are returned cleanly.
         if self.format == CmsFormat::TvBoxT4 {
-            let is_live_bridge = self.bridge_binding.as_ref().is_some_and(|b| b.require_live_slot);
+            let is_live_bridge = self
+                .bridge_binding
+                .as_ref()
+                .is_some_and(|b| b.require_live_slot);
             match self
                 .fetch_text(&[("play", trimmed.to_string()), ("flag", flag.to_string())])
                 .await
@@ -1626,7 +1636,9 @@ mod tests {
                 let _ = sock.read(&mut buf).await;
                 foreign_flag.store(true, Ordering::Release);
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             }
         });
@@ -1670,7 +1682,10 @@ mod tests {
         let _ = bridge_srv.await;
         let _ = foreign_srv.await;
 
-        assert!(res.is_err(), "cross-origin 302 redirect carrying X-Bridge-Pin must fail");
+        assert!(
+            res.is_err(),
+            "cross-origin 302 redirect carrying X-Bridge-Pin must fail"
+        );
         assert!(
             !foreign_hit.load(Ordering::Acquire),
             "foreign redirect target must NEVER receive a request carrying X-Bridge-Pin"
@@ -1678,7 +1693,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r6_hig_02_and_r4_hig_08_bridge_ignores_hosts_override_disables_insecure_tls_and_fences_disconnect() {
+    async fn r6_hig_02_and_r4_hig_08_bridge_ignores_hosts_override_disables_insecure_tls_and_fences_disconnect(
+    ) {
         let _guard = crate::test_bridge_lock().lock().await;
         // 1. Register a repo host override attempting to hijack `bridge-node.local` -> `127.0.0.1`
         core_model::hosts::set_host_overrides(&["bridge-node.local=10.255.255.1".to_string()]);
@@ -1765,7 +1781,10 @@ mod tests {
         crate::set_remote_jar_bridge(None, None);
         let err = bridged.home().await;
         let _ = srv.await;
-        assert!(err.is_err(), "R4-HIG-08: disconnected bridged spider must abort before sending");
+        assert!(
+            err.is_err(),
+            "R4-HIG-08: disconnected bridged spider must abort before sending"
+        );
         assert!(
             !hit_after_disconnect.load(Ordering::Acquire),
             "R4-HIG-08: disconnected bridged spider must NEVER touch network"
@@ -1784,9 +1803,15 @@ mod tests {
                 // 1st: HTTP 200 HTML page -> NOT T4 JSON
                 ("text/html", "<html><body>Not a T4 bridge</body></html>"),
                 // 2nd: HTTP 200 Android bridge string error -> MUST fail & NOT verify!
-                ("application/json", r#"{"error":"Android 节点尚未激活订阅仓"}"#),
+                (
+                    "application/json",
+                    r#"{"error":"Android 节点尚未激活订阅仓"}"#,
+                ),
                 // 3rd: HTTP 200 object error alongside empty list (`{"error":{"message":"未就绪"},"list":[]}`) -> MUST fail & NOT verify!
-                ("application/json", r#"{"error":{"message":"未就绪"},"list":[]}"#),
+                (
+                    "application/json",
+                    r#"{"error":{"message":"未就绪"},"list":[]}"#,
+                ),
                 // 4th: HTTP 200 wrong field type (`{"list":"不可用"}`) -> MUST fail & NOT verify!
                 ("application/json", r#"{"list":"不可用"}"#),
                 // 5th: HTTP 200 all-null list (`{"list":[null]}`) -> MUST fail & NOT verify!
@@ -1881,7 +1906,11 @@ mod tests {
         );
 
         // 3. 200 {"error":{"message":"未就绪"},"list":[]} -> object error MUST reject & stay unverified!
-        let err_obj = bridged_gen1.search("test", 1).await.unwrap_err().to_string();
+        let err_obj = bridged_gen1
+            .search("test", 1)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err_obj.contains("未就绪"),
             "R7-HIG-04: object-shaped error must be extracted and rejected: {err_obj}"
@@ -1911,7 +1940,10 @@ mod tests {
 
         // 7. 200 category returning class-only without list -> MUST reject & stay unverified!
         assert!(
-            bridged_gen1.category("1", 1, &HashMap::new()).await.is_err(),
+            bridged_gen1
+                .category("1", 1, &HashMap::new())
+                .await
+                .is_err(),
             "R7-HIG-04: category response lacking list must NOT verify bridge"
         );
         assert!(!crate::is_active_bridge_verified());

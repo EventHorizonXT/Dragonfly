@@ -224,7 +224,9 @@ pub fn tv_library_has_load_more(store: AppStore, route: &Route) -> bool {
 /// Returns ordered stable header actions for History / Favorites (R2-HIG-15, R8-HIG-06).
 pub fn tv_library_header_actions(store: AppStore, route: &Route) -> Vec<TvLibraryHeaderAction> {
     let has_unsaved = *route == Route::History
-        && !store.pending_unsaved_histories.with_untracked(Vec::is_empty);
+        && !store
+            .pending_unsaved_histories
+            .with_untracked(Vec::is_empty);
     let has_error = match route {
         Route::Favorites => store.favorites_load_error.with_untracked(Option::is_some),
         Route::History => store.history_load_error.with_untracked(Option::is_some),
@@ -820,7 +822,11 @@ impl TvFocus {
         };
         let media_id = self
             .focused_media_id
-            .with_untracked(|m| m.as_ref().filter(|(z, _)| *z == cur).map(|(_, id)| id.clone()))
+            .with_untracked(|m| {
+                m.as_ref()
+                    .filter(|(z, _)| *z == cur)
+                    .map(|(_, id)| id.clone())
+            })
             .or_else(|| self.media_id_at_zone(store, &prev_route, cur, idx));
         self.route_memory.update(|mem| {
             if let Some(entry) = mem.iter_mut().find(|(k, _, _, _)| k == route_key) {
@@ -1113,7 +1119,9 @@ impl TvFocus {
             }
         }
 
-        if cur.is_modal() || !cur.belongs_to_route(&route) || !self.is_zone_viable(store, &route, cur)
+        if cur.is_modal()
+            || !cur.belongs_to_route(&route)
+            || !self.is_zone_viable(store, &route, cur)
         {
             self.restore_route_focus_or_default(store, &route);
             return;
@@ -1243,12 +1251,8 @@ impl TvFocus {
         if let Some(prev) = popped
             && self.is_zone_viable(store, &route, prev)
         {
-            let clamped = self.clamp_index_for_zone(
-                store,
-                &route,
-                prev,
-                self.index_for_untracked(prev),
-            );
+            let clamped =
+                self.clamp_index_for_zone(store, &route, prev, self.index_for_untracked(prev));
             self.set_index_for(prev, clamped);
             self.set_zone(store, prev);
         } else {
@@ -1256,11 +1260,7 @@ impl TvFocus {
         }
     }
 
-    fn resolve_safe_push_action(
-        &self,
-        store: AppStore,
-        actions: &[TvPushAction],
-    ) -> TvPushAction {
+    fn resolve_safe_push_action(&self, store: AppStore, actions: &[TvPushAction]) -> TvPushAction {
         if store.tv_lan_push_error.with_untracked(Option::is_some)
             && actions.contains(&TvPushAction::RetryStart)
         {
@@ -1403,7 +1403,9 @@ impl TvFocus {
     pub fn close_repo_modal_preserving_draft(&self, store: AppStore) {
         let _ = self.exit_repo_text_edit(store);
         let has_draft = store.editing_repo_id.with_untracked(Option::is_some)
-            || !store.repo_input_name.with_untracked(|s| s.trim().is_empty())
+            || !store
+                .repo_input_name
+                .with_untracked(|s| s.trim().is_empty())
             || !store.repo_input_url.with_untracked(|s| s.trim().is_empty());
         store.repo_modal_open.set(false);
         if has_draft {

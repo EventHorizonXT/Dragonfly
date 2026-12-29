@@ -133,21 +133,15 @@ fn extract_best_subtitle_from_zip_checked(zip: &[u8]) -> Result<Option<Vec<u8>>,
             break;
         }
         let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
-        let comp_size = u32::from_le_bytes([
-            zip[pos + 20],
-            zip[pos + 21],
-            zip[pos + 22],
-            zip[pos + 23],
-        ]) as usize;
+        let comp_size =
+            u32::from_le_bytes([zip[pos + 20], zip[pos + 21], zip[pos + 22], zip[pos + 23]])
+                as usize;
         let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
-        let local_off = u32::from_le_bytes([
-            zip[pos + 42],
-            zip[pos + 43],
-            zip[pos + 44],
-            zip[pos + 45],
-        ]) as usize;
+        let local_off =
+            u32::from_le_bytes([zip[pos + 42], zip[pos + 43], zip[pos + 44], zip[pos + 45]])
+                as usize;
         let name_end = pos + 46 + name_len;
         if name_end > cd_end {
             break;
@@ -282,8 +276,8 @@ async fn read_http_bytes_bounded(
 }
 
 fn read_local_subtitle_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| AppError::Storage(format!("读取本地字幕失败: {e}")))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| AppError::Storage(format!("读取本地字幕失败: {e}")))?;
     if meta.len() > max_bytes as u64 {
         return Err(AppError::ConfigParse(format!(
             "本地字幕文件超过 {} MiB 安全上限",
@@ -311,43 +305,123 @@ pub async fn fetch_subtitle_text(
     url_or_path: &str,
     headers: &HashMap<String, String>,
 ) -> Result<String, AppError> {
+    fetch_subtitle_text_with_origin(url_or_path, headers, None).await
+}
+
+/// Loads a subtitle while carrying stream headers only when the subtitle URL has the same
+/// HTTP origin as the stream that supplied them. This is required for WebDAV Basic auth and
+/// cookies because a subtitle URL is independently supplied by a remote directory listing.
+pub async fn fetch_subtitle_text_with_origin(
+    url_or_path: &str,
+    headers: &HashMap<String, String>,
+    stream_url: Option<&str>,
+) -> Result<String, AppError> {
     let trimmed = url_or_path.trim();
     if trimmed.is_empty() {
         return Err(AppError::ConfigParse("字幕地址为空".to_string()));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .danger_accept_invalid_certs(true)
-            .build()
-            .map_err(|e| AppError::Network(e.to_string()))?;
-        let mut req = client.get(trimmed);
-        let mut has_ua = false;
+        let target = url::Url::parse(trimmed)
+            .map_err(|e| AppError::ConfigParse(format!("字幕地址无效: {e}")))?;
+        let source = stream_url.and_then(|raw| url::Url::parse(raw.trim()).ok());
+        let same_origin = source
+            .as_ref()
+            .is_some_and(|source| source.origin() == target.origin());
+        let mut filtered_headers = HashMap::new();
         for (k, v) in headers {
             let key = k.trim();
-            if !key.is_empty() && !v.trim().is_empty() {
-                // R5-HIG-01: Never leak bridge credentials to subtitle hosts
-                if key.eq_ignore_ascii_case("x-bridge-pin") {
-                    continue;
+            let value = v.trim();
+            if key.is_empty() || value.is_empty() || key.eq_ignore_ascii_case("x-bridge-pin") {
+                continue;
+            }
+            // When no stream origin was supplied, retain only ordinary presentation headers.
+            // When the origin differs, retain User-Agent only. Authorization, cookies,
+            // Referer, Origin and provider-specific X-* headers never cross origins.
+            let sensitive = is_subtitle_credential_header(key);
+            if (sensitive || stream_url.is_some())
+                && !same_origin
+                && !key.eq_ignore_ascii_case("user-agent")
+            {
+                continue;
+            }
+            filtered_headers.insert(key.to_string(), value.to_string());
+        }
+        let has_credentials = filtered_headers
+            .keys()
+            .any(|key| is_subtitle_credential_header(key));
+        let allowed_origin = target.origin();
+        let redirect_policy = if has_credentials {
+            reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many subtitle redirects")
+                } else if attempt.url().origin() == allowed_origin {
+                    attempt.follow()
+                } else {
+                    attempt.error("blocked cross-origin subtitle redirect")
                 }
-                if key.eq_ignore_ascii_case("user-agent") {
-                    has_ua = true;
-                }
-                req = req.header(key, v.trim());
+            })
+        } else {
+            reqwest::redirect::Policy::limited(10)
+        };
+        let secure_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(redirect_policy)
+            .build()
+            .map_err(|e| AppError::Network(format!("字幕 HTTP 客户端初始化失败: {e}")))?;
+        let insecure_client = if has_credentials || !target.username().is_empty() {
+            None
+        } else {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .danger_accept_invalid_certs(true)
+                .build()
+                .ok()
+        };
+        let build_request = |client: &reqwest::Client| {
+            let mut req = client.get(target.clone());
+            for (key, value) in &filtered_headers {
+                req = req.header(key, value);
+            }
+            req
+        };
+        let mut has_ua = false;
+        for key in filtered_headers.keys() {
+            if key.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+                break;
             }
         }
-        if !has_ua {
-            let ua = if trimmed.contains("opensubtitles.org") {
-                OPENSUBTITLES_UA
-            } else {
-                BROWSER_UA
-            };
-            req = req.header("User-Agent", ua);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AppError::Network(e.to_string()))?;
+        let request_with_ua = |client: &reqwest::Client| {
+            let mut req = build_request(client);
+            if !has_ua {
+                let ua = if trimmed.contains("opensubtitles.org") {
+                    OPENSUBTITLES_UA
+                } else {
+                    BROWSER_UA
+                };
+                req = req.header("User-Agent", ua);
+            }
+            req
+        };
+        let resp = match request_with_ua(&secure_client).send().await {
+            Ok(resp) => resp,
+            Err(err) if insecure_client.is_some() && is_subtitle_tls_error(&err) => {
+                let insecure = insecure_client.as_ref().expect("checked above");
+                let request = request_with_ua(insecure)
+                    .build()
+                    .map_err(|e| AppError::Network(format!("字幕请求构造失败: {e}")))?;
+                insecure.execute(request).await.map_err(|e| {
+                    AppError::Network(format!("字幕下载请求失败 [{}]", subtitle_error_kind(&e)))
+                })?
+            }
+            Err(err) => {
+                return Err(AppError::Network(format!(
+                    "字幕下载请求失败 [{}]",
+                    subtitle_error_kind(&err)
+                )));
+            }
+        };
         if !resp.status().is_success() {
             return Err(AppError::Network(format!(
                 "字幕下载失败（HTTP {}）",
@@ -371,6 +445,46 @@ pub async fn fetch_subtitle_text(
             .await
             .map_err(|e| AppError::Storage(format!("字幕读取任务中止: {e}")))??;
     decode_subtitle_bytes_checked(&bytes)
+}
+
+fn is_subtitle_credential_header(key: &str) -> bool {
+    key.eq_ignore_ascii_case("authorization")
+        || key.eq_ignore_ascii_case("proxy-authorization")
+        || key.eq_ignore_ascii_case("cookie")
+        || key.eq_ignore_ascii_case("referer")
+        || key.eq_ignore_ascii_case("origin")
+        || key.to_ascii_lowercase().starts_with("x-auth-")
+        || key.to_ascii_lowercase().contains("token")
+        || key.to_ascii_lowercase().contains("cookie")
+}
+
+fn is_subtitle_tls_error(err: &reqwest::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        let message = source.to_string().to_ascii_lowercase();
+        if ["tls", "ssl", "certificate", "handshake", "unknown issuer"]
+            .iter()
+            .any(|needle| message.contains(needle))
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+fn subtitle_error_kind(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "timeout"
+    } else if is_subtitle_tls_error(err) {
+        "tls"
+    } else if err.is_connect() {
+        "connection"
+    } else if err.is_body() {
+        "body"
+    } else {
+        "request"
+    }
 }
 
 /// Parses SRT, WebVTT, or ASS/SSA subtitle text into time-sorted cues.
@@ -707,8 +821,8 @@ async fn search_opensubtitles(
             resp.status().as_u16()
         )));
     }
-    let raw = read_http_bytes_bounded(resp, MAX_ONLINE_SEARCH_BODY_BYTES, "OpenSubtitles 响应")
-        .await?;
+    let raw =
+        read_http_bytes_bounded(resp, MAX_ONLINE_SEARCH_BODY_BYTES, "OpenSubtitles 响应").await?;
     let text = String::from_utf8_lossy(&raw);
     parse_opensubtitles_json_strict(&text)
 }
@@ -909,8 +1023,9 @@ static SUBCAT_TR_RE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| compile_cached_regex(r"(?is)<tr\b[^>]*>(.*?)</tr>"));
 static SUBCAT_TD_RE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| compile_cached_regex(r"(?is)<td\b[^>]*>(.*?)</td>"));
-static SUBCAT_ROW_RE: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| compile_cached_regex(r#"href="(subs/[^"]+\.html)"[^>]*>([^<]+)</a>"#));
+static SUBCAT_ROW_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    compile_cached_regex(r#"href="(subs/[^"]+\.html)"[^>]*>([^<]+)</a>"#)
+});
 
 /// Strips `<script>...</script>` and `<style>...</style>` blocks before scanning page prose so
 /// third-party CDN URLs (e.g. `cdnjs.cloudflare.com`) never trigger false challenge rejections (R5-03).
@@ -923,7 +1038,8 @@ fn is_html_whitespace(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+            '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
         )
 }
 
@@ -1360,11 +1476,8 @@ pub fn parse_subtitlecat_search_html_strict_for_query(
 
         // M11 + R5-03: Before accepting an empty `sub-table`, verify no standalone error status
         // prose appears outside the table (block-aware & source-whitespace-normalized).
-        let cleaned_outside_low = clean_html_blocks_for_error_scan(
-            &outside_table,
-            true,
-            effective_query_low.as_deref(),
-        );
+        let cleaned_outside_low =
+            clean_html_blocks_for_error_scan(&outside_table, true, effective_query_low.as_deref());
         if contains_error_status_phrase(&cleaned_outside_low) {
             return Err(AppError::ConfigParse(
                 "SubtitleCat 返回错误或服务不可用页面".into(),
@@ -1871,25 +1984,19 @@ mod tests {
             parse_subtitlecat_search_html_strict("SubtitleCat search temporarily unavailable")
                 .is_err()
         );
-        assert!(
-            parse_subtitlecat_search_html_strict(
-                "<!DOCTYPE html><html><body><h1>SubtitleCat</h1><p>Just a moment...</p></body></html>"
-            )
-            .is_err()
-        );
+        assert!(parse_subtitlecat_search_html_strict(
+            "<!DOCTYPE html><html><body><h1>SubtitleCat</h1><p>Just a moment...</p></body></html>"
+        )
+        .is_err());
         // M11 Round 4 tricky fixtures: error page containing a stray subs link, and branded generic 503 table
-        assert!(
-            parse_subtitlecat_search_html_strict(
-                r#"<html>SubtitleCat access denied <a href="subs/old.html">Popular</a></html>"#
-            )
-            .is_err()
-        );
-        assert!(
-            parse_subtitlecat_search_html_strict(
-                r#"<html><body>SubtitleCat <table><tr><td>503</td></tr></table></body></html>"#
-            )
-            .is_err()
-        );
+        assert!(parse_subtitlecat_search_html_strict(
+            r#"<html>SubtitleCat access denied <a href="subs/old.html">Popular</a></html>"#
+        )
+        .is_err());
+        assert!(parse_subtitlecat_search_html_strict(
+            r#"<html><body>SubtitleCat <table><tr><td>503</td></tr></table></body></html>"#
+        )
+        .is_err());
         // M11 Round 5 tricky fixtures: search input + stray link outside sub-table, stray link in thead,
         // and branded maintenance sub-table (even with external "0 results" prose)
         assert!(
@@ -2033,19 +2140,15 @@ mod tests {
             let wrapped_valid_page = format!(
                 r#"<!DOCTYPE html><html><head><title>Search results for Access Denied (2015) - SubtitleCat</title></head><body><form action="index.php"><input name="search" value="Access Denied (2015)"></form><p>0 results for{sep}"Access Denied (2015)"</p></body></html>"#
             );
-            assert!(
-                parse_subtitlecat_search_html_strict(&wrapped_valid_page)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(parse_subtitlecat_search_html_strict(&wrapped_valid_page)
+                .unwrap()
+                .is_empty());
             let wrapped_valid_cell = format!(
                 r#"<!DOCTYPE html><html><body><table class="sub-table"><tbody><tr><td>0 results for{sep}"Access Denied (2015)"</td></tr></tbody></table></body></html>"#
             );
-            assert!(
-                parse_subtitlecat_search_html_strict(&wrapped_valid_cell)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(parse_subtitlecat_search_html_strict(&wrapped_valid_cell)
+                .unwrap()
+                .is_empty());
         }
         // M11 Round 10 & Round 11 full matrix: EVERY recognized outage phrase MUST reject in
         // paragraphs, status cells (`<br>{phrase}`), AND standalone headings (`title`, `h1`-`h3`),
@@ -2157,30 +2260,25 @@ mod tests {
             let branded_hit_html = format!(
                 r#"<!DOCTYPE html><html><head><title>SubtitleCat - {phrase}</title></head><body><form action="index.php"><input name="search" value="{phrase}"></form><table class="sub-table"><tbody><tr><td><a href="subs/123/Hit.html">{phrase}</a></td></tr></tbody></table></body></html>"#
             );
-            let branded_hits = parse_subtitlecat_search_html_strict_for_query(
-                &branded_hit_html,
-                Some(phrase),
-            )
-            .unwrap();
+            let branded_hits =
+                parse_subtitlecat_search_html_strict_for_query(&branded_hit_html, Some(phrase))
+                    .unwrap();
             assert_eq!(branded_hits.len(), 1);
             assert_eq!(branded_hits[0].title, *phrase);
         }
         // Round 12 exact M11 + R5-03 regressions:
         // 1. `<h1>Search temporarily unavailable</h1>` MUST fail regardless of submitted query.
-        let search_temp_unavail =
-            r#"<h1>Search temporarily unavailable</h1><table class="sub-table"><tbody></tbody></table>"#;
+        let search_temp_unavail = r#"<h1>Search temporarily unavailable</h1><table class="sub-table"><tbody></tbody></table>"#;
         assert!(parse_subtitlecat_search_html_strict(search_temp_unavail).is_err());
         assert!(
             parse_subtitlecat_search_html_strict_for_query(search_temp_unavail, Some("Dune"))
                 .is_err()
         );
-        assert!(
-            parse_subtitlecat_search_html_strict_for_query(
-                search_temp_unavail,
-                Some("Temporarily unavailable"),
-            )
-            .is_err()
-        );
+        assert!(parse_subtitlecat_search_html_strict_for_query(
+            search_temp_unavail,
+            Some("Temporarily unavailable"),
+        )
+        .is_err());
         // 2. Existing one-hit fixture with `<title>SubtitleCat - Access Denied (2015)</title>`
         //    MUST retain its 1 hit (both 1-arg via `<input value>` and 2-arg with submitted query).
         let branded_access_denied_fixture = r#"<!DOCTYPE html><html><head><title>SubtitleCat - Access Denied (2015)</title><script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script></head><body><form action="index.php"><input name="search" value="Access Denied (2015)"></form><h2>Search results for "Access Denied (2015)"</h2><table class="table sub-table"><tbody><tr><td><a href="subs/123/Access-Denied.html">Access Denied (2015)</a></td><td>503</td></tr></tbody></table></body></html>"#;
@@ -2230,8 +2328,9 @@ mod tests {
         // Round 13 M11 + R5-03 + R13-01 regressions:
         // 1. HTML whitespace entities (`&nbsp;`, `&#160;`, `&#xA0;`, `&#x00a0;`, `&#32;`, `&ensp;`,
         //    raw UTF-8 `\u{00A0}`) and inline-tag split words (`<span>un</span>available`) MUST reject!
-        for ws in ["&nbsp;", "&NBSP;", "&#160;", "&#xA0;", "&#x00a0;", "&#32;", "&ensp;", "\u{00A0}"]
-        {
+        for ws in [
+            "&nbsp;", "&NBSP;", "&#160;", "&#xA0;", "&#x00a0;", "&#32;", "&ensp;", "\u{00A0}",
+        ] {
             let nbsp_heading = format!(
                 r#"<h1>Search temporarily{ws}unavailable</h1><table class="sub-table"><tbody></tbody></table>"#
             );
@@ -2303,9 +2402,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(
-            parse_subtitlecat_search_html_strict_for_query(&dense_err, Some("x")).is_err()
-        );
+        assert!(parse_subtitlecat_search_html_strict_for_query(&dense_err, Some("x")).is_err());
         // R9-01: Multiline 1,000-block response (with BOTH blank & non-blank query-echo blocks)
         // MUST compile zero additional regexes once warmed (for both 1-arg and 2-arg paths)!
         let mut multiline = String::from(
@@ -2315,11 +2412,9 @@ mod tests {
             multiline.push_str("\n<div>   </div>\n<p>Search results for \"Dune\"</p>\n");
         }
         multiline.push_str(r#"<table class="sub-table"><tbody></tbody></table></body></html>"#);
-        assert!(
-            parse_subtitlecat_search_html_strict(&multiline)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(parse_subtitlecat_search_html_strict(&multiline)
+            .unwrap()
+            .is_empty());
         assert!(
             parse_subtitlecat_search_html_strict_for_query(&multiline, Some("Dune"))
                 .unwrap()
@@ -2327,11 +2422,9 @@ mod tests {
         );
         let compilations_after_first =
             SUBCAT_REGEX_COMPILATIONS.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            parse_subtitlecat_search_html_strict(&multiline)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(parse_subtitlecat_search_html_strict(&multiline)
+            .unwrap()
+            .is_empty());
         assert!(
             parse_subtitlecat_search_html_strict_for_query(&multiline, Some("Dune"))
                 .unwrap()

@@ -8,6 +8,7 @@ pub mod media_art;
 pub mod player_overlay;
 pub mod player_panels;
 pub mod poster_card;
+pub mod privacy;
 pub mod update_modal;
 pub mod video_surface;
 
@@ -98,7 +99,13 @@ pub fn compute_qr_modal_layout(avail_w: f32, avail_h: f32, max_card_w: f32) -> Q
         let gap = if aw < 320.0 { 6.0 } else { 10.0 };
         let inner_h = (ah - card_pad * 2.0).max(32.0);
         // Reserve at least 48pt for close/controls column on narrow viewports so QR never clips right edge
-        let min_right_w = if aw < 240.0 { 44.0 } else if aw < 320.0 { 112.0 } else { 176.0 };
+        let min_right_w = if aw < 240.0 {
+            44.0
+        } else if aw < 320.0 {
+            112.0
+        } else {
+            176.0
+        };
         let max_qr_w = (card_w - card_pad * 2.0 - gap - min_right_w).max(36.0);
         let qr_box_size = inner_h.min(max_qr_w).min(168.0);
         let qr_quiet_pad = if qr_box_size >= 104.0 {

@@ -753,14 +753,10 @@ mod tests {
     async fn r5_hig_09_timeout_skips_late_execution_and_releases_one_shot_for_retry() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let keep_bg = Arc::new(AtomicBool::new(false));
-        let handle = start_lan_push_server_with_timeout(
-            tx,
-            keep_bg,
-            true,
-            Duration::from_millis(60),
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_lan_push_server_with_timeout(tx, keep_bg, true, Duration::from_millis(60))
+                .await
+                .unwrap();
         let port = handle.url.rsplit(':').next().unwrap().to_string();
         let addr = format!("127.0.0.1:{port}");
 
@@ -789,14 +785,10 @@ mod tests {
     async fn r6_hig_07_reject_racing_timeout_never_reports_200_and_releases_one_shot() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let keep_bg = Arc::new(AtomicBool::new(false));
-        let handle = start_lan_push_server_with_timeout(
-            tx,
-            keep_bg,
-            true,
-            Duration::from_millis(45),
-        )
-        .await
-        .unwrap();
+        let handle =
+            start_lan_push_server_with_timeout(tx, keep_bg, true, Duration::from_millis(45))
+                .await
+                .unwrap();
         let port = handle.url.rsplit(':').next().unwrap().to_string();
         let addr = format!("127.0.0.1:{port}");
 

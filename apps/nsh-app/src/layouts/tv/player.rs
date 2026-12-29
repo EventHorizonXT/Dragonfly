@@ -527,51 +527,54 @@ pub fn tv_player_view(store: AppStore, focus: TvFocus) -> impl IntoElement {
                         ),
                 )
                 // Vector-Icon FongMi Control Actions (HIG-74 + R3-HIG-08: stable action identity)
-                .child(view().flex_row().gap(px(10.0)).children(
-                    actions.into_iter().map(move |act| {
-                        let is_focused = move || focus.is_player_osd_action(act);
-                        let el_ref = tv_focus_ref(is_focused);
-                        let (tid, icon, label): (&'static str, TvIcon, String) = match act {
-                            TvPlayerOsdAction::TogglePlay => (
-                                "tv-player-toggle",
-                                if is_playing {
-                                    TvIcon::Pause
-                                } else {
-                                    TvIcon::Play
-                                },
-                                if is_playing { "暂停" } else { "播放" }.to_string(),
-                            ),
-                            TvPlayerOsdAction::PrevEp => {
-                                ("tv-player-prev-ep", TvIcon::SkipPrev, "上一集".to_string())
-                            }
-                            TvPlayerOsdAction::NextEp => {
-                                ("tv-player-next-ep", TvIcon::SkipNext, "下一集".to_string())
-                            }
-                            TvPlayerOsdAction::SwitchSource => (
-                                "tv-player-source",
-                                TvIcon::SwitchSource,
-                                "切换线路".to_string(),
-                            ),
-                            TvPlayerOsdAction::Rate => (
-                                "tv-player-rate",
-                                TvIcon::Sliders,
-                                format!("倍速 {rate_str}"),
-                            ),
-                            TvPlayerOsdAction::Subtitle => {
-                                ("tv-player-subtitle", TvIcon::Sparkles, sub_label.clone())
-                            }
-                            TvPlayerOsdAction::Danmaku => {
-                                ("tv-player-danmaku", TvIcon::Menu, dm_label.to_string())
-                            }
-                            TvPlayerOsdAction::Exit => {
-                                ("tv-player-exit", TvIcon::Back, "返回详情".to_string())
-                            }
-                        };
-                        osd_action_btn(tid, &el_ref, is_focused, icon, &label, move || {
-                            focus.activate_player_osd_action(store, act)
-                        })
-                    }),
-                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .children(actions.into_iter().map(move |act| {
+                            let is_focused = move || focus.is_player_osd_action(act);
+                            let el_ref = tv_focus_ref(is_focused);
+                            let (tid, icon, label): (&'static str, TvIcon, String) = match act {
+                                TvPlayerOsdAction::TogglePlay => (
+                                    "tv-player-toggle",
+                                    if is_playing {
+                                        TvIcon::Pause
+                                    } else {
+                                        TvIcon::Play
+                                    },
+                                    if is_playing { "暂停" } else { "播放" }.to_string(),
+                                ),
+                                TvPlayerOsdAction::PrevEp => {
+                                    ("tv-player-prev-ep", TvIcon::SkipPrev, "上一集".to_string())
+                                }
+                                TvPlayerOsdAction::NextEp => {
+                                    ("tv-player-next-ep", TvIcon::SkipNext, "下一集".to_string())
+                                }
+                                TvPlayerOsdAction::SwitchSource => (
+                                    "tv-player-source",
+                                    TvIcon::SwitchSource,
+                                    "切换线路".to_string(),
+                                ),
+                                TvPlayerOsdAction::Rate => (
+                                    "tv-player-rate",
+                                    TvIcon::Sliders,
+                                    format!("倍速 {rate_str}"),
+                                ),
+                                TvPlayerOsdAction::Subtitle => {
+                                    ("tv-player-subtitle", TvIcon::Sparkles, sub_label.clone())
+                                }
+                                TvPlayerOsdAction::Danmaku => {
+                                    ("tv-player-danmaku", TvIcon::Menu, dm_label.to_string())
+                                }
+                                TvPlayerOsdAction::Exit => {
+                                    ("tv-player-exit", TvIcon::Back, "返回详情".to_string())
+                                }
+                            };
+                            osd_action_btn(tid, &el_ref, is_focused, icon, &label, move || {
+                                focus.activate_player_osd_action(store, act)
+                            })
+                        })),
+                )
                 .into_element()
         }))
 }
@@ -596,7 +599,11 @@ fn effective_tv_top_bar_height(sh: f32, pad_y: f32, top_open: bool, measured_top
     if !top_open {
         return pad_y + 8.0;
     }
-    let floor = if sh < 360.0 { pad_y + 42.0 } else { pad_y + 62.0 };
+    let floor = if sh < 360.0 {
+        pad_y + 42.0
+    } else {
+        pad_y + 62.0
+    };
     measured_top_h.max(floor)
 }
 
@@ -612,7 +619,11 @@ fn effective_tv_bottom_bar_height(
         TvBottomBarKind::Mini => measured_h.max(pad_y + 34.0),
         // Includes top padding + timeline + gap + 52px button row + bottom overscan safe inset
         TvBottomBarKind::FullOsd => {
-            let floor = if sh < 360.0 { pad_y + 92.0 } else { pad_y + 114.0 };
+            let floor = if sh < 360.0 {
+                pad_y + 92.0
+            } else {
+                pad_y + 114.0
+            };
             measured_h.max(floor)
         }
     }
@@ -669,8 +680,8 @@ fn compute_tv_subtitle_layout_cues(
         let budget = (usable_band_h - pad_v * 2.0 - 4.0).max(11.0 * 1.42);
         font_px = (budget / (raw_lines * 1.42)).floor().clamp(11.0, base_font);
     }
-    let max_lines = (((usable_band_h - pad_v * 2.0 - 4.0) / (font_px * 1.42)).floor() as u32)
-        .max(1);
+    let max_lines =
+        (((usable_band_h - pad_v * 2.0 - 4.0) / (font_px * 1.42)).floor() as u32).max(1);
     let (rendered_text, paged_lines) =
         compose_paginated_subtitles(cues, max_lines as usize, avail_w, font_px);
     let box_h = (font_px * 1.42 * (paged_lines.max(1) as f32) + pad_v * 2.0 + 4.0)
@@ -861,7 +872,10 @@ mod tests {
         let (mut cw, mut ch) = (400.0, 600.0);
         for next_h in [121.0_f32, 120.0_f32, 119.0_f32] {
             (cw, ch) = apply_tv_stage_measurement(cw, ch, 400.0, next_h);
-            assert_eq!(ch, next_h, "stage measurement must accept positive height {next_h}");
+            assert_eq!(
+                ch, next_h,
+                "stage measurement must accept positive height {next_h}"
+            );
             assert!(
                 compute_tv_subtitle_layout_cues(
                     &start_cues,

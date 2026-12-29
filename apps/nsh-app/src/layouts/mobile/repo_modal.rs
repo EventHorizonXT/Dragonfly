@@ -699,11 +699,14 @@ fn mobile_lan_push_body(store: AppStore, inner_r: f32) -> impl IntoElement {
                                 };
                                 if copy_nonce.get_untracked() == tok {
                                     copy_label.set(msg);
-                                    set_timeout(std::time::Duration::from_millis(2600), move || {
-                                        if copy_nonce.get_untracked() == tok {
-                                            copy_label.set("复制地址".to_string());
-                                        }
-                                    });
+                                    set_timeout(
+                                        std::time::Duration::from_millis(2600),
+                                        move || {
+                                            if copy_nonce.get_untracked() == tok {
+                                                copy_label.set("复制地址".to_string());
+                                            }
+                                        },
+                                    );
                                 }
                             });
                         })

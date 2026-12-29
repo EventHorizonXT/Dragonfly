@@ -13,6 +13,8 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
 
 import dev.dragonfly.android.core.AppUpdater;
 
@@ -224,6 +226,9 @@ public class AppUpdaterTest {
         // R4-02 + R3-01 + H05 + R5-04: Rechecking the SAME release A preserves its verified Install action
         // across check-in-flight and A -> A resolution ONLY while the cached APK actually exists on disk!
         File cachedApkA = tempFolder.newFile("Dragonfly-TV-26.12.26-android-universal.apk");
+        try (RandomAccessFile cached = new RandomAccessFile(cachedApkA, "rw")) {
+            cached.setLength(info.asset.size);
+        }
         AppUpdater.UpdateProgressInfo completedAOnDisk = new AppUpdater.UpdateProgressInfo(
                 10L,
                 AppUpdater.STATE_COMPLETED,
@@ -300,13 +305,13 @@ public class AppUpdaterTest {
         JSONObject completedJson = new JSONObject(payload.toString());
         completedJson.put("state", "completed");
         completedJson.put("saved_path", "/data/cache/updates/Dragonfly.apk");
-        completedJson.put("computed_sha256", "abcdef1234567890abcdef1234567890");
-        completedJson.put("verified_sha256", "abcdef1234567890abcdef1234567890");
+        completedJson.put("computed_sha256", "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890");
+        completedJson.put("verified_sha256", "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890");
         AppUpdater.UpdateProgressInfo done = AppUpdater.UpdateProgressInfo.fromJson(completedJson);
         assertTrue(done.isTerminal());
         assertTrue(done.isSha256Verified());
-        assertEquals("abcdef1234567890abcdef1234567890", done.computedSha256);
-        assertEquals("abcdef1234567890abcdef1234567890", done.verifiedSha256);
+        assertEquals("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890", done.computedSha256);
+        assertEquals("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890", done.verifiedSha256);
         assertEquals("gh-proxy.com 超时 → 已通过 ghproxy.net 完成", done.buildFallbackSummary());
 
         // B02: Unverified digest (computed_sha256 present, verified_sha256 null) MUST NOT report verified!
@@ -381,6 +386,64 @@ public class AppUpdaterTest {
         assertFalse(AppUpdater.isTerminalState("verifying"));
         assertFalse(AppUpdater.isTerminalState("switching_route"));
         assertFalse(AppUpdater.isTerminalState(null));
+    }
+
+    @Test
+    public void installerRechecksCurrentBytesAfterPermissionAndColdStart() throws Exception {
+        File dir = tempFolder.newFolder("updates");
+        File apk = new File(dir, "Dragonfly-Mobile-v26.12.29-android.apk");
+        // Known SHA-256 vector ("abc") stands in for downloaded bytes in this JVM-only test.
+        String hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        Files.write(apk.toPath(), new byte[]{'a','b','c'});
+        JSONObject asset = new JSONObject().put("name", apk.getName()).put("size", 3).put("sha256", hash);
+        JSONObject release = new JSONObject().put("latest_tag", "v26.12.29").put("asset", asset);
+        AppUpdater.UpdateCheckInfo target = AppUpdater.UpdateCheckInfo.fromJson(release);
+        JSONObject raw = new JSONObject().put("state", "completed").put("asset_name", apk.getName())
+                .put("total_bytes", 3).put("downloaded_bytes", 3).put("saved_path", apk.getAbsolutePath())
+                .put("computed_sha256", hash).put("verified_sha256", hash);
+        AppUpdater.UpdateProgressInfo progress = AppUpdater.UpdateProgressInfo.fromJson(raw);
+        AppUpdater.PendingInstall install = AppUpdater.PendingInstall.forDownload(dir, target, progress);
+        assertNotNull(install);
+        assertEquals(apk.getCanonicalFile(), install.verifyFile(dir));
+        AppUpdater.PendingInstall restored = AppUpdater.PendingInstall.restore(install.serialize());
+        assertNotNull(restored);
+        assertTrue(restored.matches(target));
+        assertEquals(apk.getCanonicalFile(), restored.verifyFile(dir));
+        assertNull(AppUpdater.PendingInstall.restore(apk.getAbsolutePath()));
+        assertNull(AppUpdater.PendingInstall.restore(new JSONObject(install.serialize()).put("name", "../other.apk").toString()));
+        assertNull(AppUpdater.PendingInstall.restore(new JSONObject(install.serialize()).put("sha256", "").toString()));
+        assertNull(AppUpdater.PendingInstall.restore(new JSONObject(install.serialize()).put("size", 0).toString()));
+
+        release.put("latest_tag", "v26.12.30");
+        assertFalse(restored.matches(AppUpdater.UpdateCheckInfo.fromJson(release)));
+        release.put("latest_tag", "v26.12.29");
+        asset.put("sha256", "0" + hash.substring(1));
+        assertFalse(restored.matches(AppUpdater.UpdateCheckInfo.fromJson(release)));
+        assertNull(AppUpdater.PendingInstall.forDownload(dir, AppUpdater.UpdateCheckInfo.fromJson(release), progress));
+        raw.put("computed_sha256", "0" + hash.substring(1));
+        assertNull(AppUpdater.PendingInstall.forDownload(dir, target, AppUpdater.UpdateProgressInfo.fromJson(raw)));
+        raw.put("computed_sha256", JSONObject.NULL);
+        assertFalse(AppUpdater.UpdateProgressInfo.fromJson(raw).isSha256Verified());
+        raw.put("computed_sha256", hash.substring(0, 32)).put("verified_sha256", hash.substring(0, 32));
+        assertFalse(AppUpdater.UpdateProgressInfo.fromJson(raw).isSha256Verified());
+        raw.put("computed_sha256", "1234").put("verified_sha256", "1234");
+        assertFalse(AppUpdater.UpdateProgressInfo.fromJson(raw).isSha256Verified());
+
+        Files.write(apk.toPath(), new byte[]{'a','b','d'});
+        assertNull(install.verifyFile(dir)); // Same name and length, different contents.
+        assertNull(restored.verifyFile(dir));
+        Files.write(apk.toPath(), new byte[]{'a'});
+        assertFalse(AppUpdater.isVerifiedApkFileReady(progress));
+        assertNull(restored.verifyFile(dir));
+        Files.delete(apk.toPath());
+        assertNull(restored.verifyFile(dir));
+        File outside = tempFolder.newFile("outside.apk");
+        Files.write(outside.toPath(), new byte[]{'a','b','c'});
+        Files.createSymbolicLink(apk.toPath(), outside.toPath());
+        assertNull(restored.verifyFile(dir));
+        Files.delete(apk.toPath());
+        Files.write(apk.toPath(), new byte[]{'a','b','c'});
+        assertNotNull(AppUpdater.PendingInstall.forDownload(dir, target, progress).verifyFile(dir));
     }
 
     @Test

@@ -1037,7 +1037,10 @@ mod tests {
         let port = proxy.port();
         let mut headers = HashMap::new();
         headers.insert("User-Agent".to_string(), "VLC/3.0".to_string());
-        headers.insert("Referer".to_string(), "https://iptv.example.com/".to_string());
+        headers.insert(
+            "Referer".to_string(),
+            "https://iptv.example.com/".to_string(),
+        );
         headers.insert("Cookie".to_string(), "sid=abc".to_string());
 
         let proxy_calls = AtomicUsize::new(0);
@@ -1103,8 +1106,8 @@ mod tests {
                 "R10-HIG-01/R12-HIG-01/02: mpv must bypass proxy cleanly without panic for: {raw}"
             );
             // Direct LocalMediaProxy::register_stream defense-in-depth (excludes explicit non-self plain-HTTP ports like :19999)
-            let is_explicit_non_self_http = crate::proxy::parse_http_or_https_url(raw)
-                .is_some_and(|u| {
+            let is_explicit_non_self_http =
+                crate::proxy::parse_http_or_https_url(raw).is_some_and(|u| {
                     crate::proxy::is_loopback_url_host(&u)
                         && u.scheme() == "http"
                         && u.port().is_some()

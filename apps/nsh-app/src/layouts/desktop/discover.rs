@@ -367,10 +367,7 @@ fn hero_spotlight(store: AppStore, content_w: f32, is_dark: bool) -> impl IntoEl
                                         .cursor_pointer()
                                         .active(|s| s.opacity(0.86).scale(0.97))
                                         .on_press(move || {
-                                            store.quick_play_vod(
-                                                sk_play.clone(),
-                                                vid_play.clone(),
-                                            );
+                                            store.quick_play_vod(sk_play.clone(), vid_play.clone());
                                         })
                                         .child(app_icon(
                                             AppIcon::Shared(TvIcon::Play),

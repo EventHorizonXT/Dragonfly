@@ -750,13 +750,14 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "aes",
  "base64 0.22.1",
  "cbc",
  "chrono",
  "core-model",
+ "core-network",
  "encoding_rs",
  "flate2",
  "json5",
@@ -773,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "chrono",
  "core-config",
@@ -808,11 +809,12 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-live"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "base64 0.22.1",
  "chrono",
  "core-model",
+ "core-network",
  "encoding_rs",
  "flate2",
  "quick-xml",
@@ -825,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "core-model"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "serde",
  "serde_json",
@@ -833,8 +835,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-network"
+version = "26.12.29"
+dependencies = [
+ "core-model",
+ "reqwest",
+ "tokio",
+]
+
+[[package]]
 name = "core-player"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -855,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "core-spider"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "aes",
  "async-trait",
@@ -881,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
@@ -900,10 +911,11 @@ dependencies = [
 
 [[package]]
 name = "core-update"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "chrono",
  "core-model",
+ "core-network",
  "core-storage",
  "reqwest",
  "serde",
@@ -3448,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "omnibox-nsh"
-version = "26.12.28"
+version = "26.12.29"
 dependencies = [
  "chrono",
  "core-config",
@@ -3467,7 +3479,6 @@ dependencies = [
  "nsh-platform-windows",
  "nsh-testing",
  "qrcode",
- "serde_json",
  "tokio",
  "tracing",
 ]

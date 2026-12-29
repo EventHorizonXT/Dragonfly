@@ -50,16 +50,63 @@ fn destination_lock_for(final_path: &Path) -> Arc<AsyncMutex<()>> {
     )
 }
 
+/// Own the partial path until publication. A detached blocking writer keeps this guard
+/// even when the async consumer is aborted, and closes its file before unlinking it.
 struct ActivePartGuard {
     path: PathBuf,
+    published: bool,
 }
 
 impl ActivePartGuard {
-    fn register(path: PathBuf) -> Self {
+    fn publish(mut self, destination: &Path, verified: bool) -> std::io::Result<()> {
+        if verified {
+            atomic_replace(&self.path, destination)?;
+            self.published = true;
+        } else {
+            // Unverified direct downloads may only create a new file. Hard linking
+            // refuses an existing destination without a check-then-replace race.
+            std::fs::hard_link(&self.path, destination)?;
+        }
+        Ok(())
+    }
+
+    fn create(first: &Path) -> std::io::Result<(Self, File)> {
+        // Restarting the manager can reuse a task id. Never truncate an existing file,
+        // follow a symlink, or unlink another writer's staging file.
+        let id = first
+            .extension()
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or_default();
         let set = ACTIVE_PART_PATHS.get_or_init(|| StdMutex::new(HashSet::new()));
-        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(path.clone());
-        Self { path }
+        for offset in 0..32 {
+            let path = first.with_extension(id.wrapping_add(offset).to_string());
+            match File::create_new(&path) {
+                Ok(file) => {
+                    set.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(path.clone());
+                    return Ok((
+                        Self {
+                            path,
+                            published: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && path.symlink_metadata().is_ok_and(|m| m.is_file()) =>
+                {
+                    continue
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "No free update staging path",
+        ))
     }
 }
 
@@ -67,6 +114,9 @@ impl Drop for ActivePartGuard {
     fn drop(&mut self) {
         let set = ACTIVE_PART_PATHS.get_or_init(|| StdMutex::new(HashSet::new()));
         let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
         guard.remove(&self.path);
     }
 }
@@ -182,7 +232,6 @@ where
         }
         guard = dest_lock.lock() => guard,
     };
-    let _active_part_guard = ActivePartGuard::register(part_path.clone());
 
     let dest_dir_owned = dest_dir.to_path_buf();
     let safe_name_for_prep = safe_name.clone();
@@ -193,7 +242,7 @@ where
                 dest_dir_owned.display()
             ))
         })?;
-        cleanup_stale_part_files(&dest_dir_owned, &safe_name_for_prep, task_id);
+        cleanup_stale_part_files(&dest_dir_owned, &safe_name_for_prep);
         Ok(())
     })
     .await
@@ -231,34 +280,67 @@ where
         let cache_name = safe_name.clone();
         let expected_size = asset.size;
         let expected_hash = expected.clone();
+        let cancel = cancel_flag.clone();
         let cache_hit = tokio::task::spawn_blocking(move || {
-            verify_cached_file(&cache_path, &cache_name, expected_size, &expected_hash)
+            let verify = |path: &Path| {
+                verify_cached_file(path, &cache_name, expected_size, &expected_hash, &cancel)
+            };
+            if let Some(size) = verify(&cache_path) {
+                return Some((size, None));
+            }
+            // A crash can leave a complete file between sync_all and atomic_replace.
+            // Only accept an inactive regular file matching the currently trusted release.
+            let parent = cache_path.parent()?;
+            let prefix = format!("{cache_name}.part.");
+            let parts = std::fs::read_dir(parent)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|path| owned_part(path, &prefix) && !is_active_part_path(path))
+                .filter(|path| {
+                    path.symlink_metadata().is_ok_and(|meta| {
+                        meta.is_file() && (expected_size == 0 || meta.len() == expected_size)
+                    })
+                });
+            for path in parts.take(4) {
+                if let Some(size) = verify(&path) {
+                    return Some((size, Some(path)));
+                }
+            }
+            None
         })
         .await
         .ok()
         .flatten();
 
-        if let Some((file_size, verified_hash)) = cache_hit {
+        if let Some((file_size, recovered_part)) = cache_hit {
             let mut completed = progress.clone();
             completed.state = UpdateDownloadState::Completed;
             completed.downloaded_bytes = file_size;
             completed.total_bytes = file_size;
             completed.speed_bytes_per_sec = 0;
             completed.saved_path = Some(final_path.to_string_lossy().into_owned());
-            completed.computed_sha256 = Some(verified_hash.clone());
-            completed.verified_sha256 = Some(verified_hash);
+            completed.computed_sha256 = Some(expected.clone());
+            completed.verified_sha256 = Some(expected.clone());
             completed.cache_hit = true;
             completed.error = None;
-            completed.status_message = "安装包已就绪（已通过本地 SHA-256 校验）".to_string();
+            completed.status_message = if recovered_part.is_some() {
+                "已恢复中断的安装包并通过 SHA-256 校验".into()
+            } else {
+                "安装包已就绪（已通过本地 SHA-256 校验）".into()
+            };
 
             let committed = {
                 let mut gate = commit_gate.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(*gate, CommitGateState::Cancelled)
-                    || cancel_flag.load(Ordering::SeqCst)
+                if matches!(*gate, CommitGateState::Cancelled) || cancel_flag.load(Ordering::SeqCst)
                 {
                     *gate = CommitGateState::Cancelled;
                     false
                 } else {
+                    if let Some(path) = recovered_part {
+                        atomic_replace(&path, &final_path)
+                            .map_err(|err| AppError::Storage(format!("恢复安装包失败: {err}")))?;
+                    }
                     *gate = CommitGateState::Committed(Box::new(completed.clone()));
                     true
                 }
@@ -284,7 +366,6 @@ where
     let chain = selected_route.fallback_chain();
     for (idx, &route) in chain.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
-            remove_file_if_exists(&part_path).await;
             progress.state = UpdateDownloadState::Cancelled;
             progress.status_message = "已取消下载".to_string();
             on_progress(progress.clone());
@@ -350,9 +431,6 @@ where
                 return Ok(progress);
             }
             Err(failure) => {
-                // Always ensure partial file is cleaned up immediately on error or cancel.
-                remove_file_if_exists(&part_path).await;
-
                 if failure.kind == UpdateFailureKind::Cancelled {
                     progress.state = UpdateDownloadState::Cancelled;
                     progress.speed_bytes_per_sec = 0;
@@ -477,7 +555,7 @@ where
                     };
                     return Err(AttemptFailure {
                         kind,
-                        message: format!("连接/请求失败: {e}"),
+                        message: format!("连接/请求失败 [{}]", core_network::error_kind(&e)),
                     });
                 }
                 Err(_) => {
@@ -536,8 +614,8 @@ where
     // and the file handle is guaranteed closed before any rename/remove (critical on Windows).
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
     let writer_part_path = part_path.to_path_buf();
-    let writer_handle = tokio::task::spawn_blocking(move || -> Result<(u64, String), String> {
-        let file = File::create(&writer_part_path)
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (part, file) = ActivePartGuard::create(&writer_part_path)
             .map_err(|e| format!("无法创建临时文件 '{}': {e}", writer_part_path.display()))?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new();
@@ -557,12 +635,14 @@ where
         let inner = writer
             .into_inner()
             .map_err(|e| format!("关闭临时文件缓冲区失败: {}", e.error()))?;
-        let _ = inner.sync_all();
+        inner
+            .sync_all()
+            .map_err(|e| format!("同步临时文件失败: {e}"))?;
         drop(inner);
 
         let digest = hasher.finalize();
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Ok((written, hex))
+        Ok((written, hex, part))
     });
 
     let mut downloaded_bytes: u64 = 0;
@@ -591,7 +671,7 @@ where
             Ok(Err(e)) => {
                 break Err(AttemptFailure {
                     kind: UpdateFailureKind::Stalled,
-                    message: format!("下载流中断: {e}"),
+                    message: format!("下载流中断 [{}]", core_network::error_kind(&e)),
                 });
             }
             Err(_) => {
@@ -703,7 +783,7 @@ where
         return Err(err);
     }
 
-    let (written_bytes, actual_sha256) = match writer_outcome {
+    let (written_bytes, actual_sha256, part) = match writer_outcome {
         Ok(Ok(res)) => res,
         Ok(Err(io_msg)) => {
             return Err(AttemptFailure {
@@ -819,7 +899,10 @@ where
     completed_snapshot.cache_hit = false;
     completed_snapshot.error = None;
     completed_snapshot.status_message = if is_verified {
-        format!("下载完成并已通过 SHA-256 校验（线路：{}）", route.short_name())
+        format!(
+            "下载完成并已通过 SHA-256 校验（线路：{}）",
+            route.short_name()
+        )
     } else {
         format!(
             "下载完成（线路：{} · 缺少官方 SHA-256 清单，未执行校验）",
@@ -830,7 +913,6 @@ where
     // Atomic replacement serialized with cancellation via `commit_gate` (H03):
     // either cancellation wins (and `.part` is removed without touching `final_path`),
     // or atomic replacement commits and immediately stores `completed_snapshot` inside the gate.
-    let src = part_path.to_path_buf();
     let dst = final_path.to_path_buf();
     let gate_ref = Arc::clone(commit_gate);
     let cancel_ref = Arc::clone(cancel_flag);
@@ -839,10 +921,9 @@ where
         let mut gate = gate_ref.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*gate, CommitGateState::Cancelled) || cancel_ref.load(Ordering::SeqCst) {
             *gate = CommitGateState::Cancelled;
-            let _ = std::fs::remove_file(&src);
             return Ok(false);
         }
-        atomic_replace(&src, &dst)?;
+        part.publish(&dst, is_verified)?;
         *gate = CommitGateState::Committed(Box::new(snap_for_gate));
         Ok(true)
     })
@@ -894,13 +975,51 @@ async fn wait_cancelled(cancel_flag: &AtomicBool, cancel_notify: &Notify) {
     }
 }
 
+/// Re-check the installer immediately before a user-initiated OS handoff. Accept only
+/// the trusted in-memory progress snapshot produced by this downloader. This checks the
+/// current file contents without executing anything or trusting a local checksum file.
+pub async fn verify_downloaded_installer(
+    progress: &UpdateDownloadProgress,
+) -> Result<(), AppError> {
+    let invalid = || AppError::ConfigParse("安装包缺少完整的可信校验记录，请重新下载".into());
+    if progress.state != UpdateDownloadState::Completed
+        || progress.total_bytes == 0
+        || progress.total_bytes != progress.downloaded_bytes
+    {
+        return Err(invalid());
+    }
+    let name = validate_safe_asset_name(&progress.asset_name)?.to_owned();
+    let path = PathBuf::from(progress.saved_path.as_deref().ok_or_else(invalid)?);
+    if path.file_name().and_then(|file| file.to_str()) != Some(name.as_str()) {
+        return Err(invalid());
+    }
+    let expected = normalize_sha256_hex(progress.verified_sha256.as_deref().ok_or_else(invalid)?)?;
+    if !progress
+        .computed_sha256
+        .as_deref()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected))
+    {
+        return Err(invalid());
+    }
+
+    let size = progress.total_bytes;
+    tokio::task::spawn_blocking(move || {
+        verify_cached_file(&path, &name, size, &expected, &AtomicBool::new(false))
+            .map(|_| ())
+            .ok_or_else(|| AppError::Storage("安装包缺失或内容已变化，请重新下载".into()))
+    })
+    .await
+    .map_err(|_| AppError::Storage("安装包校验任务中断，请重试".into()))?
+}
+
 fn verify_cached_file(
     path: &Path,
     asset_name: &str,
     expected_size: u64,
     expected_sha256: &str,
-) -> Option<(u64, String)> {
-    let meta = std::fs::metadata(path).ok()?;
+    cancel: &AtomicBool,
+) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -916,6 +1035,9 @@ fn verify_cached_file(
     let mut total: u64 = 0;
 
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
@@ -938,7 +1060,7 @@ fn verify_cached_file(
     let digest = hasher.finalize();
     let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if actual_hex == expected_sha256 {
-        Some((file_len, actual_hex))
+        Some(file_len)
     } else {
         None
     }
@@ -947,28 +1069,15 @@ fn verify_cached_file(
 /// Cleans up ONLY owned, inactive, expired `<safe_asset_name>.part.<numeric_task_id>` files.
 /// Never touches unrelated files containing `.part.`, never deletes active writers, and never
 /// removes fresh sibling parts (H02).
-fn cleanup_stale_part_files(dest_dir: &Path, safe_asset_name: &str, current_task_id: u64) {
+fn cleanup_stale_part_files(dest_dir: &Path, safe_asset_name: &str) {
     let prefix = format!("{safe_asset_name}.part.");
-    let own_name = format!("{safe_asset_name}.part.{current_task_id}");
     let now = SystemTime::now();
     let Ok(entries) = std::fs::read_dir(dest_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if fname == own_name {
-            continue;
-        }
-        let Some(suffix) = fname.strip_prefix(&prefix) else {
-            continue;
-        };
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if is_active_part_path(&path) {
+        if !owned_part(&path, &prefix) || is_active_part_path(&path) {
             continue;
         }
         let is_expired = entry
@@ -986,14 +1095,11 @@ fn cleanup_stale_part_files(dest_dir: &Path, safe_asset_name: &str, current_task
     }
 }
 
-async fn remove_file_if_exists(path: &Path) {
-    let target = path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
-        }
-    })
-    .await;
+fn owned_part(path: &Path, prefix: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(prefix))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn atomic_replace(part_path: &Path, final_path: &Path) -> std::io::Result<()> {

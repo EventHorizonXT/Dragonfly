@@ -520,8 +520,7 @@ pub unsafe extern "C" fn omnibox_proxy_stream(
         // R10-HIG-01 + R12-HIG-01/02: Reject arbitrary non-HTTP/Unicode/malformed strings and
         // ALL loopback HTTP/HTTPS variants (any case, IPv4/IPv6/localhost, with or without port)
         // at the direct FFI boundary so no duplicate/self-proxy token is ever allocated!
-        if !core_player::is_http_or_https_url(trimmed)
-            || core_player::is_loopback_http_url(trimmed)
+        if !core_player::is_http_or_https_url(trimmed) || core_player::is_loopback_http_url(trimmed)
         {
             return Ok(trimmed.to_string());
         }

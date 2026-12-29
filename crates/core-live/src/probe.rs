@@ -1,14 +1,11 @@
 //! Concurrent IPTV stream availability & latency prober (`HEAD` with `Range` fallback).
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_model::ProbeResult;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST, RANGE, USER_AGENT};
 use reqwest::StatusCode;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::debug;
 
@@ -48,7 +45,7 @@ pub async fn probe_channels_with_headers(
     let build_client = |insecure: bool| {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(6))
+            .redirect(core_network::redirect_policy(6, !header_map.is_empty()))
             .user_agent(ua);
         if any_loopback {
             builder = builder.no_proxy();
@@ -61,7 +58,7 @@ pub async fn probe_channels_with_headers(
 
     let client = match build_client(false) {
         Ok(c) => c,
-        Err(e) => {
+        Err(_) => {
             return urls
                 .iter()
                 .map(|url| ProbeResult {
@@ -69,7 +66,7 @@ pub async fn probe_channels_with_headers(
                     reachable: false,
                     latency_ms: None,
                     status_code: None,
-                    error: Some(format!("HTTP client init error: {e}")),
+                    error: Some("HTTP client init error".into()),
                 })
                 .collect();
         }
@@ -109,34 +106,26 @@ async fn probe_channels_internal(
         return Vec::new();
     }
 
-    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    // Bound queued async tasks as well as active requests even for very large playlists.
+    // Dropping the caller's future drops the JoinSet and aborts the active probes.
+    let limit = concurrency.clamp(1, 64);
     let mut join_set = JoinSet::new();
-
+    let mut indexed_results = Vec::with_capacity(urls.len());
     for (idx, url) in urls.iter().cloned().enumerate() {
-        let sem = Arc::clone(&semaphore);
+        if join_set.len() >= limit {
+            if let Some(Ok(item)) = join_set.join_next().await {
+                indexed_results.push(item);
+            }
+        }
         let client = client.clone();
         let insecure = insecure_client.cloned();
         let headers = headers.clone();
-
         join_set.spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return (
-                    idx,
-                    ProbeResult {
-                        url,
-                        reachable: false,
-                        latency_ms: None,
-                        status_code: None,
-                        error: Some("Probe semaphore closed".into()),
-                    },
-                );
-            };
             let result = probe_single(&client, insecure.as_ref(), &headers, &url, timeout).await;
             (idx, result)
         });
     }
 
-    let mut indexed_results = Vec::with_capacity(urls.len());
     while let Some(joined) = join_set.join_next().await {
         if let Ok(item) = joined {
             indexed_results.push(item);
@@ -175,6 +164,8 @@ async fn probe_single(
         }
     }
 
+    let insecure_client = insecure_client
+        .filter(|_| req_headers.is_empty() && core_network::anonymous_url(&target_url));
     let started = Instant::now();
     let head_res = tokio::time::timeout(
         timeout,
@@ -183,10 +174,12 @@ async fn probe_single(
     .await;
 
     let head_res = match head_res {
-        Ok(Err(ref err)) if is_tls_error(err) && !is_loopback_url(&target_url) => {
+        Ok(Err(ref err))
+            if core_network::error_kind(err) == "tls" && !is_loopback_url(&target_url) =>
+        {
             if let Some(ic) = insecure_client {
                 tokio::time::timeout(
-                    timeout,
+                    timeout.saturating_sub(started.elapsed()),
                     ic.head(&target_url).headers(req_headers.clone()).send(),
                 )
                 .await
@@ -211,7 +204,7 @@ async fn probe_single(
                     };
                 }
                 let latency_ms = started.elapsed().as_millis() as u64;
-                debug!(target: "core_live", url = %original_url, latency_ms, "HEAD probe succeeded");
+                debug!(target: "core_live", latency_ms, "HEAD probe succeeded");
                 return ProbeResult {
                     url: original_url.to_string(),
                     reachable: true,
@@ -222,7 +215,7 @@ async fn probe_single(
             }
 
             // Fallback to Range GET when origin rejects HEAD (common on IPTV servers),
-            // giving Range GET a fresh timeout budget.
+            // sharing the per-URL timeout budget.
             if matches!(
                 status,
                 StatusCode::METHOD_NOT_ALLOWED
@@ -251,7 +244,8 @@ async fn probe_single(
             }
         }
         Ok(Err(err)) => {
-            // Some IPTV servers abruptly close HEAD connections; try Range GET with fresh timeout.
+            // Some IPTV servers abruptly close HEAD connections; use remaining time for Range GET.
+            let head_error = format_probe_error("HEAD request", &err);
             let fallback = probe_range_get(
                 client,
                 insecure_client,
@@ -265,12 +259,15 @@ async fn probe_single(
             if fallback.reachable {
                 return fallback;
             }
+            let fallback_error = fallback
+                .error
+                .unwrap_or_else(|| "Range GET fallback failed without a diagnostic".into());
             ProbeResult {
                 url: original_url.to_string(),
                 reachable: false,
                 latency_ms: None,
                 status_code: fallback.status_code,
-                error: Some(err.to_string()),
+                error: Some(format!("{head_error}; {fallback_error}")),
             }
         }
         Err(_) => ProbeResult {
@@ -278,7 +275,10 @@ async fn probe_single(
             reachable: false,
             latency_ms: None,
             status_code: None,
-            error: Some(format!("Timed out after {}ms", timeout.as_millis())),
+            error: Some(format!(
+                "HEAD request [timeout]: timed out after {}ms",
+                timeout.as_millis()
+            )),
         },
     }
 }
@@ -319,11 +319,21 @@ async fn probe_range_get(
         }
     };
 
-    let attempt = tokio::time::timeout(timeout, run_with(client.clone())).await;
+    let attempt = tokio::time::timeout(
+        timeout.saturating_sub(started.elapsed()),
+        run_with(client.clone()),
+    )
+    .await;
     let attempt = match attempt {
-        Ok(Err(ref err)) if is_tls_error(err) && !is_loopback_url(target_url) => {
+        Ok(Err(ref err))
+            if core_network::error_kind(err) == "tls" && !is_loopback_url(target_url) =>
+        {
             if let Some(ic) = insecure_client {
-                tokio::time::timeout(timeout, run_with(ic.clone())).await
+                tokio::time::timeout(
+                    timeout.saturating_sub(started.elapsed()),
+                    run_with(ic.clone()),
+                )
+                .await
             } else {
                 attempt
             }
@@ -343,7 +353,7 @@ async fn probe_range_get(
                 };
             }
             let latency_ms = started.elapsed().as_millis() as u64;
-            debug!(target: "core_live", url = %original_url, latency_ms, "Range GET probe succeeded");
+            debug!(target: "core_live", latency_ms, "Range GET probe succeeded");
             ProbeResult {
                 url: original_url.to_string(),
                 reachable: true,
@@ -364,16 +374,33 @@ async fn probe_range_get(
             reachable: false,
             latency_ms: None,
             status_code: None,
-            error: Some(err.to_string()),
+            error: Some(format_probe_error("Range GET request", &err)),
         },
         Err(_) => ProbeResult {
             url: original_url.to_string(),
             reachable: false,
             latency_ms: None,
             status_code: None,
-            error: Some("Timed out during Range GET".into()),
+            error: Some(format!(
+                "Range GET request [timeout]: timed out after {}ms",
+                timeout.as_millis()
+            )),
         },
     }
+}
+
+/// Stable FFI diagnostics. Raw transport causes can embed signed URLs and credentials.
+fn format_probe_error(stage: &str, err: &reqwest::Error) -> String {
+    let kind = core_network::error_kind(err);
+    let description = match kind {
+        "timeout" => "request timed out",
+        "tls" => "TLS handshake failed",
+        "dns" => "host resolution failed",
+        "connection" => "connection failed",
+        "body" => "response body failed",
+        _ => "request failed",
+    };
+    format!("{stage} [{kind}]: {description}")
 }
 
 fn build_header_map(headers: &HashMap<String, String>) -> HeaderMap {
@@ -413,22 +440,4 @@ fn looks_like_html_body(bytes: &[u8]) -> bool {
 fn is_loopback_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.contains("://127.0.0.1") || lower.contains("://localhost") || lower.contains("://[::1]")
-}
-
-fn is_tls_error(err: &reqwest::Error) -> bool {
-    let mut cur: Option<&(dyn Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        let msg = e.to_string().to_ascii_lowercase();
-        if msg.contains("tls")
-            || msg.contains("ssl")
-            || msg.contains("cert")
-            || msg.contains("handshake")
-            || msg.contains("unknown issuer")
-            || msg.contains("bad certificate")
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
 }

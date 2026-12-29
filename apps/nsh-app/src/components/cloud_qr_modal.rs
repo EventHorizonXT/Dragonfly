@@ -212,16 +212,24 @@ pub fn cloud_qr_login_modal(store: AppStore) -> impl IntoElement {
                                         nsh_core::element::ClipboardWrite::Written => {
                                             copy_feedback.set(Some("已复制"));
                                             store.show_toast("已复制扫码登录链接");
-                                            set_timeout(std::time::Duration::from_secs(2), move || {
-                                                copy_feedback.set(None);
-                                            });
+                                            set_timeout(
+                                                std::time::Duration::from_secs(2),
+                                                move || {
+                                                    copy_feedback.set(None);
+                                                },
+                                            );
                                         }
                                         nsh_core::element::ClipboardWrite::Requested => {
                                             copy_feedback.set(Some("已请求复制"));
-                                            store.show_toast("已请求复制链接，如未生效请改用其他设备扫码");
-                                            set_timeout(std::time::Duration::from_secs(3), move || {
-                                                copy_feedback.set(None);
-                                            });
+                                            store.show_toast(
+                                                "已请求复制链接，如未生效请改用其他设备扫码",
+                                            );
+                                            set_timeout(
+                                                std::time::Duration::from_secs(3),
+                                                move || {
+                                                    copy_feedback.set(None);
+                                                },
+                                            );
                                         }
                                         nsh_core::element::ClipboardWrite::Failed => {
                                             copy_feedback.set(Some("复制失败"));
@@ -292,17 +300,13 @@ pub fn cloud_qr_login_modal(store: AppStore) -> impl IntoElement {
                             .child(
                                 view()
                                     .flex_1()
-                                .min_h(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(14.0))
-                                .child(qr_box)
-                                .child(
-                                    scroll()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .max_h(px(body_h))
-                                        .child(
+                                    .min_h(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(14.0))
+                                    .child(qr_box)
+                                    .child(
+                                        scroll().flex_1().min_w(px(0.0)).max_h(px(body_h)).child(
                                             view()
                                                 .w_full()
                                                 .gap(px(8.0))
@@ -311,8 +315,8 @@ pub fn cloud_qr_login_modal(store: AppStore) -> impl IntoElement {
                                                 .child(hint_el)
                                                 .child(actions),
                                         ),
-                                ),
-                        );
+                                    ),
+                            );
                         apply_liquid_glass(inner, GlassKind::Modal, cfg).into_element()
                     }
                     QrModalMode::StandardVertical => {

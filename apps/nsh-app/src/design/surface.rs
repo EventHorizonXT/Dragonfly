@@ -100,7 +100,12 @@ pub fn glass_tint(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
 /// Computes the crisp rim border color for a glass element.
 pub fn glass_border(kind: GlassKind, cfg: GlassConfig) -> AdaptiveColor {
     if matches!(kind, GlassKind::MediaGlass) {
-        let rim = Hsla::from(Rgba::from(Color::rgba(0xff, 0xff, 0xff, if cfg.reduce_transparency { 0x48 } else { 0x3d })));
+        let rim = Hsla::from(Rgba::from(Color::rgba(
+            0xff,
+            0xff,
+            0xff,
+            if cfg.reduce_transparency { 0x48 } else { 0x3d },
+        )));
         return AdaptiveColor::new(rim, rim);
     }
     if cfg.reduce_transparency {

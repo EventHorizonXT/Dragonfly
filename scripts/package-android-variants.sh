@@ -6,8 +6,8 @@ set -euo pipefail
 #   2. Dragonfly-TV-${VER}-android-universal.apk  (Android TV 4.4 ~ 15, arm64-v8a + armeabi-v7a, Android 4.4+ API 19)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VER="${1:-v26.12.28}"
-VER_CODE="${2:-2612281}"
+VER="${1:-v26.12.29}"
+VER_CODE="${2:-2612291}"
 
 cd "$REPO_ROOT"
 mkdir -p dist

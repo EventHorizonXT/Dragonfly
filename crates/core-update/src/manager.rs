@@ -391,6 +391,9 @@ mod tests {
         assert_eq!(outcome.state, UpdateDownloadState::Completed);
         assert_eq!(outcome.saved_path.as_deref(), Some("/tmp/final.dmg"));
         assert_eq!(outcome.verified_sha256.as_deref(), Some("abc"));
-        assert_eq!(mgr.poll_download(2).unwrap().state, UpdateDownloadState::Completed);
+        assert_eq!(
+            mgr.poll_download(2).unwrap().state,
+            UpdateDownloadState::Completed
+        );
     }
 }

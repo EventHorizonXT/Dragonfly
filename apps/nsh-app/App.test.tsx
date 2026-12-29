@@ -81,6 +81,24 @@ test("Desktop MVP full flow: import -> switch source -> browse -> aggregate sear
   await app.waitUntil(() => app.texts().some((t) => t.includes("已导出")));
 });
 
+test("Privacy actions require confirmation and sharing starts disabled", async () => {
+  const app = await open(".", { width: 1280, height: 820, platform: "macos" });
+  await app.waitFor("id:nav-settings");
+  await app.press("id:nav-settings");
+  await app.waitFor("id:privacy-clear-logs");
+  expect(app.texts().join(" ")).toContain("诊断共享已关闭");
+  expect(app.texts()).not.toContain("上传本次摘要");
+  await app.press("id:privacy-forget-webdav");
+  await app.waitFor("id:privacy-cancel");
+  await app.press("id:privacy-cancel");
+  await app.press("id:privacy-clear-logs");
+  await app.waitFor("id:privacy-confirm");
+  await app.press("id:privacy-confirm");
+  await app.waitFor("已清除本机运行日志");
+  await app.press("id:privacy-export");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("omnibox-diagnostics-")));
+});
+
 test("Desktop shortcuts, collapsible sidebar, and layout override", async () => {
   const app = await open(".", {
     width: 1280,
@@ -547,6 +565,7 @@ test("Stage 3 Mobile: cast toast clears landscape toggle (390x844 & 844x390), st
   await lApp.waitFor("id:mobile-drawer-group-1");
   await lApp.press("id:mobile-drawer-group-1");
   await lApp.waitFor("卫视频道");
+  await lApp.waitFor("湖南卫视");
   await lApp.press("id:mobile-drawer-ch-0");
   await lApp.waitUntil(() => !lApp.shows("id:mobile-live-drawer"));
   await lApp.press("id:mobile-btn-live-drawer");

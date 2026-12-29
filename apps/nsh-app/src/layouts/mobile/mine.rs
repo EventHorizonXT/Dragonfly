@@ -1076,7 +1076,7 @@ fn mine_home(
                                         text(move || store.webdav_sync_status.get())
                                             .test_id("webdav-sync-status")
                                             .text_xs()
-                                            .number_of_lines(2)
+                                            .number_of_lines(6)
                                             .text_color(move || theme().muted_foreground),
                                     ),
                             )
@@ -1221,7 +1221,8 @@ fn mine_home(
                                 )),
                         ),
                 )
-                .child(dynamic(move || {
+                .child(crate::components::privacy::controls(store))
+.child(dynamic(move || {
                     let lines = store.recent_logs.get();
                     view().gap_1().children(lines.into_iter().take(6).map(|l| {
                         text(l)

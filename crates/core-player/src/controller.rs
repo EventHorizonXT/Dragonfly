@@ -367,7 +367,10 @@ impl<B: PlayerBackend> PlayerController<B> {
 
     /// R9-HIG-04: Seeks backend playback and flushes progress to storage, returning seek result
     /// and storage persistence result separately.
-    pub async fn seek_split(&mut self, pos_ms: u64) -> (Result<u64, AppError>, Result<(), AppError>) {
+    pub async fn seek_split(
+        &mut self,
+        pos_ms: u64,
+    ) -> (Result<u64, AppError>, Result<(), AppError>) {
         self.last_flush_outcome = None;
         let clamped = if self.duration_ms > 0 {
             pos_ms.min(self.duration_ms)

@@ -51,7 +51,30 @@ else
   fi
   VER_CODE="$GRADLE_VER_CODE"
 fi
+if [[ ! "$VER" =~ ^v[0-9]{2}\.[0-9]{2}\.[0-9]{2}(_fix[1-9][0-9]*)?$ || ! "$VER_CODE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "FAIL: Expected vYY.MM.DD[_fixN] and a positive versionCode." >&2
+  exit 2
+fi
 echo "Building Dragonfly Android APKs: versionName=${VER_NAME}, versionCode=${VER_CODE} (tag=${VER})"
+
+# Release APKs must use an externally supplied production keystore. CI can still exercise
+# compilation and packaging with DRAGONFLY_ALLOW_UNSIGNED=1, but never calls that output a release.
+SIGNING_VARS=(DRAGONFLY_ANDROID_KEYSTORE DRAGONFLY_ANDROID_KEYSTORE_PASSWORD
+              DRAGONFLY_ANDROID_KEY_ALIAS DRAGONFLY_ANDROID_KEY_PASSWORD)
+if [[ "${DRAGONFLY_ALLOW_UNSIGNED:-0}" == "1" ]]; then
+  unset "${SIGNING_VARS[@]}"
+  APK_SUFFIX="-unsigned"
+  OUTPUT_DIR="$APP_ROOT/app/build/outputs/unsigned-check/$VER"
+else
+  for var in "${SIGNING_VARS[@]}"; do
+    if [[ -z "${!var:-}" ]]; then
+      echo "FAIL: Release signing requires $var. Use DRAGONFLY_ALLOW_UNSIGNED=1 for validation only." >&2
+      exit 2
+    fi
+  done
+  APK_SUFFIX=""
+  OUTPUT_DIR="$REPO_ROOT/dist"
+fi
 
 SDK="${ANDROID_HOME:-/Volumes/HarmonySSD/DevWorkspace/Toolchains/android-sdk}"
 NDK27="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
@@ -75,15 +98,23 @@ export LIBCLANG_PATH="${LIBCLANG_PATH:-/Applications/Xcode.app/Contents/Develope
 
 echo "=== [1/5] Generating Android launcher icons & 320x180 Sapphire Leanback TV banner ==="
 python3 - "$REPO_ROOT/apps/nsh-app/assets/icon.png" "$APP_ROOT/app/src/main/res" <<'PY'
-import os, sys
+import io, os, sys
+from pathlib import Path
 from PIL import Image, ImageDraw
+
+def save_if_changed(image, path):
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    path = Path(path)
+    if not path.is_file() or path.read_bytes() != output.getvalue():
+        path.write_bytes(output.getvalue())
 
 src_icon, res_dir = sys.argv[1], sys.argv[2]
 im = Image.open(src_icon).convert("RGBA")
 for name, size in [("mipmap-mdpi", 48), ("mipmap-hdpi", 72), ("mipmap-xhdpi", 96), ("mipmap-xxhdpi", 144), ("mipmap-xxxhdpi", 192)]:
     d = os.path.join(res_dir, name)
     os.makedirs(d, exist_ok=True)
-    im.resize((size, size), Image.Resampling.LANCZOS).save(os.path.join(d, "ic_launcher.png"))
+    save_if_changed(im.resize((size, size), Image.Resampling.LANCZOS), os.path.join(d, "ic_launcher.png"))
 
 banner_dir = os.path.join(res_dir, "drawable")
 os.makedirs(banner_dir, exist_ok=True)
@@ -94,7 +125,7 @@ draw = ImageDraw.Draw(banner)
 # Titanium Sapphire accent bars matching Dragonfly 3D icon
 draw.rectangle([162, 74, 286, 80], fill=(74, 158, 255, 255))
 draw.rectangle([162, 92, 248, 97], fill=(124, 192, 255, 210))
-banner.save(os.path.join(banner_dir, "tv_banner.png"))
+save_if_changed(banner, os.path.join(banner_dir, "tv_banner.png"))
 PY
 
 echo "=== [2/5] Building arm64-v8a libdragonfly_core.so (NDK 27, API 21) ==="
@@ -104,7 +135,7 @@ echo "=== [2/5] Building arm64-v8a libdragonfly_core.so (NDK 27, API 21) ==="
   export AR_aarch64_linux_android="$LLVM27_BIN/llvm-ar"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LLVM27_BIN/aarch64-linux-android21-clang"
   export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SYSROOT27 -target aarch64-linux-android21"
-  cd "$REPO_ROOT" && cargo build --release -p core-ffi --target aarch64-linux-android --lib
+  cd "$REPO_ROOT" && cargo build --locked --release -p core-ffi --target aarch64-linux-android --lib
 )
 STATIC_ARM64="$REPO_ROOT/target/aarch64-linux-android/release/libcore_ffi.a"
 OUT_ARM64="$APP_ROOT/app/src/main/jniLibs/arm64-v8a"
@@ -128,7 +159,7 @@ CXX19="$LLVM25_BIN/armv7a-linux-androideabi19-clang++"
   export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC19"
   export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$SYSROOT25 -target armv7a-linux-androideabi19"
   export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$SYSROOT25 -target armv7a-linux-androideabi19"
-  cd "$REPO_ROOT" && cargo build --release -p core-ffi --target armv7-linux-androideabi --lib
+  cd "$REPO_ROOT" && cargo build --locked --release -p core-ffi --target armv7-linux-androideabi --lib
 )
 STATIC_ARMV7="$REPO_ROOT/target/armv7-linux-androideabi/release/libcore_ffi.a"
 OUT_ARMV7="$APP_ROOT/app/src/main/jniLibs/armeabi-v7a"
@@ -180,37 +211,61 @@ print("OK: 100% of dynamic symbols exist in Android 4.4 (API 19) Bionic!")
 PY
 
 echo "=== [4/5] Running Android JVM Unit Tests (JarLoader / LocalProxy / Models / Sniffer) ==="
-mkdir -p "$REPO_ROOT/dist"
-(cd "$APP_ROOT" && "$GRADLE" --no-daemon testMobileDebugUnitTest)
+(cd "$APP_ROOT" && "$GRADLE" --no-daemon testMobileDebugUnitTest testTvDebugUnitTest)
 
-echo "=== [5/5] Assembling 2 Universal Android APKs (Phone+Tablet & Universal TV 4.4-15) ==="
-(cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleMobileRelease \
+echo "=== [5/5] Assembling Mobile and TV APKs ==="
+(cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleMobileRelease assembleTvRelease \
   -PdragonflyAbis="arm64-v8a,armeabi-v7a" \
   -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
-MOBILE_APK="$REPO_ROOT/dist/Dragonfly-Mobile-${VER}-android.apk"
-cp "$APP_ROOT/app/build/outputs/apk/mobile/release/app-mobile-release.apk" "$MOBILE_APK"
+APK_ROOT="$APP_ROOT/app/build/outputs/apk"
+MOBILE_APK="$APK_ROOT/mobile/release/app-mobile-release${APK_SUFFIX}.apk"
+TV_APK="$APK_ROOT/tv/release/app-tv-release${APK_SUFFIX}.apk"
 
-(cd "$APP_ROOT" && "$GRADLE" --no-daemon assembleTvRelease \
-  -PdragonflyAbis="arm64-v8a,armeabi-v7a" \
-  -PdragonflyVersionName="$VER_NAME" -PdragonflyVersionCode="$VER_CODE")
-TV_APK="$REPO_ROOT/dist/Dragonfly-TV-${VER}-android-universal.apk"
-cp "$APP_ROOT/app/build/outputs/apk/tv/release/app-tv-release.apk" "$TV_APK"
+# Inspect the actual APK manifests and packaged JNI libraries. An ABI reported
+# by a third-party dependency does not guarantee our own library is present.
+python3 - "$AAPT2" "$MOBILE_APK" "$TV_APK" "$VER_NAME" "$VER_CODE" <<'PY'
+import re, subprocess, sys, zipfile
 
-"$APKSIGNER" verify --min-sdk-version 21 --print-certs "$MOBILE_APK"
-"$APKSIGNER" verify --min-sdk-version 19 --print-certs "$TV_APK"
+aapt2, mobile, tv, version_name, version_code = sys.argv[1:]
+machines = {"arm64-v8a": 183, "armeabi-v7a": 40}  # ELF EM_AARCH64 / EM_ARM
+for apk, app_id, min_sdk in [(mobile, "dev.dragonfly.app", "21"), (tv, "dev.dragonfly.tv", "19")]:
+    badging = subprocess.check_output([aapt2, "dump", "badging", apk], text=True)
+    def require(pattern, expected, label):
+        match = re.search(pattern, badging, re.MULTILINE)
+        if not match or match.group(1) != expected:
+            raise SystemExit(f"FAIL: {apk} expected {label}={expected}, saw {match and match.group(1)}")
 
-echo "=== Badging Verification ==="
-for apk in "$MOBILE_APK" "$TV_APK"; do
-  echo "--- $apk ($(du -h "$apk" | cut -f1)) ---"
-  BADGING="$("$AAPT2" dump badging "$apk")"
-  echo "$BADGING" | grep -E "package:|sdkVersion:|targetSdkVersion:|native-code:|leanback|application-label"
-  if ! echo "$BADGING" | grep -q "versionCode='${VER_CODE}'"; then
-    echo "FAIL: $apk versionCode mismatch (expected ${VER_CODE})" >&2
-    exit 1
-  fi
-  if ! echo "$BADGING" | grep -q "versionName='${VER_NAME}'"; then
-    echo "FAIL: $apk versionName mismatch (expected ${VER_NAME})" >&2
-    exit 1
-  fi
-done
-echo "UNIVERSAL_ANDROID_APKS_READY"
+    require(r"^package: name='([^']+)'", app_id, "applicationId")
+    require(r"^package: .* versionName='([^']+)'", version_name, "versionName")
+    require(r"^package: .* versionCode='([^']+)'", version_code, "versionCode")
+    require(r"^(?:minSdkVersion|sdkVersion):'([0-9]+)'", min_sdk, "minSdk")
+    require(r"^targetSdkVersion:'([0-9]+)'", "35", "targetSdk")
+    native = re.search(r"^native-code: (.+)$", badging, re.MULTILINE)
+    if not native or set(re.findall(r"'([^']+)'", native.group(1))) != set(machines):
+        raise SystemExit(f"FAIL: {apk} must include exactly arm64-v8a and armeabi-v7a")
+    with zipfile.ZipFile(apk) as archive:
+        for abi, machine in machines.items():
+            name = f"lib/{abi}/libdragonfly_core.so"
+            if archive.namelist().count(name) != 1:
+                raise SystemExit(f"FAIL: {apk} missing or duplicate {name}")
+            with archive.open(name) as stream:
+                header = stream.read(20)
+            if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != machine:
+                raise SystemExit(f"FAIL: {apk} invalid ELF architecture in {name}")
+    print(f"PASS: {app_id} {version_name} ({version_code}) minSdk={min_sdk} targetSdk=35 arm64-v8a + armeabi-v7a")
+PY
+
+if [[ -z "$APK_SUFFIX" ]]; then
+  "$APKSIGNER" verify --min-sdk-version 21 "$MOBILE_APK"
+  "$APKSIGNER" verify --min-sdk-version 19 "$TV_APK"
+fi
+
+# Only copy after *both* variants have passed all applicable checks.
+mkdir -p "$OUTPUT_DIR"
+cp "$MOBILE_APK" "$OUTPUT_DIR/Dragonfly-Mobile-${VER}-android${APK_SUFFIX}.apk"
+cp "$TV_APK" "$OUTPUT_DIR/Dragonfly-TV-${VER}-android-universal${APK_SUFFIX}.apk"
+if [[ -n "$APK_SUFFIX" ]]; then
+  echo "UNSIGNED_BUILD_MATRIX_ONLY: $OUTPUT_DIR (not for release)"
+else
+  echo "UNIVERSAL_ANDROID_APKS_READY: $OUTPUT_DIR"
+fi

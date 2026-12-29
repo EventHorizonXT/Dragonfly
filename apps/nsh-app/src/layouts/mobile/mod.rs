@@ -44,7 +44,10 @@ pub fn is_ipad_top_tabs_layout(w: f32, h: f32) -> bool {
 pub fn ios_orientation_guard_overlay(store: AppStore) -> impl IntoElement {
     dynamic(move || {
         let is_ios = cfg!(target_os = "ios")
-            || matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios));
+            || matches!(
+                nsh_core::element::try_os(),
+                Some(nsh_core::platform::Os::Ios)
+            );
         if !is_ios {
             return None;
         }
@@ -87,8 +90,10 @@ pub fn ios_orientation_guard_overlay(store: AppStore) -> impl IntoElement {
             // (`Idiom::Pad`) and already-wide windows restore the full orientation set (including
             // `PortraitUpsideDown` on iPad) + visible status bar without forcing Portrait.
             let portrait_only = store.mobile_restore_portrait_only.get();
-            let is_pad = matches!(nsh_core::element::try_os(), Some(nsh_core::platform::Os::Ios))
-                && matches!(nsh_core::element::idiom(), nsh_core::platform::Idiom::Pad);
+            let is_pad = matches!(
+                nsh_core::element::try_os(),
+                Some(nsh_core::platform::Os::Ios)
+            ) && matches!(nsh_core::element::idiom(), nsh_core::platform::Idiom::Pad);
             let guard_screen = if portrait_only {
                 screen()
                     .test_id("ios-portrait-restore-guard")
@@ -159,7 +164,9 @@ fn handle_mobile_back_or_escape(store: AppStore) -> bool {
         return true;
     }
     if store.confirm_delete_history.with_untracked(Option::is_some)
-        || store.confirm_remove_favorite.with_untracked(Option::is_some)
+        || store
+            .confirm_remove_favorite
+            .with_untracked(Option::is_some)
     {
         store.confirm_delete_history.set(None);
         store.confirm_remove_favorite.set(None);
@@ -230,7 +237,9 @@ pub(crate) fn mobile_has_blocking_modal(store: AppStore) -> bool {
         || store.pending_jar_qr.with_untracked(Option::is_some)
         || store.confirm_clear_history_open.get_untracked()
         || store.confirm_delete_history.with_untracked(Option::is_some)
-        || store.confirm_remove_favorite.with_untracked(Option::is_some)
+        || store
+            .confirm_remove_favorite
+            .with_untracked(Option::is_some)
         || store.confirm_delete_repo.with_untracked(Option::is_some)
         || store.confirm_forget_bridge_open.get_untracked()
         || store.confirm_clear_bridge_pin_open.get_untracked()
@@ -688,9 +697,13 @@ fn mobile_confirm_delete_repo_dialog(store: AppStore) -> impl IntoElement {
             .repos
             .with(|list| list.iter().filter(|r| r.id != repo_id).count());
         let impact = if is_active && other_count > 0 {
-            format!("确定要删除当前正在使用的「{repo_name}」吗？删除后将自动切换至其他已保存的订阅配置。")
+            format!(
+                "确定要删除当前正在使用的「{repo_name}」吗？删除后将自动切换至其他已保存的订阅配置。"
+            )
         } else if is_active {
-            format!("确定要删除当前唯一的订阅「{repo_name}」吗？删除后将清空当前点播站点与直播列表。")
+            format!(
+                "确定要删除当前唯一的订阅「{repo_name}」吗？删除后将清空当前点播站点与直播列表。"
+            )
         } else {
             format!("确定要永久删除订阅配置「{repo_name}」吗？此操作无法撤销。")
         };

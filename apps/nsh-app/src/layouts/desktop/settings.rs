@@ -1115,6 +1115,7 @@ fn logs_card(store: AppStore) -> impl IntoElement {
                             ),
                     ),
             )
+            .child(crate::components::privacy::controls(store))
             .child(dynamic(move || {
                 let lines = store.recent_logs.get();
                 if lines.is_empty() {

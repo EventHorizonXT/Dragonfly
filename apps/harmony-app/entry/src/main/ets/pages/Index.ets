@@ -43,8 +43,8 @@ interface ResumeEpisodeTarget {
   exactMatch: boolean;
 }
 
-const FALLBACK_VERSION_NAME: string = '26.12.28';
-const FALLBACK_VERSION_CODE: number = 2612281;
+const FALLBACK_VERSION_NAME: string = '26.12.29';
+const FALLBACK_VERSION_CODE: number = 2612291;
 const HARMONY_UPDATE_PLATFORM: string = 'harmony_os';
 const AUTO_CHECK_INTERVAL_SEC: number = 6 * 60 * 60;
 const TOAST_AUTO_HIDE_MS: number = 2600;

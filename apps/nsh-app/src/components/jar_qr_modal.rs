@@ -182,26 +182,22 @@ pub fn jar_qr_auth_modal(store: AppStore) -> impl IntoElement {
                             .child(
                                 view()
                                     .flex_1()
-                                .min_h(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(14.0))
-                                .child(qr_box)
-                                .child(
-                                    scroll()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .max_h(px(body_h))
-                                        .child(
+                                    .min_h(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(14.0))
+                                    .child(qr_box)
+                                    .child(
+                                        scroll().flex_1().min_w(px(0.0)).max_h(px(body_h)).child(
                                             view()
                                                 .w_full()
                                                 .gap(px(10.0))
                                                 .child(msg_el)
                                                 .child(actions),
                                         ),
-                                ),
-                        )
-                        .into_element()
+                                    ),
+                            )
+                            .into_element()
                     }
                     QrModalMode::StandardVertical => {
                         let pad_outer = qr_lay.card_pad;

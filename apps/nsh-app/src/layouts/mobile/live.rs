@@ -1275,8 +1275,13 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                     ))
             })
         }))
-        // Right-edge slide-over Liquid Glass drawer with tabs (频道 / 节目单与线路)
+        // Close on an explicit selection. A pending autoplay or retry can finish
+        // after the user opens the drawer and must not dismiss it.
         .child(when(store.mobile_live_drawer_open, move || {
+            let close_drawer = move || {
+                flash_hud();
+                store.mobile_live_drawer_open.set(false);
+            };
             view()
                 .absolute()
                 .inset_0()
@@ -1284,21 +1289,12 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                 .flex_row()
                 .justify_end()
                 .bg(rgba(0x00000055))
-                .on_press(move || {
-                    store.mobile_live_drawer_open.set(false);
-                    flash_hud();
-                })
+                .on_press(close_drawer)
                 .child(dynamic(move || {
                     let cfg = GlassConfig::from_store(store);
                     let is_dark = cfg.is_dark;
                     let insets = safe_area();
                     let tab = drawer_tab.get();
-                    let ch_urls = store
-                        .active_live_channel
-                        .with(|c| c.as_ref().map(|x| x.urls.clone()))
-                        .unwrap_or_default();
-                    let cur_line = store.tv_live_line_index.get();
-
                     let drawer_w = (win_w.get().max(280.0) * 0.78).min(320.0);
                     let drawer = view()
                         .test_id("mobile-live-drawer")
@@ -1331,10 +1327,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                         .bg(move || theme().secondary)
                                         .items_center()
                                         .justify_center()
-                                        .on_press(move || {
-                                            store.mobile_live_drawer_open.set(false);
-                                            flash_hud();
-                                        })
+                                        .on_press(close_drawer)
                                         .child(app_icon(
                                             AppIcon::Close,
                                             16.0,
@@ -1415,6 +1408,11 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                 ),
                         )
                         .child(scroll().flex_1().child(if tab == "epg" {
+                            let ch_urls = store
+                                .active_live_channel
+                                .with(|c| c.as_ref().map(|x| x.urls.clone()))
+                                .unwrap_or_default();
+                            let cur_line = store.tv_live_line_index.get();
                             let curr = store.live_epg_current.get();
                             let next = store.live_epg_next.get();
                             let is_demo = store.live_epg_is_demo.get();
@@ -1507,6 +1505,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                                 .on_press(move || {
                                                     if reachable {
                                                         store.switch_live_line_to(true_idx);
+                                                        close_drawer();
                                                     }
                                                 })
                                                 .child(
@@ -1546,7 +1545,10 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .on_press(move || store.switch_live_line_to(i))
+                                            .on_press(move || {
+                                                store.switch_live_line_to(i);
+                                                close_drawer();
+                                            })
                                             .child(
                                                 text(format!("线路 {}", i + 1))
                                                     .text_sm()
@@ -1573,9 +1575,6 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                             let groups = store.live_groups.get();
                             let active_g = store.active_live_group.get();
                             let fav_names = store.live_favorite_channels.get();
-                            let active_ch = store
-                                .active_live_channel
-                                .with(|c| c.as_ref().map(|x| x.name.clone()));
                             let channels = if active_g == LIVE_FAVORITES_GROUP {
                                 store.favorite_live_channel_list()
                             } else {
@@ -1679,8 +1678,13 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                 )
                                 .child(view().gap(px(6.0)).children(
                                     channels.into_iter().enumerate().map(move |(idx, ch)| {
-                                        let is_curr =
-                                            active_ch.as_deref() == Some(ch.name.as_str());
+                                        // Keep the group buttons mounted when autoplay completes.
+                                        let current_name = ch.name.clone();
+                                        let is_curr = computed(move || {
+                                            store.active_live_channel.with(|c| {
+                                                c.as_ref().is_some_and(|c| c.name == current_name)
+                                            })
+                                        });
                                         let name = ch.name.clone();
                                         button()
                                             .test_id(&format!("mobile-drawer-ch-{idx}"))
@@ -1689,7 +1693,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                             .overflow_hidden()
                                             .rounded(px(Radius::CONTROL))
                                             .bg(move || {
-                                                if is_curr {
+                                                if is_curr.get() {
                                                     theme().accent
                                                 } else {
                                                     theme().card
@@ -1701,6 +1705,7 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                             .gap_2()
                                             .on_press(move || {
                                                 store.select_live_channel(ch.clone());
+                                                close_drawer();
                                             })
                                             .child(
                                                 text(name)
@@ -1709,20 +1714,23 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                                     .text_sm()
                                                     .number_of_lines(1)
                                                     .text_color(move || {
-                                                        if is_curr {
+                                                        if is_curr.get() {
                                                             theme().accent_foreground
                                                         } else {
                                                             theme().foreground
                                                         }
                                                     }),
                                             )
-                                            .child(is_curr.then(|| {
-                                                app_icon(
-                                                    AppIcon::Shared(TvIcon::Check),
-                                                    14.0,
-                                                    IconColors::primary(is_dark),
-                                                )
-                                            }))
+                                            .child(when(
+                                                move || is_curr.get(),
+                                                move || {
+                                                    app_icon(
+                                                        AppIcon::Shared(TvIcon::Check),
+                                                        14.0,
+                                                        IconColors::primary(is_dark),
+                                                    )
+                                                },
+                                            ))
                                     }),
                                 ))
                                 .into_element()

@@ -27,8 +27,9 @@ pub use proxy::{
 pub use subtitles::{
     active_subtitle_at, active_subtitle_at_with_offset, active_subtitle_cue_with_offset,
     active_subtitle_cues_with_offset, active_subtitle_cues_with_unblocked_window,
-    clean_subtitle_search_query, decode_subtitle_bytes, fetch_subtitle_text, parse_subtitle_cues,
-    resolve_online_subtitle_url, search_online_subtitles, ActiveSubtitleCue, SubtitleCue,
+    clean_subtitle_search_query, decode_subtitle_bytes, fetch_subtitle_text,
+    fetch_subtitle_text_with_origin, parse_subtitle_cues, resolve_online_subtitle_url,
+    search_online_subtitles, ActiveSubtitleCue, SubtitleCue,
 };
 
 /// Normalized playback lifecycle state shared across all platform backends.
@@ -76,6 +77,8 @@ mod tests {
 
     use core_model::PlayableStream;
     use core_storage::Storage;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -101,6 +104,90 @@ mod tests {
             intro_skip_ms: 90_000,
             outro_skip_ms: 120_000,
         }
+    }
+
+    async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "request ended before headers");
+            buf.extend_from_slice(&chunk[..count]);
+            assert!(buf.len() < 16 * 1024, "request headers exceeded test bound");
+        }
+        String::from_utf8_lossy(&buf).to_ascii_lowercase()
+    }
+
+    #[tokio::test]
+    async fn subtitle_credentials_are_same_origin_only_and_redirects_are_fenced() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/sub.srt", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = read_request_headers(&mut stream).await;
+            assert!(headers.contains("authorization: basic trusted"));
+            assert!(headers.contains("cookie: session=trusted"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n1\n00:00:00,000 --> 00:00:01,000\nA\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut credentials = HashMap::new();
+        credentials.insert("Authorization".into(), "Basic trusted".into());
+        credentials.insert("Cookie".into(), "session=trusted".into());
+        credentials.insert("Referer".into(), "https://private.example/".into());
+        let body = fetch_subtitle_text_with_origin(&url, &credentials, Some(&url))
+            .await
+            .unwrap();
+        assert!(body.contains("00:00:00,000"));
+        server.await.unwrap();
+
+        let cross_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cross_url = format!("http://{}/sub.srt", cross_listener.local_addr().unwrap());
+        let cross_server = tokio::spawn(async move {
+            let (mut stream, _) = cross_listener.accept().await.unwrap();
+            let headers = read_request_headers(&mut stream).await;
+            assert!(!headers.contains("authorization:"));
+            assert!(!headers.contains("cookie:"));
+            assert!(!headers.contains("referer:"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\n\r\n1\n00:00:00,000 --> 00:00:01,000\nB\n",
+                )
+                .await
+                .unwrap();
+        });
+        let body = fetch_subtitle_text_with_origin(
+            &cross_url,
+            &credentials,
+            Some("http://127.0.0.1:1/video.m3u8"),
+        )
+        .await
+        .unwrap();
+        assert!(body.contains("00:00:00,000"));
+        cross_server.await.unwrap();
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_url = format!("http://{}/sub.srt", redirect_listener.local_addr().unwrap());
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let _ = read_request_headers(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let error =
+            fetch_subtitle_text_with_origin(&redirect_url, &credentials, Some(&redirect_url))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("blocked cross-origin") || error.contains("字幕下载请求失败"));
+        redirect_server.await.unwrap();
     }
 
     #[tokio::test]

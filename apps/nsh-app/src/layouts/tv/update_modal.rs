@@ -48,8 +48,8 @@ pub fn tv_update_modal(store: AppStore, focus: TvFocus) -> impl IntoElement {
                     None => current_ver.clone(),
                 };
 
-                let has_update = check_error.is_none()
-                    && check_result.as_ref().is_some_and(|r| r.has_update);
+                let has_update =
+                    check_error.is_none() && check_result.as_ref().is_some_and(|r| r.has_update);
                 let can_direct = check_error.is_none()
                     && check_result.as_ref().is_some_and(|r| {
                         r.has_update && r.can_direct_download && r.asset.is_some()

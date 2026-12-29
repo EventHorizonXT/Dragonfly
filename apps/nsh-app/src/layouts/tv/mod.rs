@@ -376,9 +376,7 @@ fn tv_confirm_dialog(store: AppStore, focus: TvFocus) -> impl IntoElement {
                     "将永久清空全部观看历史（含未加载的更早记录，当前已载入 {count} 条）及所有影片的续播进度，此操作不可撤销。"
                 )
             } else {
-                format!(
-                    "即将永久清除共 {count} 条观看记录及所有影片的续播进度，此操作不可撤销。"
-                )
+                format!("即将永久清除共 {count} 条观看记录及所有影片的续播进度，此操作不可撤销。")
             };
             (
                 "确认清空全部观看历史？".to_string(),

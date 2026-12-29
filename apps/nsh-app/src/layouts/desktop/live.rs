@@ -515,7 +515,10 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                         let st = store.player_state.get();
                         store.is_headless_runtime.get()
                             || !is_live_active
-                            || matches!(st, PlayerState::Paused | PlayerState::Error(_) | PlayerState::Idle)
+                            || matches!(
+                                st,
+                                PlayerState::Paused | PlayerState::Error(_) | PlayerState::Idle
+                            )
                             || store.active_live_channel.with(Option::is_none)
                     },
                     move || {
@@ -526,8 +529,9 @@ fn live_main_column(store: AppStore) -> impl IntoElement {
                                 .active_live_channel
                                 .with(|c| c.as_ref().map(|ch| ch.name.clone()));
                             let show_standby_cta = !is_live_active && ch_name.is_some();
-                            let show_resume_cta =
-                                is_live_active && matches!(st, PlayerState::Paused) && ch_name.is_some();
+                            let show_resume_cta = is_live_active
+                                && matches!(st, PlayerState::Paused)
+                                && ch_name.is_some();
                             view()
                                 .items_center()
                                 .gap(px(12.0))

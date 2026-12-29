@@ -461,7 +461,9 @@ fn desktop_has_blocking_modal(store: AppStore) -> bool {
         || store.pending_jar_qr.with_untracked(Option::is_some)
         || store.confirm_clear_history_open.get_untracked()
         || store.confirm_delete_history.with_untracked(Option::is_some)
-        || store.confirm_remove_favorite.with_untracked(Option::is_some)
+        || store
+            .confirm_remove_favorite
+            .with_untracked(Option::is_some)
         || store.confirm_delete_repo.with_untracked(Option::is_some)
         || store.confirm_forget_bridge_open.get_untracked()
         || store.confirm_clear_bridge_pin_open.get_untracked()
@@ -721,7 +723,9 @@ fn bind_desktop_shortcuts(store: AppStore) {
             } else if store.confirm_clear_history_open.get_untracked() {
                 store.confirm_clear_history_open.set(false);
             } else if store.confirm_delete_history.with_untracked(Option::is_some)
-                || store.confirm_remove_favorite.with_untracked(Option::is_some)
+                || store
+                    .confirm_remove_favorite
+                    .with_untracked(Option::is_some)
             {
                 store.confirm_delete_history.set(None);
                 store.confirm_remove_favorite.set(None);

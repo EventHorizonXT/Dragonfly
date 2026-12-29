@@ -1,6 +1,6 @@
 //! WebDAV media library spider (`SiteType::WebDav` / `csp_WebDAV`) implementing `SpiderEngine`
 //! via standard `PROPFIND` (Depth: 1), Basic Auth (from `ext` OR URL `user:pass@`),
-//! `dav://`/`davs://`/`webdav://`/`webdavs://` normalization, relaxed LAN self-signed TLS,
+//! `dav://`/`davs://`/`webdav://`/`webdavs://` normalization, anonymous-only LAN TLS fallback,
 //! recursive folder playback, and automatic sibling subtitle discovery.
 
 use std::collections::HashMap;
@@ -100,13 +100,37 @@ pub struct WebDavSpider {
 
 impl WebDavSpider {
     pub fn new(site: SiteConfig, timeout: Duration) -> Result<Self, AppError> {
+        let auth = WebDavAuth::from_site(&site);
         let norm_api = normalize_dav_scheme(&site.api);
-        let is_local = Url::parse(&norm_api)
-            .ok()
+        let parsed_api = Url::parse(&norm_api).ok();
+        let is_local = parsed_api
+            .as_ref()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "::1");
+        let allowed_authority = if auth.username.is_some() {
+            parsed_api.as_ref().map(url_authority)
+        } else {
+            None
+        };
+        let make_redirect_policy = || {
+            if let Some(ref allowed) = allowed_authority {
+                let allowed = allowed.clone();
+                reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("too many redirects")
+                    } else if url_authority(attempt.url()) == allowed {
+                        attempt.follow()
+                    } else {
+                        attempt.error("blocked cross-origin redirect for WebDAV credentials")
+                    }
+                })
+            } else {
+                reqwest::redirect::Policy::limited(10)
+            }
+        };
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(make_redirect_policy())
             .user_agent("OmniBox/0.1 (WebDAV-Spider)");
         if is_local {
             builder = builder.no_proxy();
@@ -115,9 +139,10 @@ impl WebDavSpider {
             site_key: site.key.clone(),
             message: format!("Failed to build WebDAV HTTP client: {e}"),
         })?;
-        let insecure_client = if !is_local {
+        let insecure_client = if !is_local && auth.username.is_none() {
             reqwest::Client::builder()
                 .timeout(timeout)
+                .redirect(make_redirect_policy())
                 .danger_accept_invalid_certs(true)
                 .user_agent("OmniBox/0.1 (WebDAV-Spider)")
                 .build()
@@ -132,6 +157,14 @@ impl WebDavSpider {
 
     pub fn with_client(site: SiteConfig, client: reqwest::Client) -> Self {
         let auth = WebDavAuth::from_site(&site);
+        // `create_spider_with_timeout` may pass a shared client whose redirect policy is
+        // intentionally permissive for anonymous APIs. Never reuse that policy for a
+        // credentialed WebDAV site. Build a small same-authority client instead.
+        let client = if auth.auth_header_value().is_some() {
+            credentialed_client(&site, auth.auth_header_value().is_some(), client)
+        } else {
+            client
+        };
         Self {
             site,
             auth,
@@ -147,16 +180,27 @@ impl WebDavSpider {
         }
         let mut base = Url::parse(&raw).map_err(|e| AppError::Spider {
             site_key: self.site.key.clone(),
-            message: format!("Invalid WebDAV base URL '{}': {e}", self.site.api),
+            message: format!("Invalid WebDAV base URL: {e}"),
         })?;
         // Strip embedded credentials from URL once extracted into Authorization header
         let _ = base.set_username("");
         let _ = base.set_password(None);
         if !self.auth.root_path.is_empty() {
             let trimmed = self.auth.root_path.trim_start_matches('/');
-            if let Ok(joined) = base.join(trimmed) {
-                base = joined;
+            let joined = base.join(trimmed).map_err(|_| AppError::Spider {
+                site_key: self.site.key.clone(),
+                message: "Invalid WebDAV root".into(),
+            })?;
+            if joined.origin() != base.origin()
+                || !joined.username().is_empty()
+                || joined.password().is_some()
+            {
+                return Err(AppError::Spider {
+                    site_key: self.site.key.clone(),
+                    message: "WebDAV root must stay on the configured server".into(),
+                });
             }
+            base = joined;
         }
         Ok(base)
     }
@@ -167,7 +211,7 @@ impl WebDavSpider {
         if norm.starts_with("http://") || norm.starts_with("https://") {
             let mut u = Url::parse(&norm).map_err(|e| AppError::Spider {
                 site_key: self.site.key.clone(),
-                message: format!("Invalid WebDAV URL '{trimmed}': {e}"),
+                message: format!("Invalid WebDAV URL: {e}"),
             })?;
             let _ = u.set_username("");
             let _ = u.set_password(None);
@@ -177,10 +221,13 @@ impl WebDavSpider {
         if trimmed.is_empty() || trimmed == "/" {
             return Ok(base);
         }
-        base.join(trimmed).map_err(|e| AppError::Spider {
+        let mut target = base.join(trimmed).map_err(|e| AppError::Spider {
             site_key: self.site.key.clone(),
-            message: format!("Failed to join WebDAV path '{trimmed}': {e}"),
-        })
+            message: format!("Failed to join WebDAV path: {e}"),
+        })?;
+        let _ = target.set_username("");
+        let _ = target.set_password(None);
+        Ok(target)
     }
 
     async fn propfind_with_client(
@@ -194,7 +241,14 @@ impl WebDavSpider {
             message: format!("Invalid PROPFIND method: {e}"),
         })?;
 
-        let (rewritten, orig_host) = core_model::hosts::resolve_host_override(target.as_str());
+        // Repository `hosts` entries are DNS conveniences for anonymous sources. Applying one
+        // to a Basic-auth request would send the credential to a different endpoint, even when
+        // the HTTP Host header is restored. Keep the configured authority byte-for-byte.
+        let (rewritten, orig_host) = if self.auth.auth_header_value().is_some() {
+            (target.to_string(), None)
+        } else {
+            core_model::hosts::resolve_host_override(target.as_str())
+        };
         debug!(target: "core_spider", site = %self.site.key, path = %target.path(), "WebDAV PROPFIND");
 
         let mut req = client
@@ -209,11 +263,15 @@ impl WebDavSpider {
             req = req.header("Host", host);
         }
         if let Some(auth_val) = self.auth.auth_header_value() {
-            req = req.header("Authorization", auth_val);
+            if let Ok(base) = self.base_url() {
+                if url_authority(target) == url_authority(&base) {
+                    req = req.header("Authorization", auth_val);
+                }
+            }
         }
 
         let resp = req.send().await.map_err(|e| {
-            let chain = format_err_chain(&e);
+            let chain = format_err_chain(&e.without_url());
             warn!(target: "core_spider", site = %self.site.key, error = %chain, "WebDAV PROPFIND failed");
             AppError::Network(format!("WebDAV request failed: {chain}"))
         })?;
@@ -249,7 +307,7 @@ impl WebDavSpider {
         match self.propfind_with_client(&self.client, target, "1").await {
             Ok(entries) => Ok(entries),
             Err(first_err) => {
-                if is_tls_error_msg(&first_err.to_string()) {
+                if target.query().is_none() && is_tls_error_msg(&first_err.to_string()) {
                     if let Some(ref insecure) = self.insecure_client {
                         if let Ok(entries) = self.propfind_with_client(insecure, target, "1").await
                         {
@@ -442,7 +500,11 @@ impl SpiderEngine for WebDavSpider {
         let target = self.resolve_target_url(url)?;
         let mut headers = HashMap::new();
         if let Some(auth) = self.auth.auth_header_value() {
-            headers.insert("Authorization".to_string(), auth);
+            if let Ok(base) = self.base_url() {
+                if url_authority(&target) == url_authority(&base) {
+                    headers.insert("Authorization".to_string(), auth);
+                }
+            }
         }
 
         // Best-effort sibling subtitle discovery (same stem with .srt / .ass / .vtt).
@@ -608,6 +670,51 @@ pub fn parse_propfind_xml(site_key: &str, xml: &str) -> Result<Vec<DavEntry>, Ap
     }
 
     Ok(entries)
+}
+
+fn url_authority(url: &Url) -> (String, String, u16) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default().unwrap_or(80),
+    )
+}
+
+fn credentialed_client(
+    site: &SiteConfig,
+    _has_auth: bool,
+    fallback: reqwest::Client,
+) -> reqwest::Client {
+    let normalized = normalize_dav_scheme(&site.api);
+    let parsed = Url::parse(&normalized).ok();
+    let Some(allowed) = parsed.as_ref().map(url_authority) else {
+        return fallback;
+    };
+    let local = parsed
+        .as_ref()
+        .and_then(|url| url.host_str())
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("127.0.0.1")
+                || host.eq_ignore_ascii_case("localhost")
+                || host == "::1"
+        });
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("too many redirects")
+        } else if url_authority(attempt.url()) == allowed {
+            attempt.follow()
+        } else {
+            attempt.error("blocked cross-origin redirect for WebDAV credentials")
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(policy)
+        .user_agent("OmniBox/0.1 (WebDAV-Spider)");
+    if local {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or(fallback)
 }
 
 fn local_name(raw: &[u8]) -> String {

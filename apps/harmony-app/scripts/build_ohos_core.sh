@@ -31,7 +31,7 @@ export AR_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/llvm/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$CC_aarch64_unknown_linux_ohos"
 
 cd "$ROOT_DIR"
-cargo build --release -p core-ffi --target "$TARGET"
+cargo build --locked --release -p core-ffi --target "$TARGET"
 
 LIB_DST="$HARMONY_DIR/entry/libs/arm64-v8a"
 INC_DST="$HARMONY_DIR/entry/src/main/cpp/include"

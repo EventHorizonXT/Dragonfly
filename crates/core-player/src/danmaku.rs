@@ -136,8 +136,8 @@ async fn read_danmaku_response_bounded(
 }
 
 fn read_local_danmaku_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| AppError::Storage(format!("读取本地弹幕失败: {e}")))?;
+    let meta =
+        std::fs::metadata(path).map_err(|e| AppError::Storage(format!("读取本地弹幕失败: {e}")))?;
     if meta.len() > max_bytes as u64 {
         return Err(AppError::ConfigParse(format!(
             "本地弹幕文件超过 {} MiB 安全上限",

@@ -13,6 +13,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -475,10 +479,7 @@ public final class AppUpdater {
                 && progress.verifiedSha256.trim().equalsIgnoreCase(currentInfo.asset.sha256.trim());
     }
 
-    /**
-     * R5-04: Returns true only when a completed, SHA-256-verified download progress points to an
-     * actual existing APK file on disk (not evicted from cache).
-     */
+    /** Cheap UI readiness check only. PendingInstall.verifyFile performs the final hash off-thread. */
     public static boolean isVerifiedApkFileReady(UpdateProgressInfo progress) {
         if (progress == null || !STATE_COMPLETED.equals(progress.state) || !progress.isSha256Verified()) {
             return false;
@@ -486,7 +487,93 @@ public final class AppUpdater {
         if (progress.savedPath == null || progress.savedPath.trim().isEmpty()) {
             return false;
         }
-        return new File(progress.savedPath).isFile();
+        File apk = new File(progress.savedPath);
+        return progress.totalBytes > 0 && progress.downloadedBytes == progress.totalBytes
+                && apk.getName().equals(progress.assetName) && apk.isFile()
+                && apk.length() == progress.totalBytes;
+    }
+
+    /** Persist the trusted release identity across permission prompts, never a bare filesystem path. */
+    public static final class PendingInstall {
+        private final String tag;
+        private final String name;
+        private final String sha256;
+        private final long size;
+
+        private PendingInstall(String tag, String name, String sha256, long size) {
+            this.tag = tag;
+            this.name = name;
+            this.sha256 = sha256;
+            this.size = size;
+        }
+
+        private boolean valid() {
+            return !tag.trim().isEmpty() && name.endsWith(".apk") && name.indexOf('/') < 0
+                    && name.indexOf('\\') < 0 && name.indexOf('\0') < 0
+                    && size > 0 && sha256.matches("[0-9a-fA-F]{64}");
+        }
+
+        public static PendingInstall forDownload(File dir, UpdateCheckInfo target, UpdateProgressInfo p) {
+            if (dir == null || !matchesCompletedProgressOnDisk(target, p, target)
+                    || !new File(dir, p.assetName).getAbsolutePath().equals(p.savedPath)) return null;
+            PendingInstall install = new PendingInstall(target.latestTag, p.assetName, p.verifiedSha256, p.totalBytes);
+            return install.valid() && install.matches(target) ? install : null;
+        }
+
+        public boolean matches(UpdateCheckInfo release) {
+            return release != null && tag.equals(release.latestTag) && release.asset != null
+                    && name.equals(release.asset.name) && sha256.equalsIgnoreCase(release.asset.sha256)
+                    && (release.asset.size == 0 || release.asset.size == size);
+        }
+
+        public String serialize() throws JSONException {
+            return new JSONObject().put("tag", tag).put("name", name)
+                    .put("sha256", sha256).put("size", size).toString();
+        }
+
+        public static PendingInstall restore(String stored) {
+            if (stored == null) return null;
+            try {
+                JSONObject obj = new JSONObject(stored);
+                PendingInstall install = new PendingInstall(obj.getString("tag"), obj.getString("name"),
+                        obj.getString("sha256"), obj.getLong("size"));
+                return install.valid() ? install : null;
+            } catch (JSONException ignored) {
+                return null; // Fail closed for older, path-only records.
+            }
+        }
+
+        /** Always re-read the current APK immediately before installer handoff, including after restore. */
+        public File verifyFile(File dir) {
+            if (dir == null) return null;
+            try {
+                File file = new File(dir.getCanonicalFile(), name);
+                if (!isSafePendingApkPath(dir, file) || !file.equals(file.getCanonicalFile())
+                        || file.length() != size) return null;
+                long modified = file.lastModified();
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                byte[] buffer = new byte[64 * 1024];
+                long read = 0L;
+                try (FileInputStream input = new FileInputStream(file)) {
+                    int bytes;
+                    while ((bytes = input.read(buffer)) != -1) {
+                        read += bytes;
+                        if (read > size || Thread.currentThread().isInterrupted()) return null;
+                        digest.update(buffer, 0, bytes);
+                    }
+                }
+                if (read != size || file.lastModified() != modified || file.length() != size
+                        || !file.equals(file.getCanonicalFile())) return null;
+                StringBuilder actual = new StringBuilder(64);
+                for (byte b : digest.digest()) {
+                    actual.append(Character.forDigit((b >> 4) & 15, 16));
+                    actual.append(Character.forDigit(b & 15, 16));
+                }
+                return sha256.equalsIgnoreCase(actual.toString()) ? file : null;
+            } catch (IOException | SecurityException | NoSuchAlgorithmException ignored) {
+                return null;
+            }
+        }
     }
 
     /**
@@ -661,7 +748,8 @@ public final class AppUpdater {
 
         /** B02: Only returns true when SHA-256 was actually verified against trusted release metadata. */
         public boolean isSha256Verified() {
-            return verifiedSha256 != null && !verifiedSha256.trim().isEmpty();
+            return verifiedSha256 != null && verifiedSha256.matches("[0-9a-fA-F]{64}")
+                    && verifiedSha256.equalsIgnoreCase(computedSha256);
         }
 
         public static UpdateProgressInfo fromJson(JSONObject obj) {

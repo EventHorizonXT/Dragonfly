@@ -204,17 +204,18 @@ pub fn update_inline_panel(store: AppStore) -> impl IntoElement {
             .as_ref()
             .map(|prog| download_progress_panel(prog, is_dark));
         let has_update = active_result.is_some_and(|r| r.has_update);
-        let inline_actions = (has_update || progress.is_some() || check_error.is_some()).then(|| {
-            build_update_action_row(
-                store,
-                active_result,
-                check_error.as_deref(),
-                progress.as_ref(),
-                checking,
-                platform,
-                false,
-            )
-        });
+        let inline_actions =
+            (has_update || progress.is_some() || check_error.is_some()).then(|| {
+                build_update_action_row(
+                    store,
+                    active_result,
+                    check_error.as_deref(),
+                    progress.as_ref(),
+                    checking,
+                    platform,
+                    false,
+                )
+            });
 
         Some(
             view()
@@ -1085,7 +1086,11 @@ fn build_update_action_row(
             .child(app_button(
                 "update-recheck-btn",
                 ButtonVariant::Primary,
-                if checking { "检查中..." } else { "重试检查" },
+                if checking {
+                    "检查中..."
+                } else {
+                    "重试检查"
+                },
                 move || {
                     if !store.update_checking.get_untracked() {
                         store.check_for_updates(true);

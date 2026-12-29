@@ -11,6 +11,7 @@ base64 = { workspace = true }
 cbc = { workspace = true }
 chrono = { workspace = true }
 core-model = { workspace = true }
+core-network = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 json5 = { workspace = true }

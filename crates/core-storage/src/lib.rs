@@ -6,6 +6,8 @@
 
 pub mod crypto;
 pub mod logger;
+mod preferences;
+mod privacy;
 pub mod schema;
 pub mod webdav_sync;
 
@@ -14,44 +16,96 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use core_model::{media_record_id, AppError, FavoriteItem, RepoRecord, SiteRule, WatchHistory};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use tracing::debug;
 
 pub use crypto::SecretCipher;
 pub use logger::RollingLogStore;
+pub use preferences::{
+    encode_danmaku_settings, encode_subtitle_style, KV_DANMAKU_SETTINGS, KV_SUBTITLE_STYLE,
+};
+pub use privacy::PrivateData;
 pub use webdav_sync::{
-    load_webdav_config, merge_snapshots, save_webdav_config, SyncRepoMeta, SyncReport,
-    SyncSiteRule, SyncSnapshot, SyncTombstone, WebDavSyncClient, WebDavSyncConfig,
+    load_webdav_config, merge_snapshots, save_webdav_config, SyncConflicts, SyncRepoMeta,
+    SyncReport, SyncSiteRule, SyncSnapshot, SyncTombstone, WebDavSyncClient, WebDavSyncConfig,
     SYNC_SCHEMA_VERSION,
 };
 
 const DEFAULT_FALLBACK_SECRET: &[u8] = b"omnibox-default-local-key-change-on-host";
 const SECRET_PREFIX: &str = "enc:v1:";
 
-/// Loads or generates a per-installation 32-byte random master key stored beside the database
-/// (`<db_dir>/.omnibox.key`, mode `0600` on Unix). Falls back to `DEFAULT_FALLBACK_SECRET` only
-/// if the key file cannot be persisted.
-fn load_or_create_host_secret(db_path: &Path) -> Vec<u8> {
-    let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return DEFAULT_FALLBACK_SECRET.to_vec();
-    };
-    let key_path = parent.join(".omnibox.key");
-    if let Ok(existing) = std::fs::read(&key_path) {
-        if existing.len() >= 32 {
-            return existing;
-        }
+/// Never truncate a pre-existing file or follow an existing symlink. Restrict
+/// access at creation time, including the interval before the first write.
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// Publish a complete installation key atomically. Unlike rename, hard_link
+/// never replaces an existing key when two processes initialize concurrently.
+/// Refuse to encrypt new file-backed data with the legacy fallback secret.
+fn load_or_create_host_secret(db_path: &Path) -> Result<Vec<u8>, AppError> {
+    use std::io::ErrorKind;
+
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key_path = parent.join(".omnibox.key");
+    let read_key = || {
+        if !std::fs::symlink_metadata(&key_path)?.is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Invalid installation key file",
+            ));
+        }
+        let key = std::fs::read(&key_path)?;
+        if key.len() < 32 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Incomplete installation key",
+            ));
+        }
+        Ok(key)
+    };
+    let map_err = |e| AppError::Storage(format!("Failed to access installation key: {e}"));
+    match read_key() {
+        Ok(key) => return Ok(key),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(map_err(e)),
+    }
+    std::fs::create_dir_all(parent).map_err(map_err)?;
     let mut key = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
-    if std::fs::create_dir_all(parent).is_ok() && std::fs::write(&key_path, key).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        return key.to_vec();
+    let tmp = parent.join(format!(".omnibox.key.{:032x}.tmp", rand::random::<u128>()));
+    write_new_private_file(&tmp, &key).map_err(map_err)?;
+    let published = std::fs::hard_link(&tmp, &key_path);
+    let _ = std::fs::remove_file(tmp);
+    match published {
+        Ok(()) => Ok(key.to_vec()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => read_key().map_err(map_err),
+        // Some removable or sandboxed volumes do not support hard links.
+        // Exclusive creation still protects any existing installation key.
+        Err(_) => match write_new_private_file(&key_path, &key) {
+            Ok(()) => Ok(key.to_vec()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => read_key().map_err(map_err),
+            Err(e) => Err(map_err(e)),
+        },
     }
-    DEFAULT_FALLBACK_SECRET.to_vec()
 }
 
 /// Asynchronous SQLite storage handle safe to clone and share across tasks.
@@ -75,7 +129,7 @@ impl Storage {
     /// randomly generated master secret stored alongside the database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
         let path = path.as_ref();
-        let secret = load_or_create_host_secret(path);
+        let secret = load_or_create_host_secret(path)?;
         Self::open_with_secret(path, &secret)
     }
 
@@ -156,6 +210,13 @@ impl Storage {
         .await
     }
 
+    /// Returns the on-disk SQLite schema version after migrations have run.
+    /// This is useful for diagnostics when opening databases created by older
+    /// releases.
+    pub async fn schema_version(&self) -> Result<u32, AppError> {
+        self.run_blocking(|conn| schema::schema_version(conn)).await
+    }
+
     // -------------------------------------------------------------------------
     // 1. Repositories (`repos` table — multi-repo management)
     // -------------------------------------------------------------------------
@@ -164,40 +225,7 @@ impl Storage {
     /// atomically deactivates all other repositories in the same transaction.
     pub async fn upsert_repo(&self, repo: RepoRecord) -> Result<(), AppError> {
         debug!(target: "core_storage", repo_id = %repo.id, active = repo.is_active, "Upserting repo");
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            if repo.is_active {
-                tx.execute("UPDATE repos SET is_active = 0;", [])
-                    .map_err(map_sql_err)?;
-            }
-            tx.execute(
-                "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                     name = excluded.name,
-                     url = excluded.url,
-                     raw_json = excluded.raw_json,
-                     is_active = excluded.is_active,
-                     updated_at = excluded.updated_at;",
-                params![
-                    repo.id,
-                    repo.name,
-                    repo.url,
-                    repo.raw_json,
-                    i32::from(repo.is_active),
-                    repo.updated_at,
-                ],
-            )
-            .map_err(map_sql_err)?;
-            tx.execute(
-                "DELETE FROM sync_tombstones WHERE kind = 'repo' AND record_id = ?1;",
-                params![repo.id],
-            )
-            .map_err(map_sql_err)?;
-            tx.commit().map_err(map_sql_err)?;
-            Ok(())
-        })
-        .await
+        self.replace_repo(repo.id.clone(), repo).await
     }
 
     /// Lists all saved repositories ordered by active first, then `updated_at DESC`.
@@ -243,26 +271,23 @@ impl Storage {
         let repo_id = repo_id.into();
         debug!(target: "core_storage", repo_id = %repo_id, "Switching active repo");
         self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM repos WHERE id = ?1);",
-                    params![repo_id],
-                    |row| row.get::<_, i64>(0).map(|v| v == 1),
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let revision = next_repo_revision(&tx, &repo_id, Utc::now().timestamp(), true)?;
+            deactivate_other_repos(&tx, &repo_id, revision)?;
+            let changed = tx
+                .execute(
+                    "UPDATE repos SET is_active = 1, updated_at = ?2 WHERE id = ?1;",
+                    params![repo_id, revision],
                 )
                 .map_err(map_sql_err)?;
-            if !exists {
+            if changed == 0 {
+                // Rolling back the transaction also restores the prior selection.
                 return Err(AppError::Storage(format!(
                     "Cannot activate unknown repo '{repo_id}'"
                 )));
             }
-            tx.execute("UPDATE repos SET is_active = 0;", [])
-                .map_err(map_sql_err)?;
-            tx.execute(
-                "UPDATE repos SET is_active = 1 WHERE id = ?1;",
-                params![repo_id],
-            )
-            .map_err(map_sql_err)?;
             tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
@@ -272,24 +297,13 @@ impl Storage {
     /// Deletes a repository by ID and records a sync tombstone. Returns `true` if a row was removed.
     pub async fn delete_repo(&self, repo_id: impl Into<String>) -> Result<bool, AppError> {
         let repo_id = repo_id.into();
-        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            let affected = tx
-                .execute("DELETE FROM repos WHERE id = ?1;", params![repo_id])
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
-            if affected > 0 {
-                tx.execute(
-                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                     VALUES ('repo', ?1, ?2)
-                     ON CONFLICT(kind, record_id) DO UPDATE SET
-                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                    params![repo_id, now],
-                )
-                .map_err(map_sql_err)?;
-            }
+            let deleted = remove_repo(&tx, &repo_id, false)?;
             tx.commit().map_err(map_sql_err)?;
-            Ok(affected > 0)
+            Ok(deleted)
         })
         .await
     }
@@ -305,14 +319,18 @@ impl Storage {
         if new_name.is_empty() {
             return Err(AppError::Storage("配置名称不能为空".into()));
         }
-        let now = Utc::now().timestamp();
         self.run_blocking(move |conn| {
-            let affected = conn
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let revision = next_repo_revision(&tx, &repo_id, Utc::now().timestamp(), false)?;
+            let affected = tx
                 .execute(
                     "UPDATE repos SET name = ?2, updated_at = ?3 WHERE id = ?1;",
-                    params![repo_id, new_name, now],
+                    params![repo_id, new_name, revision],
                 )
                 .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(affected > 0)
         })
         .await
@@ -326,23 +344,20 @@ impl Storage {
     ) -> Result<(), AppError> {
         let old_repo_id = old_repo_id.into();
         self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            if replacement.is_active {
-                tx.execute("UPDATE repos SET is_active = 0;", [])
-                    .map_err(map_sql_err)?;
-            }
-            if old_repo_id != replacement.id {
-                let now = Utc::now().timestamp();
-                tx.execute("DELETE FROM repos WHERE id = ?1;", params![old_repo_id])
-                    .map_err(map_sql_err)?;
-                tx.execute(
-                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                     VALUES ('repo', ?1, ?2)
-                     ON CONFLICT(kind, record_id) DO UPDATE SET
-                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                    params![old_repo_id, now],
-                )
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
+            if old_repo_id != replacement.id {
+                remove_repo(&tx, &old_repo_id, true)?;
+            }
+            let revision = next_repo_revision(
+                &tx,
+                &replacement.id,
+                replacement.updated_at,
+                replacement.is_active,
+            )?;
+            if replacement.is_active {
+                deactivate_other_repos(&tx, &replacement.id, revision)?;
             }
             tx.execute(
                 "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
@@ -359,7 +374,7 @@ impl Storage {
                     replacement.url,
                     replacement.raw_json,
                     i32::from(replacement.is_active),
-                    replacement.updated_at,
+                    revision,
                 ],
             )
             .map_err(map_sql_err)?;
@@ -384,7 +399,9 @@ impl Storage {
             item.id = media_record_id(&item.site_key, &item.vod_id);
         }
         self.run_blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let revision = restore_revision(&tx, "history", &item.id, item.updated_at)?;
+            tx.execute(
                 "INSERT INTO watch_history (
                     id, site_key, vod_id, title, poster, play_flag,
                     episode_index, episode_name, position_ms, duration_ms,
@@ -400,7 +417,7 @@ impl Storage {
                     duration_ms = excluded.duration_ms,
                     intro_skip_ms = excluded.intro_skip_ms,
                     outro_skip_ms = excluded.outro_skip_ms,
-                    updated_at = excluded.updated_at;",
+                    updated_at = MAX(watch_history.updated_at, excluded.updated_at);",
                 params![
                     item.id,
                     item.site_key,
@@ -414,15 +431,11 @@ impl Storage {
                     item.duration_ms,
                     item.intro_skip_ms,
                     item.outro_skip_ms,
-                    item.updated_at,
+                    revision,
                 ],
             )
             .map_err(map_sql_err)?;
-            conn.execute(
-                "DELETE FROM sync_tombstones WHERE kind = 'history' AND record_id = ?1;",
-                params![item.id],
-            )
-            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
         .await
@@ -480,49 +493,17 @@ impl Storage {
 
     /// Deletes a single watch history item by `(site_key, vod_id)` and records a sync tombstone.
     pub async fn delete_history(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
-        let id = media_record_id(site_key, vod_id);
-        let now = Utc::now().timestamp();
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            let affected = tx
-                .execute("DELETE FROM watch_history WHERE id = ?1;", params![id])
-                .map_err(map_sql_err)?;
-            if affected > 0 {
-                tx.execute(
-                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                     VALUES ('history', ?1, ?2)
-                     ON CONFLICT(kind, record_id) DO UPDATE SET
-                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                    params![id, now],
-                )
-                .map_err(map_sql_err)?;
-            }
-            tx.commit().map_err(map_sql_err)?;
-            Ok(affected > 0)
-        })
+        self.remove_records(
+            PrivateData::History,
+            Some(media_record_id(site_key, vod_id)),
+        )
         .await
+        .map(|count| count > 0)
     }
 
     /// Clears all watch history entries (recording sync tombstones) and returns the number of deleted rows.
     pub async fn clear_history(&self) -> Result<usize, AppError> {
-        let now = Utc::now().timestamp();
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            tx.execute(
-                "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                 SELECT 'history', id, ?1 FROM watch_history WHERE true
-                 ON CONFLICT(kind, record_id) DO UPDATE SET
-                    deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                params![now],
-            )
-            .map_err(map_sql_err)?;
-            let affected = tx
-                .execute("DELETE FROM watch_history;", [])
-                .map_err(map_sql_err)?;
-            tx.commit().map_err(map_sql_err)?;
-            Ok(affected)
-        })
-        .await
+        self.clear_private_data(PrivateData::History).await
     }
 
     // -------------------------------------------------------------------------
@@ -535,14 +516,16 @@ impl Storage {
             item.id = media_record_id(&item.site_key, &item.vod_id);
         }
         self.run_blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let revision = restore_revision(&tx, "favorite", &item.id, item.created_at)?;
+            tx.execute(
                 "INSERT INTO favorites (id, site_key, vod_id, title, poster, remarks, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     poster = excluded.poster,
                     remarks = excluded.remarks,
-                    created_at = excluded.created_at;",
+                    created_at = MAX(favorites.created_at, excluded.created_at);",
                 params![
                     item.id,
                     item.site_key,
@@ -550,15 +533,11 @@ impl Storage {
                     item.title,
                     item.poster,
                     item.remarks,
-                    item.created_at,
+                    revision,
                 ],
             )
             .map_err(map_sql_err)?;
-            conn.execute(
-                "DELETE FROM sync_tombstones WHERE kind = 'favorite' AND record_id = ?1;",
-                params![item.id],
-            )
-            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
         .await
@@ -566,27 +545,12 @@ impl Storage {
 
     /// Removes a favorite item by `(site_key, vod_id)` and records a sync tombstone. Returns `true` if removed.
     pub async fn remove_favorite(&self, site_key: &str, vod_id: &str) -> Result<bool, AppError> {
-        let id = media_record_id(site_key, vod_id);
-        let now = Utc::now().timestamp();
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            let affected = tx
-                .execute("DELETE FROM favorites WHERE id = ?1;", params![id])
-                .map_err(map_sql_err)?;
-            if affected > 0 {
-                tx.execute(
-                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                     VALUES ('favorite', ?1, ?2)
-                     ON CONFLICT(kind, record_id) DO UPDATE SET
-                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                    params![id, now],
-                )
-                .map_err(map_sql_err)?;
-            }
-            tx.commit().map_err(map_sql_err)?;
-            Ok(affected > 0)
-        })
+        self.remove_records(
+            PrivateData::Favorites,
+            Some(media_record_id(site_key, vod_id)),
+        )
         .await
+        .map(|count| count > 0)
     }
 
     /// Checks whether `(site_key, vod_id)` is currently favorited.
@@ -644,26 +608,24 @@ impl Storage {
         updated_at: i64,
     ) -> Result<(), AppError> {
         self.run_blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let revision = restore_revision(&tx, "site_rule", &rule.site_key, updated_at)?;
+            tx.execute(
                 "INSERT INTO site_rules (site_key, is_hidden, custom_weight, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(site_key) DO UPDATE SET
                     is_hidden = excluded.is_hidden,
                     custom_weight = excluded.custom_weight,
-                    updated_at = excluded.updated_at;",
+                    updated_at = MAX(site_rules.updated_at, excluded.updated_at);",
                 params![
                     rule.site_key,
                     i32::from(rule.is_hidden),
                     rule.custom_weight,
-                    updated_at
+                    revision
                 ],
             )
             .map_err(map_sql_err)?;
-            conn.execute(
-                "DELETE FROM sync_tombstones WHERE kind = 'site_rule' AND record_id = ?1;",
-                params![rule.site_key],
-            )
-            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(())
         })
         .await
@@ -708,27 +670,9 @@ impl Storage {
 
     /// Deletes a site rule by `site_key` and records a sync tombstone.
     pub async fn delete_site_rule(&self, site_key: &str) -> Result<bool, AppError> {
-        let key = site_key.to_string();
-        let now = Utc::now().timestamp();
-        self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
-            let affected = tx
-                .execute("DELETE FROM site_rules WHERE site_key = ?1;", params![key])
-                .map_err(map_sql_err)?;
-            if affected > 0 {
-                tx.execute(
-                    "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
-                     VALUES ('site_rule', ?1, ?2)
-                     ON CONFLICT(kind, record_id) DO UPDATE SET
-                        deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at);",
-                    params![key, now],
-                )
-                .map_err(map_sql_err)?;
-            }
-            tx.commit().map_err(map_sql_err)?;
-            Ok(affected > 0)
-        })
-        .await
+        self.remove_records(PrivateData::SiteRules, Some(site_key.into()))
+            .await
+            .map(|count| count > 0)
     }
 
     // -------------------------------------------------------------------------
@@ -819,7 +763,9 @@ impl Storage {
         let mut prepared = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
-                KvBatchOp::SetPlain(k, v) => prepared.push(PreparedOp::Upsert(k.clone(), v.clone())),
+                KvBatchOp::SetPlain(k, v) => {
+                    prepared.push(PreparedOp::Upsert(k.clone(), v.clone()))
+                }
                 KvBatchOp::SetSecret(k, plain) => {
                     let enc = format!("{SECRET_PREFIX}{}", self.cipher.encrypt(plain)?);
                     prepared.push(PreparedOp::Upsert(k.clone(), enc));
@@ -843,6 +789,19 @@ impl Storage {
                 for op in &prepared {
                     match op {
                         PreparedOp::Upsert(k, v) => {
+                            if matches!(
+                                k.as_str(),
+                                webdav_sync::KV_WEBDAV_ENDPOINT | webdav_sync::KV_WEBDAV_USERNAME
+                            ) {
+                                // Consent belongs to a saved server and account.
+                                // Re-saving unchanged credentials preserves it.
+                                tx.execute(
+                                    "DELETE FROM kv_settings WHERE key = ?1 AND NOT EXISTS
+                                       (SELECT 1 FROM kv_settings WHERE key = ?2 AND value = ?3)",
+                                    params![privacy::KV_SHARE, k, v],
+                                )
+                                .map_err(map_sql_err)?;
+                            }
                             upsert_stmt.execute(params![k, v]).map_err(map_sql_err)?;
                         }
                         PreparedOp::Delete(k) => {
@@ -978,20 +937,39 @@ impl Storage {
     /// Reads and decrypts a secret previously stored with [`Self::set_secret_kv`].
     /// Transparently supports legacy records encrypted with the pre-v2 fallback key.
     pub async fn get_secret_kv(&self, key: &str) -> Result<Option<String>, AppError> {
-        let Some(raw) = self.get_kv(key).await? else {
-            return Ok(None);
-        };
-        let payload = raw.strip_prefix(SECRET_PREFIX).unwrap_or(&raw);
+        let db = self.clone();
+        let key = key.to_owned();
+        self.run_blocking(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM kv_settings WHERE key = ?1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?;
+            raw.map(|raw| db.decrypt_setting(conn, &key, &raw))
+                .transpose()
+        })
+        .await
+    }
+
+    fn decrypt_setting(&self, conn: &Connection, key: &str, raw: &str) -> Result<String, AppError> {
+        let payload = raw.strip_prefix(SECRET_PREFIX).unwrap_or(raw);
         if let Ok(plain) = self.cipher.decrypt(payload) {
-            return Ok(Some(plain));
+            return Ok(plain);
         }
-        if let Ok(plain) = self.legacy_cipher.decrypt(payload) {
-            let _ = self.set_secret_kv(key, &plain).await;
-            return Ok(Some(plain));
-        }
-        Err(AppError::Storage(format!(
-            "Failed to decrypt secret kv '{key}'"
-        )))
+        let plain = self
+            .legacy_cipher
+            .decrypt(payload)
+            .map_err(|_| AppError::Storage(format!("Failed to decrypt secret kv '{key}'")))?;
+        // Do not restore a credential changed or cleared by another connection.
+        let encoded = format!("{SECRET_PREFIX}{}", self.cipher.encrypt(&plain)?);
+        let _ = conn.execute(
+            "UPDATE kv_settings SET value = ?1 WHERE key = ?2 AND value = ?3",
+            [encoded.as_str(), key, raw],
+        );
+        Ok(plain)
     }
 
     /// R5-HIG-02: Strictly reads a secret KV value (migrating legacy plaintext if needed),
@@ -1072,8 +1050,11 @@ impl Storage {
     ) -> Result<SyncSnapshot, AppError> {
         let device_id = device_id.into();
         self.run_blocking(move |conn| {
+            // A second storage handle can write concurrently. Export rows
+            // and deletion markers from one consistent SQLite read snapshot.
+            let tx = conn.transaction().map_err(map_sql_err)?;
             let repos = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, name, url, is_active, updated_at
                          FROM repos
@@ -1097,7 +1078,7 @@ impl Storage {
             };
 
             let watch_history = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, site_key, vod_id, title, poster, play_flag,
                                 episode_index, episode_name, position_ms, duration_ms,
@@ -1115,7 +1096,7 @@ impl Storage {
             };
 
             let favorites = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT id, site_key, vod_id, title, poster, remarks, created_at
                          FROM favorites
@@ -1131,7 +1112,7 @@ impl Storage {
             };
 
             let site_rules = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT site_key, is_hidden, custom_weight, updated_at
                          FROM site_rules
@@ -1154,7 +1135,7 @@ impl Storage {
             };
 
             let tombstones = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare(
                         "SELECT kind, record_id, deleted_at
                          FROM sync_tombstones
@@ -1175,6 +1156,7 @@ impl Storage {
                 rows
             };
 
+            tx.commit().map_err(map_sql_err)?;
             Ok(SyncSnapshot {
                 schema_version: SYNC_SCHEMA_VERSION,
                 exported_at: Utc::now().timestamp(),
@@ -1193,9 +1175,10 @@ impl Storage {
     /// applying deletion tombstones and preserving any existing cached `repos.raw_json`
     /// when only metadata changed.
     pub async fn apply_sync_snapshot(&self, snapshot: &SyncSnapshot) -> Result<(), AppError> {
+        snapshot.check_version()?;
         let snapshot = snapshot.clone();
         self.run_blocking(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(map_sql_err)?;
 
             for tomb in &snapshot.tombstones {
                 tx.execute(
@@ -1240,29 +1223,7 @@ impl Storage {
                 }
             }
 
-            if snapshot.repos.iter().any(|r| r.is_active) {
-                tx.execute("UPDATE repos SET is_active = 0;", [])
-                    .map_err(map_sql_err)?;
-            }
-            for repo in &snapshot.repos {
-                tx.execute(
-                    "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
-                     VALUES (?1, ?2, ?3, NULL, ?4, ?5)
-                     ON CONFLICT(id) DO UPDATE SET
-                        name = excluded.name,
-                        url = excluded.url,
-                        is_active = excluded.is_active,
-                        updated_at = excluded.updated_at;",
-                    params![
-                        repo.id,
-                        repo.name,
-                        repo.url,
-                        i32::from(repo.is_active),
-                        repo.updated_at,
-                    ],
-                )
-                .map_err(map_sql_err)?;
-            }
+            apply_repo_metadata(&tx, &snapshot.repos)?;
 
             for item in &snapshot.watch_history {
                 tx.execute(
@@ -1270,7 +1231,11 @@ impl Storage {
                         id, site_key, vod_id, title, poster, play_flag,
                         episode_index, episode_name, position_ms, duration_ms,
                         intro_skip_ms, outro_skip_ms, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM sync_tombstones
+                         WHERE kind = 'history' AND record_id = ?1 AND deleted_at > ?13
+                     )
                      ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         poster = excluded.poster,
@@ -1281,7 +1246,8 @@ impl Storage {
                         duration_ms = excluded.duration_ms,
                         intro_skip_ms = excluded.intro_skip_ms,
                         outro_skip_ms = excluded.outro_skip_ms,
-                        updated_at = excluded.updated_at;",
+                        updated_at = excluded.updated_at
+                     WHERE watch_history.updated_at < excluded.updated_at;",
                     params![
                         item.id,
                         item.site_key,
@@ -1304,12 +1270,17 @@ impl Storage {
             for fav in &snapshot.favorites {
                 tx.execute(
                     "INSERT INTO favorites (id, site_key, vod_id, title, poster, remarks, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM sync_tombstones
+                         WHERE kind = 'favorite' AND record_id = ?1 AND deleted_at > ?7
+                     )
                      ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         poster = excluded.poster,
                         remarks = excluded.remarks,
-                        created_at = excluded.created_at;",
+                        created_at = excluded.created_at
+                     WHERE favorites.created_at < excluded.created_at;",
                     params![
                         fav.id,
                         fav.site_key,
@@ -1326,11 +1297,16 @@ impl Storage {
             for rule in &snapshot.site_rules {
                 tx.execute(
                     "INSERT INTO site_rules (site_key, is_hidden, custom_weight, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM sync_tombstones
+                         WHERE kind = 'site_rule' AND record_id = ?1 AND deleted_at > ?4
+                     )
                      ON CONFLICT(site_key) DO UPDATE SET
                         is_hidden = excluded.is_hidden,
                         custom_weight = excluded.custom_weight,
-                        updated_at = excluded.updated_at;",
+                        updated_at = excluded.updated_at
+                     WHERE site_rules.updated_at < excluded.updated_at;",
                     params![
                         rule.site_key,
                         i32::from(rule.is_hidden),
@@ -1346,6 +1322,157 @@ impl Storage {
         })
         .await
     }
+}
+
+/// Explicit re-additions must also outlive the previous deletion on peers.
+/// A failed write rolls back the tombstone removal with the row insertion.
+fn restore_revision(
+    tx: &Transaction<'_>,
+    kind: &str,
+    id: &str,
+    proposed: i64,
+) -> Result<i64, AppError> {
+    let (table, timestamp) = match kind {
+        "history" => ("watch_history", "updated_at"),
+        "favorite" => ("favorites", "created_at"),
+        "site_rule" => ("site_rules", "updated_at"),
+        _ => return Err(AppError::Storage("Unknown synced record kind".into())),
+    };
+    let current: Option<i64> = tx
+        .query_row(
+            &format!(
+                "SELECT {timestamp} FROM {table} WHERE {} = ?1",
+                if kind == "site_rule" {
+                    "site_key"
+                } else {
+                    "id"
+                }
+            ),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let prior: Option<i64> = tx
+        .query_row(
+            "DELETE FROM sync_tombstones WHERE kind = ?1 AND record_id = ?2 RETURNING deleted_at",
+            [kind, id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let previous = current.into_iter().chain(prior).max();
+    Ok(previous.map_or(proposed, |ts| proposed.max(ts.saturating_add(1))))
+}
+
+/// The wire format uses seconds. Advance past all rows a local edit can
+/// change, including a previous active selection and a prior deletion, even
+/// if the clock has not ticked since the last operation.
+fn next_repo_revision(
+    tx: &Transaction<'_>,
+    id: &str,
+    proposed: i64,
+    activating: bool,
+) -> Result<i64, AppError> {
+    let previous: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(revision) FROM (
+           SELECT updated_at AS revision FROM repos WHERE id = ?1 OR (?2 AND is_active = 1)
+           UNION ALL
+           SELECT deleted_at FROM sync_tombstones WHERE kind = 'repo' AND record_id = ?1
+        )",
+            params![id, activating],
+            |row| row.get(0),
+        )
+        .map_err(map_sql_err)?;
+    match previous {
+        Some(ts) if ts >= proposed => ts
+            .checked_add(1)
+            .ok_or_else(|| AppError::Storage("Repository revision overflow".into())),
+        _ => Ok(proposed),
+    }
+}
+
+fn deactivate_other_repos(tx: &Transaction<'_>, id: &str, revision: i64) -> Result<(), AppError> {
+    tx.execute(
+        "UPDATE repos SET is_active = 0, updated_at = ?2 WHERE id <> ?1 AND is_active = 1",
+        params![id, revision],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+fn remove_repo(tx: &Transaction<'_>, id: &str, replacing: bool) -> Result<bool, AppError> {
+    // A tombstone suppresses only strictly older versions. Advance beyond
+    // both the deleted row and any snapshot written in this same second.
+    let deleted_at = next_repo_revision(tx, id, Utc::now().timestamp() + 1, false)?;
+    let removed = tx
+        .execute("DELETE FROM repos WHERE id = ?1", [id])
+        .map_err(map_sql_err)?
+        > 0;
+    if removed || replacing {
+        tx.execute(
+            "INSERT INTO sync_tombstones (kind, record_id, deleted_at)
+             VALUES ('repo', ?1, ?2)
+             ON CONFLICT(kind, record_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![id, deleted_at],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(removed)
+}
+
+/// Resolve active status only after rejecting stale or deleted candidates.
+/// A losing candidate must never deactivate a newer local selection.
+fn apply_repo_metadata(tx: &Transaction<'_>, incoming: &[SyncRepoMeta]) -> Result<(), AppError> {
+    let previous_active: Option<String> = tx
+        .query_row(
+            "SELECT id FROM repos WHERE is_active = 1 ORDER BY updated_at DESC, id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let mut upsert = tx
+        .prepare(
+            "INSERT INTO repos (id, name, url, raw_json, is_active, updated_at)
+         SELECT ?1, ?2, ?3, NULL, ?4, ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM sync_tombstones
+             WHERE kind = 'repo' AND record_id = ?1 AND deleted_at > ?5
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            raw_json = CASE WHEN repos.url = excluded.url THEN repos.raw_json ELSE NULL END,
+            url = excluded.url,
+            is_active = excluded.is_active,
+            updated_at = excluded.updated_at
+         WHERE repos.updated_at < excluded.updated_at",
+        )
+        .map_err(map_sql_err)?;
+    for repo in incoming {
+        upsert
+            .execute(params![
+                repo.id,
+                repo.name,
+                repo.url,
+                repo.is_active,
+                repo.updated_at
+            ])
+            .map_err(map_sql_err)?;
+    }
+    // The same tie-break as merge_snapshots: retain the local active repo on
+    // equal timestamps, then use stable ID order for multiple new candidates.
+    tx.execute(
+        "UPDATE repos SET is_active = 0
+         WHERE is_active = 1 AND id <> (
+             SELECT id FROM repos WHERE is_active = 1
+             ORDER BY updated_at DESC, (id IS ?1) DESC, id ASC LIMIT 1
+         )",
+        [previous_active],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
 }
 
 fn map_sql_err(err: rusqlite::Error) -> AppError {
@@ -1476,6 +1603,150 @@ mod tests {
         // Wrong secret must fail decryption cleanly without panic.
         let wrong_key = Storage::open_with_secret(&temp.0, b"wrong-secret").unwrap();
         assert!(wrong_key.get_secret_kv("webdav_password").await.is_err());
+    }
+
+    #[test]
+    fn concurrent_installation_key_creation_is_atomic_and_preserves_other_files() {
+        let temp = TempDbPath::new("key_race");
+        let dir = temp.0.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let stale = dir.join(".omnibox.key.tmp");
+        std::fs::write(&stale, b"untouched").unwrap();
+        let barrier = std::sync::Barrier::new(12);
+        let keys = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        load_or_create_host_secret(&temp.0).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let key_path = dir.join(".omnibox.key");
+        let installed = std::fs::read(&key_path).unwrap();
+        assert_eq!(installed.len(), 32);
+        assert!(keys.iter().all(|key| *key == installed));
+        assert_eq!(std::fs::read(stale).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        std::fs::write(&key_path, b"partial").unwrap();
+        assert!(Storage::open(&temp.0).is_err());
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn broken_legacy_schema_rolls_back_all_ddl_and_version_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW site_rules AS SELECT 1 AS site_key;")
+            .unwrap();
+        assert!(schema::initialize_connection(&conn).is_err());
+        assert_eq!(schema::schema_version(&conn).unwrap(), 0);
+        assert!(conn.prepare("SELECT 1 FROM repos").is_err());
+        assert!(conn.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn schema_version_is_recorded_and_legacy_site_rules_are_migrated() {
+        let fresh = Storage::open_in_memory().unwrap();
+        assert_eq!(
+            fresh.schema_version().await.unwrap(),
+            schema::CURRENT_SCHEMA_VERSION
+        );
+
+        // Simulate a database created before schema versions were recorded.
+        // The old site_rules table intentionally lacks updated_at.
+        let temp = TempDbPath::new("schema_migration");
+        std::fs::create_dir_all(temp.0.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&temp.0).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE site_rules (
+                    site_key TEXT PRIMARY KEY,
+                    is_hidden INTEGER NOT NULL DEFAULT 0,
+                    custom_weight INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO site_rules (site_key, is_hidden, custom_weight)
+                VALUES ('legacy.example', 1, -5);",
+            )
+            .unwrap();
+        }
+
+        let migrated = Storage::open_with_secret(&temp.0, b"migration-secret").unwrap();
+        assert_eq!(
+            migrated.schema_version().await.unwrap(),
+            schema::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            migrated
+                .get_site_rule("legacy.example")
+                .await
+                .unwrap()
+                .unwrap()
+                .custom_weight,
+            -5
+        );
+        let updated_at: i64 = migrated
+            .run_blocking(|conn| {
+                conn.query_row(
+                    "SELECT updated_at FROM site_rules WHERE site_key = 'legacy.example';",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated_at, 0);
+        let legacy = migrated
+            .get_site_rule("legacy.example")
+            .await
+            .unwrap()
+            .unwrap();
+        migrated.upsert_site_rule_at(legacy, 1234).await.unwrap();
+        drop(migrated);
+        let reopened = Storage::open_with_secret(&temp.0, b"migration-secret").unwrap();
+        let sync = reopened.export_sync_snapshot("test").await.unwrap();
+        assert_eq!(sync.site_rules[0].updated_at, 1234);
+    }
+
+    #[test]
+    fn opening_a_newer_schema_version_fails_without_downgrading_it() {
+        let temp = TempDbPath::new("schema_newer");
+        std::fs::create_dir_all(temp.0.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&temp.0).unwrap();
+            conn.execute_batch("PRAGMA user_version = 999;").unwrap();
+        }
+
+        let error = match Storage::open_with_secret(&temp.0, b"migration-secret") {
+            Ok(_) => panic!("newer schema versions must not be opened by an older binary"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("newer than this application supports"));
+
+        let conn = Connection::open(&temp.0).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 999);
+        assert!(conn.prepare("SELECT 1 FROM repos").is_err());
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "delete");
     }
 
     #[tokio::test]
@@ -1654,6 +1925,80 @@ mod tests {
         assert!(!db.delete_kv("non_existent_key").await.unwrap());
     }
 
+    #[tokio::test]
+    async fn local_diagnostics_export_uses_only_schema_and_counts_without_overwriting_files() {
+        let temp = TempDbPath::new("diagnostics");
+        let path = temp.0.with_extension("json");
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_site_rule(SiteRule {
+            site_key: "private-site".into(),
+            is_hidden: true,
+            custom_weight: 1,
+        })
+        .await
+        .unwrap();
+        db.set_kv("private-name", "private-value").await.unwrap();
+        db.export_diagnostics(&path).await.unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
+            serde_json::json!({
+                "schema_version": schema::CURRENT_SCHEMA_VERSION,
+                "repos": 0, "history": 0, "favorites": 0, "site_rules": 1,
+            })
+        );
+        assert!(!db.diagnostics_sharing_enabled().await.unwrap());
+        db.clear_private_data(PrivateData::SiteRules).await.unwrap();
+        assert!(db.export_diagnostics(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn sync_snapshot_does_not_overwrite_newer_local_repo_or_active_selection() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_repo(RepoRecord {
+            id: "local".into(),
+            name: "Local newer".into(),
+            url: "https://local".into(),
+            raw_json: None,
+            is_active: true,
+            updated_at: 100,
+        })
+        .await
+        .unwrap();
+        let snapshot = SyncSnapshot {
+            schema_version: SYNC_SCHEMA_VERSION,
+            exported_at: 1,
+            device_id: "remote".into(),
+            repos: vec![
+                SyncRepoMeta {
+                    id: "local".into(),
+                    name: "Remote stale".into(),
+                    url: "https://remote".into(),
+                    is_active: false,
+                    updated_at: 1,
+                },
+                SyncRepoMeta {
+                    id: "old".into(),
+                    name: "Old remote".into(),
+                    url: "https://old".into(),
+                    is_active: true,
+                    updated_at: 1,
+                },
+            ],
+            watch_history: vec![],
+            favorites: vec![],
+            site_rules: vec![],
+            tombstones: vec![],
+        };
+        db.apply_sync_snapshot(&snapshot).await.unwrap();
+        let repos = db.list_repos().await.unwrap();
+        let local = repos.iter().find(|r| r.id == "local").unwrap();
+        assert_eq!(local.name, "Local newer");
+        assert!(local.is_active);
+        assert!(!repos.iter().any(|r| r.id == "old" && r.is_active));
+    }
+
     #[test]
     fn rolling_log_store_rotates_redacts_and_exports() {
         let temp = TempDbPath::new("logs");
@@ -1679,6 +2024,12 @@ mod tests {
         let exported_lines = store.export_to(&export_path).unwrap();
         assert!(exported_lines >= 15);
         assert!(export_path.exists());
+        assert!(store.clear().unwrap() > 1);
+        assert_eq!(store.clear().unwrap(), 0);
+        assert!(store.read_recent(10).unwrap().is_empty());
+        assert!(export_path.exists());
+        store.record("INFO", "storage", "new log").unwrap();
+        assert_eq!(store.read_recent(10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1847,6 +2198,30 @@ mod tests {
         assert_eq!(merged.favorites.len(), 2);
         assert!(!merged.site_rules[0].is_hidden);
         assert_eq!(merged.site_rules[0].custom_weight, 5);
+
+        let expected = SyncConflicts {
+            history: 2,
+            favorites: 0,
+            site_rules: 1,
+        };
+        assert_eq!(SyncConflicts::between(&local, &remote), expected);
+        assert_eq!(SyncConflicts::between(&remote, &local), expected);
+        assert_eq!(SyncConflicts::between(&merged, &merged).total(), 0);
+
+        let mut duplicate = local.clone();
+        duplicate.favorites[0].remarks = Some("changed".into());
+        duplicate.favorites.push(duplicate.favorites[0].clone());
+        duplicate.tombstones.push(SyncTombstone {
+            id: "spam".into(),
+            kind: "site_rule".into(),
+            deleted_at: local.site_rules[0].updated_at - 1,
+        });
+        let conflicts = SyncConflicts::between(&local, &duplicate);
+        assert_eq!(conflicts.total(), 1);
+        assert_eq!(
+            serde_json::to_value(conflicts).unwrap(),
+            serde_json::json!({"history":0,"favorites":1,"site_rules":0})
+        );
     }
 
     #[tokio::test]
@@ -1926,7 +2301,7 @@ mod tests {
                         "PUT" => {
                             store_ref.lock().unwrap().insert(path, body);
                             let _ = stream
-                                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .write_all(b"HTTP/1.1 201 Created\r\nETag: \"mock\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                                 .await;
                         }
                         "GET" => {
@@ -1934,7 +2309,7 @@ mod tests {
                             match found {
                                 Some(data) => {
                                     let hdr = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"mock\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                         data.len()
                                     );
                                     let _ = stream.write_all(hdr.as_bytes()).await;
@@ -2014,6 +2389,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!r1.remote_found);
+        assert_eq!(r1.conflicts.total(), 0);
         assert!(r1.uploaded);
         assert_eq!(r1.merged_history, 1);
 
@@ -2043,6 +2419,13 @@ mod tests {
             .await
             .unwrap();
         assert!(r2.remote_found);
+        assert_eq!(
+            r2.conflicts,
+            SyncConflicts {
+                history: 1,
+                ..Default::default()
+            }
+        );
         assert_eq!(r2.merged_favorites, 1);
         assert!(dev_b.is_favorite("cms", "1002").await.unwrap());
         assert_eq!(
@@ -2064,6 +2447,35 @@ mod tests {
         assert_eq!(h_a.episode_index, 1);
         assert_eq!(h_a.play_flag, "极速");
         assert_eq!(h_a.position_ms, 650_000);
+
+        // A future (or unknown) snapshot cannot be safely round-tripped by
+        // this binary. No PUT or local application may discard new fields.
+        let path = "/dav/omnibox/sync.json";
+        for version in [0, SYNC_SCHEMA_VERSION + 1] {
+            let mut unknown = dev_a.export_sync_snapshot("future").await.unwrap();
+            unknown.schema_version = version;
+            unknown.watch_history[0].position_ms = 999_999;
+            unknown.watch_history[0].updated_at += 100;
+            let data = serde_json::to_vec(&unknown).unwrap();
+            remote_store
+                .lock()
+                .unwrap()
+                .insert(path.into(), data.clone());
+            let error = client
+                .sync_bidirectional(&dev_a, &cfg, "macbook")
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Unsupported WebDAV snapshot version"));
+            assert_eq!(remote_store.lock().unwrap().get(path), Some(&data));
+            assert!(dev_a.apply_sync_snapshot(&unknown).await.is_err());
+            assert!(client.upload_snapshot(&cfg, &unknown).await.is_err());
+            assert_eq!(
+                dev_a.get_history("cms", "1002").await.unwrap().unwrap(),
+                h_a
+            );
+        }
 
         server.abort();
     }
@@ -2228,6 +2640,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_del.merged_favorites, 0);
+        assert_eq!(r_del.conflicts.favorites, 1);
+        assert_eq!(r_del.conflicts.total(), 1);
 
         // Device B syncs -> favorite is deleted on Device B (never resurrected!)
         let r_b = client
@@ -2235,6 +2649,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_b.merged_favorites, 0);
+        assert_eq!(r_b.conflicts.favorites, 1);
         assert!(!dev_b.is_favorite("cms", "42").await.unwrap());
 
         server.abort();
@@ -2336,17 +2751,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage.get_kv("remote_jar_bridge_url").await.unwrap(), None);
-        assert_eq!(
-            storage.get_kv("remote_jar_bridge_pin").await.unwrap(),
-            None
-        );
+        assert_eq!(storage.get_kv("remote_jar_bridge_pin").await.unwrap(), None);
     }
 
     #[tokio::test]
     async fn r5_hig_02_strict_secret_kv_errors_on_corrupted_ciphertext() {
         let storage = Storage::open_in_memory().unwrap();
         assert_eq!(
-            storage.get_secret_kv_strict("remote_jar_bridge_pin").await.unwrap(),
+            storage
+                .get_secret_kv_strict("remote_jar_bridge_pin")
+                .await
+                .unwrap(),
             None
         );
         storage
@@ -2354,8 +2769,81 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            storage.get_secret_kv_strict("remote_jar_bridge_pin").await.is_err(),
+            storage
+                .get_secret_kv_strict("remote_jar_bridge_pin")
+                .await
+                .is_err(),
             "R5-HIG-02: undecryptable secret MUST return Err instead of Ok(None)"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_webdav_password_migrates_without_restoring_a_deleted_credential() {
+        let temp = TempDbPath::new("legacy_webdav");
+        let cfg = WebDavSyncConfig {
+            endpoint_url: "https://example.test/private".into(),
+            username: "example-user".into(),
+            password: "example-password".into(),
+            remote_path: "snapshot.json".into(),
+        };
+        let legacy = Storage::open_with_secret(&temp.0, DEFAULT_FALLBACK_SECRET).unwrap();
+        save_webdav_config(&legacy, &cfg).await.unwrap();
+        let key = webdav_sync::KV_WEBDAV_PASSWORD_SECRET;
+        let old = legacy.get_kv(key).await.unwrap().unwrap();
+        drop(legacy);
+
+        let upgraded = Storage::open(&temp.0).unwrap();
+        assert_eq!(
+            load_webdav_config(&upgraded).await.unwrap(),
+            Some(cfg.clone())
+        );
+        assert_ne!(upgraded.get_kv(key).await.unwrap().unwrap(), old);
+        upgraded
+            .clear_private_data(PrivateData::WebDavCredentials)
+            .await
+            .unwrap();
+        let db = upgraded.clone();
+        upgraded
+            .run_blocking(move |conn| {
+                assert_eq!(db.decrypt_setting(conn, key, &old)?, cfg.password);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(upgraded.get_kv(key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn save_webdav_config_is_atomic_on_write_failure() {
+        let storage = Storage::open_in_memory().unwrap();
+        let initial = WebDavSyncConfig {
+            endpoint_url: "https://old.example.com/dav".to_string(),
+            username: "old_user".to_string(),
+            password: "old_password".to_string(),
+            remote_path: "old/path.json".to_string(),
+        };
+        save_webdav_config(&storage, &initial).await.unwrap();
+        storage.set_diagnostics_sharing_enabled(true).await.unwrap();
+        // A write fails midway through the batch, after the earlier account
+        // fields and the consent revocation have already been staged.
+        storage
+            .run_blocking(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_password BEFORE UPDATE ON kv_settings
+             WHEN NEW.key = 'webdav.password' BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+                )
+                .map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        let updated = WebDavSyncConfig {
+            endpoint_url: "https://new.example.com/dav".to_string(),
+            username: "new_user".to_string(),
+            password: "new_password".to_string(),
+            remote_path: "new/path.json".to_string(),
+        };
+        assert!(save_webdav_config(&storage, &updated).await.is_err());
+        assert!(storage.diagnostics_sharing_enabled().await.unwrap());
+        assert_eq!(load_webdav_config(&storage).await.unwrap(), Some(initial));
     }
 }
