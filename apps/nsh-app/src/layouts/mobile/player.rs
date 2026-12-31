@@ -1,6 +1,6 @@
 //! Mobile VOD Player (spec §3.4):
 //! - Portrait (`mobile-player-portrait`): 16:9 black stage with touch gestures (horizontal seek,
-//!   left vertical brightness, right vertical volume, 450ms hold temporary 2.0×), auto-hiding HUD
+//!   left vertical brightness, right vertical volume, double-tap transport, 450ms hold temporary 2×/3×), auto-hiding HUD
 //!   (`mobile-player-hud`), scrubbable progress bar, 5-button transport, rate/2× toggle,
 //!   source switch (`switch_player_source_preserve_episode`), 20-ep ranges & episode grid.
 //! - Landscape (`mobile-player-landscape`): adapts cleanly to BOTH true `844×390` landscape
@@ -17,6 +17,7 @@ use nsh_core::{AccessibilityActionDef, AccessibilityValue};
 use crate::components::episode_pill::episode_pill_sized;
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{episode_range_label, friendly_line_name, media_art_frame};
+use crate::components::player_panels::{skip_marker_card, subtitle_url_row};
 use crate::components::{
     danmaku_panel_section, danmaku_stage_overlay, native_video_surface,
     online_subtitle_search_section, styled_subtitle_overlay_cues, subtitle_style_controls,
@@ -26,7 +27,7 @@ use crate::design::{
     trigger_haptic,
 };
 use crate::layouts::mobile::mobile_has_blocking_modal;
-use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
+use crate::layouts::tv::focus::episode_range_count;
 use crate::state::{AppStore, format_duration_ms};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +36,134 @@ enum GestureMode {
     Seek,
     Brightness,
     Volume,
-    Hold2x,
+    HoldBoost,
+}
+
+fn can_dispatch_tap(captured: u64, current: u64, interacting: bool, active: bool) -> bool {
+    captured == current && !interacting && active
+}
+
+fn mobile_double_tap_zone(tap_x: f32, stage_w: f32) -> i32 {
+    if !tap_x.is_finite() || !stage_w.is_finite() || stage_w <= 0.0 {
+        return 0;
+    }
+    let fraction = tap_x / stage_w;
+    if fraction < 0.3 {
+        -10
+    } else if fraction > 0.7 {
+        10
+    } else {
+        0
+    }
+}
+
+fn mobile_hold_boost_rate(base_rate: f32) -> f32 {
+    if base_rate >= 1.95 { 3.0 } else { 2.0 }
+}
+
+/// Only this small edge button intercepts touches over AVPlayerViewController.
+pub(super) fn return_to_custom_hud(store: AppStore) -> impl IntoElement {
+    view()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(move || px(safe_area().left.0 + 8.0))
+        .justify_center()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(
+            button()
+                .test_id("mobile-return-custom-hud")
+                .h(px(44.0))
+                .px_2()
+                .justify_center()
+                .rounded(px(Radius::PILL))
+                .bg(rgba(0x101218bb))
+                .on_press(move || store.set_ios_native_pip_controls(false))
+                .child(text("返回自定义界面").text_xs().text_color(white())),
+        )
+}
+
+pub(super) fn ios_options(
+    store: AppStore,
+    native_id: &'static str,
+    background_id: &'static str,
+    over_video: bool,
+) -> impl IntoElement {
+    let bg = move || {
+        if over_video {
+            AdaptiveColor::new(rgba(0x14161bdb), rgba(0x14161bdb))
+        } else {
+            theme().secondary
+        }
+    };
+    let fg = move || {
+        if over_video {
+            AdaptiveColor::rgb(0xffffff, 0xffffff)
+        } else {
+            theme().foreground
+        }
+    };
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            button()
+                .test_id(native_id)
+                .h(px(44.0))
+                .px_2()
+                .rounded(px(Radius::CONTROL))
+                .bg(bg)
+                .items_center()
+                .justify_center()
+                .on_press(move || {
+                    store
+                        .set_ios_native_pip_controls(!store.ios_native_pip_controls.get_untracked())
+                })
+                .child(
+                    text(move || {
+                        if store.ios_native_pip_controls.get() {
+                            "返回自定义界面"
+                        } else {
+                            "原生画中画 / AirPlay"
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg),
+                ),
+        )
+        .child(
+            button()
+                .test_id(background_id)
+                .h(px(44.0))
+                .px_2()
+                .rounded(px(Radius::CONTROL))
+                .bg(bg)
+                .items_center()
+                .justify_center()
+                .on_press(move || {
+                    store.set_background_playback_enabled(
+                        !store.background_playback_enabled.get_untracked(),
+                    );
+                    if store.mobile_landscape.get_untracked() {
+                        store.flash_mobile_player_hud(true);
+                    }
+                })
+                .child(
+                    text(move || {
+                        if store.background_playback_enabled.get() {
+                            "后台听剧：开"
+                        } else {
+                            "后台听剧：关"
+                        }
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg),
+                ),
+        )
 }
 
 pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
@@ -83,19 +211,6 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
     let drawer_tab = signal("episodes");
     let unlock_btn_visible = signal(false);
     let unlock_btn_nonce = signal(0u64);
-
-    let stage_gesture_layer = attach_stage_gestures(
-        view()
-            .test_id("mobile-player-stage-hit")
-            .absolute()
-            .inset_0(),
-        store,
-        win_w,
-        scrub_preview_ms,
-        gesture_hint,
-        unlock_btn_visible,
-        unlock_btn_nonce,
-    );
 
     view()
         .relative()
@@ -191,7 +306,23 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 // THE ONE AND ONLY PERSISTENT NATIVE VIDEO SURFACE (AVPlayer survives portrait <-> landscape!)
                 .child(native_video_surface(store))
                 // Shared touch-gesture responder layer BEHIND HUD buttons
-                .child(stage_gesture_layer)
+                .child(when(
+                    move || !store.ios_native_pip_controls.get(),
+                    move || {
+                        attach_stage_gestures(
+                            view()
+                                .test_id("mobile-player-stage-hit")
+                                .absolute()
+                                .inset_0(),
+                            store,
+                            win_w,
+                            scrub_preview_ms,
+                            gesture_hint,
+                            unlock_btn_visible,
+                            unlock_btn_nonce,
+                        )
+                    },
+                ))
                 // Brightness dimming overlay
                 .child(
                     view()
@@ -199,6 +330,9 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                         .inset_0()
                         .pointer_events(PointerEvents::None)
                         .bg(move || {
+                            if store.ios_native_pip_controls.get() {
+                                return rgba(0x00000000).to_hsla();
+                            }
                             let dim = (1.0 - store.mobile_brightness.get() as f32 / 100.0)
                                 .clamp(0.0, 0.72);
                             rgba(0x000000ff).to_hsla().alpha(dim)
@@ -206,6 +340,9 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 )
                 // Real-time Danmaku overlay (scrolling / top / bottom lanes)
                 .child(dynamic(move || {
+                    if store.ios_native_pip_controls.get() {
+                        return None;
+                    }
                     let sw = win_w.get().max(280.0);
                     let sh = mobile_stage_height(store, win_w, win_h);
                     let top_pad = if store.mobile_landscape.get() {
@@ -217,6 +354,9 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 }))
                 // Real-time external subtitle overlay honoring full SubtitleStyleConfig
                 .child(dynamic(move || {
+                    if store.ios_native_pip_controls.get() {
+                        return None;
+                    }
                     let cues = store.active_subtitle_cues();
                     if cues.is_empty() {
                         return None;
@@ -253,7 +393,9 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 }))
                 // Live gesture feedback pill (seek / brightness / volume / 2x)
                 .child(when(
-                    move || gesture_hint.with(Option::is_some),
+                    move || {
+                        !store.ios_native_pip_controls.get() && gesture_hint.with(Option::is_some)
+                    },
                     move || {
                         let solid = store.reduce_transparency.get();
                         view()
@@ -284,19 +426,29 @@ pub fn mobile_player_view(store: AppStore) -> impl IntoElement {
                 ))
                 // Portrait stage HUD overlay
                 .child(when(
-                    move || !store.mobile_landscape.get() && store.mobile_player_hud_visible.get(),
+                    move || {
+                        !store.ios_native_pip_controls.get()
+                            && !store.mobile_landscape.get()
+                            && store.mobile_player_hud_visible.get()
+                    },
                     move || portrait_stage_hud(store, scrub_preview_ms),
                 ))
                 // Landscape fullscreen HUD, side Lock/PiP buttons, tune popover & right drawer
-                .child(when(store.mobile_landscape, move || {
-                    landscape_overlays(
-                        store,
-                        win_w,
-                        scrub_preview_ms,
-                        drawer_tab,
-                        unlock_btn_visible,
-                        unlock_btn_nonce,
-                    )
+                .child(when(
+                    move || !store.ios_native_pip_controls.get() && store.mobile_landscape.get(),
+                    move || {
+                        landscape_overlays(
+                            store,
+                            win_w,
+                            scrub_preview_ms,
+                            drawer_tab,
+                            unlock_btn_visible,
+                            unlock_btn_nonce,
+                        )
+                    },
+                ))
+                .child(when(store.ios_native_pip_controls, move || {
+                    return_to_custom_hud(store)
                 })),
         )
         // Below-stage scrollable portrait controls, subtitle picker, sources & 20-ep grid
@@ -329,7 +481,7 @@ fn flash_unlock_button(visible: Signal<bool>, nonce: Signal<u64>) {
     });
 }
 
-/// Attaches horizontal-seek / left-brightness / right-volume / 450ms hold-2x touch responder
+/// Attaches horizontal-seek / left-brightness / right-volume / 450ms hold-to-boost touch responder
 /// to a video stage surface. When landscape screen lock is active, gestures are blocked and
 /// tapping flashes only the unified left-center unlock button.
 fn attach_stage_gestures(
@@ -348,12 +500,100 @@ fn attach_stage_gestures(
     let start_bright = signal(80i32);
     let start_vol = signal(80i32);
     let hold_nonce = signal(0u64);
+    let pending_tap = signal(None::<std::time::Instant>);
+    let tap_seq = signal(0u64);
+    effect(move || {
+        if lifecycle() != nsh_core::platform::Lifecycle::Active {
+            tap_seq.update(|s| *s = s.wrapping_add(1));
+            pending_tap.set(None);
+            hold_nonce.update(|s| *s = s.wrapping_add(1));
+            store.mobile_hold_rate.set(None);
+            store.mobile_hud_interacting.set(false);
+            gesture_hint.set(None);
+            scrub_preview_ms.set(None);
+            mode.set(GestureMode::None);
+        }
+    });
+    let tap_window = std::time::Duration::from_millis(260);
+    cleanup(move || {
+        store.mobile_hold_rate.set(None);
+        store.mobile_hud_interacting.set(false);
+        gesture_hint.set(None);
+        scrub_preview_ms.set(None);
+    });
+
+    let tap = move || {
+        let now = std::time::Instant::now();
+        if pending_tap
+            .get_untracked()
+            .is_some_and(|first| now.duration_since(first) <= tap_window)
+        {
+            pending_tap.set(None);
+            let seconds =
+                mobile_double_tap_zone(start_x.get_untracked(), stage_w_sig.get_untracked());
+            let label = if seconds == 0 {
+                store.toggle_play_pause();
+                if store.player_user_paused.get_untracked() {
+                    "已暂停"
+                } else {
+                    "继续播放"
+                }
+            } else {
+                store.seek_relative(i64::from(seconds) * 1_000);
+                if seconds < 0 {
+                    "快退 10 秒"
+                } else {
+                    "快进 10 秒"
+                }
+            };
+            gesture_hint.set(Some(label.to_owned()));
+            let token = hold_nonce.get_untracked();
+            set_timeout(std::time::Duration::from_millis(850), move || {
+                if token == hold_nonce.get_untracked() {
+                    gesture_hint.set(None);
+                }
+            });
+            return;
+        }
+        pending_tap.set(Some(now));
+        let captured = tap_seq.get_untracked();
+        set_timeout(tap_window, move || {
+            if pending_tap.get_untracked() != Some(now)
+                || !can_dispatch_tap(
+                    captured,
+                    tap_seq.get_untracked(),
+                    store.mobile_hud_interacting.get_untracked(),
+                    lifecycle() == nsh_core::platform::Lifecycle::Active,
+                )
+            {
+                return;
+            }
+            pending_tap.set(None);
+            if store.mobile_screen_locked.get_untracked()
+                || store.ios_native_pip_controls.get_untracked()
+            {
+                return;
+            }
+            if store.mobile_player_hud_visible.get_untracked() {
+                store.mobile_player_tune_open.set(false);
+                store.mobile_player_hud_visible.set(false);
+            } else {
+                store.flash_mobile_player_hud(true);
+            }
+        });
+    };
 
     // HIG-76: Distinguish normal release from system touch cancellation (`terminated = true`):
-    // cancellation cleans gesture state (and restores Hold2x) WITHOUT toggling HUD or closing tune panel!
+    // cancellation cleans gesture state (and restores HoldBoost) WITHOUT toggling HUD or closing tune panel!
     let finish_gesture = move |commit_seek: bool, terminated: bool| {
         hold_nonce.update(|n| *n = n.wrapping_add(1));
         let m = mode.get_untracked();
+        if m == GestureMode::HoldBoost {
+            store.mobile_hold_rate.set(None);
+        }
+        if terminated || m != GestureMode::None || !store.mobile_hud_interacting.get_untracked() {
+            pending_tap.set(None);
+        }
         mode.set(GestureMode::None);
         store.mobile_hud_interacting.set(false);
         gesture_hint.set(None);
@@ -381,40 +621,32 @@ fn attach_stage_gestures(
                     store.flash_mobile_player_hud(true);
                 }
             }
-            GestureMode::Hold2x => {
-                store.set_mobile_2x(false);
+            GestureMode::HoldBoost | GestureMode::Brightness | GestureMode::Volume => {
                 if !terminated {
                     store.flash_mobile_player_hud(true);
                 }
             }
-            GestureMode::Brightness | GestureMode::Volume => {
-                if !terminated {
-                    store.flash_mobile_player_hud(true);
-                }
+            GestureMode::None
+                if !terminated && lifecycle() == nsh_core::platform::Lifecycle::Active =>
+            {
+                tap()
             }
-            GestureMode::None => {
-                if !terminated {
-                    let next = !store.mobile_player_hud_visible.get_untracked();
-                    if !next {
-                        store.mobile_player_tune_open.set(false);
-                    }
-                    store.mobile_player_hud_visible.set(next);
-                    if next {
-                        store.flash_mobile_player_hud(true);
-                    }
-                }
-            }
+            GestureMode::None => {}
         }
     };
 
     stage
         .claim_touches(TouchClaim::on_start())
         .on_responder_grant(move |ev: &ResponderEvent| {
+            // Cancel the first timer on DOWN, keeping only its timestamp until
+            // a second short release confirms a double tap.
+            tap_seq.update(|n| *n = n.wrapping_add(1));
             if store.mobile_landscape.get_untracked() && store.mobile_screen_locked.get_untracked()
             {
                 mode.set(GestureMode::None);
                 return;
             }
+            gesture_hint.set(None);
             let x = ev.location.x.0;
             let y = ev.location.y.0;
             start_x.set(x);
@@ -432,10 +664,14 @@ fn attach_stage_gestures(
                 if hold_nonce.get_untracked() == token
                     && mode.get_untracked() == GestureMode::None
                     && !store.mobile_screen_locked.get_untracked()
+                    && lifecycle() == nsh_core::platform::Lifecycle::Active
                 {
-                    mode.set(GestureMode::Hold2x);
-                    store.set_mobile_2x(true);
-                    gesture_hint.set(Some("2.0× 倍速播放中".to_string()));
+                    mode.set(GestureMode::HoldBoost);
+                    // Temporary native rate override leaves the user's base speed and
+                    // the explicit 2x button intact, including rapid cancellation.
+                    let boost = mobile_hold_boost_rate(store.player_rate.get_untracked());
+                    store.mobile_hold_rate.set(Some(boost));
+                    gesture_hint.set(Some(format!("{boost:.1}× 倍速播放中")));
                 }
             });
         })
@@ -447,7 +683,7 @@ fn attach_stage_gestures(
             let dx = ev.location.x.0 - start_x.get_untracked();
             let dy = ev.location.y.0 - start_y.get_untracked();
             let cur_mode = mode.get_untracked();
-            if cur_mode == GestureMode::Hold2x {
+            if cur_mode == GestureMode::HoldBoost {
                 return;
             }
             if cur_mode == GestureMode::None {
@@ -647,6 +883,15 @@ fn portrait_stage_hud(store: AppStore, scrub_preview_ms: Signal<Option<u64>>) ->
                         view()
                             .flex_row()
                             .gap(px(8.0))
+                            .child(store.supports_ios_native_controls().then(|| {
+                                stage_icon_btn(
+                                    "mobile-pt-native-controls",
+                                    "原生画中画 / AirPlay",
+                                    AppIcon::PictureInPicture,
+                                    solid,
+                                    move || store.set_ios_native_pip_controls(true),
+                                )
+                            }))
                             // HIG-20: Only expose PiP / Cast buttons when supported by runtime host
                             .child(store.supports_system_pip().then(|| {
                                 stage_icon_btn(
@@ -723,9 +968,14 @@ fn portrait_below_stage_body(
         let is_dark = is_store_dark(store);
 
         let (has_prev, has_next) = {
-            let active_flag = store.selected_play_flag.get();
-            let cur_idx = store.active_episode_index.get();
-            store.current_detail.with(|d| {
+            let active_flag = store
+                .active_vod_play_target
+                .with(|a| a.as_ref().map(|a| a.play_flag.clone()).unwrap_or_default());
+            let cur_idx = store
+                .active_vod_play_target
+                .with(|a| a.as_ref().map_or(0, |a| a.episode_index));
+            store.active_vod_play_target.with(|active| {
+                let d = active.as_ref().map(|a| &a.detail_snapshot);
                 let len = d
                     .as_ref()
                     .and_then(|det| {
@@ -918,6 +1168,14 @@ fn portrait_below_stage_body(
                         ),
                 ),
             )
+            .child(store.supports_ios_native_controls().then(|| {
+                ios_options(
+                    store,
+                    "mobile-btn-ios-native-pip",
+                    "mobile-background-playback",
+                    false,
+                )
+            }))
             // Rate & volume quick row
             .child(
                 view()
@@ -1239,14 +1497,18 @@ fn portrait_below_stage_body(
                                         },
                                     )),
                             )
+                            .child(subtitle_url_row(store, "mobile-pt", true))
                             .child(subtitle_style_controls(store))
                             .child(online_subtitle_search_section(store, "mobile-pt", true))
                     })),
             )
+            .child(skip_marker_card(store, "mobile-pt", true))
             // Quick source switcher + 20-ep range tabs + episode grid
             .child(dynamic(move || {
-                let detail = store.current_detail.get()?;
-                let active_flag = store.selected_play_flag.get();
+                let detail = store.active_vod_play_target.get()?.detail_snapshot;
+                let active_flag = store
+                    .active_vod_play_target
+                    .with(|a| a.as_ref().map(|a| a.play_flag.clone()).unwrap_or_default());
                 let active_src = detail
                     .play_sources
                     .iter()
@@ -1257,7 +1519,8 @@ fn portrait_below_stage_body(
                 let range_count = episode_range_count(total_eps);
                 let range_idx = store.tv_episode_range_idx.get();
                 let reverse = store.tv_episode_reverse.get();
-                let visible_eps = visible_detail_episodes(store);
+                let rendered_gen = store.player_ui_stream_gen.get();
+                let visible_eps = store.visible_player_episodes();
                 let ep_gap = 8.0;
                 let ep_cols = if u < 400.0 { 3 } else { 4 };
                 let ep_w = ((u - ep_gap * (ep_cols as f32 - 1.0)) / ep_cols as f32).floor();
@@ -1385,7 +1648,10 @@ fn portrait_below_stage_body(
                             view().flex_row().flex_wrap().gap(px(ep_gap)).children(
                                 visible_eps.into_iter().map(move |(real_idx, ep)| {
                                     let flag_ep = f.clone();
-                                    let is_active = store.active_episode_index.get() == real_idx;
+                                    let is_active = store
+                                        .active_vod_play_target
+                                        .with(|a| a.as_ref().map_or(0, |a| a.episode_index))
+                                        == real_idx;
                                     episode_pill_sized(
                                         ep,
                                         real_idx,
@@ -1393,8 +1659,12 @@ fn portrait_below_stage_body(
                                         is_active,
                                         Some(ep_w),
                                         is_dark,
-                                        move |idx, obj| {
-                                            store.play_episode(flag_ep.clone(), idx, obj)
+                                        move |idx, _| {
+                                            store.play_active_vod_episode(
+                                                rendered_gen,
+                                                flag_ep.clone(),
+                                                idx,
+                                            );
                                         },
                                     )
                                 }),
@@ -1436,9 +1706,9 @@ fn landscape_overlays(
                 let narrow = win_w.get() < 600.0;
 
                 let (has_prev, has_next, next_source_flag) = {
-                    let active_flag = store.selected_play_flag.get();
-                    let cur_idx = store.active_episode_index.get();
-                    store.current_detail.with(|d| {
+                    let active_flag = store.active_vod_play_target.with(|a| a.as_ref().map(|a| a.play_flag.clone()).unwrap_or_default());
+                    let cur_idx = store.active_vod_play_target.with(|a| a.as_ref().map_or(0, |a| a.episode_index));
+                    store.active_vod_play_target.with(|active| { let d = active.as_ref().map(|a| &a.detail_snapshot);
                         let Some(det) = d.as_ref() else {
                             return (false, false, None);
                         };
@@ -1545,6 +1815,10 @@ fn landscape_overlays(
                                 store.flash_mobile_player_hud(true);
                             },
                         ))
+                        .child(store.supports_ios_native_controls().then(|| compact_glass_circle_btn(
+                            "mobile-btn-ios-native-pip", "原生画中画 / AirPlay",
+                            AppIcon::PictureInPicture, solid, move || store.set_ios_native_pip_controls(true)
+                        )))
                         .child(compact_glass_circle_btn(
                             "mobile-ls-tune",
                             "画面与音量调节",
@@ -1675,7 +1949,10 @@ fn landscape_overlays(
                                                     store.flash_mobile_player_hud(true);
                                                 },
                                             )),
-                                    );
+                                    )
+                                    .child(store.supports_ios_native_controls().then(|| ios_options(
+                                        store, "mobile-ls-native-controls", "mobile-ls-background-playback", true,
+                                    )));
                                 apply_liquid_glass(popover, GlassKind::MediaGlass, hud_cfg)
                             })),
                     );
@@ -2160,9 +2437,10 @@ fn landscape_overlays(
                     let w = win_w.get().max(320.0);
                     let drawer_w = (308.0 + insets.right.0).min(w * 0.78).max(264.0);
                     let tab = drawer_tab.get();
-                    let visible_eps = visible_detail_episodes(store);
-                    let active_flag = store.selected_play_flag.get();
-                    let total_eps = store.current_detail.with(|d| {
+                    let rendered_gen = store.player_ui_stream_gen.get();
+                let visible_eps = store.visible_player_episodes();
+                    let active_flag = store.active_vod_play_target.with(|a| a.as_ref().map(|a| a.play_flag.clone()).unwrap_or_default());
+                    let total_eps = store.active_vod_play_target.with(|active| { let d = active.as_ref().map(|a| &a.detail_snapshot);
                         d.as_ref()
                             .and_then(|det| {
                                 det.play_sources
@@ -2471,6 +2749,7 @@ fn landscape_overlays(
                                                         },
                                                     )),
                                             )
+                                            .child(subtitle_url_row(store, "mobile-ls", true))
                                             .child(subtitle_style_controls(store))
                                             .child(online_subtitle_search_section(
                                                 store,
@@ -2552,12 +2831,13 @@ fn landscape_overlays(
                                                 ),
                                         )
                                 }))
-                                .child(scroll().flex_1().child(
-                                    view().flex_row().flex_wrap().gap(px(8.0)).children(
+                                .child(scroll().flex_1().child(view().gap(px(10.0))
+                                    .child(skip_marker_card(store, "mobile-ls", true))
+                                    .child(view().flex_row().flex_wrap().gap(px(8.0)).children(
                                         visible_eps.into_iter().map(move |(real_idx, ep)| {
                                             let f = active_flag.clone();
                                             let is_active =
-                                                store.active_episode_index.get() == real_idx;
+                                                store.active_vod_play_target.with(|a| a.as_ref().map_or(0, |a| a.episode_index)) == real_idx;
                                             episode_pill_sized(
                                                 ep,
                                                 real_idx,
@@ -2565,13 +2845,13 @@ fn landscape_overlays(
                                                 is_active,
                                                 Some(pill_w),
                                                 is_dark,
-                                                move |idx, obj| {
+                                                move |idx, _| {
                                                     ep_drawer_open.set(false);
-                                                    store.play_episode(f.clone(), idx, obj);
+                                                    store.play_active_vod_episode(rendered_gen, f.clone(), idx);
                                                 },
                                             )
                                         }),
-                                    ),
+                                    )),
                                 ))
                                 .into_element()
                         });
@@ -2767,4 +3047,44 @@ fn portrait_icon_btn(
                 IconColors::fg(is_dark)
             },
         ))
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+
+    #[test]
+    fn second_down_drag_hold_cancel_and_inactive_cancel_single_tap() {
+        assert!(super::can_dispatch_tap(1, 1, false, true));
+        assert!(!super::can_dispatch_tap(1, 2, true, true));
+        assert!(!super::can_dispatch_tap(1, 2, false, true));
+        assert!(!super::can_dispatch_tap(2, 2, true, true));
+        assert!(!super::can_dispatch_tap(2, 2, false, false));
+    }
+
+    #[test]
+    fn double_tap_boundaries_are_in_the_middle_zone() {
+        for (x, expected) in [
+            (0., -10),
+            (29.99, -10),
+            (30., 0),
+            (70., 0),
+            (70.01, 10),
+            (100., 10),
+        ] {
+            assert_eq!(mobile_double_tap_zone(x, 100.), expected);
+        }
+        assert_eq!(mobile_double_tap_zone(0., 0.), 0);
+        assert_eq!(mobile_double_tap_zone(f32::NAN, 390.), 0);
+    }
+
+    #[test]
+    fn boost_scales_from_the_current_rate() {
+        for rate in [0.75, 1.0, 1.5, 1.949] {
+            assert_eq!(mobile_hold_boost_rate(rate), 2.0);
+        }
+        for rate in [1.95, 2.0, 2.5] {
+            assert_eq!(mobile_hold_boost_rate(rate), 3.0);
+        }
+    }
 }

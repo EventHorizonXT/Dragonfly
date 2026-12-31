@@ -86,7 +86,15 @@ export interface VodDetail {
   play_sources: PlaySource[];
 }
 
+export interface SubtitleTrack {
+  name: string;
+  url: string;
+  lang?: string | null;
+  format?: string | null;
+}
+
 export interface PlayableStream {
+  subtitles?: SubtitleTrack[];
   url: string;
   headers: Record<string, string>;
   is_live: boolean;
@@ -215,7 +223,7 @@ export function formatDurationMs(ms: number, allowZero: boolean = false): string
 }
 
 /** HIG-40: Map raw FFI/network/system errors into concise user-facing guidance. */
-export function humanizeHarmonyError(err: unknown, fallback: string): string {
+export function humanizeHarmonyError(err: Object, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -398,7 +406,7 @@ export function matchEpisodeIndexForSource(
       if (exactSeasonCount > 1) {
         return -1;
       }
-      const anyOtherSeason = allKnownSeasons.some((s) => s !== targetSE.season);
+      const anyOtherSeason = allKnownSeasons.some((s: number): boolean => s !== targetSE.season);
       if (!anyOtherSeason && unknownSeasonCount === 1) {
         return unknownSeasonHit;
       }
@@ -462,12 +470,22 @@ export class OmniBoxBridge {
     return unwrap<PlayableStream>(raw);
   }
 
-  static async saveHistory(item: WatchHistory): Promise<boolean> {
+  // The N-API worker pool may finish writes out of order. Serialize them across page changes.
+  private static historyTail: Promise<boolean> = Promise.resolve(true);
+
+  static saveHistory(item: WatchHistory): Promise<boolean> {
+    const write = OmniBoxBridge.historyTail.then((): Promise<boolean> => OmniBoxBridge.writeHistory(item));
+    OmniBoxBridge.historyTail = write.catch((): boolean => false);
+    return write;
+  }
+
+  private static async writeHistory(item: WatchHistory): Promise<boolean> {
     const raw = await omniboxNative.saveHistory(JSON.stringify(item));
     return unwrap<boolean>(raw);
   }
 
   static async listHistory(limit: number = 50, offset: number = 0): Promise<WatchHistory[]> {
+    await OmniBoxBridge.historyTail;
     const raw = await omniboxNative.listHistory(limit, offset);
     return unwrap<WatchHistory[]>(raw);
   }

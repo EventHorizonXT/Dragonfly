@@ -68,7 +68,7 @@ pub fn player_overlay_with_stage_h(
         if next {
             store.enter_mini_player();
         } else {
-            store.player_mini_mode.set(false);
+            store.restore_mini_player_to_full_window();
             store.player_notice.set("已恢复标准窗口".to_string());
         }
     };
@@ -110,20 +110,15 @@ pub fn player_overlay_with_stage_h(
         ];
 
         let (has_prev, has_next) = {
-            let active_flag = store.selected_play_flag.get();
-            let cur_idx = store.active_episode_index.get();
-            store.current_detail.with(|d| {
-                let len = d
-                    .as_ref()
-                    .and_then(|det| {
-                        det.play_sources
-                            .iter()
-                            .find(|s| s.flag == active_flag)
-                            .or_else(|| det.play_sources.first())
-                    })
-                    .map(|s| s.episodes.len())
-                    .unwrap_or(0);
-                (cur_idx > 0 && len > 1, len > 1 && cur_idx + 1 < len)
+            store.active_vod_play_target.with(|active| {
+                let Some(target) = active else {
+                    return (false, false);
+                };
+                let len = target.source_episodes.len();
+                (
+                    target.episode_index > 0 && len > 1,
+                    target.episode_index + 1 < len,
+                )
             })
         };
 
@@ -698,11 +693,12 @@ pub fn player_overlay_with_stage_h(
                     if stage_h_fn() < 240.0 && !store.player_fullscreen.get() {
                         return None;
                     }
-                    let detail = store.current_detail.get()?;
+                    let active = store.active_vod_play_target.get()?;
+                    let detail = active.detail_snapshot;
                     if detail.play_sources.len() <= 1 || store.player_is_live.get() {
                         return None;
                     }
-                    let active_flag = store.selected_play_flag.get();
+                    let active_flag = active.play_flag;
                     Some(
                         view()
                             .pt_2()

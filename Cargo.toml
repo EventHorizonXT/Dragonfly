@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "26.12.29"
+version = "26.12.31"
 edition = "2021"
 license-file = "LICENSE"
 authors = ["Dragonfly Contributors"]

@@ -50,6 +50,7 @@ use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use url::Url;
 
 use crate::router::Route;
 
@@ -65,6 +66,107 @@ fn tokio_rt() -> &'static Runtime {
             .build()
             .expect("initialize OmniBox Tokio runtime")
     })
+}
+
+fn validate_path_escapes(path: &str) -> Option<()> {
+    let bytes = path.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'%' {
+            let pair = bytes.get(i + 1..i + 3)?;
+            if !pair.iter().all(u8::is_ascii_hexdigit)
+                || pair == b"00"
+                || pair.eq_ignore_ascii_case(b"2f")
+                || pair.eq_ignore_ascii_case(b"5c")
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Only URI inputs are decoded. Picker and history paths are already filesystem
+/// names and may contain a literal percent sequence, including "%20".
+pub fn decode_dropped_file_uri(raw: &str) -> Option<PathBuf> {
+    if !raw.get(..8)?.eq_ignore_ascii_case("file:///")
+        && !raw
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://localhost/"))
+    {
+        return None;
+    }
+    // Dot-segment normalization can erase invalid escapes before we see url.path().
+    validate_path_escapes(raw.split(['?', '#']).next()?)?;
+    let url = Url::parse(raw).ok()?;
+    if raw.as_bytes().get(8) == Some(&b'/')
+        || url.host_str().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.contains(['\0', '\\', '\n', '\r', '\t'])
+        || url.path().starts_with("//")
+    {
+        return None;
+    }
+    validate_path_escapes(url.path())?;
+    let path = url.to_file_path().ok()?;
+    let text = path.to_str()?;
+    // A Windows file URI can also be received by a non-Windows drop provider.
+    if let [b'/', drive, b':', b'/', ..] = text.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return Some(PathBuf::from(text[1..].replace('/', r"\")));
+    }
+    Some(path)
+}
+
+#[test]
+fn file_drop_decodes_once_to_picker_and_history_spelling() {
+    for (uri, picker) in [
+        ("file:///C:/Videos/demo.mp4", r"C:\Videos\demo.mp4"),
+        (
+            "file:///C:/%E6%88%91%E7%9A%84%20%E8%A7%86%E9%A2%91/a%231%2520.mp4",
+            r"C:\我的 视频\a#1%20.mp4",
+        ),
+        #[cfg(not(windows))]
+        ("file:///tmp/a%20b%231.mp4", "/tmp/a b#1.mp4"),
+    ] {
+        let path = decode_dropped_file_uri(uri).unwrap();
+        assert_eq!(path.to_str(), Some(picker));
+        assert_eq!(
+            PathBuf::from(path.to_string_lossy().into_owned()),
+            PathBuf::from(picker)
+        );
+    }
+}
+
+#[test]
+fn file_drop_rejects_invalid_escape_in_dot_segment_before_normalization() {
+    for escape in ["%00", "%", "%1", "%xx", "%2F", "%5c"] {
+        assert_eq!(
+            decode_dropped_file_uri(&format!("file:///C:/bad{escape}/../movie.mp4")),
+            None
+        );
+    }
+    let path = decode_dropped_file_uri("file:///C:/a%2520b.mp4").unwrap();
+    assert_eq!(path.to_string_lossy(), r"C:\a%20b.mp4");
+}
+
+#[test]
+fn file_drop_rejects_nonlocal_and_malformed_uris_without_raw_fallback() {
+    for uri in [
+        "file://nas/media/a%20b.mkv",
+        "file://%zz/bad",
+        "https://example.com/video.mp4",
+        "file:relative",
+        "file:///tmp/a%zz",
+        "file:///tmp/a%00.mp4",
+        "file:///tmp/%FF",
+        "file:///tmp/a#bad",
+        "file:///tmp/a?bad",
+        "file:////nas/share",
+    ] {
+        assert_eq!(decode_dropped_file_uri(uri), None, "{uri}");
+    }
 }
 
 /// R8-HIG-02 + R8-HIG-03: Per-media-ID versioned unsaved watch history snapshot retained when
@@ -181,6 +283,7 @@ impl UnsavedHistoryStore {
 type SetPausedReply = (
     u64,
     bool,
+    bool,
     PlayerState,
     u64,
     bool,
@@ -193,6 +296,8 @@ type SetPausedReply = (
 type SeekReply = (
     u64,
     u64,
+    PlayerState,
+    bool,
     bool,
     Result<Vec<WatchHistory>, String>,
     Option<String>,
@@ -234,6 +339,31 @@ fn reconcile_controller_flush(
 /// `LocalMediaProxy` wrapping (shared `url::Url`-backed helper, panic-free on arbitrary Unicode).
 fn is_http_or_https_url(url: &str) -> bool {
     core_player::is_http_or_https_url(url)
+}
+
+fn external_subtitle_track(raw: &str) -> Option<core_model::SubtitleTrack> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with('/')
+        || raw.contains(['\r', '\n', '\t'])
+    {
+        return None;
+    }
+    let parsed = core_player::parse_http_or_https_url(raw)?;
+    let name = rest
+        .split(['?', '#'])
+        .next()?
+        .rsplit_once('/')
+        .map(|(_, name)| name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("网络字幕");
+    Some(core_model::SubtitleTrack {
+        url: parsed.to_string(),
+        name: name.to_owned(),
+        lang: None,
+        format: None,
+    })
 }
 
 fn classify_resolved_stream_bridge_pin(
@@ -290,6 +420,16 @@ pub struct PendingRenewalNotice {
     pub remux_preseeked: bool,
 }
 
+struct RenewalReceipt {
+    paused: bool,
+    state: PlayerState,
+    position: u64,
+    pause_seq: u64,
+    seek_seq: u64,
+    backend_error: Option<String>,
+    flush_error: Option<String>,
+}
+
 enum BridgeRenewalOutcome {
     Ok {
         new_stream_gen: u64,
@@ -297,11 +437,7 @@ enum BridgeRenewalOutcome {
         proxied: String,
         headers: HashMap<String, String>,
         pinned_auth: Option<String>,
-        state: PlayerState,
-        applied_pos_ms: u64,
-        applied_paused: bool,
-        history: Result<Vec<WatchHistory>, String>,
-        flush_err: Option<String>,
+        receipt: Box<RenewalReceipt>,
     },
     Disconnected(String),
     Superseded,
@@ -332,8 +468,43 @@ type DeleteHistoryReply = (
 
 type ClearHistoryReply = (Result<(), String>, Vec<PendingUnsavedHistoryEntry>);
 
+enum ProgressUpdate {
+    Tick(u64, u64),
+    Flush,
+    Markers((String, String), u64, u64, u64, oneshot::Sender<bool>),
+}
+
+fn matches_audio_track(
+    a: &core_player::AudioTrackOption,
+    b: &core_player::AudioTrackOption,
+) -> bool {
+    a.id == b.id && a.lang == b.lang && a.title == b.title
+}
+
+fn matches_session(
+    series: &Option<(String, String)>,
+    ctrl: &PlayerController<DesktopPlayerBackend>,
+) -> bool {
+    match (series, ctrl.session()) {
+        (Some((site, vod)), Some(session)) => session.site_key == *site && session.vod_id == *vod,
+        (None, None) => ctrl.current_stream().is_some_and(|stream| stream.is_live),
+        _ => false,
+    }
+}
+
 enum PlaybackCommand {
+    ListAudio {
+        stream_gen: u64,
+        reply: oneshot::Sender<Vec<core_player::AudioTrackOption>>,
+    },
+    SelectAudio {
+        stream_gen: u64,
+        expected: core_player::AudioTrackOption,
+        reply: oneshot::Sender<Vec<core_player::AudioTrackOption>>,
+    },
     SetPaused {
+        replay: bool,
+        series: Option<(String, String)>,
         stream_gen: u64,
         paused: bool,
         op_seq: u64,
@@ -341,6 +512,7 @@ enum PlaybackCommand {
         reply: oneshot::Sender<SetPausedReply>,
     },
     Seek {
+        series: Option<(String, String)>,
         stream_gen: u64,
         target_ms: u64,
         op_seq: u64,
@@ -348,15 +520,16 @@ enum PlaybackCommand {
         reply: oneshot::Sender<SeekReply>,
     },
     ProgressTick {
+        series: Option<(String, String)>,
         stream_gen: u64,
-        pos_ms: u64,
-        dur_ms: u64,
+        update: ProgressUpdate,
     },
     /// R10-HIG-06: Polls real `libmpv` playback position/duration on a timer so long natural
     /// playback updates UI position, periodic history, and renewal resume points accurately.
     PollMpvClock {
         stream_gen: u64,
-        reply: oneshot::Sender<(u64, u64, PlayerState)>,
+        status_only: bool,
+        reply: oneshot::Sender<(u64, u64, PlayerState, core_player::ProgressAction)>,
     },
     PauseAndFlush {
         expected_gen: u64,
@@ -568,14 +741,112 @@ impl NativeProgressGuard {
     }
 }
 
+/// Committed under the controller lock, independent of any newer candidate
+/// that is only resolving. The URL is the effective backend URL (possibly proxied).
+#[derive(Clone, PartialEq, Eq)]
+struct CommittedVod {
+    generation: u64,
+    // Ticket renewals change the stream generation and URL but keep this identity.
+    session_id: u64,
+    repo_gen: u64,
+    site: String,
+    vod: String,
+    flag: String,
+    episode: i32,
+    url: String,
+}
+
+impl CommittedVod {
+    fn matches(&self, ctrl: &PlayerController<DesktopPlayerBackend>) -> bool {
+        ctrl.session().is_some_and(|session| {
+            session.site_key == self.site
+                && session.vod_id == self.vod
+                && session.play_flag == self.flag
+                && session.episode_index == self.episode
+        }) && ctrl
+            .current_stream()
+            .is_some_and(|s| !s.is_live && s.url == self.url)
+    }
+}
+
 #[derive(Default)]
 struct LiveLifecycleState {
+    last_committed_vod: Option<CommittedVod>,
     live_req_seq: u64,
     controller_is_live: bool,
     live_stream_gen: u64,
 }
 
 const KV_LIVE_AUTO_PLAY: &str = "live_auto_play";
+const KV_PLAYER_BACKGROUND_PLAYBACK: &str = "player_background_playback_enabled";
+
+fn demo_vod_duration(demo: Option<&str>, site_api: &str, stream: &str) -> u64 {
+    let Some(base) = demo.and_then(|url| url.strip_suffix("/config.json")) else {
+        return 0;
+    };
+    if site_api == format!("{base}/cms/json")
+        && ["https://cdn.example.com/", "https://fast.example.com/"]
+            .iter()
+            .any(|prefix| stream.starts_with(prefix))
+    {
+        2_700_000
+    } else {
+        0
+    }
+}
+
+/// Stable series-level marker key shared by every episode of a VOD series.
+fn series_skip_marker_key(site_key: &str, vod_id: &str) -> String {
+    format!("skip_markers::{site_key}::{vod_id}")
+}
+
+/// Encodes intro/outro marker values in a tiny forward-compatible KV payload.
+fn encode_skip_markers(intro_ms: u64, outro_ms: u64) -> String {
+    format!("{intro_ms}\n{outro_ms}")
+}
+
+/// Parses malformed or legacy marker values safely. A missing/invalid field is zero.
+fn parse_skip_markers(raw: Option<&str>) -> (u64, u64) {
+    let mut it = raw.unwrap_or_default().lines();
+    // WatchHistory stores milliseconds as signed SQLite integers.
+    let mut next = || {
+        it.next()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0) as u64
+    };
+    (next(), next())
+}
+
+fn should_pause_ios_playback(
+    user_paused: bool,
+    background_audio: bool,
+    native_controls: bool,
+) -> bool {
+    !user_paused && !background_audio && !native_controls
+}
+
+fn parse_bool_kv(raw: Option<&str>, default: bool) -> bool {
+    match raw {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => default,
+    }
+}
+
+async fn load_skip_markers(
+    storage: &Storage,
+    site: &str,
+    vod: &str,
+    history: Option<&WatchHistory>,
+) -> (u64, u64) {
+    match storage.get_kv(&series_skip_marker_key(site, vod)).await {
+        Ok(Some(value)) => parse_skip_markers(Some(&value)),
+        _ => history
+            .map(|h| (h.intro_skip_ms.max(0) as u64, h.outro_skip_ms.max(0) as u64))
+            .unwrap_or_default(),
+    }
+}
 
 fn parse_live_auto_play_kv(raw: Option<&str>) -> bool {
     raw.map(|v| v != "false" && v != "0").unwrap_or(true)
@@ -689,11 +960,15 @@ struct StoreRuntime {
     channel_lookup: std::sync::Mutex<core_live::Cancellation>,
     player: Arc<AsyncMutex<PlayerController<DesktopPlayerBackend>>>,
     playback_cmd_tx: mpsc::UnboundedSender<PlaybackCommand>,
-    playback_op_seq: std::sync::atomic::AtomicU64,
+    /// Transport commands (Pause/Play/Replay) have their own sequence. Ordinary seeks must not
+    /// invalidate a pending transport failure reply.
+    transport_op_seq: std::sync::atomic::AtomicU64,
+    /// Position commands have an independent sequence and only supersede older seeks.
+    seek_op_seq: std::sync::atomic::AtomicU64,
     /// R9-HIG-03: Live user pause/seek intent counters updated synchronously in `toggle_play_pause`
     /// and `seek_relative` so in-flight ticket renewals ALWAYS honor newer pause/resume/seek input.
     latest_intent_pause_seq: std::sync::atomic::AtomicU64,
-    latest_intent_paused: std::sync::atomic::AtomicBool,
+    latest_intent_paused: Arc<std::sync::atomic::AtomicBool>,
     latest_intent_seek_seq: std::sync::atomic::AtomicU64,
     latest_intent_pos_ms: std::sync::atomic::AtomicU64,
     /// R10-HIG-05: Monotonic VOD exit/stop counter checked both before AND after `load_vod`/
@@ -724,6 +999,13 @@ struct StoreRuntime {
     storage_open_warning: Option<String>,
     repo_gen: std::sync::atomic::AtomicU64,
     play_seq: std::sync::atomic::AtomicU64,
+    // Serializes cancellation with the last synchronous admission check, never I/O.
+    active_switches: std::sync::Mutex<Vec<SwitchEntry>>,
+    output_suspended: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    resolve_gate: std::sync::Mutex<Option<TestPlaybackGate>>,
+    #[cfg(test)]
+    publication_gate: std::sync::Mutex<Option<TestPlaybackGate>>,
     live_lifecycle: std::sync::Mutex<LiveLifecycleState>,
     live_catalog_seq: std::sync::atomic::AtomicU64,
     catalog_cancel: std::sync::Mutex<core_live::Cancellation>,
@@ -747,6 +1029,61 @@ struct StoreRuntime {
     danmaku_interp_running: Arc<std::sync::atomic::AtomicBool>,
     pending_jar_qr_polls: std::sync::Mutex<Vec<(PendingJarRetry, Vec<String>)>>,
     unsaved_histories: Arc<std::sync::Mutex<UnsavedHistoryStore>>,
+    physical_pause_epoch: std::sync::atomic::AtomicU64,
+    native_force_pause: NativePause,
+    native_control_probe: Arc<dyn Fn(&str) -> NativePlaybackControlStatus + Send + Sync>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePlaybackControlStatus {
+    Paused,
+    Waiting,
+    Playing,
+    Unknown,
+}
+
+#[cfg(any(test, target_os = "ios"))]
+mod ios_native;
+
+#[cfg(test)]
+type TestPlaybackGate = (oneshot::Sender<()>, oneshot::Receiver<bool>);
+
+type PauseValidity = Arc<dyn Fn() -> bool + Send + Sync>;
+type NativePause = Arc<dyn Fn(&str, PauseValidity) -> bool + Send + Sync>;
+
+#[derive(Clone, PartialEq)]
+struct PhysicalPause {
+    deadline: std::time::Instant,
+    attempts_left: u8,
+    is_retry: bool,
+    generation: u64,
+    mount_gen: u64,
+    url: String,
+    intent: u64,
+    epoch: u64,
+}
+
+fn default_native_force_pause() -> NativePause {
+    #[cfg(target_os = "ios")]
+    {
+        Arc::new(ios_native::force_pause)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Arc::new(|_, _| true)
+    }
+}
+
+fn default_native_control_probe() -> Arc<dyn Fn(&str) -> NativePlaybackControlStatus + Send + Sync>
+{
+    #[cfg(target_os = "ios")]
+    {
+        Arc::new(ios_native::probe)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Arc::new(|_| NativePlaybackControlStatus::Unknown)
+    }
 }
 
 impl StoreRuntime {
@@ -762,6 +1099,68 @@ impl StoreRuntime {
         self.vod_exit_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .wrapping_add(1)
+    }
+
+    fn switches(&self) -> std::sync::MutexGuard<'_, Vec<SwitchEntry>> {
+        self.active_switches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    async fn await_test_resolution(&self) -> Result<(), String> {
+        let gate = self.resolve_gate.lock().unwrap().take();
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            if !release.await.unwrap_or(false) {
+                return Err("resolution rejected".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn renewal_is_current(&self, repo: u64, stream: u64, exit: u64) -> bool {
+        self.repo_gen.load(std::sync::atomic::Ordering::Acquire) == repo
+            && self.current_stream_gen() == stream
+            && self.current_vod_exit_gen() == exit
+    }
+
+    fn admit_play(&self, request: u64) -> bool {
+        let mut switches = self.switches();
+        if self.play_seq.load(std::sync::atomic::Ordering::Acquire) != request {
+            return false;
+        }
+        let Some(entry) = switches
+            .iter_mut()
+            .find(|entry| entry.kind == SwitchKind::CrossStream { play_seq: request })
+        else {
+            return false;
+        };
+        entry.admitted = true;
+        true
+    }
+
+    fn cancel_uncommitted_play(&self, request: u64) -> bool {
+        let switches = self.switches();
+        !switches
+            .iter()
+            .any(|e| e.admitted && e.kind == SwitchKind::CrossStream { play_seq: request })
+            && self
+                .play_seq
+                .compare_exchange(
+                    request,
+                    request.wrapping_add(1),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    fn start_paused(&self) -> bool {
+        self.latest_user_paused()
+            || self
+                .output_suspended
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn record_user_pause_intent(&self, paused: bool) -> u64 {
@@ -827,6 +1226,17 @@ impl StoreRuntime {
         if let Some(rx) = self.enqueue_playback_barrier() {
             let _ = rx.await;
         }
+    }
+
+    async fn resume_history(&self, site: &str, vod: &str) -> Option<WatchHistory> {
+        let saved = self.storage.get_history(site, vod).await.ok().flatten();
+        self.get_unsaved_history(site, vod)
+            .filter(|pending| {
+                saved
+                    .as_ref()
+                    .is_none_or(|row| pending.updated_at >= row.updated_at)
+            })
+            .or(saved)
     }
 
     fn get_unsaved_history(&self, site_key: &str, vod_id: &str) -> Option<WatchHistory> {
@@ -1655,53 +2065,209 @@ impl StoreRuntime {
         st.live_req_seq
     }
 
-    /// H08 + R5-02: Atomically validates `(repo_gen, live_req_seq)`, bumps `stream_gen`, and marks
-    /// the controller live-owned WHILE holding `rt.player.lock().await`, returning `(next_gen, prev_was_live)`
-    /// so a synchronous failure in `ctrl.load_live()` can reconcile ownership accurately.
-    fn try_claim_live_load(
+    /// Caller holds the player lock. Fence exits while synchronously submitting
+    /// the replacement, and advance ownership only if the backend accepted it.
+    fn commit_live_load(
         &self,
-        expected_repo_gen: u64,
-        expected_live_seq: u64,
-    ) -> Option<(u64, bool)> {
+        repo: u64,
+        request: u64,
+        load: impl FnOnce() -> Result<(), String>,
+    ) -> Option<(Result<(), String>, u64)> {
         let mut st = self
             .live_lifecycle
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.repo_gen.load(std::sync::atomic::Ordering::Acquire) != expected_repo_gen
-            || st.live_req_seq != expected_live_seq
+        if self.repo_gen.load(std::sync::atomic::Ordering::Acquire) != repo
+            || st.live_req_seq != request
         {
             return None;
         }
-        let prev_was_live = st.controller_is_live;
-        let next_gen = self.bump_stream_gen();
-        st.controller_is_live = true;
-        st.live_stream_gen = next_gen;
-        Some((next_gen, prev_was_live))
+        let result = load();
+        if result.is_ok() {
+            st.live_stream_gen = self.bump_stream_gen();
+            st.controller_is_live = true;
+            st.last_committed_vod = None;
+        }
+        Some((result, self.current_stream_gen()))
     }
 
-    /// R5-02: Reconciles live ownership after `ctrl.load_live()` returns `Err` while still holding
-    /// `rt.player.lock().await`. If a prior live stream A was retained (`prev_was_live || retained_live_stream`),
-    /// preserve `controller_is_live = true` at `claimed_gen` so Back / standby still pauses Live A!
-    /// Never re-arms ownership if teardown already cleared `controller_is_live`.
-    fn reconcile_failed_live_load(
+    #[cfg(test)]
+    fn try_claim_live_load(&self, repo: u64, request: u64) -> Option<(u64, bool)> {
+        let prior = self.live_lifecycle.lock().unwrap().controller_is_live;
+        self.commit_live_load(repo, request, || Ok(()))
+            .map(|(_, generation)| (generation, prior))
+    }
+
+    /// A later failed candidate may leave this owner intact, whereas Stop,
+    /// standby and page exit synchronously revoke it even without a new load.
+    fn is_live_stream_active(&self, generation: u64) -> bool {
+        let st = self
+            .live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.controller_is_live
+            && st.live_stream_gen == generation
+            && generation == self.current_stream_gen()
+    }
+
+    /// Caller holds the player lock. Apply only edits newer than the last
+    /// acknowledgement. The history read is deliberately not part of this path.
+    async fn apply_renewal_edits(
         &self,
-        claimed_gen: u64,
-        prev_was_live: bool,
-        retained_live_stream: bool,
+        ctrl: &mut PlayerController<DesktopPlayerBackend>,
+        mut receipt: RenewalReceipt,
+        initial_pause: bool,
+    ) -> RenewalReceipt {
+        let _commit = self.history_commit_lock.lock().await;
+        let pause_seq = self.current_pause_intent_seq();
+        let seek_seq = self.current_seek_intent_seq();
+        let seek = (seek_seq != receipt.seek_seq).then(|| self.latest_user_pos_ms());
+        let version = || {
+            self.unsaved_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .current_ver()
+        };
+        if let Some(position) = seek {
+            let before = version();
+            let (backend, _) = ctrl.seek_split(position).await;
+            if let Err(e) = backend {
+                receipt.backend_error = Some(e.to_string());
+            }
+            let (_, err) = reconcile_controller_flush(
+                &self.unsaved_histories,
+                before,
+                ctrl.take_last_flush_outcome(),
+            );
+            receipt.flush_error = err.or(receipt.flush_error);
+        }
+        // Re-sample after any asynchronous seek. A newer Pause or a Home
+        // constraint must win even when it arrived during the SQLite write.
+        let paused = self.start_paused();
+        if initial_pause || pause_seq != receipt.pause_seq || ctrl.is_paused() != paused {
+            let result = if paused {
+                let before = version();
+                let (backend, _) = ctrl.pause_split().await;
+                let (_, err) = reconcile_controller_flush(
+                    &self.unsaved_histories,
+                    before,
+                    ctrl.take_last_flush_outcome(),
+                );
+                receipt.flush_error = err.or(receipt.flush_error);
+                backend
+            } else {
+                ctrl.play()
+            };
+            if let Err(e) = result {
+                receipt.backend_error = Some(e.to_string());
+            }
+        }
+        receipt.pause_seq = pause_seq;
+        receipt.seek_seq = seek_seq;
+        receipt.paused = ctrl.is_paused();
+        receipt.state = ctrl.state();
+        receipt.position = ctrl.position_ms();
+        receipt
+    }
+
+    fn committed_vod(&self) -> Option<CommittedVod> {
+        self.live_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_committed_vod
+            .clone()
+    }
+
+    fn can_switch_source(
+        &self,
+        origin: &CommittedVod,
+        request: u64,
+        ctrl: &PlayerController<DesktopPlayerBackend>,
+    ) -> bool {
+        origin.site != "local_file"
+            && self.play_seq.load(std::sync::atomic::Ordering::Acquire) == request
+            && self.committed_vod().is_some_and(|current| {
+                current.session_id == origin.session_id
+                    && current.generation == self.current_stream_gen()
+                    && current.repo_gen == self.repo_gen.load(std::sync::atomic::Ordering::Acquire)
+                    && current.site == origin.site
+                    && current.vod == origin.vod
+                    && current.flag == origin.flag
+                    && current.episode == origin.episode
+                    && current.matches(ctrl)
+            })
+    }
+
+    fn start_committed_vod(
+        &self,
+        ctrl: &mut PlayerController<DesktopPlayerBackend>,
+        exit: u64,
+        repo: u64,
+        request: Option<u64>,
     ) {
+        let cancelled = request.is_some_and(|play_seq| {
+            self.switches().iter().any(|s| {
+                s.kind == SwitchKind::CrossStream { play_seq }
+                    && s.stop_intent == Some(self.current_pause_intent_seq())
+            })
+        });
+        // A slow initial SQLite write must not let an admitted episode leak sound.
+        // The generation is already visible, so later Stop/Pause can also target it.
+        if self.current_vod_exit_gen() == exit
+            && self.repo_gen.load(std::sync::atomic::Ordering::SeqCst) == repo
+            && !cancelled
+            && !self.start_paused()
+            && let Err(err) = ctrl.play()
+        {
+            // Replacement already committed. Publish the actual paused/error state
+            // rather than sending the UI back to the retired stream.
+            tracing::warn!(error = %err, "Committed VOD did not resume");
+        }
+    }
+
+    #[cfg(test)]
+    fn commit_loaded_vod(&self, ctrl: &PlayerController<DesktopPlayerBackend>) -> u64 {
+        self.commit_vod_in_repo(
+            ctrl,
+            self.repo_gen.load(std::sync::atomic::Ordering::Acquire),
+            false,
+        )
+    }
+
+    fn commit_vod_in_repo(
+        &self,
+        ctrl: &PlayerController<DesktopPlayerBackend>,
+        repo_gen: u64,
+        renewal: bool,
+    ) -> u64 {
         let mut st = self
             .live_lifecycle
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if st.live_stream_gen == claimed_gen
-            && st.controller_is_live
-            && !prev_was_live
-            && !retained_live_stream
-        {
-            st.controller_is_live = false;
-        }
+        st.controller_is_live = false;
+        let generation = self.bump_stream_gen();
+        let session_id = st
+            .last_committed_vod
+            .as_ref()
+            .filter(|v| renewal && v.repo_gen == repo_gen)
+            .map_or(generation, |v| v.session_id);
+        st.last_committed_vod =
+            ctrl.session()
+                .zip(ctrl.current_stream())
+                .map(|(session, stream)| CommittedVod {
+                    generation,
+                    session_id,
+                    repo_gen,
+                    site: session.site_key.clone(),
+                    vod: session.vod_id.clone(),
+                    flag: session.play_flag.clone(),
+                    episode: session.episode_index,
+                    url: stream.url.clone(),
+                });
+        generation
     }
 
+    #[cfg(test)]
     /// H08 + R6-01: Atomically clears live ownership AND bumps `stream_gen` under `live_lifecycle`
     /// ONLY AFTER a VOD load/switch actually committed replacement in `rt.player`, so a rejected
     /// VOD load NEVER surrenders Live A's teardown owner or generation!
@@ -1949,7 +2515,7 @@ impl StoreRuntime {
         let force_mpv = std::env::var("OMNIBOX_USE_LIBMPV")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let backend = if is_headless {
+        let mut backend = if is_headless {
             DesktopPlayerBackend::headless_controller()
         } else if cfg!(any(target_os = "macos", target_os = "ios")) && !force_mpv {
             // On Apple platforms, nsh's embedded AVPlayer `<video>` surface + LocalMediaProxy
@@ -1963,6 +2529,16 @@ impl StoreRuntime {
         } else {
             backend.backend_name().to_string()
         };
+        let latest_intent_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let output_suspended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let DesktopPlayerBackend::Mpv(mpv) = &mut backend {
+            let user = latest_intent_paused.clone();
+            let suspended = output_suspended.clone();
+            mpv.set_rollback_pause_guard(move || {
+                user.load(std::sync::atomic::Ordering::Acquire)
+                    || suspended.load(std::sync::atomic::Ordering::Acquire)
+            });
+        }
         let controller = PlayerController::new(backend, Some(storage.clone()));
         let player = Arc::new(AsyncMutex::new(controller));
         let stream_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1978,9 +2554,12 @@ impl StoreRuntime {
             let commit_worker = Arc::clone(&history_commit_lock);
             let ui_sync_tx = unsaved_ui_tx.clone();
             tokio_rt().spawn(async move {
+                let mut marker_edit_ver_worker = 0u64;
                 while let Some(cmd) = playback_cmd_rx.recv().await {
                     match cmd {
                         PlaybackCommand::SetPaused {
+                            replay,
+                            series,
                             stream_gen: cmd_gen,
                             paused,
                             op_seq,
@@ -1991,7 +2570,9 @@ impl StoreRuntime {
                                 continue;
                             }
                             let mut ctrl = player_worker.lock().await;
-                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen
+                                || !matches_session(&series, &ctrl)
+                            {
                                 continue;
                             }
                             let (backend_err, flushed_saved, flush_err) = if paused {
@@ -2008,10 +2589,28 @@ impl StoreRuntime {
                                 );
                                 (backend_res.err().map(|e| e.to_string()), saved_ok, ferr)
                             } else {
-                                let backend_err = ctrl.play().err().map(|e| e.to_string());
-                                (backend_err, false, None)
+                                // Ended media needs seek(0) before play for libmpv keep-open
+                                // and local files. The controller owns that replay transition.
+                                if replay && !ctrl.current_stream().is_some_and(|s| s.is_live) {
+                                    let _h_commit = commit_worker.lock().await;
+                                    let ver_before = unsaved_worker
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .current_ver();
+                                    let (backend_res, _flush_res) =
+                                        ctrl.replay_from_start_split().await;
+                                    let (saved_ok, ferr) = reconcile_controller_flush(
+                                        &unsaved_worker,
+                                        ver_before,
+                                        ctrl.take_last_flush_outcome(),
+                                    );
+                                    (backend_res.err().map(|e| e.to_string()), saved_ok, ferr)
+                                } else {
+                                    (ctrl.play().err().map(|e| e.to_string()), false, None)
+                                }
                             };
                             let actual_state = ctrl.state();
+                            let actual_paused = ctrl.is_paused();
                             let pos_ms = ctrl.position_ms();
                             drop(ctrl);
                             let fetch_n = history_limit.max(50).saturating_add(1);
@@ -2026,6 +2625,7 @@ impl StoreRuntime {
                             let _ = reply.send((
                                 op_seq,
                                 paused,
+                                actual_paused,
                                 actual_state,
                                 pos_ms,
                                 flushed_saved,
@@ -2036,6 +2636,7 @@ impl StoreRuntime {
                             ));
                         }
                         PlaybackCommand::Seek {
+                            series,
                             stream_gen: cmd_gen,
                             target_ms,
                             op_seq,
@@ -2046,7 +2647,9 @@ impl StoreRuntime {
                                 continue;
                             }
                             let mut ctrl = player_worker.lock().await;
-                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen
+                                || !matches_session(&series, &ctrl)
+                            {
                                 continue;
                             }
                             let (backend_err, flushed_saved, flush_err) = {
@@ -2064,6 +2667,8 @@ impl StoreRuntime {
                                 (backend_res.err().map(|e| e.to_string()), saved_ok, ferr)
                             };
                             let pos_ms = ctrl.position_ms();
+                            let actual_state = ctrl.state();
+                            let actual_paused = ctrl.is_paused();
                             drop(ctrl);
                             let fetch_n = history_limit.max(50).saturating_add(1);
                             let history = storage_worker
@@ -2077,6 +2682,8 @@ impl StoreRuntime {
                             let _ = reply.send((
                                 op_seq,
                                 pos_ms,
+                                actual_state,
+                                actual_paused,
                                 flushed_saved,
                                 history,
                                 backend_err,
@@ -2084,16 +2691,40 @@ impl StoreRuntime {
                                 unsaved_snap,
                             ));
                         }
+                        PlaybackCommand::ListAudio { stream_gen, reply } => {
+                            let ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) == stream_gen {
+                                let _ = reply.send(ctrl.audio_tracks());
+                            }
+                        }
+                        PlaybackCommand::SelectAudio {
+                            stream_gen,
+                            expected,
+                            reply,
+                        } => {
+                            let mut ctrl = player_worker.lock().await;
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) == stream_gen
+                                && ctrl
+                                    .audio_tracks()
+                                    .iter()
+                                    .any(|t| matches_audio_track(t, &expected))
+                                && ctrl.set_audio_track(expected.id).is_ok()
+                            {
+                                let _ = reply.send(ctrl.audio_tracks());
+                            }
+                        }
                         PlaybackCommand::ProgressTick {
+                            series,
                             stream_gen: cmd_gen,
-                            pos_ms,
-                            dur_ms,
+                            update,
                         } => {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
                                 continue;
                             }
                             let mut ctrl = player_worker.lock().await;
-                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
+                            if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen
+                                || !matches_session(&series, &ctrl)
+                            {
                                 continue;
                             }
                             let _h_commit = commit_worker.lock().await;
@@ -2101,7 +2732,45 @@ impl StoreRuntime {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .current_ver();
-                            let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+                            match update {
+                                ProgressUpdate::Tick(pos_ms, dur_ms) => {
+                                    let _ = ctrl.on_progress_tick(pos_ms, dur_ms).await;
+                                }
+                                ProgressUpdate::Flush => {
+                                    let _ = ctrl.flush_progress_to_storage().await;
+                                }
+                                ProgressUpdate::Markers(
+                                    expected,
+                                    intro,
+                                    outro,
+                                    edit_ver,
+                                    reply,
+                                ) => {
+                                    let Some(session) = ctrl.session() else {
+                                        let _ = reply.send(false);
+                                        continue;
+                                    };
+                                    if edit_ver <= marker_edit_ver_worker {
+                                        let _ = reply.send(false);
+                                        continue;
+                                    }
+                                    if session.site_key != expected.0
+                                        || session.vod_id != expected.1
+                                    {
+                                        let _ = reply.send(false);
+                                        continue;
+                                    }
+                                    let key =
+                                        series_skip_marker_key(&session.site_key, &session.vod_id);
+                                    marker_edit_ver_worker = edit_ver;
+                                    ctrl.set_skip_markers(intro, outro);
+                                    let kv = storage_worker
+                                        .set_kv(&key, encode_skip_markers(intro, outro))
+                                        .await;
+                                    let history = ctrl.flush_progress_to_storage().await;
+                                    let _ = reply.send(kv.is_ok() && history.is_ok());
+                                }
+                            }
                             let outcome = ctrl.take_last_flush_outcome();
                             if outcome.is_some() {
                                 let updated_rec = match outcome.as_ref() {
@@ -2123,6 +2792,7 @@ impl StoreRuntime {
                         }
                         PlaybackCommand::PollMpvClock {
                             stream_gen: cmd_gen,
+                            status_only,
                             reply,
                         } => {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
@@ -2132,13 +2802,24 @@ impl StoreRuntime {
                             if gen_worker.load(std::sync::atomic::Ordering::Acquire) != cmd_gen {
                                 continue;
                             }
-                            let (pos, dur, st) = {
+                            // Paused loads still receive asynchronous END_FILE errors. Read
+                            // the shared status without polling the clock or touching SQLite.
+                            if status_only || ctrl.is_paused() {
+                                let _ = reply.send((
+                                    ctrl.position_ms(),
+                                    ctrl.duration_ms(),
+                                    ctrl.state(),
+                                    core_player::ProgressAction::Continue,
+                                ));
+                                continue;
+                            }
+                            let (pos, dur, st, action) = {
                                 let _h_commit = commit_worker.lock().await;
                                 let ver_before = unsaved_worker
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .current_ver();
-                                let (p, d, s, _flushed) = ctrl.poll_live_backend_clock().await;
+                                let (p, d, s, _, action) = ctrl.poll_live_backend_progress().await;
                                 let outcome = ctrl.take_last_flush_outcome();
                                 if outcome.is_some() {
                                     let updated_rec = match outcome.as_ref() {
@@ -2157,9 +2838,9 @@ impl StoreRuntime {
                                         .snapshot_sorted();
                                     let _ = ui_sync_tx.send((snap, updated_rec));
                                 }
-                                (p, d, s)
+                                (p, d, s, action)
                             };
-                            let _ = reply.send((pos, dur, st));
+                            let _ = reply.send((pos, dur, st, action));
                         }
                         PlaybackCommand::PauseAndFlush {
                             expected_gen,
@@ -2371,9 +3052,10 @@ impl StoreRuntime {
             channel_lookup: std::sync::Mutex::default(),
             player,
             playback_cmd_tx,
-            playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+            transport_op_seq: std::sync::atomic::AtomicU64::new(0),
+            seek_op_seq: std::sync::atomic::AtomicU64::new(0),
             latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
-            latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+            latest_intent_paused,
             latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
             latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
             vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
@@ -2394,6 +3076,12 @@ impl StoreRuntime {
             storage_open_warning,
             repo_gen: std::sync::atomic::AtomicU64::new(0),
             play_seq: std::sync::atomic::AtomicU64::new(0),
+            active_switches: std::sync::Mutex::default(),
+            output_suspended,
+            #[cfg(test)]
+            resolve_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
             live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
             live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
             catalog_cancel: std::sync::Mutex::default(),
@@ -2417,6 +3105,9 @@ impl StoreRuntime {
             danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
             unsaved_histories,
+            native_control_probe: default_native_control_probe(),
+            physical_pause_epoch: std::sync::atomic::AtomicU64::new(0),
+            native_force_pause: default_native_force_pause(),
         }
     }
 }
@@ -2610,6 +3301,11 @@ pub struct AppStore {
     probe_req_seq: Signal<u64>,
     fav_req_seq: Signal<u64>,
     pending_quick_play: Signal<Option<PendingQuickPlay>>,
+    /// Play request generation that originated from a quick-play card and has entered URL
+    /// resolution. It remains live past the detail callback until commit or cancellation so
+    /// restoring a mini-player can invalidate the in-flight fetch safely.
+    pending_quick_play_seq: Signal<Option<PendingEpisode>>,
+    pending_auto_next: Signal<Option<PendingEpisode>>,
 
     // Mobile layout shared state (Milestone 2 ready)
     pub mobile_landscape: Signal<bool>,
@@ -2627,6 +3323,32 @@ pub struct AppStore {
     pub mobile_live_drawer_open: Signal<bool>,
     pub player_pip_active: Signal<bool>,
     pub auto_pip_enabled: Signal<bool>,
+    /// Keep iOS audio alive after the app enters the background when enabled.
+    pub background_playback_enabled: Signal<bool>,
+    /// Let the native iOS AVPlayerViewController expose PiP and AirPlay controls in place.
+    pub ios_native_pip_controls: Signal<bool>,
+    /// Set only when lifecycle paused an active playback session, so Active can resume it once.
+    ios_progress_epoch: Signal<u64>,
+    native_exit_reconciling: Signal<bool>,
+    native_exit_confirmed: Signal<bool>,
+    /// True when the native control was entered from a paused HUD state. A pair of
+    /// timed progress samples is required before changing it to Playing.
+    native_exit_check_paused: Signal<bool>,
+    /// Physical AVPlayer pause requests awaiting a confirmed main-thread delivery. Tuple is
+    /// `(stream_gen, url, pause_intent_seq, retry_count)` and is invalidated by Play or a new
+    /// stream before every retry.
+    pending_physical_pause: Signal<Option<PhysicalPause>>,
+    /// True when VideoProps itself transitioned false -> true and the native host has already
+    /// received an idempotent pause request. Such a request must not survive into AVKit playback.
+    native_clock_sample: Signal<Option<(std::time::Instant, u64)>>,
+    native_motion_count: Signal<u8>,
+    native_video_ready: Signal<bool>,
+    native_ready_mount: Signal<Option<u64>>,
+    pending_native_end: Signal<bool>,
+    ios_native_buffering: Signal<bool>,
+    probe_waiting_pending: Signal<bool>,
+    ios_scene_active: Signal<bool>,
+    ios_paused_by_lifecycle: Signal<bool>,
     /// Whether entering the Live IPTV screen immediately tunes and starts playback (persisted in SQLite KV).
     pub live_auto_play: Signal<bool>,
     pub player_cast_status: Signal<String>,
@@ -2682,6 +3404,8 @@ pub struct AppStore {
     pub player_is_live: Signal<bool>,
     pub player_state: Signal<PlayerState>,
     pub player_user_paused: Signal<bool>,
+    pending_cross_switch_user_intent: Signal<Option<(u64, bool)>>,
+    ios_paused_from_unknown: Signal<bool>,
     pub player_position_ms: Signal<u64>,
     pub player_duration_ms: Signal<u64>,
     pub player_rate: Signal<f32>,
@@ -2695,6 +3419,7 @@ pub struct AppStore {
     pub player_fallback_attempted: Signal<bool>,
     pub player_stream_headers: Signal<HashMap<String, String>>,
     pub player_subtitles: Signal<Vec<core_model::SubtitleTrack>>,
+    pub subtitle_url_input: Signal<String>,
     pub player_active_subtitle_index: Signal<Option<usize>>,
     pub player_subtitle_cues: Signal<Vec<core_player::SubtitleCue>>,
     pub subtitle_style: Signal<core_model::SubtitleStyleConfig>,
@@ -2703,10 +3428,28 @@ pub struct AppStore {
     pub online_subtitle_loading: Signal<bool>,
     pub online_subtitle_error: Signal<Option<String>>,
     online_sub_req_seq: Signal<u64>,
-    online_sub_apply_seq: Signal<u64>,
-    pub subtitle_req_seq: Signal<u64>,
+    subtitle_resolve: Signal<Option<tokio::task::AbortHandle>>,
+    strict_subtitle_urls: Signal<std::collections::HashSet<String>>,
+    pub subtitle_selection_seq: Signal<u64>,
+    pending_subtitle: Signal<Option<(usize, String)>>,
     pub player_danmaku_sources: Signal<Vec<core_model::DanmakuSource>>,
     pub player_active_danmaku_index: Signal<Option<usize>>,
+    pub player_intro_skip_ms: Signal<u64>,
+    pub player_outro_skip_ms: Signal<u64>,
+    player_intro_skip_applied: Signal<bool>,
+    player_outro_skip_applied: Signal<bool>,
+    auto_next_requested: Signal<bool>,
+    /// One-shot natural-end fence. A failed next-episode resolve must not cause the
+    /// 500ms desktop clock to request the same episode forever.
+    ended_consumed_gen: Signal<Option<u64>>,
+    pub mobile_hold_rate: Signal<Option<f32>>,
+    pub player_ui_stream_gen: Signal<u64>,
+    player_ui_series_key: Signal<Option<(String, String)>>,
+    pub player_stream_switching: Signal<bool>,
+    switch_seq: Signal<u64>,
+    skip_marker_edit_ver: Signal<u64>,
+    pub audio_tracks_stream_gen: Signal<u64>,
+    pub player_audio_tracks: Signal<Vec<core_player::AudioTrackOption>>,
     pub player_danmaku_comments: Signal<Vec<core_player::DanmakuComment>>,
     pub danmaku_settings: Signal<core_model::DanmakuSettings>,
     pub custom_danmaku_url_draft: Signal<String>,
@@ -2782,10 +3525,67 @@ pub struct CloudQrModalState {
     pub message: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PendingEpisode {
+    play: u64,
+    switch: u64,
+}
+
+// A superseded request can already be inside the decoder/SQLite commit.
+// Retire only the matching guard until a newer stream has actually published.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchKind {
+    CrossStream { play_seq: u64 },
+    Live,
+    Renewal { origin: u64 },
+}
+
+struct SwitchEntry {
+    id: u64,
+    kind: SwitchKind,
+    admitted: bool,
+    // A later, failed candidate must not revoke Stop on an admitted auto-next.
+    stop_intent: Option<u64>,
+}
+
+struct StreamSwitchGuard {
+    store: AppStore,
+    id: u64,
+    edit_ver: u64,
+}
+impl StreamSwitchGuard {
+    fn published(&self) {
+        let rt = self.store.rt();
+        let generation = rt.current_stream_gen();
+        // A later renewal can only have targeted the superseded stream. Its
+        // late completion must neither block this stream nor release another guard.
+        let overlapping = {
+            let mut switches = rt.switches();
+            switches.retain(|entry| match entry.kind {
+                SwitchKind::Renewal { origin } => origin == generation,
+                _ => entry.id >= self.id,
+            });
+            switches.len() > 1
+        };
+        if overlapping {
+            self.store.enforce_switch_pause();
+        }
+    }
+}
+impl Drop for StreamSwitchGuard {
+    fn drop(&mut self) {
+        self.store.finish_stream_switch(self.id);
+    }
+}
+
 impl AppStore {
     /// Creates a fresh store instance scoped to the current NSH App engine.
     pub fn new() -> Self {
-        let rt = Arc::new(StoreRuntime::new());
+        Self::with_runtime(StoreRuntime::new())
+    }
+
+    fn with_runtime(runtime: StoreRuntime) -> Self {
+        let rt = Arc::new(runtime);
         let backend_name = rt.backend_name.clone();
 
         let store = Self {
@@ -2935,6 +3735,8 @@ impl AppStore {
             probe_req_seq: signal(0),
             fav_req_seq: signal(0),
             pending_quick_play: signal(None),
+            pending_quick_play_seq: signal(None),
+            pending_auto_next: signal(None),
             mobile_landscape: signal(false),
             mobile_landscape_side: signal(0),
             mobile_portrait_restore_seq: signal(0),
@@ -2946,6 +3748,22 @@ impl AppStore {
             mobile_live_drawer_open: signal(false),
             player_pip_active: signal(false),
             auto_pip_enabled: signal(true),
+            background_playback_enabled: signal(false),
+            ios_native_pip_controls: signal(false),
+            ios_progress_epoch: signal(0),
+            native_exit_reconciling: signal(false),
+            native_exit_confirmed: signal(false),
+            native_exit_check_paused: signal(false),
+            pending_physical_pause: signal(None),
+            native_clock_sample: signal(None),
+            native_motion_count: signal(0),
+            native_video_ready: signal(false),
+            native_ready_mount: signal(None),
+            pending_native_end: signal(false),
+            ios_native_buffering: signal(false),
+            probe_waiting_pending: signal(false),
+            ios_scene_active: signal(true),
+            ios_paused_by_lifecycle: signal(false),
             live_auto_play: signal(true),
             player_cast_status: signal(String::new()),
             repo_modal_open: signal(false),
@@ -2986,6 +3804,8 @@ impl AppStore {
             player_is_live: signal(false),
             player_state: signal(PlayerState::Idle),
             player_user_paused: signal(false),
+            pending_cross_switch_user_intent: signal(None),
+            ios_paused_from_unknown: signal(false),
             player_position_ms: signal(0),
             player_duration_ms: signal(0),
             player_rate: signal(1.0),
@@ -2999,6 +3819,7 @@ impl AppStore {
             player_fallback_attempted: signal(false),
             player_stream_headers: signal(HashMap::new()),
             player_subtitles: signal(Vec::new()),
+            subtitle_url_input: signal(String::new()),
             player_active_subtitle_index: signal(None),
             player_subtitle_cues: signal(Vec::new()),
             subtitle_style: signal(core_model::SubtitleStyleConfig::default()),
@@ -3007,10 +3828,26 @@ impl AppStore {
             online_subtitle_loading: signal(false),
             online_subtitle_error: signal(None),
             online_sub_req_seq: signal(0),
-            online_sub_apply_seq: signal(0),
-            subtitle_req_seq: signal(0),
+            subtitle_resolve: signal_with(None, SignalEquals::Never),
+            strict_subtitle_urls: signal(Default::default()),
+            subtitle_selection_seq: signal(0),
+            pending_subtitle: signal(None),
             player_danmaku_sources: signal(Vec::new()),
             player_active_danmaku_index: signal(None),
+            player_intro_skip_ms: signal(0),
+            player_outro_skip_ms: signal(0),
+            player_intro_skip_applied: signal(false),
+            player_outro_skip_applied: signal(false),
+            auto_next_requested: signal(false),
+            ended_consumed_gen: signal(None),
+            mobile_hold_rate: signal(None),
+            player_ui_stream_gen: signal(0),
+            player_ui_series_key: signal(None),
+            player_stream_switching: signal(false),
+            switch_seq: signal(0),
+            skip_marker_edit_ver: signal(0),
+            audio_tracks_stream_gen: signal(0),
+            player_audio_tracks: signal(Vec::new()),
             player_danmaku_comments: signal(Vec::new()),
             danmaku_settings: signal(core_model::DanmakuSettings::default()),
             custom_danmaku_url_draft: signal(String::new()),
@@ -3063,6 +3900,7 @@ impl AppStore {
         };
 
         store.bind_system_media_session();
+        store.bind_ios_lifecycle_listener();
         store.bind_proxy_ticket_expiry_listener();
         store.bind_unsaved_history_sync_listener();
         store.bind_mpv_clock_poller();
@@ -3122,13 +3960,52 @@ impl AppStore {
                 }
             });
             while rx_tick.recv().await.is_some() {
-                if store.player_is_live.get_untracked()
-                    || store.player_user_paused.get_untracked()
-                    || !matches!(store.player_state.get_untracked(), PlayerState::Playing)
+                let generation = store.player_ui_stream_gen.get_untracked();
+                if store.player_stream_switching.get_untracked()
+                    || generation == 0
+                    || generation != rt.current_stream_gen()
                 {
                     continue;
                 }
-                let gen_now = rt.current_stream_gen();
+                // loadfile is asynchronous. Recheck while the inspector is visible,
+                // including a paused film and late adaptive audio tracks.
+                if !store.player_is_live.get_untracked()
+                    && store.desktop_player_inspector_open.get_untracked()
+                    && store.desktop_inspector_tab.get_untracked() == 3
+                    && store.route.get_untracked() == Route::Player
+                {
+                    let (reply, result) = oneshot::channel();
+                    let _ = rt.playback_cmd_tx.send(PlaybackCommand::ListAudio {
+                        stream_gen: generation,
+                        reply,
+                    });
+                    if let Ok(tracks) = result.await
+                        && generation == rt.current_stream_gen()
+                        && generation == store.player_ui_stream_gen.get_untracked()
+                        && !store.player_stream_switching.get_untracked()
+                        && store
+                            .player_audio_tracks
+                            .with_untracked(|current| *current != tracks)
+                    {
+                        store.audio_tracks_stream_gen.set(generation);
+                        store.player_audio_tracks.set(tracks);
+                    }
+                }
+                // A paused stream still needs polling for asynchronous decoder Error/Ended
+                // transitions. Progress and history remain frozen while paused below.
+                if !matches!(
+                    store.player_state.get_untracked(),
+                    PlayerState::Playing | PlayerState::Buffering | PlayerState::Paused
+                ) {
+                    continue;
+                }
+                let status_only = store.playback_paused()
+                    || store.player_state.get_untracked() == PlayerState::Paused;
+                let poll_seek = rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire);
+                let gen_now = generation;
+                let poll_op = rt
+                    .transport_op_seq
+                    .load(std::sync::atomic::Ordering::Acquire);
                 if gen_now == 0 {
                     continue;
                 }
@@ -3137,14 +4014,64 @@ impl AppStore {
                     .playback_cmd_tx
                     .send(PlaybackCommand::PollMpvClock {
                         stream_gen: gen_now,
+                        status_only,
                         reply: rep_tx,
                     })
                     .is_ok()
-                    && let Ok((pos_ms, dur_ms, _st)) = rep_rx.await
+                    && let Ok((pos_ms, dur_ms, st, action)) = rep_rx.await
                     && rt.current_stream_gen() == gen_now
-                    && !store.player_is_live.get_untracked()
-                    && rt.progress_guard.should_accept_progress(pos_ms)
+                    && rt
+                        .transport_op_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == poll_op
+                    && !store.player_stream_switching.get_untracked()
+                    && store.player_ui_stream_gen.get_untracked() == gen_now
                 {
+                    if !matches!(st, PlayerState::Error(_))
+                        && (status_only
+                            || store.playback_paused()
+                            || poll_seek
+                                != rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        continue;
+                    }
+                    if store.player_is_live.get_untracked() {
+                        store.apply_live_clock_state(st);
+                        continue;
+                    }
+                    match st {
+                        PlayerState::Ended => {
+                            store.on_native_video_end();
+                            continue;
+                        }
+                        PlayerState::Paused => {
+                            store.player_state.set(PlayerState::Paused);
+                            store.reset_buffering_indicator();
+                            continue;
+                        }
+                        PlayerState::Error(ref msg) => {
+                            store.cancel_native_reconciliation();
+                            store.player_error_message.set(Some(msg.clone()));
+                            store.show_toast(msg.clone());
+                            store.player_state.set(st);
+                            continue;
+                        }
+                        PlayerState::Playing | PlayerState::Buffering => {
+                            // Do not let a paused user intent turn a transport snapshot into
+                            // visible playback or advance the clock.
+                            if store.player_user_paused.get_untracked() {
+                                continue;
+                            }
+                            if store.player_state.get_untracked() != st {
+                                store.player_state.set(st);
+                            }
+                        }
+                        _ => continue,
+                    }
+                    if !rt.progress_guard.should_accept_progress(pos_ms) {
+                        continue;
+                    }
+
                     store.player_position_ms.set(pos_ms);
                     store
                         .danmaku_pos_anchor
@@ -3152,6 +4079,7 @@ impl AppStore {
                     if dur_ms > 0 {
                         store.player_duration_ms.set(dur_ms);
                     }
+                    store.apply_series_markers(pos_ms, dur_ms, action);
                 }
             }
         });
@@ -3215,6 +4143,7 @@ impl AppStore {
                 "播放票据已过期，自动续签已用尽，请检查配对安卓节点连接后重新播放".to_string();
             self.player_pending_renewal_notice.set(None);
             self.reset_buffering_indicator();
+            self.cancel_native_reconciliation();
             self.player_state.set(PlayerState::Error(msg.clone()));
             self.player_error_message.set(Some(msg.clone()));
             self.player_notice.set(msg);
@@ -3240,6 +4169,7 @@ impl AppStore {
             let msg = "局域网安卓爬虫桥已断开或配对码已变更，请重新连接后再试".to_string();
             self.player_pending_renewal_notice.set(None);
             self.reset_buffering_indicator();
+            self.cancel_native_reconciliation();
             self.player_state.set(PlayerState::Error(msg.clone()));
             self.player_error_message.set(Some(msg.clone()));
             self.player_notice.set(msg);
@@ -3248,32 +4178,252 @@ impl AppStore {
         self.refresh_expired_bridge_playback_once(target)
     }
 
+    fn cross_switch_active(&self) -> bool {
+        self.rt()
+            .switches()
+            .iter()
+            .any(|s| !matches!(s.kind, SwitchKind::Renewal { .. }))
+    }
+
+    fn renewal_origin(&self) -> Option<u64> {
+        let rt = self.rt();
+        let switches = rt.switches();
+        if switches
+            .iter()
+            .any(|s| !matches!(s.kind, SwitchKind::Renewal { .. }))
+        {
+            return None;
+        }
+        switches.iter().find_map(|entry| match entry.kind {
+            SwitchKind::Renewal { origin } => Some(origin),
+            _ => None,
+        })
+    }
+
+    // Only explicit user commands advance this sequence. Home is an
+    // independent output constraint, never an implicit change of user intent.
+    fn record_explicit_pause(&self, paused: bool) -> u64 {
+        let seq = self.rt().record_user_pause_intent(paused);
+        self.player_user_paused.set(paused);
+        self.pending_cross_switch_user_intent
+            .set(self.cross_switch_active().then_some((seq, paused)));
+        seq
+    }
+
+    fn pending_episode(&self) -> PendingEpisode {
+        PendingEpisode {
+            play: self.play_req_seq.get_untracked(),
+            switch: self.switch_seq.get_untracked(),
+        }
+    }
+
+    fn cancel_pending_episode(&self, request: PendingEpisode) -> bool {
+        if request.play != self.play_req_seq.get_untracked()
+            || !self.rt().cancel_uncommitted_play(request.play)
+        {
+            return false;
+        }
+        self.play_req_seq.set(request.play.wrapping_add(1));
+        self.loading.set(false);
+        self.finish_stream_switch(request.switch);
+        true
+    }
+
+    fn target_auto_next(&self, paused: bool, stop: bool) -> bool {
+        if self.player_state.get_untracked() != PlayerState::Ended {
+            return false;
+        }
+        let Some(request) = self.pending_auto_next.get_untracked() else {
+            return false;
+        };
+        let rt = self.rt();
+        let (seq, admitted, cancelled) = {
+            let mut switches = rt.switches();
+            let Some(entry) = switches.iter_mut().find(|s| {
+                s.id == request.switch
+                    && s.kind
+                        == SwitchKind::CrossStream {
+                            play_seq: request.play,
+                        }
+            }) else {
+                return false;
+            };
+            if stop && !entry.admitted {
+                return false;
+            }
+            let seq = rt.record_user_pause_intent(paused);
+            let admitted = entry.admitted;
+            entry.stop_intent = stop.then_some(seq);
+            let cancelled = if stop {
+                // Advance admission under the same lock. A newer unresolved C
+                // cannot take over after Stop, but B may already own the decoder.
+                let next = rt
+                    .play_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    .wrapping_add(1);
+                switches
+                    .retain(|s| s.admitted || !matches!(s.kind, SwitchKind::CrossStream { .. }));
+                Some((next, switches.is_empty()))
+            } else {
+                None
+            };
+            (seq, admitted, cancelled)
+        };
+        if let Some((next, empty)) = cancelled {
+            self.play_req_seq.set(next);
+            self.loading.set(false);
+            if empty {
+                self.player_stream_switching.set(false);
+            }
+        }
+        self.pending_cross_switch_user_intent
+            .set(Some((seq, paused)));
+        // The next episode can already own the controller while A still shows EOF.
+        // Only this A-derived admission can authorize an early command on B.
+        if let Some(next) = rt.committed_vod()
+            && next.generation != self.player_ui_stream_gen.get_untracked()
+            && next.generation == rt.current_stream_gen()
+            && self.player_ui_series_key.get_untracked() == Some((next.site, next.vod))
+            && admitted
+        {
+            self.send_pause_for_generation(
+                paused || self.background_requires_pause(),
+                next.generation,
+            );
+        }
+        true
+    }
+
+    fn pause_from_media_session(&self) {
+        if self.target_auto_next(true, false) {
+            return;
+        }
+        if self.transport_terminal() {
+            return;
+        }
+        if !self.cross_switch_active() && self.control_generation().is_none() {
+            return;
+        }
+        let props_already_paused =
+            self.playback_paused() || self.player_state.get_untracked() == PlayerState::Paused;
+        self.set_media_intent(true);
+        // A mounted Video receives a real false -> true property edge. Do not
+        // keep a deferred write that could undo a later native Play.
+        if !props_already_paused && self.native_video_ref.get_untracked().is_some() {
+            self.invalidate_physical_pause();
+        } else {
+            self.force_pause_native();
+        }
+    }
+
+    fn set_media_intent(&self, user_paused: bool) {
+        self.cancel_native_reconciliation();
+        if !user_paused {
+            // A newer Play supersedes every pending physical pause, including one queued on the
+            // iOS main thread while an AVKit item was being replaced.
+            self.invalidate_physical_pause();
+        }
+        self.ios_paused_from_unknown.set(false);
+        self.record_explicit_pause(user_paused);
+        let lifecycle = !user_paused && self.background_requires_pause();
+        self.ios_paused_by_lifecycle.set(lifecycle);
+        let paused = user_paused || lifecycle;
+        self.player_state.set(if paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        });
+        self.reset_buffering_indicator();
+        self.send_lifecycle_pause_command(paused);
+    }
+
+    fn background_requires_pause(&self) -> bool {
+        !self.ios_scene_active.get_untracked()
+            && !self.background_playback_enabled.get_untracked()
+            && !self.ios_native_pip_controls.get_untracked()
+    }
+
+    fn stop_from_media_session(&self) {
+        if self.route.get_untracked() == Route::Live || self.player_is_live.get_untracked() {
+            self.leave_live_view();
+        } else if self.target_auto_next(true, true) {
+            // The admitted auto-next transaction still has to publish (paused).
+        } else if let Some(request) = self.pending_auto_next.get_untracked()
+            && self.cancel_pending_episode(request)
+        {
+            self.pending_auto_next.set(None);
+            self.auto_next_requested.set(false);
+            if !self.transport_terminal() {
+                self.pause_from_media_session();
+            }
+        } else {
+            self.pause_from_media_session();
+        }
+    }
+
+    fn play_from_media_session(&self) {
+        if self.route.get_untracked() == Route::Live && !self.player_is_live.get_untracked() {
+            self.play_active_live_channel();
+        } else if self.target_auto_next(false, false) {
+            // Keep A at EOF until B is published.
+        } else if self.cross_switch_active() && !self.transport_terminal() {
+            self.set_media_intent(false);
+        } else if matches!(
+            self.player_state.get_untracked(),
+            PlayerState::Paused | PlayerState::Ended
+        ) {
+            self.toggle_play_pause();
+        }
+    }
+
+    fn enforce_switch_pause(&self) {
+        let intent = self
+            .pending_cross_switch_user_intent
+            .get_untracked()
+            .filter(|(seq, _)| *seq == self.rt().current_pause_intent_seq());
+        if self.current_bound_stream_gen().is_none() || self.transport_terminal() {
+            return;
+        }
+        let explicit = self.rt().latest_user_paused();
+        self.player_user_paused.set(explicit);
+        let lifecycle = !explicit && self.background_requires_pause();
+        self.ios_paused_by_lifecycle.set(lifecycle);
+        let desired = explicit || lifecycle || self.ios_paused_from_unknown.get_untracked();
+        let was_paused = self.player_state.get_untracked() == PlayerState::Paused;
+        if desired {
+            self.player_state.set(PlayerState::Paused);
+            self.reset_buffering_indicator();
+        } else if was_paused {
+            self.player_state.set(PlayerState::Playing);
+        }
+        // A command issued between commit and publication deliberately carried
+        // the previous generation. Reconcile against the now-published owner.
+        if desired || was_paused || intent.is_some() {
+            self.send_lifecycle_pause_command(desired);
+        }
+    }
+
+    fn media_state(state: &PlayerState) -> MediaSessionPlaybackState {
+        match state {
+            PlayerState::Playing | PlayerState::Buffering => MediaSessionPlaybackState::Playing,
+            PlayerState::Paused => MediaSessionPlaybackState::Paused,
+            _ => MediaSessionPlaybackState::None,
+        }
+    }
+
     /// Connects Dragonfly's active playback to the OS Now Playing / Lock Screen / Control Center /
     /// AirPods / Mac Media Keys via native `nsh_core::media_session` (Apple HIG Playing Video & AirPlay).
     fn bind_system_media_session(&self) {
         let store = *self;
         self.root_owner.run(move || {
             set_media_action_handler(MediaSessionAction::Play, move || {
-                // M04: Route OS/remote Play action to the highlighted Live standby channel when idle!
-                if store.route.get_untracked() == Route::Live
-                    && !store.player_is_live.get_untracked()
-                {
-                    store.play_active_live_channel();
-                } else if matches!(store.player_state.get_untracked(), PlayerState::Paused) {
-                    store.toggle_play_pause();
-                }
+                store.play_from_media_session()
             });
             set_media_action_handler(MediaSessionAction::Pause, move || {
-                if matches!(store.player_state.get_untracked(), PlayerState::Playing) {
-                    store.toggle_play_pause();
-                }
+                store.pause_from_media_session()
             });
             set_media_action_handler(MediaSessionAction::Stop, move || {
-                if store.player_is_live.get_untracked() {
-                    store.leave_live_view();
-                } else {
-                    store.leave_player_view();
-                }
+                store.stop_from_media_session()
             });
 
             effect(move || {
@@ -3307,14 +4457,418 @@ impl AppStore {
                     meta = meta.artist(subtitle);
                 }
                 set_media_metadata(Some(meta));
-                set_media_playback_state(match state {
-                    PlayerState::Playing | PlayerState::Buffering => {
-                        MediaSessionPlaybackState::Playing
-                    }
-                    PlayerState::Paused => MediaSessionPlaybackState::Paused,
-                    _ => MediaSessionPlaybackState::None,
-                });
+                set_media_playback_state(Self::media_state(&state));
             });
+        });
+    }
+
+    /// Keeps iOS playback alive only when the user opted into background audio or native PiP.
+    /// Desktop lifecycle transitions are intentionally ignored because minimizing a desktop
+    /// window must not unexpectedly pause or resume its player.
+    fn bind_ios_lifecycle_listener(&self) {
+        let store = *self;
+        self.root_owner.run(move || {
+            effect(move || {
+                let is_ios =
+                    cfg!(target_os = "ios") || matches!(nsh_core::element::try_os(), Some(Os::Ios));
+                if !is_ios {
+                    return;
+                }
+                // A stream can finish resolving after the scene is already backgrounded.
+                let playing = matches!(
+                    store.player_state.get(),
+                    PlayerState::Playing | PlayerState::Buffering
+                );
+                // Re-run when an in-flight switch publishes a new stream in the background.
+                let _ = store.player_stream_switching.get();
+                let _ = store.player_ui_stream_gen.get();
+                let scene = lifecycle();
+                let active = scene == nsh_core::platform::Lifecycle::Active;
+                if active != store.ios_scene_active.get_untracked() {
+                    store.ios_scene_active.set(active);
+                    store.arm_native_pause_check();
+                }
+                match scene {
+                    nsh_core::platform::Lifecycle::Background => {
+                        store.mobile_hold_rate.set(None);
+                        if playing
+                            || store.native_exit_reconciling.get_untracked()
+                            || store.cross_switch_active()
+                        {
+                            store.handle_ios_lifecycle_background();
+                        }
+                    }
+                    nsh_core::platform::Lifecycle::Active => {
+                        store.handle_ios_lifecycle_active();
+                    }
+                    nsh_core::platform::Lifecycle::Inactive => {
+                        // Losing touch ownership must also release a temporary speed boost.
+                        store.mobile_hold_rate.set(None);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Only issue commands for the session published to this surface. A worker can
+    /// commit B and spend time fetching history while the user still sees A.
+    pub(crate) fn displayed_stream_gen(&self) -> Option<u64> {
+        let generation = self.player_ui_stream_gen.get_untracked();
+        // Same-episode ticket renewal temporarily marks the store as switching while
+        // retaining the visible stream. User pause/seek commands must still bind to
+        // that original generation and be reconciled after reload_vod. Cross-stream
+        // candidates remain fenced by the switching barrier.
+        ((!self.player_stream_switching.get_untracked()
+            || self.renewal_origin() == Some(generation)
+                && self.player_ticket_refresh_in_flight.get_untracked())
+            && generation == self.rt().current_stream_gen()
+            && generation != 0
+            && self.player_is_live.get_untracked()
+                == self.player_ui_series_key.with_untracked(Option::is_none))
+        .then_some(generation)
+    }
+
+    /// Host lifecycle events are valid while a candidate is resolving when the
+    /// node still belongs to the currently displayed stream. Business commands
+    /// continue to use displayed_stream_gen(), which also fences switching.
+    pub(crate) fn current_bound_stream_gen(&self) -> Option<u64> {
+        let generation = self.player_ui_stream_gen.get_untracked();
+        (generation != 0
+            && generation == self.rt().current_stream_gen()
+            && self.player_is_live.get_untracked()
+                == self.player_ui_series_key.with_untracked(Option::is_none))
+        .then_some(generation)
+    }
+
+    #[cfg(test)]
+    async fn await_test_publication(&self) {
+        let gate = self.rt().publication_gate.lock().unwrap().take();
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_stream(&self) {
+        self.publish_vod_identity(self.rt().commit_vod_stream_claim(), "test", "test");
+    }
+
+    fn native_output_url(&self) -> String {
+        let mut url = self.player_proxy_url.get_untracked();
+        if url.is_empty() {
+            url = self.player_stream_url.get_untracked();
+        }
+        url
+    }
+
+    fn native_control_status(&self) -> NativePlaybackControlStatus {
+        (self.rt().native_control_probe)(&self.native_output_url())
+    }
+
+    fn invalidate_physical_pause(&self) {
+        self.rt()
+            .physical_pause_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.pending_physical_pause.set(None);
+    }
+
+    fn force_pause_native(&self) {
+        let url = self.native_output_url();
+        let generation = self.player_ui_stream_gen.get_untracked();
+        if generation == 0 || url.is_empty() || self.player_backend_name.get_untracked() == "libmpv"
+        {
+            return;
+        }
+        let rt = self.rt();
+        let epoch = rt
+            .physical_pause_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let lifetime = Duration::from_millis(600);
+        self.pending_physical_pause.set(Some(PhysicalPause {
+            deadline: std::time::Instant::now() + lifetime,
+            attempts_left: 4,
+            is_retry: false,
+            generation,
+            mount_gen: self.current_video_host_mount_gen(),
+            url,
+            intent: rt.current_pause_intent_seq(),
+            epoch,
+        }));
+        self.retry_pending_physical_pause();
+        if self.pending_physical_pause.with_untracked(Option::is_none) {
+            return;
+        }
+        let store = *self;
+        self.root_owner.run(move || {
+            set_timeout(lifetime, move || {
+                if store
+                    .pending_physical_pause
+                    .with_untracked(|p| p.as_ref().is_some_and(|p| p.epoch == epoch))
+                {
+                    store.invalidate_physical_pause();
+                }
+            });
+            for delay in [60, 150, 350] {
+                set_timeout(Duration::from_millis(delay), move || {
+                    if store
+                        .pending_physical_pause
+                        .with_untracked(|p| p.as_ref().is_some_and(|p| p.epoch == epoch))
+                    {
+                        store.retry_pending_physical_pause();
+                    }
+                });
+            }
+        });
+    }
+
+    fn retry_pending_physical_pause(&self) {
+        let Some(mut request) = self.pending_physical_pause.get_untracked() else {
+            return;
+        };
+        let rt = self.rt();
+        let weak = Arc::downgrade(&rt);
+        // This predicate also runs on UIKit's main queue, immediately before
+        // AVPlayer.pause. Never capture a UI-thread-only Signal in it.
+        let valid: PauseValidity = Arc::new(move || {
+            weak.upgrade().is_some_and(|rt| {
+                std::time::Instant::now() < request.deadline
+                    && rt.current_stream_gen() == request.generation
+                    && rt
+                        .video_host_mount_gen
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == request.mount_gen
+                    && rt.current_pause_intent_seq() == request.intent
+                    && rt
+                        .physical_pause_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == request.epoch
+            })
+        });
+        if request.attempts_left == 0
+            || self.player_ui_stream_gen.get_untracked() != request.generation
+            || self.native_output_url() != request.url
+            || !valid()
+        {
+            self.invalidate_physical_pause();
+            return;
+        }
+        // AVKit can resume without a Store command. A fresh Pause may stop it,
+        // but a retry must yield to either playback or a pending native Play.
+        let status = self.native_control_status();
+        if !valid()
+            || status == NativePlaybackControlStatus::Paused
+            || (request.is_retry
+                && self.ios_native_pip_controls.get_untracked()
+                && matches!(
+                    status,
+                    NativePlaybackControlStatus::Playing | NativePlaybackControlStatus::Waiting
+                ))
+        {
+            self.invalidate_physical_pause();
+            return;
+        }
+        request.attempts_left -= 1;
+        request.is_retry = true;
+        self.pending_physical_pause.set(Some(request.clone()));
+        if (rt.native_force_pause)(&request.url, valid)
+            || request.attempts_left == 0
+            || std::time::Instant::now() >= request.deadline
+        {
+            self.invalidate_physical_pause();
+        }
+    }
+
+    fn transport_terminal(&self) -> bool {
+        matches!(
+            self.player_state.get_untracked(),
+            PlayerState::Idle | PlayerState::Ended | PlayerState::Error(_)
+        )
+    }
+
+    fn handle_ios_lifecycle_background(&self) {
+        self.ios_scene_active.set(false);
+        self.rt().output_suspended.store(
+            self.background_requires_pause(),
+            std::sync::atomic::Ordering::Release,
+        );
+        if !matches!(self.route.get_untracked(), Route::Player | Route::Live) {
+            return;
+        }
+        let rt = self.rt();
+        let stream_gen = self.player_ui_stream_gen.get_untracked();
+        if stream_gen != 0 {
+            let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
+                series: self.player_ui_series_key.get_untracked(),
+                stream_gen,
+                update: ProgressUpdate::Flush,
+            });
+        }
+        if self.background_playback_enabled.get_untracked()
+            || self.ios_native_pip_controls.get_untracked()
+            || self.transport_terminal()
+        {
+            return;
+        }
+        // Sample before forcing physical pause: afterwards Paused is ambiguous.
+        let probing = !self.cross_switch_active()
+            && (self.native_exit_reconciling.get_untracked()
+                || self.native_exit_confirmed.get_untracked());
+        let status = probing.then(|| self.native_control_status());
+        if let Some(status) = status {
+            self.cancel_native_reconciliation();
+            match status {
+                NativePlaybackControlStatus::Paused => {
+                    self.ios_paused_by_lifecycle.set(false);
+                    self.sync_native_intent(true);
+                    self.force_pause_native();
+                    return;
+                }
+                NativePlaybackControlStatus::Playing | NativePlaybackControlStatus::Waiting => {
+                    self.record_explicit_pause(false);
+                }
+                NativePlaybackControlStatus::Unknown => {
+                    // Neither a pre-exit tick nor a missing sample proves intent.
+                    // Suspend output, leaving explicit user intent untouched.
+                    self.ios_paused_from_unknown.set(true);
+                    self.ios_paused_by_lifecycle.set(false);
+                    self.player_state.set(PlayerState::Paused);
+                    self.send_lifecycle_pause_command(true);
+                    self.force_pause_native();
+                    self.reset_buffering_indicator();
+                    return;
+                }
+            }
+        }
+        self.force_pause_native();
+        if !should_pause_ios_playback(self.player_user_paused.get_untracked(), false, false)
+            || self.ios_paused_from_unknown.get_untracked()
+        {
+            self.ios_paused_by_lifecycle.set(false);
+            return;
+        }
+        if self.ios_paused_by_lifecycle.get_untracked() {
+            return;
+        }
+        self.ios_paused_by_lifecycle.set(true);
+        self.player_state.set(PlayerState::Paused);
+        self.send_lifecycle_pause_command(true);
+        self.reset_buffering_indicator();
+    }
+
+    fn handle_ios_lifecycle_active(&self) {
+        self.ios_scene_active.set(true);
+        self.rt()
+            .output_suspended
+            .store(false, std::sync::atomic::Ordering::Release);
+        if self.ios_paused_from_unknown.get_untracked() {
+            // We paused the output ourselves, so a later Paused observation cannot
+            // prove that AVKit was playing. Require a fresh Play to resume.
+            return;
+        }
+        if !self.ios_paused_by_lifecycle.get_untracked()
+            || (!self.cross_switch_active() && self.control_generation().is_none())
+        {
+            return;
+        }
+        self.ios_paused_by_lifecycle.set(false);
+        if !matches!(self.route.get_untracked(), Route::Player | Route::Live)
+            || !matches!(self.player_state.get_untracked(), PlayerState::Paused)
+            || self.player_user_paused.get_untracked()
+        {
+            return;
+        }
+        self.invalidate_physical_pause();
+        self.player_state.set(PlayerState::Playing);
+        self.send_lifecycle_pause_command(false);
+    }
+
+    pub fn playback_paused(&self) -> bool {
+        self.player_user_paused.get()
+            || self.ios_paused_by_lifecycle.get()
+            || self.ios_paused_from_unknown.get()
+    }
+
+    fn send_lifecycle_pause_command(&self, paused: bool) {
+        // The FIFO checks generation AND series under the controller lock. Never
+        // re-tag an old visible command with an unpublished replacement's ID.
+        self.send_pause_for_generation(paused, self.player_ui_stream_gen.get_untracked());
+    }
+
+    fn rollback_transport(&self, actual: bool, state: PlayerState, retry_background: bool) {
+        let unknown = self.ios_paused_from_unknown.get_untracked();
+        let lifecycle = self.background_requires_pause() || unknown;
+        self.record_explicit_pause(actual && !lifecycle);
+        self.ios_paused_by_lifecycle.set(lifecycle && !unknown);
+        if !lifecycle && !actual {
+            self.invalidate_physical_pause();
+        }
+        self.player_state.set(
+            if lifecycle && !matches!(state, PlayerState::Error(_) | PlayerState::Ended) {
+                PlayerState::Paused
+            } else {
+                state
+            },
+        );
+        // Home may have seen an optimistic user pause and skipped its own command.
+        // Retry the physical pause once under the active background constraint.
+        if retry_background && lifecycle && !actual && !self.transport_terminal() {
+            self.send_transport_checked(true, self.player_ui_stream_gen.get_untracked(), false);
+        }
+    }
+
+    fn send_pause_for_generation(&self, paused: bool, stream_gen: u64) {
+        self.send_transport_checked(paused, stream_gen, true);
+    }
+
+    fn send_transport_checked(&self, paused: bool, stream_gen: u64, retry_background: bool) {
+        if stream_gen == 0 {
+            return;
+        }
+        let rt = self.rt();
+        let (tx, rx) = oneshot::channel();
+        let intent_seq = rt.current_pause_intent_seq();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::SetPaused {
+            replay: false,
+            series: self.player_ui_series_key.get_untracked(),
+            stream_gen,
+            paused,
+            op_seq: rt
+                .transport_op_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1,
+            history_limit: self.history_page_limit.get_untracked().max(50),
+            reply: tx,
+        });
+        let store = *self;
+        self.spawn_app(async move {
+            let Ok((op, requested, actual, state, _, _, _, error, _, _)) = rx.await else {
+                return;
+            };
+            if store.current_bound_stream_gen() != Some(stream_gen)
+                || rt
+                    .transport_op_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != op
+                || store.transport_terminal()
+            {
+                return;
+            }
+            if intent_seq != rt.current_pause_intent_seq() {
+                return;
+            }
+            if error.is_some() || requested != actual {
+                store.rollback_transport(actual, state, retry_background);
+                store.show_toast("播放状态同步失败，请重试");
+            } else if !store.player_stream_switching.get_untracked()
+                && store
+                    .pending_cross_switch_user_intent
+                    .get_untracked()
+                    .is_some_and(|(seq, _)| seq == intent_seq)
+            {
+                store.pending_cross_switch_user_intent.set(None);
+            }
         });
     }
 
@@ -3740,6 +5294,9 @@ impl AppStore {
     /// Centralizes leaving mobile fullscreen landscape whenever navigating away from media routes
     /// or switching layouts so shortcuts (`mod+k`/`mod+,`) can never leave a hidden status bar (H10).
     fn reset_fullscreen_if_leaving_media(&self, next: &Route) {
+        if *next != self.route.get_untracked() {
+            self.reset_ios_native_pip_controls();
+        }
         if !matches!(next, Route::Player | Route::Live) && self.mobile_landscape.get_untracked() {
             self.set_mobile_landscape(false);
         }
@@ -4020,6 +5577,15 @@ impl AppStore {
                     .flatten()
                     .map(|v| v != "false" && v != "0")
                     .unwrap_or(true);
+                let background_playback_enabled = parse_bool_kv(
+                    rt.storage
+                        .get_kv(KV_PLAYER_BACKGROUND_PLAYBACK)
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    false,
+                );
                 let live_auto_play = parse_live_auto_play_kv(
                     rt.storage
                         .get_kv(KV_LIVE_AUTO_PLAY)
@@ -4049,6 +5615,7 @@ impl AppStore {
                         subtitle_style,
                         danmaku_settings,
                         auto_pip_enabled,
+                        background_playback_enabled,
                         live_auto_play,
                     ),
                 ));
@@ -4070,7 +5637,13 @@ impl AppStore {
                 bridge_outcome,
                 live_favs,
                 update_prefs,
-                (subtitle_style, danmaku_settings, auto_pip_enabled, live_auto_play),
+                (
+                    subtitle_style,
+                    danmaku_settings,
+                    auto_pip_enabled,
+                    background_playback_enabled,
+                    live_auto_play,
+                ),
             )) = rx.await
             {
                 store.repos.set(repos);
@@ -4079,6 +5652,9 @@ impl AppStore {
                 store.subtitle_style.set(subtitle_style);
                 store.danmaku_settings.set(danmaku_settings);
                 store.auto_pip_enabled.set(auto_pip_enabled);
+                store
+                    .background_playback_enabled
+                    .set(background_playback_enabled);
                 store.live_auto_play.set(live_auto_play);
                 store.apply_history_snapshot(history_res, 50);
                 store.apply_favorites_snapshot(favorites_res, 50);
@@ -4816,13 +6392,51 @@ impl AppStore {
         self.search_status.set("输入片名并发起全源搜索".to_string());
     }
 
-    fn clear_active_repo_state(&self) {
-        self.rt().cancel_live_catalog();
+    // Pair the repository fence with the stream generation published under the
+    // controller lock. Never send a blind Pause to a newer repository or Live.
+    fn pause_retired_repo_output(&self) {
+        let rt = self.rt();
+        let Some(old) = rt.committed_vod().filter(|v| {
+            v.generation == rt.current_stream_gen() && v.repo_gen != self.repo_gen.get_untracked()
+        }) else {
+            return;
+        };
+        self.pause_vod_generation(old.generation);
+    }
+
+    fn pause_vod_generation(&self, generation: u64) {
+        let (reply, _) = oneshot::channel();
+        let _ = self
+            .rt()
+            .playback_cmd_tx
+            .send(PlaybackCommand::PauseAndFlush {
+                expected_gen: generation,
+                is_live_leave: false,
+                history_limit: 50,
+                reply,
+            });
+    }
+
+    fn advance_repo_generation(&self) {
         self.repo_gen.update(|g| *g = g.wrapping_add(1));
         self.rt().repo_gen.store(
             self.repo_gen.get_untracked(),
-            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::SeqCst,
         );
+        self.pause_retired_repo_output();
+        if self.player_ui_series_key.get_untracked().is_some() {
+            self.player_ui_stream_gen.set(0);
+            self.player_ui_series_key.set(None);
+            self.player_state.set(PlayerState::Idle);
+            self.player_stream_url.set(String::new());
+            self.player_proxy_url.set(String::new());
+            self.cancel_native_reconciliation();
+        }
+    }
+
+    fn clear_active_repo_state(&self) {
+        self.rt().cancel_live_catalog();
+        self.advance_repo_generation();
         self.rt().clear_spider_pool();
         self.dismiss_jar_qr();
         core_spider::set_active_spider_jar(None);
@@ -4956,11 +6570,7 @@ impl AppStore {
     fn apply_loaded_repo(&self, repo: RepoConfig) {
         // Bump repo generation to invalidate every in-flight old-repo request (P1 #1)
         self.rt().cancel_live_catalog();
-        self.repo_gen.update(|g| *g = g.wrapping_add(1));
-        self.rt().repo_gen.store(
-            self.repo_gen.get_untracked(),
-            std::sync::atomic::Ordering::Release,
-        );
+        self.advance_repo_generation();
         self.site_req_seq.update(|s| *s = s.wrapping_add(1));
         self.cat_req_seq.update(|s| *s = s.wrapping_add(1));
         self.search_req_seq.update(|s| *s = s.wrapping_add(1));
@@ -5853,6 +7463,7 @@ impl AppStore {
         let rt = self.rt();
         let req_site_key = site_key.clone();
         let req_vod_id = vod_id.clone();
+        let detail_site = site.clone();
         let playback_barrier = rt.enqueue_playback_barrier();
         self.spawn_app(async move {
             let (tx, rx) = oneshot::channel();
@@ -5978,7 +7589,19 @@ impl AppStore {
                             .or_else(|| detail.play_sources.first())
                             && let Some(ep) = src.episodes.get(resumed_ep_idx).cloned()
                         {
-                            store.play_episode(src.flag.clone(), resumed_ep_idx, ep);
+                            let before = store.play_req_seq.get_untracked();
+                            store.play_episode_for_detail(
+                                detail.clone(),
+                                detail_site,
+                                src.flag.clone(),
+                                resumed_ep_idx,
+                                ep,
+                            );
+                            if before != store.play_req_seq.get_untracked() {
+                                store
+                                    .pending_quick_play_seq
+                                    .set(Some(store.pending_episode()));
+                            }
                         }
                     }
                 }
@@ -6177,7 +7800,83 @@ impl AppStore {
         }) else {
             return;
         };
-        self.play_episode_from_session(detail, site, play_flag, episode_index, episode, true);
+        self.play_episode_for_detail(detail, site, play_flag, episode_index, episode);
+    }
+
+    // Detail clicks and quick play belong to the initiating detail, never to
+    // whichever player happens to be visible when the request completes.
+    fn play_episode_for_detail(
+        &self,
+        detail: VodDetail,
+        site: SiteConfig,
+        flag: String,
+        idx: usize,
+        ep: Episode,
+    ) {
+        if site.key != detail.summary.site_key
+            || !detail
+                .play_sources
+                .iter()
+                .any(|line| line.flag == flag && line.episodes.get(idx) == Some(&ep))
+        {
+            return;
+        }
+        self.play_episode_from_session(detail, site, flag, idx, ep, true);
+    }
+
+    pub fn visible_player_episodes(&self) -> Vec<(usize, Episode)> {
+        use crate::layouts::tv::focus::EPISODE_RANGE_SIZE;
+        let reverse = self.tv_episode_reverse.get();
+        let start = self
+            .tv_episode_range_idx
+            .get()
+            .saturating_mul(EPISODE_RANGE_SIZE);
+        self.active_vod_play_target.with(|target| {
+            let Some(line) = target.as_ref().and_then(|a| {
+                a.detail_snapshot
+                    .play_sources
+                    .iter()
+                    .find(|l| l.flag == a.play_flag)
+            }) else {
+                return vec![];
+            };
+            let n = line.episodes.len();
+            let start = start.min(n.saturating_sub(1));
+            (start..n)
+                .take(EPISODE_RANGE_SIZE)
+                .map(|i| {
+                    let index = if reverse { n - 1 - i } else { i };
+                    (index, line.episodes[index].clone())
+                })
+                .collect()
+        })
+    }
+
+    pub fn play_active_vod_episode(&self, expected_gen: u64, flag: String, idx: usize) -> bool {
+        let Some(active) = self.active_vod_play_target.get_untracked() else {
+            return false;
+        };
+        if active.stream_gen != expected_gen
+            || active.play_flag != flag
+            || self.source_origin(&active.detail_snapshot).is_none()
+            || self.rt().current_stream_gen() != expected_gen
+        {
+            return false;
+        }
+        let Some(ep) = active
+            .detail_snapshot
+            .play_sources
+            .iter()
+            .find(|line| line.flag == flag)
+            .and_then(|line| line.episodes.get(idx))
+            .cloned()
+        else {
+            return false;
+        };
+        let mini =
+            self.player_mini_mode.get_untracked() && self.route.get_untracked() != Route::Player;
+        self.play_episode_from_session(active.detail_snapshot, active.site, flag, idx, ep, !mini);
+        true
     }
 
     /// R10-HIG-02/04/05 + R8-HIG-03/04: Starts playback for an explicit `(detail, site)` snapshot
@@ -6200,14 +7899,11 @@ impl AppStore {
         let retry_site_key = detail.summary.site_key.clone();
         let retry_vod_id = detail.summary.vod_id.clone();
         let retry_ep = episode.clone();
-        let h_limit = self.history_page_limit.get_untracked().max(50);
-        let h_start_seq = self.history_req_seq.get_untracked();
         let cur_repo_gen = self.repo_gen.get_untracked();
         let req_exit_gen = rt.current_vod_exit_gen();
         let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
         self.play_req_seq.set(play_seq);
-        rt.play_seq
-            .store(play_seq, std::sync::atomic::Ordering::Release);
+        let guard = self.begin_switch(SwitchKind::CrossStream { play_seq });
         // R10-HIG-04: Do NOT clear `player_ticket_refresh_attempted` / `player_pending_renewal_notice`
         // while this candidate is only resolving — preserve the currently playing stream until commit!
         self.cancel_stale_jar_qr_requests();
@@ -6215,7 +7911,7 @@ impl AppStore {
         // PauseAndFlush / DeleteHistory / ClearHistory commits to SQLite & `unsaved_histories`
         // BEFORE `play_episode` computes `start_pos_ms`!
         let playback_barrier = rt.enqueue_playback_barrier();
-        let is_demo_dur = self.live_epg_is_demo.get_untracked() || self.is_demo_or_headless();
+        let site_api = site.api.clone();
         store.loading.set(true);
 
         let repo_parses = self
@@ -6236,6 +7932,7 @@ impl AppStore {
             .unwrap_or_default();
         let source_episodes_snapshot = target_line_episodes.clone();
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let bridge_gen_at_resolve = core_spider::active_bridge_gen();
@@ -6243,6 +7940,8 @@ impl AppStore {
                     .map(|b| core_spider::normalize_remote_jar_bridge_origin(&b.base_url));
                 let (stream_res, produced_qr, jar_req_ids) =
                     core_spider::with_jar_qr_scope_tracked(async {
+                        #[cfg(test)]
+                        rt.await_test_resolution().await?;
                         match rt.get_or_create_spider(site, Duration::from_secs(10)) {
                             Ok(spider) => spider
                                 .resolve_play_url(&play_flag, &episode.url)
@@ -6295,21 +7994,9 @@ impl AppStore {
                 }
                 rt.drain_playback_queue().await;
 
-                let saved_db = rt
-                    .storage
-                    .get_history(&detail.summary.site_key, &detail.summary.vod_id)
-                    .await
-                    .ok()
-                    .flatten();
-                let saved_unsaved =
-                    rt.get_unsaved_history(&detail.summary.site_key, &detail.summary.vod_id);
-                let saved = saved_unsaved
-                    .filter(|u| {
-                        saved_db
-                            .as_ref()
-                            .is_none_or(|h| u.updated_at >= h.updated_at)
-                    })
-                    .or(saved_db);
+                let saved = rt
+                    .resume_history(&detail.summary.site_key, &detail.summary.vod_id)
+                    .await;
                 // R6-HIG-09: Unified episode-identity & position resolver (consistent with Detail!)
                 let start_pos_ms = AppStore::resolve_episode_resume_position_ms(
                     saved.as_ref(),
@@ -6318,18 +8005,26 @@ impl AppStore {
                     &episode.name,
                     &target_line_episodes,
                 );
+                // Only the in-process fixture server may supply a synthetic VOD clock.
+                let fixture_duration =
+                    demo_vod_duration(rt.demo_url.lock().await.as_deref(), &site_api, &stream.url);
                 let default_duration_ms = if start_pos_ms > 0 {
                     saved
                         .as_ref()
                         .filter(|h| h.duration_ms > 0)
                         .map(|h| h.duration_ms as u64)
-                        .unwrap_or(if is_demo_dur { 2_700_000 } else { 0 })
-                } else if is_demo_dur {
-                    2_700_000
+                        .unwrap_or(fixture_duration)
                 } else {
-                    0
+                    fixture_duration
                 };
 
+                let (intro_skip_ms, outro_skip_ms) = load_skip_markers(
+                    &rt.storage,
+                    &detail.summary.site_key,
+                    &detail.summary.vod_id,
+                    saved.as_ref(),
+                )
+                .await;
                 let session = PlaybackSession {
                     site_key: detail.summary.site_key.clone(),
                     vod_id: detail.summary.vod_id.clone(),
@@ -6338,8 +8033,8 @@ impl AppStore {
                     play_flag: play_flag.clone(),
                     episode_index: episode_index as i32,
                     episode_name: episode.name.clone(),
-                    intro_skip_ms: 0,
-                    outro_skip_ms: 0,
+                    intro_skip_ms,
+                    outro_skip_ms,
                 };
 
                 // R8-HIG-04 + R8-HIG-05 + R10-HIG-01: Register pinned LocalMediaProxy stream for
@@ -6385,8 +8080,23 @@ impl AppStore {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .current_ver();
+                    if rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                        || rt.current_vod_exit_gen() != req_exit_gen
+                        || rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
+                    {
+                        return;
+                    }
+                    if !rt.admit_play(play_seq) {
+                        return;
+                    }
                     let lres = ctrl
-                        .load_vod(session, backend_stream, start_pos_ms, default_duration_ms)
+                        .load_vod_with_pause(
+                            session,
+                            backend_stream,
+                            start_pos_ms,
+                            default_duration_ms,
+                            true,
+                        )
                         .await;
                     let (_flushed_ok, ferr) = reconcile_controller_flush(
                         &rt.unsaved_histories,
@@ -6402,7 +8112,7 @@ impl AppStore {
                 let committed_stream_gen = if load_res.is_ok()
                     || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
                 {
-                    Some(rt.commit_vod_stream_claim())
+                    Some(rt.commit_vod_in_repo(&ctrl, cur_repo_gen, false))
                 } else {
                     None
                 };
@@ -6425,6 +8135,9 @@ impl AppStore {
                     let _ = tx.send((Err(e.to_string()), produced_qr, jar_req_ids));
                     return;
                 }
+                if committed_stream_gen.is_some() {
+                    rt.start_committed_vod(&mut ctrl, req_exit_gen, cur_repo_gen, Some(play_seq));
+                }
                 let new_stream_gen =
                     committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let state = ctrl.state();
@@ -6433,11 +8146,6 @@ impl AppStore {
                 let rate = ctrl.rate();
                 drop(ctrl);
 
-                let history = rt
-                    .storage
-                    .list_history(h_limit.saturating_add(1), 0)
-                    .await
-                    .map_err(|e| e.to_string());
                 let _ = tx.send((
                     Ok((
                         detail.summary.title,
@@ -6451,7 +8159,8 @@ impl AppStore {
                         pos,
                         dur,
                         rate,
-                        history,
+                        intro_skip_ms,
+                        outro_skip_ms,
                         flush_err,
                         new_stream_gen,
                         pinned_auth,
@@ -6463,32 +8172,60 @@ impl AppStore {
                 ));
             });
 
-            let Ok((result, produced_qr, jar_req_ids)) = rx.await else {
-                return;
-            };
-            // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
-            if store.repo_gen.get_untracked() != cur_repo_gen
-                || store.play_req_seq.get_untracked() != play_seq
+            let response = rx.await;
+            #[cfg(test)]
+            store.await_test_publication().await;
+            if store
+                .pending_quick_play_seq
+                .get_untracked()
+                .is_some_and(|r| r.play == play_seq)
             {
+                store.pending_quick_play_seq.set(None);
+            }
+            if store
+                .pending_auto_next
+                .get_untracked()
+                .is_some_and(|r| r.play == play_seq)
+            {
+                store.pending_auto_next.set(None);
+                store.auto_next_requested.set(false);
+            }
+            let Ok((result, produced_qr, jar_req_ids)) = response else {
+                return;
+            };
+            // Only the latest candidate can show QR or errors. A committed result is fenced by generation.
+            if store.repo_gen.get_untracked() != cur_repo_gen
+                || store.rt().current_vod_exit_gen() != req_exit_gen
+            {
+                store.pause_retired_repo_output();
                 store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
-            let play_retry = PendingJarRetry::PlayEpisode {
-                repo_gen: cur_repo_gen,
-                play_seq,
-                site_key: retry_site_key,
-                vod_id: retry_vod_id,
-                play_flag: play_flag_store.clone(),
-                episode_index,
-                episode: retry_ep,
-            };
-            if produced_qr.is_some() {
-                store.present_jar_qr_from_request(produced_qr, play_retry);
+            if store.play_req_seq.get_untracked() != play_seq {
                 store.cancel_jar_qr_requests(jar_req_ids);
+                if result.is_err() {
+                    return;
+                }
             } else {
-                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, play_retry);
+                let play_retry = PendingJarRetry::PlayEpisode {
+                    repo_gen: cur_repo_gen,
+                    play_seq,
+                    site_key: retry_site_key,
+                    vod_id: retry_vod_id,
+                    play_flag: play_flag_store.clone(),
+                    episode_index,
+                    episode: retry_ep,
+                };
+                if produced_qr.is_some() {
+                    store.present_jar_qr_from_request(produced_qr, play_retry);
+                    store.cancel_jar_qr_requests(jar_req_ids);
+                } else {
+                    store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, play_retry);
+                }
             }
-            store.loading.set(false);
+            if store.play_req_seq.get_untracked() == play_seq {
+                store.loading.set(false);
+            }
             let result: Result<_, ()> = Ok(result);
             match result {
                 Ok(Ok((
@@ -6503,13 +8240,21 @@ impl AppStore {
                     pos,
                     dur,
                     rate,
-                    history,
+                    intro_skip_ms,
+                    outro_skip_ms,
                     flush_err,
                     new_stream_gen,
                     pinned_auth,
                     bridge_origin_at_resolve,
                     bridge_gen_at_resolve,
                 ))) => {
+                    if !store.publish_vod_identity(
+                        new_stream_gen,
+                        &target_site_snapshot.key,
+                        &target_vod_id,
+                    ) {
+                        return;
+                    }
                     store.sync_bridge_verified_status();
                     // R10-HIG-04: Reset per-stream renewal flags ONLY once replacement commits!
                     store.player_ticket_refresh_attempted.set(false);
@@ -6522,6 +8267,7 @@ impl AppStore {
                                 && det.summary.vod_id == target_vod_id
                         })
                     });
+
                     store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
                         stream_gen: new_stream_gen,
                         repo_gen: cur_repo_gen,
@@ -6574,25 +8320,21 @@ impl AppStore {
                     store.player_buffering_visible.set(false);
                     store.player_state.set(state);
                     store.player_position_ms.set(pos);
+                    _switch.published();
                     store.player_duration_ms.set(dur);
                     store.player_rate.set(rate);
+                    if _switch.edit_ver == store.skip_marker_edit_ver.get_untracked() {
+                        store.player_intro_skip_ms.set(intro_skip_ms);
+                        store.player_outro_skip_ms.set(outro_skip_ms);
+                    }
+                    store
+                        .player_intro_skip_applied
+                        .set(pos >= intro_skip_ms && intro_skip_ms > 0);
+                    store.player_outro_skip_applied.set(false);
                     store.mobile_long_press_2x.set(false);
                     // R3-HIG-05: Only apply snapshot directly if no clear/delete/refresh started
                     // after this play request began; otherwise refresh from SQLite truth.
-                    if store.history_req_seq.get_untracked() == h_start_seq {
-                        let h_mut = h_start_seq.wrapping_add(1);
-                        store.history_req_seq.set(h_mut);
-                        if store.history_read_in_flight.get_untracked() < h_mut {
-                            store.history_read_in_flight.set(0);
-                            store.history_loading.set(false);
-                            store
-                                .library_loading
-                                .set(store.favorites_loading.get_untracked());
-                        }
-                        store.apply_history_snapshot(history, h_limit);
-                    } else {
-                        store.refresh_library();
-                    }
+                    store.refresh_library();
                     if let Some(ref ferr) = flush_err {
                         let log_rt = store.rt();
                         let diag = format!("起播记录观看历史失败：{ferr}");
@@ -6623,6 +8365,7 @@ impl AppStore {
                     }
                 }
                 Ok(Err(err)) => {
+                    store.auto_next_requested.set(false);
                     let friendly = Self::humanize_error_message(&format!("播放启动失败：{err}"));
                     // R10-HIG-04: Only show full-stage player error if there isn't an unrelated active
                     // stream continuing cleanly in the background; always surface toast & log!
@@ -6640,8 +8383,32 @@ impl AppStore {
 
     /// Desktop/Mobile seamless source switch preserving current episode (matched by name,
     /// episode number, or same index) and playback position/rate/paused state (spec §1.4).
+    fn source_origin(&self, detail: &VodDetail) -> Option<CommittedVod> {
+        let origin = self.rt().committed_vod()?;
+        (origin.generation == self.player_ui_stream_gen.get_untracked()
+            && origin.site != "local_file"
+            && origin.site == detail.summary.site_key
+            && origin.vod == detail.summary.vod_id
+            && self.active_vod_play_target.with_untracked(|active| {
+                active.as_ref().is_some_and(|a| {
+                    a.stream_gen == origin.generation
+                        && a.site.key == origin.site
+                        && a.vod_id == origin.vod
+                        && a.play_flag == origin.flag
+                        && a.episode_index as i32 == origin.episode
+                })
+            }))
+        .then_some(origin)
+    }
+
     pub fn switch_player_source_preserve_episode(&self, new_flag: String) {
-        let Some(detail) = self.current_detail.get_untracked() else {
+        let Some(detail) = self
+            .active_vod_play_target
+            .with_untracked(|a| a.as_ref().map(|a| a.detail_snapshot.clone()))
+        else {
+            return;
+        };
+        let Some(origin) = self.source_origin(&detail) else {
             return;
         };
         let Some(target_source) = detail.play_sources.iter().find(|s| s.flag == new_flag) else {
@@ -6655,8 +8422,8 @@ impl AppStore {
             return;
         };
 
-        let cur_flag = self.selected_play_flag.get_untracked();
-        let cur_idx = self.active_episode_index.get_untracked();
+        let cur_flag = origin.flag.clone();
+        let cur_idx = origin.episode as usize;
         let cur_src_opt = detail.play_sources.iter().find(|s| s.flag == cur_flag);
         let cur_ep_name = cur_src_opt
             .and_then(|s| s.episodes.get(cur_idx))
@@ -6686,14 +8453,11 @@ impl AppStore {
         self.play_req_seq.set(play_seq);
         let store = *self;
         let rt = self.rt();
-        let h_limit = self.history_page_limit.get_untracked().max(50);
-        let h_start_seq = self.history_req_seq.get_untracked();
         let retry_site_key = detail.summary.site_key.clone();
         let retry_vod_id = detail.summary.vod_id.clone();
         let retry_flag = new_flag.clone();
         let retry_ep = target_ep.clone();
-        rt.play_seq
-            .store(play_seq, std::sync::atomic::Ordering::Release);
+        let guard = self.begin_switch(SwitchKind::CrossStream { play_seq });
         // R10-HIG-04: Do NOT clear active stream's renewal flags until the switch commits!
         self.cancel_stale_jar_qr_requests();
         let repo_parses = self
@@ -6708,6 +8472,7 @@ impl AppStore {
         let target_title = detail.summary.title.clone();
         let target_poster = detail.summary.poster.clone();
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let bridge_gen_at_resolve = core_spider::active_bridge_gen();
@@ -6715,6 +8480,8 @@ impl AppStore {
                     .map(|b| core_spider::normalize_remote_jar_bridge_origin(&b.base_url));
                 let (stream_res, produced_qr, jar_req_ids) =
                     core_spider::with_jar_qr_scope_tracked(async {
+                        #[cfg(test)]
+                        rt.await_test_resolution().await?;
                         match rt.get_or_create_spider(site, Duration::from_secs(8)) {
                             Ok(spider) => spider
                                 .resolve_play_url(&new_flag, &target_ep.url)
@@ -6793,12 +8560,22 @@ impl AppStore {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .current_ver();
+                    if !rt.can_switch_source(&origin, play_seq, &ctrl)
+                        || rt.current_vod_exit_gen() != req_exit_gen
+                        || rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
+                    {
+                        return;
+                    }
+                    if !rt.admit_play(play_seq) {
+                        return;
+                    }
                     let sres = ctrl
-                        .switch_source(
+                        .switch_source_with_pause(
                             new_flag.clone(),
                             target_idx as i32,
                             target_ep.name.clone(),
                             backend_stream,
+                            true,
                         )
                         .await;
                     let (_flushed_ok, ferr) = reconcile_controller_flush(
@@ -6811,7 +8588,7 @@ impl AppStore {
                 let committed_stream_gen = if res.is_ok()
                     || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
                 {
-                    Some(rt.commit_vod_stream_claim())
+                    Some(rt.commit_vod_in_repo(&ctrl, cur_repo_gen, false))
                 } else {
                     None
                 };
@@ -6830,16 +8607,14 @@ impl AppStore {
                     );
                     return;
                 }
+                if committed_stream_gen.is_some() {
+                    rt.start_committed_vod(&mut ctrl, req_exit_gen, cur_repo_gen, Some(play_seq));
+                }
                 let new_stream_gen =
                     committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 let confirmed_state = ctrl.state();
                 let confirmed_rate = ctrl.rate();
                 drop(ctrl);
-                let history = rt
-                    .storage
-                    .list_history(h_limit.saturating_add(1), 0)
-                    .await
-                    .map_err(|e| e.to_string());
                 let _ = tx.send((
                     res.map(|pos| {
                         (
@@ -6854,7 +8629,6 @@ impl AppStore {
                             pos,
                             confirmed_state,
                             confirmed_rate,
-                            history,
                             flush_err,
                             new_stream_gen,
                             pinned_auth,
@@ -6869,27 +8643,35 @@ impl AppStore {
             });
 
             if let Ok((result, produced_qr, jar_req_ids)) = rx.await {
-                // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
+                // Only the latest candidate can show QR or errors. A committed result is fenced by generation.
                 if store.repo_gen.get_untracked() != cur_repo_gen
-                    || store.play_req_seq.get_untracked() != play_seq
+                    || store.rt().current_vod_exit_gen() != req_exit_gen
                 {
+                    store.pause_retired_repo_output();
                     store.cancel_jar_qr_requests(jar_req_ids);
                     return;
                 }
-                let sw_retry = PendingJarRetry::PlayEpisode {
-                    repo_gen: cur_repo_gen,
-                    play_seq,
-                    site_key: retry_site_key,
-                    vod_id: retry_vod_id,
-                    play_flag: retry_flag,
-                    episode_index: target_idx,
-                    episode: retry_ep,
-                };
-                if produced_qr.is_some() {
-                    store.present_jar_qr_from_request(produced_qr, sw_retry);
+                if store.play_req_seq.get_untracked() != play_seq {
                     store.cancel_jar_qr_requests(jar_req_ids);
+                    if result.is_err() {
+                        return;
+                    }
                 } else {
-                    store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw_retry);
+                    let sw_retry = PendingJarRetry::PlayEpisode {
+                        repo_gen: cur_repo_gen,
+                        play_seq,
+                        site_key: retry_site_key,
+                        vod_id: retry_vod_id,
+                        play_flag: retry_flag,
+                        episode_index: target_idx,
+                        episode: retry_ep,
+                    };
+                    if produced_qr.is_some() {
+                        store.present_jar_qr_from_request(produced_qr, sw_retry);
+                        store.cancel_jar_qr_requests(jar_req_ids);
+                    } else {
+                        store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw_retry);
+                    }
                 }
                 match result {
                     Ok((
@@ -6904,18 +8686,25 @@ impl AppStore {
                         pos,
                         confirmed_state,
                         confirmed_rate,
-                        history,
                         flush_err,
                         new_stream_gen,
                         pinned_auth,
                         bridge_origin_at_resolve,
                         bridge_gen_at_resolve,
                     )) => {
+                        if !store.publish_vod_identity(
+                            new_stream_gen,
+                            &target_site_snapshot.key,
+                            &target_vod_id,
+                        ) {
+                            return;
+                        }
                         store.sync_bridge_verified_status();
                         store.player_ticket_refresh_attempted.set(false);
                         store.player_ticket_refresh_in_flight.set(false);
                         store.player_pending_renewal_notice.set(None);
                         store.player_user_compat_remux.set(false);
+
                         store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
                             stream_gen: new_stream_gen,
                             repo_gen: cur_repo_gen,
@@ -6960,21 +8749,9 @@ impl AppStore {
                         store.player_fallback_attempted.set(false);
                         store.player_position_ms.set(pos);
                         store.player_state.set(confirmed_state);
+                        _switch.published();
                         store.player_rate.set(confirmed_rate);
-                        if store.history_req_seq.get_untracked() == h_start_seq {
-                            let h_mut = h_start_seq.wrapping_add(1);
-                            store.history_req_seq.set(h_mut);
-                            if store.history_read_in_flight.get_untracked() < h_mut {
-                                store.history_read_in_flight.set(0);
-                                store.history_loading.set(false);
-                                store
-                                    .library_loading
-                                    .set(store.favorites_loading.get_untracked());
-                            }
-                            store.apply_history_snapshot(history, h_limit);
-                        } else {
-                            store.refresh_library();
-                        }
+                        store.refresh_library();
                         if let Some(ref ferr) = flush_err {
                             let log_rt = store.rt();
                             let diag = format!("换源保存观看历史失败：{ferr}");
@@ -7005,7 +8782,13 @@ impl AppStore {
     }
 
     pub fn switch_player_source(&self, new_flag: String) {
-        let Some(detail) = self.current_detail.get_untracked() else {
+        let Some(detail) = self
+            .active_vod_play_target
+            .with_untracked(|a| a.as_ref().map(|a| a.detail_snapshot.clone()))
+        else {
+            return;
+        };
+        let Some(origin) = self.source_origin(&detail) else {
             return;
         };
         let Some(target_source) = detail.play_sources.iter().find(|s| s.flag == new_flag) else {
@@ -7028,14 +8811,11 @@ impl AppStore {
         self.play_req_seq.set(play_seq);
         let store = *self;
         let rt = self.rt();
-        let h_limit = self.history_page_limit.get_untracked().max(50);
-        let h_start_seq = self.history_req_seq.get_untracked();
         let retry_site_key = detail.summary.site_key.clone();
         let retry_vod_id = detail.summary.vod_id.clone();
         let retry_flag = new_flag.clone();
         let retry_ep = target_ep.clone();
-        rt.play_seq
-            .store(play_seq, std::sync::atomic::Ordering::Release);
+        let guard = self.begin_switch(SwitchKind::CrossStream { play_seq });
         self.cancel_stale_jar_qr_requests();
         let repo_parses = self
             .active_repo
@@ -7049,6 +8829,7 @@ impl AppStore {
         let target_title = detail.summary.title.clone();
         let target_poster = detail.summary.poster.clone();
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let bridge_gen_at_resolve = core_spider::active_bridge_gen();
@@ -7134,8 +8915,23 @@ impl AppStore {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .current_ver();
+                    if !rt.can_switch_source(&origin, play_seq, &ctrl)
+                        || rt.current_vod_exit_gen() != req_exit_gen
+                        || rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_repo_gen
+                    {
+                        return;
+                    }
+                    if !rt.admit_play(play_seq) {
+                        return;
+                    }
                     let sres = ctrl
-                        .switch_source(new_flag.clone(), 0, target_ep.name.clone(), backend_stream)
+                        .switch_source_with_pause(
+                            new_flag.clone(),
+                            0,
+                            target_ep.name.clone(),
+                            backend_stream,
+                            true,
+                        )
                         .await;
                     let (_flushed_ok, ferr) = reconcile_controller_flush(
                         &rt.unsaved_histories,
@@ -7147,7 +8943,7 @@ impl AppStore {
                 let committed_stream_gen = if res.is_ok()
                     || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live))
                 {
-                    Some(rt.commit_vod_stream_claim())
+                    Some(rt.commit_vod_in_repo(&ctrl, cur_repo_gen, false))
                 } else {
                     None
                 };
@@ -7166,14 +8962,12 @@ impl AppStore {
                     );
                     return;
                 }
+                if committed_stream_gen.is_some() {
+                    rt.start_committed_vod(&mut ctrl, req_exit_gen, cur_repo_gen, Some(play_seq));
+                }
                 let new_stream_gen =
                     committed_stream_gen.unwrap_or_else(|| rt.current_stream_gen());
                 drop(ctrl);
-                let history = rt
-                    .storage
-                    .list_history(h_limit.saturating_add(1), 0)
-                    .await
-                    .map_err(|e| e.to_string());
                 let _ = tx.send((
                     res.map(|pos| {
                         (
@@ -7185,7 +8979,6 @@ impl AppStore {
                             stream.subtitles,
                             stream.danmaku,
                             pos,
-                            history,
                             flush_err,
                             new_stream_gen,
                             pinned_auth,
@@ -7202,27 +8995,35 @@ impl AppStore {
             let Ok((switch_res, produced_qr, jar_req_ids)) = rx.await else {
                 return;
             };
-            // R2-HIG-05: Validate repo_gen & play_req_seq AND only present a QR emitted by THIS request!
+            // Only the latest candidate can show QR or errors. A committed result is fenced by generation.
             if store.repo_gen.get_untracked() != cur_repo_gen
-                || store.play_req_seq.get_untracked() != play_seq
+                || store.rt().current_vod_exit_gen() != req_exit_gen
             {
+                store.pause_retired_repo_output();
                 store.cancel_jar_qr_requests(jar_req_ids);
                 return;
             }
-            let sw2_retry = PendingJarRetry::PlayEpisode {
-                repo_gen: cur_repo_gen,
-                play_seq,
-                site_key: retry_site_key,
-                vod_id: retry_vod_id,
-                play_flag: retry_flag,
-                episode_index: 0,
-                episode: retry_ep,
-            };
-            if produced_qr.is_some() {
-                store.present_jar_qr_from_request(produced_qr, sw2_retry);
+            if store.play_req_seq.get_untracked() != play_seq {
                 store.cancel_jar_qr_requests(jar_req_ids);
+                if switch_res.is_err() {
+                    return;
+                }
             } else {
-                store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw2_retry);
+                let sw2_retry = PendingJarRetry::PlayEpisode {
+                    repo_gen: cur_repo_gen,
+                    play_seq,
+                    site_key: retry_site_key,
+                    vod_id: retry_vod_id,
+                    play_flag: retry_flag,
+                    episode_index: 0,
+                    episode: retry_ep,
+                };
+                if produced_qr.is_some() {
+                    store.present_jar_qr_from_request(produced_qr, sw2_retry);
+                    store.cancel_jar_qr_requests(jar_req_ids);
+                } else {
+                    store.schedule_scoped_delayed_jar_qr_poll(jar_req_ids, sw2_retry);
+                }
             }
             let switch_res: Result<_, ()> = Ok(switch_res);
             match switch_res {
@@ -7235,18 +9036,25 @@ impl AppStore {
                     subtitles,
                     danmaku,
                     pos,
-                    history,
                     flush_err,
                     new_stream_gen,
                     pinned_auth,
                     bridge_origin_at_resolve,
                     bridge_gen_at_resolve,
                 ))) => {
+                    if !store.publish_vod_identity(
+                        new_stream_gen,
+                        &target_site_snapshot.key,
+                        &target_vod_id,
+                    ) {
+                        return;
+                    }
                     store.sync_bridge_verified_status();
                     store.player_ticket_refresh_attempted.set(false);
                     store.player_ticket_refresh_in_flight.set(false);
                     store.player_pending_renewal_notice.set(None);
                     store.player_user_compat_remux.set(false);
+
                     store.active_vod_play_target.set(Some(ActiveVodPlayTarget {
                         stream_gen: new_stream_gen,
                         repo_gen: cur_repo_gen,
@@ -7289,20 +9097,8 @@ impl AppStore {
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_position_ms.set(pos);
-                    if store.history_req_seq.get_untracked() == h_start_seq {
-                        let h_mut = h_start_seq.wrapping_add(1);
-                        store.history_req_seq.set(h_mut);
-                        if store.history_read_in_flight.get_untracked() < h_mut {
-                            store.history_read_in_flight.set(0);
-                            store.history_loading.set(false);
-                            store
-                                .library_loading
-                                .set(store.favorites_loading.get_untracked());
-                        }
-                        store.apply_history_snapshot(history, h_limit);
-                    } else {
-                        store.refresh_library();
-                    }
+                    _switch.published();
+                    store.refresh_library();
                     if let Some(ref ferr) = flush_err {
                         let log_rt = store.rt();
                         let diag = format!("换源保存观看历史失败：{ferr}");
@@ -7323,12 +9119,35 @@ impl AppStore {
         });
     }
 
+    fn apply_live_clock_state(&self, state: PlayerState) {
+        if self.player_state.get_untracked() == state {
+            return;
+        }
+        if matches!(state, PlayerState::Playing | PlayerState::Error(_)) {
+            self.live_switching_banner.set(None);
+        }
+        if let PlayerState::Error(message) = &state {
+            self.cancel_native_reconciliation();
+            self.player_error_message.set(Some(message.clone()));
+            self.show_toast(message.clone());
+        }
+        self.player_state.set(state);
+    }
+
     /// Monotonically tracks native video host mounts inside this app instance without writing signals during mount.
     pub fn next_video_host_mount_gen(&self) -> u64 {
         self.rt()
             .video_host_mount_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1
+    }
+
+    pub(crate) fn mark_native_host_unhealthy(&self, mount_gen: u64) {
+        if self.current_video_host_mount_gen() == mount_gen {
+            self.native_ready_mount.set(None);
+            self.native_video_ready.set(false);
+            self.cancel_native_reconciliation();
+        }
     }
 
     pub fn current_video_host_mount_gen(&self) -> u64 {
@@ -7345,7 +9164,7 @@ impl AppStore {
         next_url: &str,
         next_proxy_url: &str,
         resume_ms: u64,
-        paused: bool,
+        _backend_paused: bool,
     ) {
         // R2-HIG-12: Always cancel any stale buffering indicator & timer when preparing a new stream
         self.reset_buffering_indicator();
@@ -7362,8 +9181,24 @@ impl AppStore {
         };
 
         let rt = self.rt();
-        self.player_user_paused.set(paused);
-        if !cur_effective.trim().is_empty() && cur_effective.trim() == next_effective.trim() {
+        self.cancel_native_reconciliation();
+        self.ios_native_buffering.set(false);
+        self.ios_paused_from_unknown.set(false);
+        self.mobile_hold_rate.set(None);
+        self.auto_next_requested.set(false);
+        self.ended_consumed_gen.set(None);
+        self.player_audio_tracks.set(Vec::new());
+        // The decoder snapshot contains both lifecycle and user pauses. The
+        // latter is owned by UI commands, never inferred from that snapshot.
+        if self.cross_switch_active() {
+            self.player_user_paused.set(rt.latest_user_paused());
+        }
+        self.pending_native_end.set(false);
+        if self.native_video_ready.get_untracked()
+            && self.native_ready_mount.get_untracked() == Some(self.current_video_host_mount_gen())
+            && !cur_effective.trim().is_empty()
+            && cur_effective.trim() == next_effective.trim()
+        {
             rt.progress_guard.clear_awaiting_load();
             if !self.player_is_live.get_untracked()
                 && let Some(el) = self.native_video_ref.get_untracked()
@@ -7372,26 +9207,94 @@ impl AppStore {
                 el.seek(resume_ms as f64 / 1000.0);
             }
         } else {
+            self.native_video_ready.set(false);
             rt.progress_guard.begin_new_stream(resume_ms);
+            if rt.backend_name == "libmpv" {
+                rt.progress_guard.clear_awaiting_load();
+            }
         }
     }
 
-    /// Apple HIG Direct Manipulation: immediately toggles playback state on the UI/video thread
-    /// with 0ms latency, serializing backend controller & SQLite history sync on a FIFO channel.
+    /// During the post-commit renewal window the UI can still record intent.
+    /// The worker rejects old-generation commands until reconciliation publishes the replacement.
+    fn control_generation(&self) -> Option<u64> {
+        self.displayed_stream_gen().or_else(|| {
+            self.renewal_origin().filter(|origin| {
+                self.player_ticket_refresh_in_flight.get_untracked()
+                    && *origin == self.player_ui_stream_gen.get_untracked()
+                    && self.rt().committed_vod().is_some_and(|new| {
+                        new.generation == self.rt().current_stream_gen()
+                            && self.player_ui_series_key.get_untracked()
+                                == Some((new.site, new.vod))
+                            && self
+                                .active_vod_play_target
+                                .get_untracked()
+                                .is_some_and(|target| {
+                                    target.play_flag == new.flag
+                                        && Some(target.episode_index)
+                                            == usize::try_from(new.episode).ok()
+                                })
+                    })
+            })
+        })
+    }
+
     pub fn toggle_play_pause(&self) {
+        // During the controller -> UI handoff only record the intent, never
+        // address the retired visible item as the newly committed stream.
+        if self.cross_switch_active() && self.current_bound_stream_gen().is_none() {
+            let rt = self.rt();
+            let generation = rt.current_stream_gen();
+            if rt.is_live_stream_active(generation)
+                || rt.committed_vod().is_some_and(|v| {
+                    v.generation == generation && v.repo_gen == self.repo_gen.get_untracked()
+                })
+            {
+                let paused = !rt.latest_user_paused();
+                self.cancel_native_reconciliation();
+                self.invalidate_physical_pause();
+                self.record_explicit_pause(paused);
+                self.ios_paused_from_unknown.set(false);
+                self.player_notice
+                    .set(if paused { "已暂停" } else { "继续播放" }.into());
+                if !self.transport_terminal() {
+                    self.player_state
+                        .set(if paused || self.background_requires_pause() {
+                            PlayerState::Paused
+                        } else {
+                            PlayerState::Playing
+                        });
+                }
+                return;
+            }
+        }
         // M04: When sitting in Live standby (`live_auto_play == false`), Play/Space immediately
         // starts the highlighted live channel instead of no-oping on Idle!
         if self.route.get_untracked() == Route::Live && !self.player_is_live.get_untracked() {
             self.play_active_live_channel();
             return;
         }
+        if self.cross_switch_active() && !self.transport_terminal() {
+            // A stale HUD still attached to A cannot toggle an unpublished B.
+            if self.current_bound_stream_gen().is_some() {
+                self.set_media_intent(!self.player_user_paused.get_untracked());
+            }
+            return;
+        }
+        let Some(stream_gen) = self.control_generation() else {
+            return;
+        };
+        self.cancel_native_reconciliation();
         let has_stream = !self.player_proxy_url.get_untracked().trim().is_empty()
             || !self.player_stream_url.get_untracked().trim().is_empty();
         let cur_state = self.player_state.get_untracked();
         if !has_stream || matches!(cur_state, PlayerState::Idle | PlayerState::Error(_)) {
             return;
         }
-        let target_paused = !self.player_user_paused.get_untracked()
+        let replay_from_end =
+            matches!(cur_state, PlayerState::Ended) && !self.player_is_live.get_untracked();
+        let target_paused = !replay_from_end
+            && !self.player_user_paused.get_untracked()
             && matches!(cur_state, PlayerState::Playing | PlayerState::Buffering);
         let next_state = if target_paused {
             PlayerState::Paused
@@ -7399,9 +9302,20 @@ impl AppStore {
             PlayerState::Playing
         };
         let rt = self.rt();
-        let _ = rt.record_user_pause_intent(target_paused);
-        self.player_user_paused.set(target_paused);
+        self.invalidate_physical_pause();
+        let intent_seq = self.record_explicit_pause(target_paused);
+        self.ios_paused_by_lifecycle.set(false);
+        self.ios_paused_from_unknown.set(false);
         self.player_state.set(next_state.clone());
+        if replay_from_end {
+            self.ended_consumed_gen.set(None);
+            self.auto_next_requested.set(false);
+            self.player_position_ms.set(0);
+            if let Some(el) = self.native_video_ref.get_untracked() {
+                el.seek(0.0);
+            }
+            self.rt().progress_guard.arm_seek_guard(0, 600);
+        }
         self.player_buffering_visible.set(false);
         // R9-HIG-04: Immediate feedback states ONLY that playback paused/resumed — never claim
         // "进度已保存" until the FIFO worker confirms SQLite persistence succeeded!
@@ -7421,15 +9335,23 @@ impl AppStore {
         }
 
         let store = *self;
-        let stream_gen = rt.current_stream_gen();
+        let seek_at_dispatch = if replay_from_end {
+            rt.seek_op_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                .wrapping_add(1)
+        } else {
+            rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire)
+        };
         let op_seq = rt
-            .playback_op_seq
+            .transport_op_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         let h_limit = self.history_page_limit.get_untracked().max(50);
         let h_snap_seq = self.history_req_seq.get_untracked();
         let (tx, rx) = oneshot::channel();
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::SetPaused {
+            replay: replay_from_end,
+            series: self.player_ui_series_key.get_untracked(),
             stream_gen,
             paused: target_paused,
             op_seq,
@@ -7440,6 +9362,7 @@ impl AppStore {
             if let Ok((
                 done_seq,
                 was_paused,
+                actual_paused,
                 actual_state,
                 saved_pos,
                 flushed_saved,
@@ -7453,17 +9376,31 @@ impl AppStore {
                     .pending_unsaved_histories
                     .set(rt.snapshot_unsaved_histories());
                 let is_latest_op = rt
-                    .playback_op_seq
+                    .transport_op_seq
                     .load(std::sync::atomic::Ordering::Acquire)
-                    == done_seq;
-                let same_stream = rt.current_stream_gen() == stream_gen;
+                    == done_seq
+                    && rt.current_pause_intent_seq() == intent_seq;
+                let same_stream = store.current_bound_stream_gen() == Some(stream_gen);
                 // R10-HIG-08: When backend pause/play fails, revert UI to actual backend state!
                 if let Some(berr) = backend_err {
-                    if is_latest_op && same_stream {
-                        let actual_paused = matches!(actual_state, PlayerState::Paused);
-                        let _ = rt.record_user_pause_intent(actual_paused);
-                        store.player_user_paused.set(actual_paused);
-                        store.player_state.set(actual_state);
+                    if is_latest_op
+                        && same_stream
+                        && !store.transport_terminal()
+                        && (!replay_from_end
+                            || rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire)
+                                == seek_at_dispatch)
+                    {
+                        if replay_from_end {
+                            rt.progress_guard.clear_seek_guard();
+                            store
+                                .ended_consumed_gen
+                                .set((actual_state == PlayerState::Ended).then_some(stream_gen));
+                            store.player_position_ms.set(saved_pos);
+                            if let Some(el) = store.native_video_ref.get_untracked() {
+                                el.seek(saved_pos as f64 / 1000.0);
+                            }
+                        }
+                        store.rollback_transport(actual_paused, actual_state, true);
                         let msg = if was_paused {
                             "暂停失败，请重试"
                         } else {
@@ -7511,7 +9448,10 @@ impl AppStore {
                         store.player_notice.set(confirmed);
                     }
                 }
-                if is_latest_op && store.history_req_seq.get_untracked() == h_snap_seq {
+                if is_latest_op
+                    && rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire) == seek_at_dispatch
+                    && store.history_req_seq.get_untracked() == h_snap_seq
+                {
                     // R4-HIG-07: Advance history version when applying a post-pause/play progress snapshot
                     // so any slower in-flight `refresh_library` started beforehand cannot overwrite it!
                     let h_mut = h_snap_seq.wrapping_add(1);
@@ -7533,6 +9473,12 @@ impl AppStore {
     /// with 0ms latency, protecting against 250ms in-flight progress snap-back and serializing
     /// backend seek + SQLite history flush in strict FIFO order.
     pub fn seek_relative(&self, delta_ms: i64) {
+        let Some(stream_gen) = self.control_generation() else {
+            return;
+        };
+        self.native_clock_sample.set(None);
+        self.native_motion_count.set(0);
+        self.player_intro_skip_applied.set(true);
         let cur = self.player_position_ms.get_untracked();
         let dur = self.player_duration_ms.get_untracked();
         let raw_target = if delta_ms < 0 {
@@ -7547,7 +9493,15 @@ impl AppStore {
         };
 
         let rt = self.rt();
-        let stream_gen = rt.current_stream_gen();
+        let leaving_end = self.player_state.get_untracked() == PlayerState::Ended
+            && (if dur > 0 { target < dur } else { target < cur });
+        if leaving_end {
+            self.ended_consumed_gen.set(None);
+            self.auto_next_requested.set(false);
+            self.player_state.set(PlayerState::Paused);
+            self.record_explicit_pause(true);
+        }
+        let pause_intent = rt.current_pause_intent_seq();
         let _ = rt.record_user_seek_intent(target);
         // R9-HIG-03: If the stream is still awaiting `on_load`, override/clear `pending_resume_ms`
         // so the deferred initial seek NEVER yanks playback back to an older resume position!
@@ -7575,12 +9529,16 @@ impl AppStore {
         let store = *self;
         let h_limit = self.history_page_limit.get_untracked().max(50);
         let h_snap_seq = self.history_req_seq.get_untracked();
+        let transport_at_dispatch = rt
+            .transport_op_seq
+            .load(std::sync::atomic::Ordering::Acquire);
         let op_seq = rt
-            .playback_op_seq
+            .seek_op_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         let (tx, rx) = oneshot::channel();
         let _ = rt.playback_cmd_tx.send(PlaybackCommand::Seek {
+            series: self.player_ui_series_key.get_untracked(),
             stream_gen,
             target_ms: target,
             op_seq,
@@ -7591,6 +9549,8 @@ impl AppStore {
             if let Ok((
                 done_seq,
                 actual_pos,
+                actual_state,
+                actual_paused,
                 flushed_saved,
                 history,
                 backend_err,
@@ -7601,16 +9561,45 @@ impl AppStore {
                 store
                     .pending_unsaved_histories
                     .set(rt.snapshot_unsaved_histories());
-                let is_latest_op = rt
-                    .playback_op_seq
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == done_seq;
-                let same_stream = rt.current_stream_gen() == stream_gen;
+                let is_latest_op =
+                    rt.seek_op_seq.load(std::sync::atomic::Ordering::Acquire) == done_seq;
+                let same_stream = store.displayed_stream_gen() == Some(stream_gen);
+                if backend_err.is_none()
+                    && is_latest_op
+                    && same_stream
+                    && !store.transport_terminal()
+                {
+                    // The controller can still have been at EOF when this seek
+                    // followed an optimistic replay. Confirm the actual outcome
+                    // without overriding any intervening transport/lifecycle action.
+                    if store.player_position_ms.get_untracked() == target {
+                        store.player_position_ms.set(actual_pos);
+                    }
+                    if rt
+                        .transport_op_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == transport_at_dispatch
+                        && rt.current_pause_intent_seq() == pause_intent
+                        && !store.background_requires_pause()
+                        && !store.ios_paused_from_unknown.get_untracked()
+                        && matches!(actual_state, PlayerState::Playing | PlayerState::Paused)
+                        && actual_paused != store.player_user_paused.get_untracked()
+                    {
+                        store.record_explicit_pause(actual_paused);
+                        store.player_state.set(actual_state);
+                    }
+                }
                 // R10-HIG-08: When backend seek fails, revert UI position to actual controller position!
                 if let Some(berr) = backend_err {
                     if is_latest_op && same_stream {
                         rt.progress_guard.clear_seek_guard();
                         store.player_position_ms.set(actual_pos);
+                        if leaving_end && pause_intent == rt.current_pause_intent_seq() {
+                            store.cancel_native_reconciliation();
+                            store.player_state.set(PlayerState::Ended);
+                            store.ended_consumed_gen.set(Some(stream_gen));
+                            store.record_explicit_pause(false);
+                        }
                         let msg = "跳转失败，已恢复当前播放位置";
                         if store.is_tv_active() {
                             store.set_tv_transient_notice(msg.to_string());
@@ -7653,7 +9642,13 @@ impl AppStore {
                         store.player_notice.set(confirmed);
                     }
                 }
-                if is_latest_op && store.history_req_seq.get_untracked() == h_snap_seq {
+                if is_latest_op
+                    && rt
+                        .transport_op_seq
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == transport_at_dispatch
+                    && store.history_req_seq.get_untracked() == h_snap_seq
+                {
                     // R4-HIG-07: Advance history version when applying a post-pause/play progress snapshot
                     // so any slower in-flight `refresh_library` started beforehand cannot overwrite it!
                     let h_mut = h_snap_seq.wrapping_add(1);
@@ -7673,24 +9668,37 @@ impl AppStore {
 
     /// Handles native hardware `<video>` `on_load` metadata (duration + initial resume seek).
     pub fn on_native_video_load(&self, duration_secs: f32) {
+        self.retry_pending_physical_pause();
+        let Some(cur_gen) = self.current_bound_stream_gen() else {
+            return;
+        };
+        self.native_ready_mount
+            .set(Some(self.current_video_host_mount_gen()));
+        self.native_video_ready.set(true);
+        self.native_clock_sample.set(None);
+        self.native_motion_count.set(0);
+        self.pending_native_end.set(false);
+        self.ios_native_buffering.set(false);
         // R2-HIG-12: Clear any stale buffering indicator immediately when the new stream loads
         self.reset_buffering_indicator();
         if duration_secs.is_finite() && duration_secs > 0.0 {
             self.player_duration_ms
                 .set((duration_secs as f64 * 1000.0).round() as u64);
         }
-        let cur_gen = self.rt().current_stream_gen();
         let pending_renewal = self
             .player_pending_renewal_notice
             .get_untracked()
             .filter(|p| p.stream_gen == cur_gen);
         // R9-HIG-09: For a renewed stream awaiting position, seek even for 1..=2000ms targets so
         // 1500ms resumes accurately instead of skipping seek while claiming to have resumed!
-        let min_seek_ms = if pending_renewal.as_ref().is_some_and(|p| !p.remux_preseeked) {
+        let min_seek_ms = if pending_renewal.as_ref().is_some_and(|p| !p.remux_preseeked)
+            || self.player_intro_skip_ms.get_untracked() > 0
+        {
             1
         } else {
             2_001
         };
+        // Keep the genuine resume point until a duration validates this series' markers.
         let resume_ms = self
             .rt()
             .progress_guard
@@ -7701,9 +9709,16 @@ impl AppStore {
         {
             el.seek(resume_ms as f64 / 1000.0);
         }
-        let is_paused = self.player_user_paused.get_untracked();
+        let is_paused = self.player_user_paused.get_untracked()
+            || self.ios_paused_by_lifecycle.get_untracked()
+            || self.ios_paused_from_unknown.get_untracked();
         if !is_paused {
             self.player_state.set(PlayerState::Playing);
+            self.apply_series_markers(
+                self.player_position_ms.get_untracked(),
+                self.player_duration_ms.get_untracked(),
+                core_player::ProgressAction::Continue,
+            );
         }
         // R9-HIG-09: NEVER announce "已续签播放票据并续播" on `on_load` before progress converges!
         // Transition `AwaitingLoad -> AwaitingPosition` (or confirm paused accurately if paused).
@@ -7735,10 +9750,19 @@ impl AppStore {
             }
         }
         self.live_switching_banner.set(None);
+        if self.ios_native_pip_controls.get_untracked()
+            || self.native_exit_reconciling.get_untracked()
+        {
+            self.arm_native_pause_check();
+        }
     }
 
     /// Handles periodic progress callbacks from the native hardware `<video>` element.
     pub fn on_native_video_progress(&self, current_secs: f32, duration_secs: f32) {
+        self.retry_pending_physical_pause();
+        let Some(stream_gen) = self.displayed_stream_gen() else {
+            return;
+        };
         if !current_secs.is_finite() || current_secs < 0.0 {
             return;
         }
@@ -7748,12 +9772,12 @@ impl AppStore {
         if !rt.progress_guard.should_accept_progress(pos_ms) {
             return;
         }
+        self.observe_native_motion(pos_ms, std::time::Instant::now());
         let dur_ms = if duration_secs.is_finite() && duration_secs > 0.0 {
             (duration_secs as f64 * 1000.0).round() as u64
         } else {
             self.player_duration_ms.get_untracked()
         };
-        let stream_gen = rt.current_stream_gen();
         // R9-HIG-09: Confirm renewal notice ONLY once real accepted progress arrives!
         if let Some(pending) = self.player_pending_renewal_notice.get_untracked()
             && pending.stream_gen == stream_gen
@@ -7792,10 +9816,56 @@ impl AppStore {
         self.ensure_danmaku_interp_loop();
         if !self.player_is_live.get_untracked() {
             let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
+                series: self.player_ui_series_key.get_untracked(),
                 stream_gen,
-                pos_ms,
-                dur_ms,
+                update: ProgressUpdate::Tick(pos_ms, dur_ms),
             });
+            self.apply_series_markers(pos_ms, dur_ms, core_player::ProgressAction::Continue);
+        }
+    }
+
+    /// Applies a series marker once per episode. Live, paused, and active user gestures are
+    /// deliberately excluded so scrubbing never fights an automatic intro/outro jump.
+    fn apply_series_markers(&self, pos_ms: u64, dur_ms: u64, action: core_player::ProgressAction) {
+        if dur_ms == 0 || self.player_stream_switching.get_untracked() {
+            return;
+        }
+        if self.player_is_live.get_untracked()
+            || self.player_user_paused.get_untracked()
+            || self.mobile_hud_interacting.get_untracked()
+            || self.desktop_hud_interacting.get_untracked()
+            || !matches!(self.player_state.get_untracked(), PlayerState::Playing)
+        {
+            return;
+        }
+        let intro_ms = self.player_intro_skip_ms.get_untracked();
+        let outro_ms = self.player_outro_skip_ms.get_untracked();
+        if intro_ms >= dur_ms.saturating_sub(outro_ms) {
+            self.player_intro_skip_applied.set(true);
+            self.player_outro_skip_applied.set(true);
+            return;
+        }
+        if intro_ms > 0 && !self.player_intro_skip_applied.get_untracked() {
+            if pos_ms < intro_ms {
+                self.player_intro_skip_applied.set(true);
+                self.seek_relative(intro_ms.saturating_sub(pos_ms) as i64);
+                self.show_toast(format!("已跳过片头 {}", format_duration_ms(intro_ms)));
+                return;
+            }
+            self.player_intro_skip_applied.set(true);
+        }
+
+        if outro_ms > 0
+            && (action == core_player::ProgressAction::SkipToNextEpisode
+                || pos_ms >= dur_ms.saturating_sub(outro_ms))
+            && !self.player_outro_skip_applied.get_untracked()
+        {
+            self.player_outro_skip_applied.set(true);
+            if !self.auto_next_requested.get_untracked() && self.step_vod_episode_internal(1, true)
+            {
+                self.auto_next_requested.set(true);
+                self.show_toast("已跳过片尾并播放下一集");
+            }
         }
     }
 
@@ -7803,7 +9873,23 @@ impl AppStore {
     /// HIG-60: Debounces visible buffering indicator by 380ms so transient micro-buffers never flicker
     /// or flash standby overlays.
     pub fn on_native_video_buffer(&self, buffering: bool) {
-        if self.player_user_paused.get_untracked() {
+        if self.current_bound_stream_gen().is_none() {
+            return;
+        }
+        if self.transport_terminal() {
+            return;
+        }
+        self.probe_waiting_pending.set(false);
+        self.ios_native_buffering.set(buffering);
+        if buffering {
+            self.native_clock_sample.set(None);
+            self.native_motion_count.set(0);
+        }
+        if self.player_user_paused.get_untracked()
+            || self.ios_paused_by_lifecycle.get_untracked()
+            || self.ios_paused_from_unknown.get_untracked()
+        {
+            self.arm_native_pause_check();
             self.buffering_debounce_nonce
                 .update(|n| *n = n.wrapping_add(1));
             self.player_buffering_visible.set(false);
@@ -7828,6 +9914,13 @@ impl AppStore {
                 });
             });
         } else {
+            // A host may omit Load while still delivering the first ready buffer
+            // callback. Treat Buffer(false) as proof that this current binding has
+            // reached the playable phase, while an early Error remains fenced by
+            // the video-surface binding token.
+            self.native_ready_mount
+                .set(Some(self.current_video_host_mount_gen()));
+            self.native_video_ready.set(true);
             self.buffering_debounce_nonce
                 .update(|n| *n = n.wrapping_add(1));
             self.player_buffering_visible.set(false);
@@ -7835,14 +9928,37 @@ impl AppStore {
                 self.player_state.set(PlayerState::Playing);
             }
         }
+        if self.ios_native_pip_controls.get_untracked()
+            || self.native_exit_reconciling.get_untracked()
+        {
+            self.arm_native_pause_check();
+        }
     }
 
     /// Advances to the next episode automatically when a VOD stream finishes playing.
     /// R10-HIG-02: Uses ONLY the active playback session (`active_vod_play_target`), stopping
     /// cleanly on `PlayerState::Ended` instead of ever jumping into an unrelated browsed film!
     pub fn on_native_video_end(&self) {
-        if !self.player_is_live.get_untracked() && !self.step_vod_episode_internal(1, true) {
-            self.player_state.set(PlayerState::Ended);
+        let Some(generation) = self.current_bound_stream_gen() else {
+            return;
+        };
+        if self.player_stream_switching.get_untracked() {
+            self.pending_native_end.set(true);
+            return;
+        }
+        if self.player_is_live.get_untracked()
+            || self.auto_next_requested.get_untracked()
+            || self.ended_consumed_gen.get_untracked() == Some(generation)
+        {
+            return;
+        }
+        // Consume this exact end event before resolving the next episode. If resolution
+        // fails, subsequent clock ticks remain in a stable Ended state with a manual retry.
+        self.ended_consumed_gen.set(Some(generation));
+        self.cancel_native_reconciliation();
+        self.player_state.set(PlayerState::Ended);
+        if self.step_vod_episode_internal(1, true) {
+            self.auto_next_requested.set(true);
         }
     }
 
@@ -7850,6 +9966,10 @@ impl AppStore {
     /// automatically falling back to in-window FFmpeg compatibility remux (on Desktop)
     /// and failing over to the next backup line when watching Live IPTV.
     pub fn on_native_video_error(&self, message: &str) {
+        if self.current_bound_stream_gen().is_none() {
+            return;
+        }
+        self.native_video_ready.set(false);
         // Tier 0 (R8-HIG-05): Verified paired Android bridge `/proxy` ticket expiry recovery.
         // Strictly driven by LocalMediaProxy's verified `401 X-Dragonfly-Ticket-Expired: 1` mark
         // (NEVER guessed from untrusted error text containing "401"!).
@@ -7906,6 +10026,7 @@ impl AppStore {
             )
         };
         self.reset_buffering_indicator();
+        self.cancel_native_reconciliation();
         self.player_state.set(PlayerState::Error(friendly.clone()));
         // HIG-32: Persistent playback errors go to `player_error_message` (separate from ephemeral OSD notices!).
         self.player_error_message.set(Some(friendly.clone()));
@@ -7978,6 +10099,53 @@ impl AppStore {
     /// re-classifies bridge-vs-CDN targets cleanly, reads real `libmpv` live clock before merging
     /// mid-flight pause/seek intent, pauses immediately if exit raced `load_vod` flush, preserves
     /// explicit user FFmpeg compat mode, and defers native "已续播" until real progress converges!
+    fn publish_renewal_transport(&self, receipt: &RenewalReceipt) {
+        self.player_position_ms.set(receipt.position);
+        let state = match &receipt.state {
+            PlayerState::Playing | PlayerState::Buffering if receipt.paused => PlayerState::Paused,
+            state => state.clone(),
+        };
+        self.player_state.set(state);
+        // A pause observed on the backend may have been imposed by Home.
+        // Only an explicitly rejected command needs a rollback of UI intention.
+        if receipt.backend_error.is_some() && !self.ios_paused_by_lifecycle.get_untracked() {
+            self.record_explicit_pause(receipt.paused);
+        }
+    }
+
+    async fn await_renewal_edits(
+        &self,
+        generation: u64,
+        exit_gen: u64,
+        mut receipt: RenewalReceipt,
+    ) -> Option<RenewalReceipt> {
+        loop {
+            let rt = self.rt();
+            if rt.current_stream_gen() != generation || rt.current_vod_exit_gen() != exit_gen {
+                return None;
+            }
+            if rt.current_pause_intent_seq() == receipt.pause_seq
+                && rt.current_seek_intent_seq() == receipt.seek_seq
+                && (receipt.backend_error.is_some()
+                    || receipt.paused == rt.start_paused()
+                    || matches!(receipt.state, PlayerState::Error(_) | PlayerState::Ended))
+            {
+                return Some(receipt);
+            }
+            // The user can edit again while the decoder is seeking. Keep the
+            // intent window open until the latest two sequences are acknowledged.
+            let (tx, rx) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                if rt.current_stream_gen() != generation || rt.current_vod_exit_gen() != exit_gen {
+                    return;
+                }
+                let _ = tx.send(rt.apply_renewal_edits(&mut ctrl, receipt, false).await);
+            });
+            receipt = rx.await.ok()?;
+        }
+    }
+
     fn refresh_expired_bridge_playback_once(&self, target: ActiveVodPlayTarget) -> bool {
         self.player_ticket_refresh_attempted.set(true);
         self.player_ticket_refresh_in_flight.set(true);
@@ -7995,23 +10163,24 @@ impl AppStore {
         let req_bridge_gen = target.bridge_gen;
         let req_bridge_origin = target.bridge_origin_at_resolve.clone();
         let h_limit = self.history_page_limit.get_untracked().max(50);
-        let h_start_seq = self.history_req_seq.get_untracked();
         let store = *self;
         let target_for_ui = target.clone();
 
         self.player_notice
             .set("播放票据已过期，正在向配对安卓节点续签...".to_string());
-        if !initial_paused {
+        if !initial_paused && !rt.start_paused() {
             self.player_state.set(PlayerState::Buffering);
         }
 
+        let guard = self.begin_switch(SwitchKind::Renewal {
+            origin: req_stream_gen,
+        });
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel::<BridgeRenewalOutcome>();
             tokio_rt().spawn(async move {
                 let is_superseded = |rt: &StoreRuntime| -> bool {
-                    rt.repo_gen.load(std::sync::atomic::Ordering::Acquire) != req_repo_gen
-                        || rt.current_stream_gen() != req_stream_gen
-                        || rt.current_vod_exit_gen() != req_exit_gen
+                    !rt.renewal_is_current(req_repo_gen, req_stream_gen, req_exit_gen)
                 };
                 let is_bridge_disconnected = |rt: &StoreRuntime| -> bool {
                     !rt.is_bridge_runtime_connected()
@@ -8105,18 +10274,6 @@ impl AppStore {
                 );
                 let backend_stream = rt.stream_for_backend(&stream, &proxied);
 
-                let session = PlaybackSession {
-                    site_key: target.site.key.clone(),
-                    vod_id: target.vod_id.clone(),
-                    title: target.title.clone(),
-                    poster: Some(target.poster.clone()),
-                    play_flag: target.play_flag.clone(),
-                    episode_index: target.episode_index as i32,
-                    episode_name: target.episode.name.clone(),
-                    intro_skip_ms: 0,
-                    outro_skip_ms: 0,
-                };
-
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
                 if is_superseded(&rt) {
@@ -8143,27 +10300,37 @@ impl AppStore {
                 } else {
                     dur_ms
                 };
+                let applied_pause_seq = rt.current_pause_intent_seq();
+                let applied_seek_seq = rt.current_seek_intent_seq();
                 let (effective_pos_ms, effective_paused) = AppStore::reconcile_renewal_intent(
                     baseline_pos,
                     initial_paused,
                     pause_seq_before,
-                    rt.current_pause_intent_seq(),
+                    applied_pause_seq,
                     rt.latest_user_paused(),
                     seek_seq_before,
-                    rt.current_seek_intent_seq(),
+                    applied_seek_seq,
                     rt.latest_user_pos_ms(),
                 );
 
                 // R8-HIG-03: Serialize flush under `history_commit_lock`!
-                let (load_res, mut flush_err) = {
+                let (load_res, flush_err) = {
                     let _h_commit = rt.history_commit_lock.lock().await;
                     let ver_before = rt
                         .unsaved_histories
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .current_ver();
+                    if is_superseded(&rt) {
+                        return;
+                    }
                     let lres = ctrl
-                        .load_vod(session, backend_stream, effective_pos_ms, effective_dur)
+                        .reload_vod_with_pause(
+                            backend_stream,
+                            effective_pos_ms,
+                            effective_dur,
+                            true,
+                        )
                         .await;
                     let (_ok1, ferr) = reconcile_controller_flush(
                         &rt.unsaved_histories,
@@ -8179,7 +10346,7 @@ impl AppStore {
                 // R10-HIG-05 Dekker SeqCst fence: Commit `stream_gen` FIRST, then re-read
                 // `vod_exit_gen` under `rt.player.lock()`. If exit occurred at any point prior to
                 // commit, immediately pause libmpv under lock so NO orphan audio can escape!
-                let new_stream_gen = rt.commit_vod_stream_claim();
+                let new_stream_gen = rt.commit_vod_in_repo(&ctrl, req_repo_gen, true);
                 if rt.current_vod_exit_gen() != req_exit_gen {
                     let _h_commit = rt.history_commit_lock.lock().await;
                     let ver_p = rt
@@ -8196,41 +10363,31 @@ impl AppStore {
                     let _ = tx.send(BridgeRenewalOutcome::Superseded);
                     return;
                 }
-                if effective_paused {
-                    let _h_commit = rt.history_commit_lock.lock().await;
-                    let ver_pause = rt
-                        .unsaved_histories
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .current_ver();
-                    let _ = ctrl.pause_split().await;
-                    let (_ok2, pause_ferr) = reconcile_controller_flush(
-                        &rt.unsaved_histories,
-                        ver_pause,
-                        ctrl.take_last_flush_outcome(),
-                    );
-                    if pause_ferr.is_some() {
-                        flush_err = pause_ferr;
-                    }
+                if rt.repo_gen.load(std::sync::atomic::Ordering::SeqCst) != req_repo_gen {
+                    let _ = tx.send(BridgeRenewalOutcome::Superseded);
+                    return;
                 }
-                let st = ctrl.state();
+                rt.start_committed_vod(&mut ctrl, req_exit_gen, req_repo_gen, None);
+                let initial = RenewalReceipt {
+                    paused: ctrl.is_paused(),
+                    pause_seq: applied_pause_seq,
+                    seek_seq: applied_seek_seq,
+                    state: ctrl.state(),
+                    position: ctrl.position_ms(),
+                    backend_error: None,
+                    flush_error: flush_err,
+                };
+                let receipt = rt
+                    .apply_renewal_edits(&mut ctrl, initial, effective_paused)
+                    .await;
                 drop(ctrl);
-                let history = rt
-                    .storage
-                    .list_history(h_limit.saturating_add(1), 0)
-                    .await
-                    .map_err(|e| e.to_string());
                 let _ = tx.send(BridgeRenewalOutcome::Ok {
                     new_stream_gen,
                     url: stream.url,
                     proxied,
                     headers: stream.headers,
                     pinned_auth,
-                    state: st,
-                    applied_pos_ms: effective_pos_ms,
-                    applied_paused: effective_paused,
-                    history,
-                    flush_err,
+                    receipt: Box::new(receipt),
                 });
             });
 
@@ -8255,6 +10412,7 @@ impl AppStore {
                         store.player_ticket_refresh_in_flight.set(false);
                         store.player_pending_renewal_notice.set(None);
                         store.reset_buffering_indicator();
+                        store.cancel_native_reconciliation();
                         store.player_state.set(PlayerState::Error(msg.clone()));
                         store.player_error_message.set(Some(msg.clone()));
                         store.player_notice.set(msg);
@@ -8270,6 +10428,7 @@ impl AppStore {
                             Self::humanize_error_message(&format!("播放票据续签失败：{err}"));
                         store.player_pending_renewal_notice.set(None);
                         store.reset_buffering_indicator();
+                        store.cancel_native_reconciliation();
                         store.player_state.set(PlayerState::Error(friendly.clone()));
                         store.player_error_message.set(Some(friendly.clone()));
                         store.player_notice.set(friendly);
@@ -8282,16 +10441,23 @@ impl AppStore {
                     proxied,
                     headers,
                     pinned_auth,
-                    state,
-                    applied_pos_ms,
-                    applied_paused,
-                    history,
-                    flush_err,
+                    receipt,
                 } => {
+                    let receipt = *receipt;
+                    store.pause_retired_repo_output();
                     if store.repo_gen.get_untracked() != req_repo_gen
                         || rt_ui.current_stream_gen() != new_stream_gen
                         || rt_ui.current_vod_exit_gen() != req_exit_gen
                     {
+                        return;
+                    }
+                    let Some(receipt) = store
+                        .await_renewal_edits(new_stream_gen, req_exit_gen, receipt)
+                        .await
+                    else {
+                        return;
+                    };
+                    if store.repo_gen.get_untracked() != req_repo_gen {
                         return;
                     }
                     store.player_ticket_refresh_in_flight.set(false);
@@ -8312,73 +10478,31 @@ impl AppStore {
                                 .to_string();
                         store.player_pending_renewal_notice.set(None);
                         store.reset_buffering_indicator();
+                        store.cancel_native_reconciliation();
                         store.player_state.set(PlayerState::Error(msg.clone()));
                         store.player_error_message.set(Some(msg.clone()));
                         store.player_notice.set(msg);
                         return;
                     }
 
-                    // R9-HIG-03: Reconcile any pause/resume/seek that arrived between lock release
-                    // and this UI continuation, pushing corrective commands to the backend if needed!
-                    let (live_pos_ms, live_paused) = AppStore::reconcile_renewal_intent(
-                        applied_pos_ms,
-                        applied_paused,
-                        pause_seq_before,
-                        rt_ui.current_pause_intent_seq(),
-                        store.player_user_paused.get_untracked(),
-                        seek_seq_before,
-                        rt_ui.current_seek_intent_seq(),
-                        store.player_position_ms.get_untracked(),
-                    );
-                    if live_pos_ms != applied_pos_ms {
-                        let op_seq = rt_ui
-                            .playback_op_seq
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                            + 1;
-                        let (s_tx, _s_rx) = oneshot::channel();
-                        let _ = rt_ui.playback_cmd_tx.send(PlaybackCommand::Seek {
-                            stream_gen: new_stream_gen,
-                            target_ms: live_pos_ms,
-                            op_seq,
-                            history_limit: h_limit,
-                            reply: s_tx,
-                        });
-                    }
-                    if live_paused != applied_paused {
-                        let op_seq = rt_ui
-                            .playback_op_seq
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                            + 1;
-                        let (p_tx, _p_rx) = oneshot::channel();
-                        let _ = rt_ui.playback_cmd_tx.send(PlaybackCommand::SetPaused {
-                            stream_gen: new_stream_gen,
-                            paused: live_paused,
-                            op_seq,
-                            history_limit: h_limit,
-                            reply: p_tx,
-                        });
-                    }
-
+                    let live_pos_ms = receipt.position;
+                    let live_paused = receipt.paused;
+                    let flush_err = receipt.flush_error.as_ref();
                     let mut updated_target = target_for_ui;
                     updated_target.stream_gen = new_stream_gen;
                     updated_target.pinned_bridge_authority = pinned_auth;
+                    if !store.publish_vod_identity(
+                        new_stream_gen,
+                        &updated_target.site.key,
+                        &updated_target.vod_id,
+                    ) {
+                        return;
+                    }
                     store.active_vod_play_target.set(Some(updated_target));
                     store
                         .pending_unsaved_histories
                         .set(rt_ui.snapshot_unsaved_histories());
-                    if store.history_req_seq.get_untracked() == h_start_seq {
-                        let h_mut = h_start_seq.wrapping_add(1);
-                        store.history_req_seq.set(h_mut);
-                        if store.history_read_in_flight.get_untracked() < h_mut {
-                            store.history_read_in_flight.set(0);
-                            store.history_loading.set(false);
-                            store
-                                .library_loading
-                                .set(store.favorites_loading.get_untracked());
-                        }
-                        store.apply_history_snapshot(history, h_limit);
-                    }
-                    if let Some(ref ferr) = flush_err {
+                    if let Some(ferr) = flush_err {
                         let log_rt = Arc::clone(&rt_ui);
                         let diag = format!("续签保存观看历史失败：{ferr}");
                         tokio_rt().spawn(async move {
@@ -8414,16 +10538,19 @@ impl AppStore {
                             (proxied, live_pos_ms, false, live_pos_ms)
                         };
 
+                    let lifecycle_paused = store.ios_paused_by_lifecycle.get_untracked();
                     store.prepare_for_new_stream(
                         &url,
                         &final_proxy_url,
                         prepare_resume_ms,
-                        live_paused,
+                        live_paused && !lifecycle_paused,
                     );
+                    store.ios_paused_by_lifecycle.set(lifecycle_paused);
                     store.player_stream_url.set(url);
                     store.player_proxy_url.set(final_proxy_url);
                     store.player_stream_headers.set(headers);
-                    store.player_position_ms.set(live_pos_ms);
+                    store.retry_pending_subtitle_after_renewal();
+                    store.publish_renewal_transport(&receipt);
                     store.player_error_message.set(None);
 
                     // R9-HIG-09: Native `<video>` waits through `AwaitingLoad -> AwaitingPosition`
@@ -8450,12 +10577,21 @@ impl AppStore {
                             .set("播放票据已更新，正在加载...".to_string());
                     } else {
                         store.player_pending_renewal_notice.set(None);
-                        store.player_state.set(state);
                         store.player_notice.set(format!(
                             "已续签播放票据并续播 {}",
                             format_duration_ms(live_pos_ms)
                         ));
                     }
+                    if let Some(error) = &receipt.backend_error {
+                        store.player_pending_renewal_notice.set(None);
+                        store.publish_renewal_transport(&receipt);
+                        store.log_error("player", &format!("续签播放控制失败：{error}"));
+                        store
+                            .player_notice
+                            .set("续签成功，但播放控制失败，请重试".into());
+                        store.show_toast("播放控制失败，请重试");
+                    }
+                    store.refresh_library();
                 }
             }
         });
@@ -8582,17 +10718,35 @@ impl AppStore {
         });
     }
 
+    fn begin_subtitle_selection(&self) -> u64 {
+        self.pending_subtitle.set(None);
+        if let Some(handle) = self.subtitle_resolve.get_untracked() {
+            handle.abort();
+            self.subtitle_resolve.set(None);
+        }
+        let seq = self.subtitle_selection_seq.get_untracked().wrapping_add(1);
+        self.subtitle_selection_seq.set(seq);
+        seq
+    }
+
+    fn accepts_online_subtitle(&self, generation: u64, selection: u64, search: u64) -> bool {
+        self.rt().current_stream_gen() == generation
+            && self.subtitle_selection_seq.get_untracked() == selection
+            && self.online_sub_req_seq.get_untracked() == search
+    }
+
     /// Invalidates all in-flight subtitle fetches, online subtitle searches, and online subtitle
     /// resolutions on every stream change so late responses can never apply to the next episode (H12).
     fn invalidate_stream_subtitles_and_search(&self, next_title: Option<&str>) {
-        self.subtitle_req_seq.update(|s| *s = s.wrapping_add(1));
+        self.begin_subtitle_selection();
         self.online_sub_req_seq.update(|s| *s = s.wrapping_add(1));
-        self.online_sub_apply_seq.update(|s| *s = s.wrapping_add(1));
+        self.strict_subtitle_urls.set(Default::default());
         self.player_active_subtitle_index.set(None);
         self.player_subtitle_cues.set(Vec::new());
         self.online_subtitle_loading.set(false);
         self.online_subtitle_results.set(Vec::new());
         self.online_subtitle_error.set(None);
+        self.subtitle_url_input.set(String::new());
         if let Some(title) = next_title {
             self.online_subtitle_query
                 .set(core_player::clean_subtitle_search_query(title, None));
@@ -8640,6 +10794,10 @@ impl AppStore {
         self.online_subtitle_query.set(query.clone());
         let seq = self.online_sub_req_seq.get_untracked().wrapping_add(1);
         self.online_sub_req_seq.set(seq);
+        if let Some(task) = self.subtitle_resolve.get_untracked() {
+            task.abort();
+            self.subtitle_resolve.set(None);
+        }
         self.online_subtitle_loading.set(true);
         self.online_subtitle_error.set(None);
         // M11: Clear stale hits when starting a new search so errors never display stale results
@@ -8691,32 +10849,32 @@ impl AppStore {
     }
 
     /// Resolves and loads an online subtitle search hit directly into the active playback stream.
-    /// Guarded by both `online_sub_apply_seq` and `stream_gen` so late responses after an episode
+    /// Guarded by both `subtitle_selection_seq` and `stream_gen` so late responses after an episode
     /// or source change can never apply to the next stream (H12).
     pub fn apply_online_subtitle(&self, item: core_model::OnlineSubtitleResult) {
         let store = *self;
-        let rt = self.rt();
-        let apply_seq = self.online_sub_apply_seq.get_untracked().wrapping_add(1);
-        self.online_sub_apply_seq.set(apply_seq);
-        let stream_gen = rt.current_stream_gen();
+        let Some(stream_gen) = self.displayed_stream_gen() else {
+            return;
+        };
+        let apply_seq = self.begin_subtitle_selection();
+        let search_seq = self.online_sub_req_seq.get_untracked();
         self.player_notice
             .set(format!("正在下载在线字幕：{}...", item.title));
+        let label = format!("[{}] {}", item.language, item.title);
+        let format = item.format.clone();
+        let lang = item.language.clone();
+        let (tx, rx) = oneshot::channel();
+        let task = tokio_rt().spawn(async move {
+            let res = core_player::resolve_online_subtitle_url(&item)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.subtitle_resolve.set(Some(task.abort_handle()));
         self.spawn_app(async move {
-            let label = format!("[{}] {}", item.language, item.title);
-            let format = item.format.clone();
-            let lang = item.language.clone();
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let res = core_player::resolve_online_subtitle_url(&item)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(res);
-            });
             match rx.await {
                 Ok(Ok(direct_url)) => {
-                    if store.online_sub_apply_seq.get_untracked() != apply_seq
-                        || rt.current_stream_gen() != stream_gen
-                    {
+                    if !store.accepts_online_subtitle(stream_gen, apply_seq, search_seq) {
                         return;
                     }
                     let mut new_idx = 0usize;
@@ -8732,9 +10890,7 @@ impl AppStore {
                     store.select_subtitle_track(Some(new_idx));
                 }
                 Ok(Err(err)) => {
-                    if store.online_sub_apply_seq.get_untracked() == apply_seq
-                        && rt.current_stream_gen() == stream_gen
-                    {
+                    if store.accepts_online_subtitle(stream_gen, apply_seq, search_seq) {
                         store.record_subtitle_failure("在线字幕解析失败");
                         store.show_toast(Self::humanize_error_message(&format!(
                             "在线字幕解析失败：{err}"
@@ -8988,6 +11144,545 @@ impl AppStore {
         });
     }
 
+    /// Persists whether iOS should continue audio when the app is backgrounded.
+    pub fn set_background_playback_enabled(&self, enabled: bool) {
+        self.background_playback_enabled.set(enabled);
+        self.persist_kv_serialized(
+            KV_PLAYER_BACKGROUND_PLAYBACK,
+            if enabled { "true" } else { "false" }.to_string(),
+        );
+        self.show_toast(if enabled {
+            "已开启后台听剧"
+        } else {
+            "已关闭后台听剧"
+        });
+    }
+
+    /// Native controls are meaningful on iOS/iPadOS and remain available in headless tests so
+    /// the view tree can exercise the same reactive controls contract without an AVPlayer host.
+    pub fn supports_ios_native_controls(&self) -> bool {
+        cfg!(target_os = "ios")
+            || matches!(nsh_core::element::try_os(), Some(Os::Ios))
+            || self.is_headless_runtime.get_untracked()
+    }
+
+    // AVKit owns the play button. A moving clock confirms play, while only
+    // an active, non-buffering scene may infer pause from missed 250ms ticks.
+    fn sync_native_intent(&self, paused: bool) {
+        if self.transport_terminal() {
+            return;
+        }
+        self.ios_paused_from_unknown.set(false);
+        self.invalidate_physical_pause();
+        self.record_explicit_pause(paused);
+        self.player_state.set(if paused {
+            PlayerState::Paused
+        } else {
+            PlayerState::Playing
+        });
+        self.send_lifecycle_pause_command(paused);
+    }
+
+    fn native_interval_ms(&self) -> f64 {
+        let rate = self
+            .mobile_hold_rate
+            .get_untracked()
+            .unwrap_or_else(|| self.player_rate.get_untracked())
+            .clamp(0.25, 4.0) as f64;
+        250.0 / rate
+    }
+
+    fn native_motion_bounds_ms(&self) -> (u64, u64) {
+        let nominal = self.native_interval_ms();
+        let min = (nominal * 0.45).clamp(40.0, 120.0) as u64;
+        let max = (nominal * 4.5).clamp(900.0, 2200.0) as u64;
+        (min, max)
+    }
+
+    fn native_reconcile_window_ms(&self) -> u64 {
+        (self.native_interval_ms() * 3.8).clamp(900.0, 1900.0) as u64
+    }
+
+    fn cancel_native_reconciliation(&self) {
+        self.probe_waiting_pending.set(false);
+        self.ios_progress_epoch
+            .update(|epoch| *epoch = epoch.wrapping_add(1));
+        self.native_exit_reconciling.set(false);
+        self.native_exit_confirmed.set(false);
+        self.native_exit_check_paused.set(false);
+        self.native_clock_sample.set(None);
+        self.native_motion_count.set(0);
+    }
+
+    // NSH 0.11 exposes AVKit time samples but no play/pause callback. A seek also
+    // emits a sample while paused, so a single jump never changes intent.
+    fn observe_native_motion(&self, position: u64, now: std::time::Instant) {
+        if self.transport_terminal()
+            || !(self.ios_native_pip_controls.get_untracked()
+                || self.native_exit_reconciling.get_untracked()
+                || self.probe_waiting_pending.get_untracked())
+            || self.ios_paused_by_lifecycle.get_untracked()
+            || self.ios_native_buffering.get_untracked()
+            || self.player_stream_switching.get_untracked()
+            || !self.native_video_ready.get_untracked()
+        {
+            return;
+        }
+        if self.probe_waiting_pending.get_untracked()
+            && position > self.player_position_ms.get_untracked()
+            && self.native_control_status() == NativePlaybackControlStatus::Playing
+        {
+            self.finish_probe_wait();
+            return;
+        }
+        let moving = self
+            .native_clock_sample
+            .get_untracked()
+            .is_some_and(|(time, last)| {
+                let elapsed = now.saturating_duration_since(time).as_millis() as u64;
+                let delta = position.saturating_sub(last);
+                let (min_ms, max_ms) = self.native_motion_bounds_ms();
+                (min_ms..=max_ms).contains(&elapsed)
+                    && (elapsed * 15..=elapsed * 450).contains(&delta.saturating_mul(100))
+            });
+        self.native_clock_sample.set(Some((now, position)));
+        if !moving {
+            self.native_motion_count.set(0);
+            return;
+        }
+        let count = self.native_motion_count.get_untracked().saturating_add(1);
+        self.native_motion_count.set(count);
+        if self.probe_waiting_pending.get_untracked() {
+            if count >= 2 {
+                self.finish_probe_wait();
+            }
+            return;
+        }
+        if self.native_exit_reconciling.get_untracked() {
+            if count >= 2 {
+                if self.native_exit_check_paused.get_untracked()
+                    && (self.player_user_paused.get_untracked()
+                        || self.player_state.get_untracked() == PlayerState::Paused)
+                {
+                    self.sync_native_intent(false);
+                }
+                self.cancel_native_reconciliation();
+            }
+            return;
+        }
+        if count >= 2
+            && (self.player_user_paused.get_untracked()
+                || self.player_state.get_untracked() == PlayerState::Paused)
+        {
+            self.sync_native_intent(false);
+        }
+        self.arm_native_pause_check();
+    }
+
+    fn native_pause_candidate(&self) -> bool {
+        (self.ios_native_pip_controls.get_untracked()
+            || self.native_exit_reconciling.get_untracked())
+            && !self.player_stream_switching.get_untracked()
+            && self.ios_scene_active.get_untracked()
+            && self.native_video_ready.get_untracked()
+            && !self.ios_native_buffering.get_untracked()
+            && !self.ios_paused_by_lifecycle.get_untracked()
+            && matches!(self.player_state.get_untracked(), PlayerState::Playing)
+            && matches!(self.route.get_untracked(), Route::Player | Route::Live)
+    }
+
+    fn sync_control_status(&self, status: NativePlaybackControlStatus) -> bool {
+        use NativePlaybackControlStatus::*;
+        if self.transport_terminal() {
+            self.cancel_native_reconciliation();
+            return true;
+        }
+        if status == Unknown {
+            return false;
+        }
+        self.cancel_native_reconciliation();
+        self.native_exit_confirmed
+            .set(!self.ios_native_pip_controls.get_untracked());
+        self.sync_native_intent(status == Paused);
+        // Waiting sampled by the probe may occur entirely between two host
+        // samples. Never turn it into a permanent host Buffer(true).
+        if status == Waiting || (status == Playing && self.ios_native_buffering.get_untracked()) {
+            self.player_state.set(PlayerState::Buffering);
+        }
+        if status == Waiting {
+            self.probe_waiting_pending.set(true);
+            let generation = self.current_bound_stream_gen();
+            let epoch = self.ios_progress_epoch.get_untracked();
+            let store = *self;
+            self.root_owner.run(move || {
+                set_timeout(Duration::from_millis(300), move || {
+                    if store.probe_waiting_pending.get_untracked()
+                        && store.ios_progress_epoch.get_untracked() == epoch
+                        && store.current_bound_stream_gen() == generation
+                        && !store.player_stream_switching.get_untracked()
+                        && store.native_control_status() == Playing
+                    {
+                        store.finish_probe_wait();
+                    }
+                })
+            });
+        }
+        true
+    }
+
+    fn finish_probe_wait(&self) {
+        self.probe_waiting_pending.set(false);
+        if self.player_state.get_untracked() == PlayerState::Buffering
+            && !self.ios_native_buffering.get_untracked()
+            && !self.playback_paused()
+        {
+            self.reset_buffering_indicator();
+            self.player_state.set(PlayerState::Playing);
+        }
+    }
+
+    fn arm_native_pause_check(&self) {
+        let epoch = self.ios_progress_epoch.get_untracked().wrapping_add(1);
+        self.ios_progress_epoch.set(epoch);
+        let checking_resume = self.native_exit_reconciling.get_untracked()
+            && self.native_exit_check_paused.get_untracked();
+        // Neither direction gets a timeout while opening, buffering or blocked
+        // by a cross-stream switch. Load/Buffer(false)/guard drop restart it.
+        if !self.native_video_ready.get_untracked()
+            || self.ios_native_buffering.get_untracked()
+            || self.player_stream_switching.get_untracked()
+            || !self.ios_scene_active.get_untracked()
+            || (!checking_resume && !self.native_pause_candidate())
+        {
+            return;
+        }
+        let store = *self;
+        let Some(generation) = self.current_bound_stream_gen() else {
+            return;
+        };
+        let timeout = self.native_reconcile_window_ms();
+        self.root_owner.run(move || {
+            set_timeout(Duration::from_millis(timeout), move || {
+                if store.ios_progress_epoch.get_untracked() != epoch
+                    || store.current_bound_stream_gen() != Some(generation)
+                    || store.player_stream_switching.get_untracked()
+                {
+                    return;
+                }
+                if checking_resume || store.native_pause_candidate() {
+                    if store.sync_control_status(store.native_control_status()) {
+                        return;
+                    }
+                    store.cancel_native_reconciliation();
+                    if !checking_resume {
+                        store.sync_native_intent(true);
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn set_ios_native_pip_controls(&self, enabled: bool) {
+        if enabled && !self.supports_ios_native_controls() {
+            return;
+        }
+        self.mobile_player_drawer_open.set(false);
+        self.mobile_player_tune_open.set(false);
+        self.mobile_live_drawer_open.set(false);
+        self.mobile_screen_locked.set(false);
+        if enabled == self.ios_native_pip_controls.get_untracked() {
+            return;
+        }
+        if enabled {
+            self.cancel_native_reconciliation();
+            self.ios_native_pip_controls.set(true);
+            // AVKit now owns transport. A pending pre-entry pause cannot be
+            // distinguished from a newer Play on the first progress callback.
+            self.invalidate_physical_pause();
+            self.arm_native_pause_check();
+        } else {
+            if self.transport_terminal() {
+                self.ios_native_pip_controls.set(false);
+                self.cancel_native_reconciliation();
+                return;
+            }
+            // Query before the controls change detaches AVPlayerViewController.
+            let status = self.native_control_status();
+            let was_paused = self.player_user_paused.get_untracked()
+                || self.player_state.get_untracked() == PlayerState::Paused;
+            self.ios_native_pip_controls.set(false);
+            if !self.sync_control_status(status) {
+                self.native_exit_reconciling.set(true);
+                self.native_exit_check_paused.set(was_paused);
+                self.arm_native_pause_check();
+            }
+        }
+        if !enabled && self.route.get_untracked() == Route::Player {
+            self.flash_mobile_player_hud(true);
+        }
+    }
+
+    fn reset_ios_native_pip_controls(&self) {
+        self.ios_native_buffering.set(false);
+        self.cancel_native_reconciliation();
+        self.ios_native_pip_controls.set(false);
+        self.ios_paused_by_lifecycle.set(false);
+        self.ios_paused_from_unknown.set(false);
+    }
+
+    /// Adds a remote subtitle without reloading the active stream.
+    pub fn add_external_subtitle_url(&self, raw_url: String) {
+        let Some(track) = external_subtitle_track(&raw_url) else {
+            self.show_toast("字幕链接无效，请输入 http:// 或 https:// 地址");
+            return;
+        };
+        if self.displayed_stream_gen().is_none() {
+            self.show_toast("请等待当前影片加载完成");
+            return;
+        }
+        self.strict_subtitle_urls.update(|urls| {
+            urls.insert(track.url.clone());
+        });
+        let idx = self.player_subtitles.with_untracked(Vec::len);
+        self.player_subtitles.update(|list| list.push(track));
+        self.subtitle_url_input.set(String::new());
+        self.select_subtitle_track(Some(idx));
+        self.show_toast("已添加字幕链接，正在加载");
+    }
+
+    fn finish_stream_switch(&self, id: u64) {
+        let rt = self.rt();
+        let (finished, empty, has_cross) = {
+            let mut switches = rt.switches();
+            let Some(index) = switches.iter().position(|s| s.id == id) else {
+                return;
+            };
+            let entry = switches.remove(index);
+            (
+                entry.kind,
+                switches.is_empty(),
+                switches
+                    .iter()
+                    .any(|s| !matches!(s.kind, SwitchKind::Renewal { .. })),
+            )
+        };
+        if empty {
+            self.player_stream_switching.set(false);
+        }
+        if !has_cross && !matches!(finished, SwitchKind::Renewal { .. }) {
+            if self.transport_terminal() {
+                self.pending_cross_switch_user_intent.set(None);
+            } else {
+                self.enforce_switch_pause();
+            }
+        }
+        if !empty {
+            return;
+        }
+        if self.pending_native_end.get_untracked() {
+            self.pending_native_end.set(false);
+            self.on_native_video_end();
+        }
+        if self.ios_native_pip_controls.get_untracked()
+            || self.native_exit_reconciling.get_untracked()
+        {
+            self.arm_native_pause_check();
+        }
+    }
+
+    #[cfg(test)]
+    fn begin_stream_switch(&self) -> StreamSwitchGuard {
+        self.begin_switch(SwitchKind::Live)
+    }
+
+    fn begin_live_switch(&self) -> StreamSwitchGuard {
+        let rt = self.rt();
+        rt.bump_vod_exit_gen();
+        if let Some(old) = rt.committed_vod()
+            && old.generation == rt.current_stream_gen()
+            && old.generation != self.player_ui_stream_gen.get_untracked()
+        {
+            self.pause_vod_generation(old.generation);
+        }
+        self.pending_quick_play.set(None);
+        self.pending_quick_play_seq.set(None);
+        self.pending_auto_next.set(None);
+        self.auto_next_requested.set(false);
+        self.play_req_seq.update(|v| *v = v.wrapping_add(1));
+        self.begin_switch(SwitchKind::Live)
+    }
+
+    fn begin_switch(&self, kind: SwitchKind) -> StreamSwitchGuard {
+        let rt = self.rt();
+        let seq = self.switch_seq.get_untracked().wrapping_add(1);
+        let request = match kind {
+            SwitchKind::CrossStream { play_seq } => Some(play_seq),
+            SwitchKind::Live => Some(self.play_req_seq.get_untracked()),
+            SwitchKind::Renewal { .. } => None,
+        };
+        let first_cross = {
+            // Same mutex as worker admission, no signal access from Tokio and
+            // no I/O while locked. Superseded pre-admission guards may now drop late.
+            let mut switches = rt.switches();
+            let first = !matches!(kind, SwitchKind::Renewal { .. })
+                && switches
+                    .iter()
+                    .all(|s| matches!(s.kind, SwitchKind::Renewal { .. }));
+            if let Some(play_seq) = request {
+                rt.play_seq
+                    .store(play_seq, std::sync::atomic::Ordering::Release);
+                switches
+                    .retain(|s| s.admitted || !matches!(s.kind, SwitchKind::CrossStream { .. }));
+            }
+            switches.push(SwitchEntry {
+                id: seq,
+                kind,
+                admitted: false,
+                stop_intent: None,
+            });
+            first
+        };
+        if first_cross {
+            let preserve = self.player_ui_stream_gen.get_untracked() != 0
+                && !self.transport_terminal()
+                && self.player_user_paused.get_untracked();
+            let rt = self.rt();
+            if preserve != rt.latest_user_paused() {
+                rt.record_user_pause_intent(preserve);
+            }
+            rt.output_suspended.store(
+                self.background_requires_pause() || self.ios_paused_from_unknown.get_untracked(),
+                std::sync::atomic::Ordering::Release,
+            );
+            self.pending_cross_switch_user_intent
+                .set(preserve.then(|| (rt.current_pause_intent_seq(), true)));
+        }
+        self.switch_seq.set(seq);
+        self.player_stream_switching.set(true);
+        // A cross-stream candidate must never let the old stream's silent
+        // interval decide that the user paused AVKit. Re-arm it only after the
+        // guard resolves and the displayed stream is known.
+        self.ios_progress_epoch.update(|v| *v = v.wrapping_add(1));
+        self.player_audio_tracks.set(Vec::new());
+        self.audio_tracks_stream_gen.set(0);
+        StreamSwitchGuard {
+            id: seq,
+            store: *self,
+            edit_ver: self.skip_marker_edit_ver.get_untracked(),
+        }
+    }
+
+    fn publish_vod_identity(&self, generation: u64, site: &str, id: &str) -> bool {
+        let rt = self.rt();
+        if generation != rt.current_stream_gen()
+            || rt
+                .committed_vod()
+                .is_some_and(|v| v.generation == generation && (v.site != site || v.vod != id))
+        {
+            return false;
+        }
+        self.invalidate_physical_pause();
+        // Once a committed VOD is visible, any EOF-derived auto-next marker has
+        // been consumed, including an admitted transaction whose play_seq was
+        // superseded by a failed candidate while its first write was pending.
+        self.pending_auto_next.set(None);
+        self.auto_next_requested.set(false);
+        self.player_ui_series_key
+            .set(Some((site.to_owned(), id.to_owned())));
+        self.player_ui_stream_gen.set(generation);
+        true
+    }
+
+    fn can_edit_markers(&self) -> bool {
+        !self.player_is_live.get_untracked()
+            && !self.player_stream_switching.get_untracked()
+            && self.player_ui_series_key.get_untracked().is_some()
+            && self.player_ui_stream_gen.get_untracked() == self.rt().current_stream_gen()
+    }
+
+    pub fn set_intro_skip_current(&self) {
+        if !self.can_edit_markers() {
+            return;
+        }
+        let value = self.player_position_ms.get_untracked();
+        let duration = self.player_duration_ms.get_untracked();
+        if duration == 0
+            || value == 0
+            || (duration > 0
+                && value >= duration.saturating_sub(self.player_outro_skip_ms.get_untracked()))
+        {
+            self.show_toast("请在正片开始处设置片头，避免与片尾重叠");
+            return;
+        }
+        self.player_intro_skip_ms.set(value);
+        self.player_intro_skip_applied.set(true);
+        self.persist_current_skip_markers();
+        self.show_toast(format!("片头已设为 {}", format_duration_ms(value)));
+    }
+
+    pub fn set_outro_skip_current(&self) {
+        if !self.can_edit_markers() {
+            return;
+        }
+        let position = self.player_position_ms.get_untracked();
+        let duration = self.player_duration_ms.get_untracked();
+        if position <= self.player_intro_skip_ms.get_untracked() || duration <= position {
+            self.show_toast("请在取得时长后定位到片尾开始处");
+            return;
+        }
+        let value = duration - position;
+        self.player_outro_skip_ms.set(value);
+        // Marking the current frame must not unexpectedly leave this episode.
+        self.player_outro_skip_applied.set(true);
+        self.persist_current_skip_markers();
+        self.show_toast(format!("片尾已设为 {}", format_duration_ms(value)));
+    }
+
+    pub fn clear_intro_outro_skip(&self) {
+        if !self.can_edit_markers() {
+            return;
+        }
+        self.player_intro_skip_ms.set(0);
+        self.player_outro_skip_ms.set(0);
+        self.player_intro_skip_applied.set(false);
+        self.player_outro_skip_applied.set(false);
+        self.persist_current_skip_markers();
+        self.show_toast("已清除片头片尾标记");
+    }
+
+    // The playback FIFO serializes edits with pause/seek/exit and the barrier
+    // before the next episode's KV read, including rapid set -> clear -> next.
+    fn persist_current_skip_markers(&self) {
+        let Some(expected) = self.player_ui_series_key.get_untracked() else {
+            return;
+        };
+        let generation = self.player_ui_stream_gen.get_untracked();
+        let version = self.skip_marker_edit_ver.get_untracked().wrapping_add(1);
+        self.skip_marker_edit_ver.set(version);
+        let rt = self.rt();
+        let (reply, result) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::ProgressTick {
+            series: self.player_ui_series_key.get_untracked(),
+            stream_gen: generation,
+            update: ProgressUpdate::Markers(
+                expected,
+                self.player_intro_skip_ms.get_untracked(),
+                self.player_outro_skip_ms.get_untracked(),
+                version,
+                reply,
+            ),
+        });
+        let store = *self;
+        self.spawn_app(async move {
+            if result.await != Ok(true)
+                && store.skip_marker_edit_ver.get_untracked() == version
+                && store.player_ui_stream_gen.get_untracked() == generation
+            {
+                store.show_toast("片头片尾标记未能完整保存，请重试");
+            }
+        });
+    }
+
     /// Persists whether entering the Live IPTV screen immediately auto-plays the active channel.
     pub fn set_live_auto_play(&self, enabled: bool) {
         if self.live_auto_play.get_untracked() == enabled {
@@ -9033,6 +11728,9 @@ impl AppStore {
     ///   (`mobile_portrait_restore_active`, H10) mounted at the shell root so iOS cleanly restores
     ///   Portrait + visible status bar even across rapid exit->enter->exit or layout switches.
     pub fn set_mobile_landscape(&self, landscape: bool) {
+        if !landscape {
+            self.ios_native_pip_controls.set(false);
+        }
         let was_landscape = self.mobile_landscape.get_untracked();
         if landscape {
             // H10: Keep `mobile_portrait_restore_seq` strictly monotonic (never reset to 0!)
@@ -9146,10 +11844,26 @@ impl AppStore {
         }
     }
 
+    fn retry_pending_subtitle_after_renewal(&self) {
+        let Some((idx, url)) = self.pending_subtitle.get_untracked() else {
+            return;
+        };
+        if self.player_active_subtitle_index.get_untracked() == Some(idx)
+            && self.player_subtitle_cues.with_untracked(Vec::is_empty)
+            && self
+                .player_subtitles
+                .with_untracked(|tracks| tracks.get(idx).is_some_and(|track| track.url == url))
+        {
+            // Re-enter the same selection path so signed query strings and strict TLS
+            // survive renewal, while a late result for the old generation is discarded.
+            self.select_subtitle_track(Some(idx));
+        }
+    }
+
     /// Switches or disables the active external subtitle track and parses SRT/VTT/ASS cues asynchronously.
     pub fn select_subtitle_track(&self, index: Option<usize>) {
-        let req_seq = self.subtitle_req_seq.get_untracked().wrapping_add(1);
-        self.subtitle_req_seq.set(req_seq);
+        let req_seq = self.begin_subtitle_selection();
+        let generation = self.player_ui_stream_gen.get_untracked();
         let Some(idx) = index else {
             self.player_active_subtitle_index.set(None);
             self.player_subtitle_cues.set(Vec::new());
@@ -9161,6 +11875,12 @@ impl AppStore {
             return;
         };
         self.player_active_subtitle_index.set(Some(idx));
+        self.pending_subtitle.set(Some((idx, track.url.clone())));
+        self.player_subtitle_cues.set(Vec::new());
+        let strict_tls = self
+            .strict_subtitle_urls
+            .with_untracked(|urls| urls.contains(&track.url));
+        let stream_origin = self.player_stream_url.get_untracked();
         let headers = self.player_stream_headers.get_untracked();
         let store = *self;
         self.spawn_app(async move {
@@ -9168,21 +11888,27 @@ impl AppStore {
             let name = track.name.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             tokio_rt().spawn(async move {
-                let stream_origin = store.player_stream_url.get_untracked();
-                let res = core_player::fetch_subtitle_text_with_origin(
-                    &url,
-                    &headers,
-                    Some(&stream_origin),
-                )
-                .await
+                let res = if strict_tls {
+                    core_player::fetch_subtitle_text_strict_tls(&url).await
+                } else {
+                    core_player::fetch_subtitle_text_with_origin(
+                        &url,
+                        &headers,
+                        Some(&stream_origin),
+                    )
+                    .await
+                }
                 .map(|raw| core_player::parse_subtitle_cues(&raw));
                 let _ = tx.send(res);
             });
             match rx.await {
                 Ok(Ok(cues)) => {
-                    if store.subtitle_req_seq.get_untracked() != req_seq {
+                    if store.subtitle_selection_seq.get_untracked() != req_seq
+                        || store.rt().current_stream_gen() != generation
+                    {
                         return;
                     }
+                    store.pending_subtitle.set(None);
                     let count = cues.len();
                     store.player_subtitle_cues.set(cues);
                     store
@@ -9190,9 +11916,12 @@ impl AppStore {
                         .set(format!("已启用字幕：{name}（{count} 条）"));
                 }
                 Ok(Err(err)) => {
-                    if store.subtitle_req_seq.get_untracked() != req_seq {
+                    if store.subtitle_selection_seq.get_untracked() != req_seq
+                        || store.rt().current_stream_gen() != generation
+                    {
                         return;
                     }
+                    store.pending_subtitle.set(None);
                     store.player_subtitle_cues.set(Vec::new());
                     store.record_subtitle_failure("字幕加载失败");
                     store.show_toast(Self::humanize_error_message(&format!(
@@ -9206,6 +11935,10 @@ impl AppStore {
 
     /// Opens the native file picker to import a local `.srt` / `.ass` / `.ssa` / `.vtt` subtitle file.
     pub fn pick_local_subtitle_file(&self) {
+        let Some(generation) = self.displayed_stream_gen() else {
+            return;
+        };
+        let selection = self.begin_subtitle_selection();
         let store = *self;
         self.spawn_app(async move {
             let picked = file_dialog()
@@ -9216,6 +11949,11 @@ impl AppStore {
             let Ok(Some(path)) = picked else {
                 return;
             };
+            if store.subtitle_selection_seq.get_untracked() != selection
+                || store.rt().current_stream_gen() != generation
+            {
+                return;
+            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -9370,6 +12108,9 @@ impl AppStore {
 
     /// Seeks directly to an absolute millisecond timestamp (used by progress bar scrubbing).
     pub fn seek_to_ms(&self, target_ms: u64) {
+        if self.control_generation().is_none() {
+            return;
+        }
         let cur = self.player_position_ms.get_untracked();
         let dur = self.player_duration_ms.get_untracked();
         let clamped = if dur > 0 {
@@ -9381,58 +12122,112 @@ impl AppStore {
         self.seek_relative(delta);
     }
 
-    pub fn set_playback_rate(&self, rate: f32) {
-        let store = *self;
+    pub fn select_audio_track(&self, stream_gen: u64, expected: core_player::AudioTrackOption) {
         let rt = self.rt();
+        if stream_gen != rt.current_stream_gen()
+            || self.player_stream_switching.get_untracked()
+            || self.audio_tracks_stream_gen.get_untracked() != stream_gen
+            || !self
+                .player_audio_tracks
+                .with_untracked(|tracks| tracks.iter().any(|t| matches_audio_track(t, &expected)))
+        {
+            return;
+        }
+        let (reply, result) = oneshot::channel();
+        let _ = rt.playback_cmd_tx.send(PlaybackCommand::SelectAudio {
+            stream_gen,
+            expected: expected.clone(),
+            reply,
+        });
+        let store = *self;
         self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let res = ctrl.set_rate(rate).map_err(|e| e.to_string());
-                let _ = tx.send(res);
-            });
-            match rx.await {
-                Ok(Ok(())) => {
+            let applied = result.await;
+            if rt.current_stream_gen() != stream_gen
+                || store.audio_tracks_stream_gen.get_untracked() != stream_gen
+                || store.player_stream_switching.get_untracked()
+            {
+                return;
+            }
+            if let Ok(tracks) = applied {
+                let selected = tracks
+                    .iter()
+                    .any(|t| t.selected && matches_audio_track(t, &expected));
+                store.player_audio_tracks.set(tracks);
+                if selected {
+                    store.show_toast("已切换音轨");
+                    return;
+                }
+            }
+            store.show_toast("音轨切换失败，请检查片源");
+        });
+    }
+
+    /// Keep controls outside the progress FIFO tied to the same published item too.
+    /// A delayed worker or UI continuation may run after a different item was loaded.
+    fn update_displayed_player<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut PlayerController<DesktopPlayerBackend>) -> T + Send + 'static,
+        publish: impl FnOnce(Self, T) + 'static,
+    ) {
+        let Some(generation) = self.displayed_stream_gen() else {
+            return;
+        };
+        let series = self.player_ui_series_key.get_untracked();
+        let rt = self.rt();
+        let store = *self;
+        let (tx, rx) = oneshot::channel();
+        tokio_rt().spawn(async move {
+            let mut ctrl = rt.player.lock().await;
+            if rt.current_stream_gen() == generation && matches_session(&series, &ctrl) {
+                let _ = tx.send(apply(&mut ctrl));
+            }
+        });
+        self.spawn_app(async move {
+            if let Ok(result) = rx.await
+                && store.displayed_stream_gen() == Some(generation)
+            {
+                publish(store, result);
+            }
+        });
+    }
+
+    pub fn set_playback_rate(&self, rate: f32) {
+        self.update_displayed_player(
+            move |ctrl| ctrl.set_rate(rate).map_err(|e| e.to_string()),
+            move |store, result| match result {
+                Ok(()) => {
                     store.player_rate.set(rate);
                     store.player_notice.set(format!("倍速已切换为 {rate:.2}x"));
                 }
-                Ok(Err(err)) => store.log_error("player", &err),
-                Err(_) => {}
-            }
-        });
+                Err(err) => store.log_error("player", &err),
+            },
+        );
     }
 
     pub fn adjust_volume(&self, delta: i16) {
-        let store = *self;
-        let rt = self.rt();
-        self.spawn_app(async move {
-            let (tx, rx) = oneshot::channel();
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
-                let vol = ctrl.adjust_volume(delta);
-                let _ = tx.send(vol);
-            });
-            if let Ok(vol) = rx.await {
+        self.update_displayed_player(
+            move |ctrl| ctrl.adjust_volume(delta),
+            |store, vol| {
                 store.player_volume.set(vol);
                 store.player_notice.set(format!("音量：{vol}%"));
-            }
-        });
+            },
+        );
     }
 
     pub fn toggle_mute(&self) {
-        let next = !self.player_muted.get_untracked();
-        let store = *self;
-        let rt = self.rt();
-        self.spawn_app(async move {
-            tokio_rt().spawn(async move {
-                let mut ctrl = rt.player.lock().await;
+        self.update_displayed_player(
+            |ctrl| {
+                let next = !ctrl.is_muted();
                 ctrl.set_muted(next);
-            });
-            store.player_muted.set(next);
-            store
-                .player_notice
-                .set(if next { "已静音" } else { "已取消静音" }.to_string());
-        });
+                next
+            },
+            |store, next| {
+                store.player_muted.set(next);
+                store
+                    .player_notice
+                    .set(if next { "已静音" } else { "已取消静音" }.to_string());
+            },
+        );
     }
 
     /// Steps playback rate across calibrated Apple media steps (`0.75×`..`2.0×`) for `[` / `]` shortcuts.
@@ -9451,6 +12246,13 @@ impl AppStore {
 
     /// Steps to the next or previous episode in the active playback source (`N` / `P` shortcuts).
     pub fn step_episode(&self, delta: isize) {
+        if self.active_vod_play_target.with_untracked(Option::is_some) {
+            self.step_vod_episode(delta);
+            return;
+        }
+        if self.route.get_untracked() == Route::Player {
+            return;
+        }
         let Some(detail) = self.current_detail.get_untracked() else {
             return;
         };
@@ -9776,6 +12578,7 @@ impl AppStore {
     /// Stops any active live stream cleanly before entering standby (so switching live sources
     /// with `live_auto_play == false` never keeps playing the previous channel under a new label, H07/H08).
     fn stop_live_to_standby(&self) {
+        self.pending_cross_switch_user_intent.set(None);
         self.reset_buffering_indicator();
         self.rt().cancel_channel_lookup();
         self.live_epg_seq.update(|s| *s = s.wrapping_add(1));
@@ -9785,6 +12588,9 @@ impl AppStore {
         let rt = self.rt();
         let (next_live_seq, teardown_gen) = rt.invalidate_and_take_live_teardown();
         self.live_req_seq.set(next_live_seq);
+        if self.player_is_live.get_untracked() {
+            self.player_ui_stream_gen.set(0);
+        }
         self.player_is_live.set(false);
         if let Some(leaving_gen) = teardown_gen {
             self.player_user_paused.set(true);
@@ -10038,6 +12844,13 @@ impl AppStore {
     /// Routed through the FIFO `playback_cmd_tx` and guarded by `stream_gen` so it NEVER races with
     /// prior seeks or overwrites an incoming Live / VOD session!
     pub fn leave_player_view(&self) {
+        self.invalidate_physical_pause();
+        self.rt().switches().clear();
+        self.player_stream_switching.set(false);
+        self.pending_auto_next.set(None);
+        self.pending_quick_play_seq.set(None);
+        self.pending_cross_switch_user_intent.set(None);
+        self.reset_ios_native_pip_controls();
         if self.player_is_live.get_untracked() {
             return;
         }
@@ -10048,6 +12861,7 @@ impl AppStore {
         // published `stream_gen` is captured right here by `leaving_gen` for `PauseAndFlush`!
         let _ = rt.bump_vod_exit_gen();
         let leaving_gen = rt.current_stream_gen();
+        self.player_ui_stream_gen.set(0);
         self.play_req_seq.update(|s| *s = s.wrapping_add(1));
         rt.play_seq.store(
             self.play_req_seq.get_untracked(),
@@ -10123,6 +12937,13 @@ impl AppStore {
     /// Stops live playback cleanly AND invalidates ALL pending live/EPG/probe tasks when leaving
     /// `Route::Live` (including when leaving before the first stream/EPG finishes, and on TV Back, H08).
     pub fn leave_live_view(&self) {
+        self.invalidate_physical_pause();
+        self.rt().switches().clear();
+        self.player_stream_switching.set(false);
+        self.pending_auto_next.set(None);
+        self.pending_quick_play_seq.set(None);
+        self.pending_cross_switch_user_intent.set(None);
+        self.reset_ios_native_pip_controls();
         self.reset_buffering_indicator();
         // Always bump live playback/EPG/probe generations & nav intent (never live_catalog_seq, H08/H07)
         self.rt().cancel_channel_lookup();
@@ -10134,6 +12955,9 @@ impl AppStore {
         rt.bump_live_nav_intent();
         let (next_live_seq, teardown_gen) = rt.invalidate_and_take_live_teardown();
         self.live_req_seq.set(next_live_seq);
+        if self.player_is_live.get_untracked() {
+            self.player_ui_stream_gen.set(0);
+        }
         self.player_is_live.set(false);
         self.player_pending_renewal_notice.set(None);
         let Some(leaving_gen) = teardown_gen else {
@@ -10184,6 +13008,15 @@ impl AppStore {
     /// and play line/episode selection back to the actually playing `ActiveVodPlayTarget` (even if
     /// the user browsed another film B while film A played in mini-player!).
     pub fn restore_mini_player_to_full_window(&self) {
+        self.detail_req_seq.update(|seq| *seq = seq.wrapping_add(1));
+        self.pending_quick_play.set(None);
+        if let Some(quick) = self.pending_quick_play_seq.get_untracked()
+            && self.cancel_pending_episode(quick)
+        {
+            self.pending_quick_play_seq.set(None);
+        }
+        self.detail_retry_target.set(None);
+        self.loading.set(false);
         if let Some(active) = self.active_vod_play_target.get_untracked() {
             let needs_restore = self.current_detail.with(|d| {
                 !d.as_ref().is_some_and(|det| {
@@ -10192,10 +13025,10 @@ impl AppStore {
             });
             if needs_restore {
                 self.current_detail.set(Some(active.detail_snapshot));
-                self.selected_play_flag.set(active.play_flag);
-                self.active_episode_index.set(active.episode_index);
-                self.sync_episode_range_for_active();
             }
+            self.selected_play_flag.set(active.play_flag);
+            self.active_episode_index.set(active.episode_index);
+            self.sync_episode_range_for_active();
         }
         // Navigate FIRST so (route == Player || player_mini_mode) NEVER dips false!
         self.navigate(Route::Player);
@@ -10295,7 +13128,9 @@ impl AppStore {
 
         let store = *self;
 
+        let guard = self.begin_live_switch();
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let mut clean_headers = channel.headers.clone();
@@ -10321,26 +13156,29 @@ impl AppStore {
                 let mut ctrl = rt.player.lock().await;
                 // H08: Atomically check `(repo_gen, live_seq)`, bump `stream_gen`, and claim live
                 // controller ownership under `live_lifecycle` WHILE holding `rt.player.lock()`.
-                let Some((claimed_gen, prev_was_live)) =
-                    rt.try_claim_live_load(cur_repo_gen, live_seq)
-                else {
+                let Some((res, claimed_gen)) = rt.commit_live_load(cur_repo_gen, live_seq, || {
+                    ctrl.load_live_with_pause(backend_stream, rt.start_paused())
+                        .map_err(|e| e.to_string())
+                }) else {
                     return;
                 };
-                let res = ctrl.load_live(backend_stream).map_err(|e| e.to_string());
-                if res.is_err() {
-                    let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                    rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
-                }
                 let state = ctrl.state();
                 drop(ctrl);
 
                 // H08: Publish playback immediately WITHOUT blocking on EPG network lookups!
-                let _ = tx.send((res, state, channel, stream_url, proxied_url));
+                let _ = tx.send((res, state, channel, stream_url, proxied_url, claimed_gen));
             });
 
-            if let Ok((res, state, ch, url, proxied_url)) = rx.await {
+            if let Ok((res, state, ch, url, proxied_url, claimed_gen)) = rx.await {
+                #[cfg(test)]
+                store.await_test_publication().await;
+                if claimed_gen != store.rt().current_stream_gen()
+                    || (res.is_ok() && !store.rt().is_live_stream_active(claimed_gen))
+                {
+                    return;
+                }
                 if store.repo_gen.get_untracked() != cur_repo_gen
-                    || store.live_req_seq.get_untracked() != live_seq
+                    || (res.is_err() && store.live_req_seq.get_untracked() != live_seq)
                     || store.route.get_untracked() != Route::Live
                 {
                     return;
@@ -10360,7 +13198,12 @@ impl AppStore {
                         store.live_probe_results.set(Vec::new());
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
+                        store.player_ui_series_key.set(None);
+                        store.player_ui_stream_gen.set(claimed_gen);
                         store.player_is_live.set(true);
+                        store.player_position_ms.set(0);
+                        store.player_duration_ms.set(0);
+                        store.player_error_message.set(None);
                         store.prepare_for_new_stream(
                             &url,
                             &proxied_url,
@@ -10376,6 +13219,7 @@ impl AppStore {
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_state.set(state);
+                        _switch.published();
                         store.player_notice.set(format!("正在直播：{}", ch.name));
                         announce_for_accessibility(format!("正在播放直播频道 {}", ch.name));
                         store.flash_tv_live_info();
@@ -10496,6 +13340,20 @@ impl AppStore {
     // Local File Drop / Open (TVBox Config JSON, M3U/TXT Live, or Local Video)
     // -------------------------------------------------------------------------
 
+    pub(crate) fn handle_desktop_file_drop(&self, ev: &FileDropEvent) {
+        self.desktop_file_dragging.set(false);
+        if self.repo_modal_open.get_untracked() {
+            return;
+        }
+        if let Some(uri) = ev.uris.first() {
+            if let Some(path) = decode_dropped_file_uri(uri) {
+                self.open_local_file(path);
+            } else {
+                self.show_toast("无法打开拖入的文件，请选择本地视频");
+            }
+        }
+    }
+
     pub fn open_local_file(&self, path: PathBuf) {
         let ext = path
             .extension()
@@ -10598,10 +13456,17 @@ impl AppStore {
             .unwrap_or("本地视频")
             .to_string();
         let file_url = path.display().to_string();
+        let cur_repo_gen = self.repo_gen.get_untracked();
         let store = *self;
         let rt = self.rt();
         let req_exit_gen = rt.current_vod_exit_gen();
+        let play_seq = self.play_req_seq.get_untracked().wrapping_add(1);
+        self.play_req_seq.set(play_seq);
+        let guard = self.begin_switch(SwitchKind::CrossStream { play_seq });
+        self.cancel_stale_jar_qr_requests();
+        self.loading.set(false);
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             tokio_rt().spawn(async move {
                 let stream = PlayableStream {
@@ -10617,6 +13482,15 @@ impl AppStore {
                     return;
                 }
                 let had_live = ctrl.current_stream().is_some_and(|s| s.is_live);
+                let saved = rt.resume_history("local_file", &file_url).await;
+                let (resume_ms, duration_ms) = saved.as_ref().map_or((0, 0), |h| {
+                    let duration = h.duration_ms.max(0) as u64;
+                    let position = h.position_ms.max(0) as u64;
+                    let finished = duration > 0 && position.saturating_add(3000) >= duration;
+                    (if finished { 0 } else { position }, duration)
+                });
+                let (intro_skip_ms, outro_skip_ms) =
+                    load_skip_markers(&rt.storage, "local_file", &file_url, saved.as_ref()).await;
                 let res = {
                     let _h_commit = rt.history_commit_lock.lock().await;
                     let ver_before = rt
@@ -10624,8 +13498,16 @@ impl AppStore {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .current_ver();
+                    if rt.play_seq.load(std::sync::atomic::Ordering::Acquire) != play_seq
+                        || rt.current_vod_exit_gen() != req_exit_gen
+                    {
+                        return;
+                    }
+                    if !rt.admit_play(play_seq) {
+                        return;
+                    }
                     let lres = ctrl
-                        .load_vod(
+                        .load_vod_with_pause(
                             PlaybackSession {
                                 site_key: "local_file".into(),
                                 vod_id: file_url.clone(),
@@ -10634,12 +13516,13 @@ impl AppStore {
                                 play_flag: "本地文件".into(),
                                 episode_index: 0,
                                 episode_name: title.clone(),
-                                intro_skip_ms: 0,
-                                outro_skip_ms: 0,
+                                intro_skip_ms,
+                                outro_skip_ms,
                             },
                             stream,
-                            0,
-                            0,
+                            resume_ms,
+                            duration_ms,
+                            true,
                         )
                         .await
                         .map_err(|e| e.to_string());
@@ -10653,7 +13536,7 @@ impl AppStore {
                 // R6-01 + R10-HIG-05 Dekker SeqCst fence: Commit stream claim FIRST, then check
                 // `vod_exit_gen` under `rt.player.lock()` and pause immediately if exit raced!
                 if res.is_ok() || (had_live && ctrl.current_stream().is_some_and(|s| !s.is_live)) {
-                    rt.commit_vod_stream_claim();
+                    rt.commit_vod_in_repo(&ctrl, cur_repo_gen, false);
                 }
                 if res.is_ok() && rt.current_vod_exit_gen() != req_exit_gen {
                     let _h_commit = rt.history_commit_lock.lock().await;
@@ -10670,13 +13553,42 @@ impl AppStore {
                     );
                     return;
                 }
+                if res.is_ok() {
+                    rt.start_committed_vod(&mut ctrl, req_exit_gen, cur_repo_gen, Some(play_seq));
+                }
                 let state = ctrl.state();
-                let _ = tx.send((res, state, title, file_url));
+                let _ = tx.send((
+                    res,
+                    state,
+                    title,
+                    file_url,
+                    intro_skip_ms,
+                    outro_skip_ms,
+                    rt.current_stream_gen(),
+                    ctrl.position_ms(),
+                    ctrl.duration_ms(),
+                ));
             });
 
             match rx.await {
-                Ok((Ok(()), state, title, file_url)) => {
-                    if store.rt().current_vod_exit_gen() != req_exit_gen {
+                Ok((
+                    Ok(()),
+                    state,
+                    title,
+                    file_url,
+                    intro_skip_ms,
+                    outro_skip_ms,
+                    generation,
+                    start,
+                    duration,
+                )) => {
+                    if store.repo_gen.get_untracked() != cur_repo_gen {
+                        store.pause_retired_repo_output();
+                        return;
+                    }
+                    if store.rt().current_vod_exit_gen() != req_exit_gen
+                        || !store.publish_vod_identity(generation, "local_file", &file_url)
+                    {
                         return;
                     }
                     store.active_vod_play_target.set(None);
@@ -10692,15 +13604,21 @@ impl AppStore {
                     store.active_episode_index.set(0);
                     store.detail_resume_hint.set(None);
                     store.detail_history_snapshot.set(None);
-                    store.player_position_ms.set(0);
-                    store.player_duration_ms.set(0);
+                    if _switch.edit_ver == store.skip_marker_edit_ver.get_untracked() {
+                        store.player_intro_skip_ms.set(intro_skip_ms);
+                        store.player_outro_skip_ms.set(outro_skip_ms);
+                    }
+                    store.player_intro_skip_applied.set(start >= intro_skip_ms);
+                    store.player_outro_skip_applied.set(false);
+                    store.player_position_ms.set(start);
+                    store.player_duration_ms.set(duration);
                     store.player_title.set(title);
                     store.player_subtitle.set("本地文件播放".to_string());
                     store.player_is_live.set(false);
                     store.prepare_for_new_stream(
                         &file_url,
                         &file_url,
-                        0,
+                        start,
                         matches!(state, PlayerState::Paused),
                     );
                     store.player_stream_url.set(file_url.clone());
@@ -10712,11 +13630,15 @@ impl AppStore {
                     store.player_compat_remux.set(false);
                     store.player_fallback_attempted.set(false);
                     store.player_state.set(state);
+                    _switch.published();
                     // Navigate BEFORE clearing player_mini_mode so persistent_desktop_vod_host NEVER unmounts!
                     store.navigate(Route::Player);
                     store.player_mini_mode.set(false);
                 }
-                Ok((Err(err), _, title, _)) => {
+                Ok((Err(err), _, title, ..)) => {
+                    if store.play_req_seq.get_untracked() != play_seq {
+                        return;
+                    }
                     store.log_error("player", &format!("打开本地视频「{title}」失败: {err}"));
                 }
                 Err(_) => {}
@@ -11180,7 +14102,9 @@ impl AppStore {
         let rt = self.rt();
         let live_seq = rt.begin_live_request();
         self.live_req_seq.set(live_seq);
+        let guard = self.begin_live_switch();
         self.spawn_app(async move {
+            let _switch = guard;
             let (tx, rx) = oneshot::channel();
             let live_headers = ch.headers.clone();
             let live_headers_bg = live_headers.clone();
@@ -11206,23 +14130,26 @@ impl AppStore {
                 };
                 rt.drain_playback_queue().await;
                 let mut ctrl = rt.player.lock().await;
-                let Some((claimed_gen, prev_was_live)) =
-                    rt.try_claim_live_load(cur_repo_gen, live_seq)
-                else {
+                let Some((res, claimed_gen)) = rt.commit_live_load(cur_repo_gen, live_seq, || {
+                    ctrl.load_live_with_pause(backend_stream, rt.start_paused())
+                        .map_err(|e| e.to_string())
+                }) else {
                     return;
                 };
-                let res = ctrl.load_live(backend_stream).map_err(|e| e.to_string());
-                if res.is_err() {
-                    let retained_live = ctrl.current_stream().is_some_and(|s| s.is_live);
-                    rt.reconcile_failed_live_load(claimed_gen, prev_was_live, retained_live);
-                }
                 let state = ctrl.state();
                 drop(ctrl);
-                let _ = tx.send((res, state, next_url, proxied_url));
+                let _ = tx.send((res, state, next_url, proxied_url, claimed_gen));
             });
-            if let Ok((res, state, url, proxied_url)) = rx.await {
+            if let Ok((res, state, url, proxied_url, claimed_gen)) = rx.await {
+                #[cfg(test)]
+                store.await_test_publication().await;
+                if claimed_gen != store.rt().current_stream_gen()
+                    || (res.is_ok() && !store.rt().is_live_stream_active(claimed_gen))
+                {
+                    return;
+                }
                 if store.repo_gen.get_untracked() != cur_repo_gen
-                    || store.live_req_seq.get_untracked() != live_seq
+                    || (res.is_err() && store.live_req_seq.get_untracked() != live_seq)
                 {
                     return;
                 }
@@ -11234,7 +14161,12 @@ impl AppStore {
                         store.active_vod_play_target.set(None);
                         store.player_pending_renewal_notice.set(None);
                         store.player_ticket_refresh_in_flight.set(false);
+                        store.player_ui_series_key.set(None);
+                        store.player_ui_stream_gen.set(claimed_gen);
                         store.player_is_live.set(true);
+                        store.player_position_ms.set(0);
+                        store.player_duration_ms.set(0);
+                        store.player_error_message.set(None);
                         store.player_title.set(ch.name.clone());
                         store.player_subtitle.set(format!("直播 · {}", ch.group));
                         store.tv_live_line_index.set(next_idx);
@@ -11253,6 +14185,7 @@ impl AppStore {
                         store.player_compat_remux.set(false);
                         store.player_fallback_attempted.set(false);
                         store.player_state.set(state);
+                        _switch.published();
                         store.player_notice.set(format!(
                             "{} · 已切换至线路 {}/{}",
                             ch.name,
@@ -11292,6 +14225,9 @@ impl AppStore {
             }
             let next = active.episode_index as isize + delta;
             if next < 0 || next >= active.source_episodes.len() as isize {
+                if from_natural_end {
+                    return false;
+                }
                 self.show_toast(if delta < 0 {
                     "已经是第一集"
                 } else {
@@ -11300,22 +14236,16 @@ impl AppStore {
                 return false;
             }
             let next_idx = next as usize;
-            let next_ep = active.source_episodes[next_idx].clone();
-            let stay_in_mini = self.player_mini_mode.get_untracked()
-                && self.route.get_untracked() != Route::Player;
-            self.play_episode_from_session(
-                active.detail_snapshot,
-                active.site,
-                active.play_flag,
-                next_idx,
-                next_ep,
-                !stay_in_mini,
-            );
-            return true;
+            let started =
+                self.play_active_vod_episode(active.stream_gen, active.play_flag, next_idx);
+            if started && from_natural_end {
+                self.pending_auto_next.set(Some(self.pending_episode()));
+            }
+            return started;
         }
         // R10-HIG-02: On natural playback end with no active VOD target (e.g. local file), stay Ended
         // instead of guessing an unrelated `current_detail` film!
-        if from_natural_end {
+        if from_natural_end || self.route.get_untracked() == Route::Player {
             return false;
         }
         let active_flag = self.selected_play_flag.get_untracked();
@@ -14969,6 +17899,410 @@ mod playback_continuity_tests {
 }
 
 #[cfg(test)]
+mod playback_regressions;
+
+#[cfg(test)]
+mod playback_preference_tests {
+    use super::*;
+
+    use nsh_core::MountItem;
+    use nsh_engine::{App as EngineApp, EngineConfig, Root};
+
+    pub(super) fn fixture(id: &str) -> (PlaybackSession, PlayableStream) {
+        (
+            PlaybackSession {
+                site_key: "site".into(),
+                vod_id: id.into(),
+                title: id.into(),
+                poster: None,
+                play_flag: "hd".into(),
+                episode_index: 0,
+                episode_name: "1".into(),
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+            },
+            PlayableStream {
+                url: format!("https://media.invalid/{id}.mp4"),
+                headers: HashMap::new(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: false,
+            },
+        )
+    }
+
+    pub(super) fn check_harness(config: EngineConfig) {
+        let (_engine, batches) = nsh_testing::start(config).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            let Ok(batch) =
+                batches.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            else {
+                break;
+            };
+            if batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text {text, ..} if text.text == "verified"))
+            {
+                return;
+            }
+        }
+        panic!("harness did not confirm the expected playback state");
+    }
+
+    #[component]
+    fn StreamRaceHarness() -> impl IntoElement {
+        let store = AppStore::new();
+        let rt = store.rt();
+        tokio_rt().block_on(async {
+            let (a, source) = fixture("a");
+            store.player_stream_url.set(source.url.clone());
+            store.player_state.set(PlayerState::Playing);
+            rt.player
+                .lock()
+                .await
+                .load_vod(a, source, 0, 123_000)
+                .await
+                .unwrap();
+            let old = rt.commit_vod_stream_claim();
+            assert!(store.publish_vod_identity(old, "site", "a"));
+            let switch = store.begin_stream_switch();
+            let (b, next) = fixture("b");
+            let mut ctrl = rt.player.lock().await;
+            ctrl.load_vod(b, next, 4_000, 45_000).await.unwrap();
+            let new = rt.commit_vod_stream_claim();
+            let initial_output = (ctrl.rate(), ctrl.volume(), ctrl.is_muted());
+            drop(ctrl);
+            // Hold publication until the FIFO has processed stale commands. This is the
+            // same window as a slow list_history after the controller already loaded B.
+            store.on_native_video_progress(55.0, 123.0);
+            store.on_native_video_load(123.0);
+            store.on_native_video_buffer(true);
+            store.on_native_video_end();
+            store.on_native_video_error("retired");
+            store.seek_to_ms(42_000);
+            store.toggle_play_pause();
+            drop(switch);
+            assert!(store.displayed_stream_gen().is_none());
+            store.seek_relative(20_000);
+            store.toggle_play_pause();
+            store.set_playback_rate(1.5);
+            store.adjust_volume(-20);
+            store.toggle_mute();
+            store.add_external_subtitle_url("https://example.org/retired.srt".into());
+            assert!(store.player_subtitles.with_untracked(Vec::is_empty));
+            assert_eq!(store.player_state.get_untracked(), PlayerState::Playing);
+            assert_eq!(store.player_position_ms.get_untracked(), 0);
+            for generation in [old, new] {
+                let series = Some(("site".to_string(), "a".to_string()));
+                rt.playback_cmd_tx
+                    .send(PlaybackCommand::ProgressTick {
+                        series: series.clone(),
+                        stream_gen: generation,
+                        update: ProgressUpdate::Tick(55_000, 123_000),
+                    })
+                    .unwrap();
+                rt.playback_cmd_tx
+                    .send(PlaybackCommand::Seek {
+                        series: series.clone(),
+                        stream_gen: generation,
+                        target_ms: 42_000,
+                        op_seq: 1,
+                        history_limit: 1,
+                        reply: oneshot::channel().0,
+                    })
+                    .unwrap();
+                rt.playback_cmd_tx
+                    .send(PlaybackCommand::SetPaused {
+                        replay: false,
+                        series,
+                        stream_gen: generation,
+                        paused: true,
+                        op_seq: 2,
+                        history_limit: 1,
+                        reply: oneshot::channel().0,
+                    })
+                    .unwrap();
+            }
+            rt.drain_playback_queue().await;
+            let ctrl = rt.player.lock().await;
+            assert_eq!(ctrl.state(), PlayerState::Playing);
+            assert_eq!((ctrl.position_ms(), ctrl.duration_ms()), (4_000, 45_000));
+            assert_eq!(
+                (ctrl.rate(), ctrl.volume(), ctrl.is_muted()),
+                initial_output
+            );
+            drop(ctrl);
+            let saved = rt.storage.get_history("site", "b").await.unwrap().unwrap();
+            assert_eq!((saved.position_ms, saved.duration_ms), (4_000, 45_000));
+            assert!(store.publish_vod_identity(new, "site", "b"));
+            assert_eq!(store.displayed_stream_gen(), Some(new));
+        });
+        text("verified")
+    }
+
+    #[test]
+    fn committed_b_rejects_retired_a_progress_seek_pause_before_publication() {
+        check_harness(EngineConfig::new(EngineApp::Rust(Root::of::<
+            StreamRaceHarness,
+        >())));
+    }
+
+    #[component]
+    fn LiveClockHarness() -> impl IntoElement {
+        let store = AppStore::new();
+        let rt = store.rt();
+        store.live_epg_is_demo.set(true);
+        let demo = Some("http://127.0.0.1:8181/config.json");
+        let api = "http://127.0.0.1:8181/cms/json";
+        let (mut episode, stream) = fixture("short");
+        episode.intro_skip_ms = 90_000;
+        let duration = demo_vod_duration(demo, api, &stream.url);
+        assert_eq!(duration, 0);
+        assert_eq!(
+            demo_vod_duration(demo, api, "https://cdn.example.com/santi/01.m3u8"),
+            2_700_000
+        );
+        assert_eq!(
+            demo_vod_duration(None, api, "https://cdn.example.com/santi/01.m3u8"),
+            0
+        );
+        tokio_rt().block_on(async {
+            rt.player
+                .lock()
+                .await
+                .load_vod(episode, stream, 0, duration)
+                .await
+                .unwrap();
+            let gen_a = rt.commit_vod_stream_claim();
+            store.publish_vod_identity(gen_a, "site", "short");
+            store.player_intro_skip_ms.set(90_000);
+            store.on_native_video_load(45.0);
+            assert_eq!(store.player_position_ms.get_untracked(), 0);
+            assert!(store.player_intro_skip_applied.get_untracked());
+            let saved = rt
+                .storage
+                .get_history("site", "short")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((saved.position_ms, saved.duration_ms), (0, 0));
+            for channel in ["one", "two"] {
+                let mut ctrl = rt.player.lock().await;
+                let request = rt.begin_live_request();
+                let (generation, _) = rt.try_claim_live_load(0, request).unwrap();
+                ctrl.load_live(fixture(channel).1).unwrap();
+                drop(ctrl);
+                store.player_is_live.set(true);
+                store.player_ui_series_key.set(None);
+                store.player_ui_stream_gen.set(generation);
+                assert_eq!(store.displayed_stream_gen(), Some(generation));
+                for state in [
+                    PlayerState::Buffering,
+                    PlayerState::Playing,
+                    PlayerState::Error("offline".into()),
+                ] {
+                    let mut ctrl = rt.player.lock().await;
+                    let DesktopPlayerBackend::Headless(backend) = ctrl.backend_mut() else {
+                        panic!()
+                    };
+                    backend.state = state.clone();
+                    drop(ctrl);
+                    let (reply, rx) = oneshot::channel();
+                    rt.playback_cmd_tx
+                        .send(PlaybackCommand::PollMpvClock {
+                            stream_gen: generation,
+                            status_only: false,
+                            reply,
+                        })
+                        .unwrap();
+                    let (_, _, actual, _) = rx.await.unwrap();
+                    store.apply_live_clock_state(actual);
+                    assert_eq!(store.player_state.get_untracked(), state);
+                }
+            }
+            assert_eq!(rt.storage.list_history(10, 0).await.unwrap().len(), 1);
+        });
+        text("verified")
+    }
+
+    #[test]
+    fn loopback_epg_does_not_extend_short_vod_and_live_channel_clocks_are_isolated() {
+        check_harness(EngineConfig::new(EngineApp::Rust(Root::of::<
+            LiveClockHarness,
+        >())));
+    }
+
+    #[component]
+    fn SubtitleRenewalHarness() -> impl IntoElement {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let store = AppStore::new();
+        let rt = store.rt();
+        let (session, source) = fixture("slow");
+        tokio_rt().block_on(async {
+            rt.player
+                .lock()
+                .await
+                .load_vod(session, source, 0, 30_000)
+                .await
+                .unwrap();
+        });
+        store.publish_vod_identity(rt.commit_vod_stream_claim(), "site", "slow");
+        let listener = tokio_rt()
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!(
+            "http://{}/test.srt?sig=kept",
+            listener.local_addr().unwrap()
+        );
+        let (first, ready) = oneshot::channel();
+        tokio_rt().spawn(async move {
+            let mut first = Some(first);
+            for i in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains("/test.srt?sig=kept"));
+                if i == 0 {
+                    first.take().unwrap().send(()).unwrap();
+                    tokio_rt().spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        drop(socket);
+                    });
+                } else {
+                    let body = "1\n00:00:01,000 --> 00:00:02,000\nrenewed\n";
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                }
+            }
+        });
+        store.add_external_subtitle_url(url.clone());
+        let selection = store.subtitle_selection_seq.get_untracked();
+        store.add_external_subtitle_url("file:///invalid".into());
+        assert_eq!(store.subtitle_selection_seq.get_untracked(), selection);
+        store.spawn_app(async move {
+            ready.await.unwrap();
+            let (done, response) = oneshot::channel();
+            tokio_rt().spawn(async move {
+                let mut ctrl = rt.player.lock().await;
+                ctrl.reload_vod(fixture("renewed").1, 0, 30_000)
+                    .await
+                    .unwrap();
+                done.send(rt.commit_vod_stream_claim()).unwrap();
+            });
+            store.publish_vod_identity(response.await.unwrap(), "site", "slow");
+            assert!(
+                store
+                    .strict_subtitle_urls
+                    .with_untracked(|urls| urls.contains(&url))
+            );
+            store.retry_pending_subtitle_after_renewal();
+            assert!(store.subtitle_selection_seq.get_untracked() > selection);
+        });
+        text(move || {
+            if store.player_subtitle_cues.with(|cues| !cues.is_empty()) {
+                "verified"
+            } else {
+                "loading"
+            }
+        })
+    }
+
+    #[test]
+    fn slow_subtitle_invalid_input_and_ticket_renewal_retain_signed_selection() {
+        check_harness(EngineConfig::new(EngineApp::Rust(Root::of::<
+            SubtitleRenewalHarness,
+        >())));
+    }
+
+    #[test]
+    fn background_pause_is_opt_in_for_resume_and_respects_native_controls() {
+        for user_paused in [false, true] {
+            for audio in [false, true] {
+                for native in [false, true] {
+                    assert_eq!(
+                        should_pause_ios_playback(user_paused, audio, native),
+                        !user_paused && !audio && !native
+                    );
+                }
+            }
+        }
+        for raw in [None, Some("junk"), Some("false"), Some("0")] {
+            assert!(!parse_bool_kv(raw, false));
+        }
+        assert!(parse_bool_kv(Some("1"), false));
+    }
+
+    #[test]
+    fn subtitle_links_require_http_and_hide_query_strings_in_track_names() {
+        for invalid in [
+            "",
+            "https://",
+            "file:///subtitle.srt",
+            "http:missing",
+            "ftp://a/b",
+            "https://bad host/file",
+        ] {
+            assert!(external_subtitle_track(invalid).is_none(), "{invalid}");
+        }
+        let track =
+            external_subtitle_track(" https://s.example/中文.srt?redirect=/other#key ").unwrap();
+        assert_eq!(track.name, "中文.srt");
+        assert!(track.url.contains("?redirect=/other"));
+        assert_eq!(
+            external_subtitle_track("HTTP://s.example/").unwrap().name,
+            "网络字幕"
+        );
+    }
+
+    #[test]
+    fn sqlite_series_markers_and_background_preference_round_trip() {
+        tokio_rt().block_on(async {
+            let storage = Storage::open_in_memory().unwrap();
+            let key = series_skip_marker_key("site", "vod");
+            assert_eq!(key, "skip_markers::site::vod");
+            assert_eq!(parse_skip_markers(Some("bad\n-1")), (0, 0));
+            storage
+                .set_kv(KV_PLAYER_BACKGROUND_PLAYBACK, "true")
+                .await
+                .unwrap();
+            assert!(parse_bool_kv(
+                storage
+                    .get_kv(KV_PLAYER_BACKGROUND_PLAYBACK)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                false
+            ));
+            storage
+                .set_kv(&key, encode_skip_markers(12_345, 6_789))
+                .await
+                .unwrap();
+            assert_eq!(
+                load_skip_markers(&storage, "site", "vod", None).await,
+                (12_345, 6_789)
+            );
+            assert_eq!(
+                load_skip_markers(&storage, "other", "vod", None).await,
+                (0, 0)
+            );
+            assert_eq!(
+                load_skip_markers(&storage, "site", "another", None).await,
+                (0, 0)
+            );
+            storage
+                .set_kv(&key, encode_skip_markers(0, 0))
+                .await
+                .unwrap();
+            assert_eq!(
+                load_skip_markers(&storage, "site", "vod", None).await,
+                (0, 0)
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod update_state_tests {
     use super::*;
 
@@ -15284,9 +18618,10 @@ mod update_state_tests {
             channel_lookup: std::sync::Mutex::default(),
                 player,
                 playback_cmd_tx: tx,
-                playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+                transport_op_seq: std::sync::atomic::AtomicU64::new(0),
+            seek_op_seq: std::sync::atomic::AtomicU64::new(0),
                 latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
-                latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+                latest_intent_paused: Arc::default(),
                 latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
                 latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
                 vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
@@ -15307,6 +18642,12 @@ mod update_state_tests {
                 storage_open_warning: None,
                 repo_gen: std::sync::atomic::AtomicU64::new(1),
                 play_seq: std::sync::atomic::AtomicU64::new(0),
+            active_switches: std::sync::Mutex::default(),
+            output_suspended: Arc::default(),
+            #[cfg(test)]
+            resolve_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
                 live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
                 live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
             catalog_cancel: std::sync::Mutex::default(),
@@ -15330,6 +18671,9 @@ mod update_state_tests {
                 danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
                 unsaved_histories: Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default())),
+                native_control_probe: default_native_control_probe(),
+            physical_pause_epoch: std::sync::atomic::AtomicU64::new(0),
+            native_force_pause: default_native_force_pause(),
             });
 
             // Case A: Exit arrives at a barrier BEFORE worker enters try_claim_live_load -> worker aborts cleanly!
@@ -15399,21 +18743,14 @@ mod update_state_tests {
                 let seq_b_fail = runtime.begin_live_request();
                 let failed_gen = {
                     let mut ctrl = runtime.player.lock().await;
-                    let (gb, prev_was_live) = runtime
-                        .try_claim_live_load(1, seq_b_fail)
-                        .expect("claim live B");
-                    assert!(prev_was_live);
-                    let err = ctrl.load_live(PlayableStream {
-                        url: "".into(),
-                        headers: HashMap::new(),
-                        subtitles: Vec::new(),
-                        danmaku: Vec::new(),
-                        is_live: true,
-                    });
+                    let before = runtime.current_stream_gen();
+                    let (err, gb) = runtime.commit_live_load(1, seq_b_fail, || ctrl.load_live(PlayableStream {
+                        url: "".into(), headers: HashMap::new(), subtitles: Vec::new(),
+                        danmaku: Vec::new(), is_live: true,
+                    }).map_err(|e|e.to_string())).unwrap();
                     assert!(err.is_err());
-                    let retained = ctrl.current_stream().is_some_and(|s| s.is_live);
-                    assert!(retained);
-                    runtime.reconcile_failed_live_load(gb, prev_was_live, retained);
+                    assert!(ctrl.current_stream().is_some_and(|s| s.is_live));
+                    assert_eq!(before, gb);
                     gb
                 };
                 let (_next_after_fail, teardown_after_fail) =
@@ -15881,9 +19218,10 @@ mod update_state_tests {
             channel_lookup: std::sync::Mutex::default(),
                 player,
                 playback_cmd_tx: tx,
-                playback_op_seq: std::sync::atomic::AtomicU64::new(0),
+                transport_op_seq: std::sync::atomic::AtomicU64::new(0),
+            seek_op_seq: std::sync::atomic::AtomicU64::new(0),
                 latest_intent_pause_seq: std::sync::atomic::AtomicU64::new(0),
-                latest_intent_paused: std::sync::atomic::AtomicBool::new(false),
+                latest_intent_paused: Arc::default(),
                 latest_intent_seek_seq: std::sync::atomic::AtomicU64::new(0),
                 latest_intent_pos_ms: std::sync::atomic::AtomicU64::new(0),
                 vod_exit_gen: std::sync::atomic::AtomicU64::new(0),
@@ -15904,6 +19242,12 @@ mod update_state_tests {
                 storage_open_warning: None,
                 repo_gen: std::sync::atomic::AtomicU64::new(1),
                 play_seq: std::sync::atomic::AtomicU64::new(0),
+            active_switches: std::sync::Mutex::default(),
+            output_suspended: Arc::default(),
+            #[cfg(test)]
+            resolve_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            publication_gate: std::sync::Mutex::new(None),
                 live_lifecycle: std::sync::Mutex::new(LiveLifecycleState::default()),
                 live_catalog_seq: std::sync::atomic::AtomicU64::new(0),
             catalog_cancel: std::sync::Mutex::default(),
@@ -15926,6 +19270,9 @@ mod update_state_tests {
                 kv_save_seqs: std::sync::Mutex::new(HashMap::new()),
                 danmaku_interp_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_jar_qr_polls: std::sync::Mutex::new(Vec::new()),
+                native_control_probe: default_native_control_probe(),
+            physical_pause_epoch: std::sync::atomic::AtomicU64::new(0),
+            native_force_pause: default_native_force_pause(),
                 unsaved_histories: Arc::new(std::sync::Mutex::new(UnsavedHistoryStore::default())),
             });
 
@@ -17022,6 +20369,72 @@ mod update_state_tests {
             let after_retry = ro_storage.list_history(10, 0).await.unwrap();
             assert_eq!(after_retry[0].position_ms, 555_000);
             let _ = std::fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn readonly_sqlite_replay_runs_and_queues_zero_position() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!(
+                "r4_readonly_replay_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let storage = Storage::open(tmp.join("test.db")).unwrap();
+            let mut ctrl = PlayerController::new(
+                DesktopPlayerBackend::headless_controller(),
+                Some(storage.clone()),
+            );
+            let unsaved = std::sync::Mutex::new(UnsavedHistoryStore::default());
+
+            let ep1_session = PlaybackSession {
+                site_key: "demo".to_string(),
+                vod_id: "series_x".to_string(),
+                title: "系列剧X".to_string(),
+                poster: None,
+                play_flag: "HD".to_string(),
+                episode_index: 0,
+                episode_name: "第1集".to_string(),
+                intro_skip_ms: 0,
+                outro_skip_ms: 0,
+            };
+            let stream1 = PlayableStream {
+                url: "https://example.com/x1.m3u8".to_string(),
+                headers: HashMap::new(),
+                subtitles: Vec::new(),
+                danmaku: Vec::new(),
+                is_live: false,
+            };
+            let ver0 = unsaved.lock().unwrap().current_ver();
+            ctrl.load_vod(ep1_session, stream1, 0, 2_400_000)
+                .await
+                .unwrap();
+            let (ok0, err0) =
+                reconcile_controller_flush(&unsaved, ver0, ctrl.take_last_flush_outcome());
+            assert!(ok0 && err0.is_none());
+
+            ctrl.seek(2_400_000).await.unwrap();
+            let DesktopPlayerBackend::Headless(decoder) = ctrl.backend_mut() else {
+                panic!()
+            };
+            decoder.state = PlayerState::Ended;
+            storage.set_query_only_for_test(true).await.unwrap();
+            let version = unsaved.lock().unwrap().current_ver();
+            let (played, saved) = ctrl.replay_from_start_split().await;
+            assert!(played.is_ok() && saved.is_err());
+            assert_eq!(ctrl.state(), PlayerState::Playing);
+            assert_eq!(ctrl.position_ms(), 0);
+            let (_, err) =
+                reconcile_controller_flush(&unsaved, version, ctrl.take_last_flush_outcome());
+            assert!(err.is_some());
+            let drafts = unsaved.lock().unwrap().snapshot_sorted();
+            assert_eq!(drafts.len(), 1);
+            assert_eq!(drafts[0].record.position_ms, 0);
         });
     }
 

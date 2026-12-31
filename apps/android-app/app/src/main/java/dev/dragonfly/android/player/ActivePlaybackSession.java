@@ -72,6 +72,80 @@ public final class ActivePlaybackSession {
     private boolean userDisabledSubtitles = false;
     private long subtitleOffsetMs = 0L;
     private boolean prepared = false;
+    private boolean backgroundPlaybackAllowed = false;
+    private boolean pipActive = false;
+    // A window survives decoder replacement, including intervals with no ExoPlayer.
+    private String pipWindowOwner = "", pipSiteKey = "", pipVodId = "";
+    private int pipLineIndex, pipEpisodeIndex, pipEngine;
+    private boolean pipIsLive;
+    private long pipWindowGen;
+
+    public static final class PipClosedSnapshot {
+        public final long windowGen, positionMs, durationMs;
+        public final String siteKey, vodId, playFlag;
+        public final int lineIndex, episodeIndex;
+        public final boolean isLive;
+
+        public PipClosedSnapshot(long generation, String site, String vod, String flag,
+                                 int line, int episode, long position, long duration, boolean live) {
+            windowGen = generation;
+            siteKey = site;
+            vodId = vod;
+            playFlag = flag;
+            lineIndex = line;
+            episodeIndex = episode;
+            positionMs = position;
+            durationMs = duration;
+            isLive = live;
+        }
+
+        public boolean matches(String site, String vod) {
+            return !isLive && siteKey.equals(site) && vodId.equals(vod);
+        }
+    }
+
+    private PipClosedSnapshot lastClosed;
+    public interface PipStateListener {
+        default void onPipOpened(long generation, String site, String vod) {}
+        void onPipClosed(long generation, PipClosedSnapshot snapshot);
+    }
+
+    public PipClosedSnapshot consumeClosedSnapshot(String site, String vod, long expectedWindow) {
+        if (lastClosed == null || expectedWindow <= 0 || lastClosed.windowGen != expectedWindow
+                || !lastClosed.matches(site, vod)) return null;
+        PipClosedSnapshot snapshot = lastClosed;
+        lastClosed = null;
+        return snapshot;
+    }
+
+    /**
+     * Invalidates a delayed PiP-close snapshot when a new ordinary fullscreen session starts.
+     * This prevents a stale window from being consumed after the user explicitly selected a
+     * different episode or opened the same title through a fresh playback session.
+     */
+    public void discardClosedSnapshot() {
+        lastClosed = null;
+    }
+
+    public void clearPipActiveWithSnapshot(String owner, PipClosedSnapshot snapshot) {
+        if (!isOwnedByActivePip(owner)) return;
+        lastClosed = snapshot != null && snapshot.windowGen == pipWindowGen && !pipIsLive
+                && snapshot.matches(pipSiteKey, pipVodId) ? snapshot : null;
+        pipActive = false;
+        pipWindowOwner = pipSiteKey = pipVodId = "";
+        pipLineIndex = pipEpisodeIndex = pipEngine = 0;
+        pipIsLive = false;
+        long closed = ++pipWindowGen;
+        PipClosedSnapshot event = lastClosed;
+        for (PipStateListener listener : new ArrayList<>(pipListeners)) {
+            if (listener != null) listener.onPipClosed(closed, event);
+        }
+    }
+    private final java.util.Set<PipStateListener> pipListeners =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    public void addPipListener(PipStateListener listener) { pipListeners.add(listener); }
+    public void removePipListener(PipStateListener listener) { pipListeners.remove(listener); }
 
     private int handoffDirection = HANDOFF_NONE;
     private String handoffFromOwner = "";
@@ -156,7 +230,7 @@ public final class ActivePlaybackSession {
      * Cleanly notifies and detaches any prior owner (e.g. a background PiP Activity) BEFORE
      * releasing the prior {@link ExoPlayer} so no Activity ever retains a released player reference.
      */
-    public void register(
+    public boolean register(
             String owner,
             @Nullable OwnerDetachCallback detachCallback,
             ExoPlayer newPlayer,
@@ -173,6 +247,7 @@ public final class ActivePlaybackSession {
             @Nullable List<Models.SubtitleItem> subtitles,
             int activeExternalSubIdx,
             boolean userDisabledSubtitles) {
+        if (pipActive && !isOwnedByActivePip(owner)) return false;
         cancelHandoffWatchdog();
         if (this.player != null && this.player != newPlayer) {
             if (!Objects.equals(this.ownerToken, owner)) {
@@ -203,6 +278,12 @@ public final class ActivePlaybackSession {
         this.prepared = newPlayer != null && newPlayer.getPlaybackState() == Player.STATE_READY;
         this.handoffDirection = HANDOFF_NONE;
         this.handoffFromOwner = "";
+        backgroundPlaybackAllowed = false;
+        if (isOwnedByActivePip(owner)) {
+            setPipActive(owner, true, siteKey, vodId, lineIndex, episodeIndex,
+                    ExoPlayerHolder.ENGINE_EXO, false);
+        }
+        return true;
     }
 
     /** Updates mutable metadata on the active session when owned by {@code owner}. */
@@ -352,7 +433,7 @@ public final class ActivePlaybackSession {
             int targetLineIdx,
             int targetEpIdx,
             int preferredDecoderMode) {
-        if (player == null) return null;
+        if (player == null || pipActive) return null;
         if (!canClaimPlayerTransition(
                 handoffDirection,
                 player.getPlaybackState(),
@@ -388,7 +469,7 @@ public final class ActivePlaybackSession {
             @Nullable OwnerDetachCallback detachCallback,
             String targetSiteKey,
             String targetVodId) {
-        if (player == null) return null;
+        if (player == null || pipActive) return null;
         if (!canClaimDetailTransition(
                 handoffDirection,
                 player.getPlaybackState(),
@@ -414,6 +495,10 @@ public final class ActivePlaybackSession {
      */
     public void onAppEnteredBackground() {
         if (player == null) return;
+        if (isOwnedByActivePip(ownerToken)) return;
+        if (backgroundPlaybackAllowed && handoffDirection == HANDOFF_NONE) {
+            return;
+        }
         if (handoffDirection == HANDOFF_TO_DETAIL) {
             releaseAllInternal(true);
             return;
@@ -445,6 +530,7 @@ public final class ActivePlaybackSession {
     /** Safely pauses if this owner still holds the player when going fully to background (`onStop`). */
     public void pauseIfStillOwnedOnStop(String owner) {
         if (!isOwnedBy(owner) || player == null) return;
+        if (backgroundPlaybackAllowed || isOwnedByActivePip(owner)) return;
         if (handoffDirection != HANDOFF_NONE) {
             handoffDirection = HANDOFF_NONE;
             handoffFromOwner = "";
@@ -455,6 +541,63 @@ public final class ActivePlaybackSession {
         } catch (Throwable ignored) {
         }
     }
+
+    /** Enables the explicit user-selected background playback mode for the active owner. */
+    public void setBackgroundPlaybackAllowed(String owner, boolean allowed) {
+        if (isOwnedBy(owner)) {
+            backgroundPlaybackAllowed = allowed;
+        }
+    }
+
+    public boolean isBackgroundPlaybackAllowed() {
+        return backgroundPlaybackAllowed;
+    }
+
+    public void setPipActive(String owner, boolean active) {
+        setPipActive(owner, active, siteKey, vodId, lineIndex, episodeIndex,
+                ExoPlayerHolder.ENGINE_EXO, false);
+    }
+
+    public void setPipActive(String owner, boolean active, String site, String vod,
+                             int line, int episode, int engine, boolean live) {
+        if (owner == null || owner.isEmpty()) return;
+        if (!active) {
+            clearPipActiveWithSnapshot(owner, null);
+            return;
+        }
+        boolean opened = !isOwnedByActivePip(owner);
+        if (opened) {
+            ++pipWindowGen;
+            lastClosed = null;
+        }
+        pipActive = true;
+        pipWindowOwner = owner;
+        pipSiteKey = site != null ? site : "";
+        pipVodId = vod != null ? vod : "";
+        pipLineIndex = line;
+        pipEpisodeIndex = episode;
+        pipEngine = engine;
+        pipIsLive = live;
+        if (opened && !live) {
+            for (PipStateListener listener : new ArrayList<>(pipListeners)) {
+                if (listener != null) listener.onPipOpened(pipWindowGen, pipSiteKey, pipVodId);
+            }
+        }
+        if (player != null && !isOwnedBy(owner)) releaseAllInternal(true);
+    }
+
+    public boolean isPipActive() { return pipActive; }
+    public boolean isOwnedByActivePip(String owner) {
+        return pipActive && pipWindowOwner.equals(owner);
+    }
+    public static boolean shouldDeferDetailPreview(boolean active) { return active; }
+    public long getPipWindowGen() { return pipWindowGen; }
+    public String getPipSiteKey() { return pipSiteKey; }
+    public String getPipVodId() { return pipVodId; }
+    public int getPipLineIndex() { return pipLineIndex; }
+    public int getPipEpisodeIndex() { return pipEpisodeIndex; }
+    public int getPipEngine() { return pipEngine; }
+    public boolean isLivePip() { return pipActive && pipIsLive; }
 
     private void notifyOwnerForceDetached() {
         OwnerDetachCallback cb = ownerDetachRef != null ? ownerDetachRef.get() : null;
@@ -504,6 +647,7 @@ public final class ActivePlaybackSession {
         userDisabledSubtitles = false;
         subtitleOffsetMs = 0L;
         prepared = false;
+        backgroundPlaybackAllowed = false;
     }
 
     // ---- Read-only accessors for claiming Activities ----

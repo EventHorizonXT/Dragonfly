@@ -1,5 +1,7 @@
 package dev.dragonfly.tv.legacy;
 
+import dev.dragonfly.tv.legacy.LegacyPlaybackPolicy.Key;
+import dev.dragonfly.tv.legacy.LegacyPlaybackPolicy.PlayerLifecycleState;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
@@ -49,6 +51,9 @@ import java.util.Map;
  *  - 0..9 numeric keys: Direct channel number jump
  */
 public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
+    public static final String EXTRA_INTRO_SKIP_MS = "intro_skip_ms";
+    public static final String EXTRA_OUTRO_SKIP_MS = "outro_skip_ms";
+    public static final String EXTRA_SUBTITLES_JSON = "subtitles_json";
     public static final String EXTRA_MODE = "mode"; // "vod" | "live"
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_URL = "url";
@@ -107,10 +112,94 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
     private JSONArray episodes = new JSONArray();
     private long lastSavedMs = 0;
     private boolean hasPreparedCurrent = false;
-    // HIG-42: Track explicit pause vs lifecycle backgrounding so returning resumes idempotently
-    private boolean userPaused = false;
-    private boolean resumePlaybackOnReturn = false;
-    private boolean playbackStarting = false;
+    private boolean skipOutroThisEpisode;
+    private final LegacyPlaybackPolicy policy = new LegacyPlaybackPolicy();
+    private AudioManager audio;
+    private boolean focusHeld, noisyRegistered, foreground, destroyed;
+    private int epResolveSeq, pendingEpisode = -1, subtitleReqSeq, selectedAudio = -1;
+    private int aspectMode, selectedExternal = -1, subtitleOffsetMs;
+    private int seekTarget = -1;
+    private float baseSpeed = 1f;
+    private boolean subtitlesOff;
+    private LegacySubtitleParser cues;
+    private JSONArray subtitles = new JSONArray();
+    private Runnable reconnect;
+    private final android.content.BroadcastReceiver noisy = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context c, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) && !destroyed && (!policy.terminal() || pendingEpisode >= 0)) {
+                handleKey(Key.PAUSE);
+            }
+        }
+    };
+    private final AudioManager.OnAudioFocusChangeListener focusListener = new AudioManager.OnAudioFocusChangeListener() {
+        @Override public void onAudioFocusChange(int change) {
+            if (destroyed || !focusHeld) return;
+            if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                boolean resume = policy.gain();
+                applyVolume();
+                if (resume && isLive && reconnect != null && policy.mayReconnect(foreground, surfaceReady)) {
+                    startPlayback();
+                } else if (resume) startOutput();
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                policy.audioDucked = true;
+                applyVolume();
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT || change == AudioManager.AUDIOFOCUS_LOSS) {
+                policy.interrupt(change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+                if (pendingEpisode >= 0 && policy.terminal() && change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                    policy.interruptedByAudio = !policy.userPaused;
+                }
+                pauseOutput();
+                if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                    cancelPendingReconnect();
+                    abandonFocus();
+                }
+            }
+        }
+    };
+
+    private void applyVolume() {
+        if (mediaPlayer == null) return;
+        float volume = policy.effectiveVolume();
+        try { mediaPlayer.setVolume(volume, volume); } catch (RuntimeException ignored) {}
+    }
+
+    private void abandonFocus() {
+        if (focusHeld) {
+            focusHeld = false;
+            try { audio.abandonAudioFocus(focusListener); } catch (RuntimeException ignored) {}
+        }
+        policy.interruptedByAudio = false;
+        policy.audioDucked = false;
+    }
+
+    private void startOutput() {
+        if (mediaPlayer == null || !policy.mayStart(foreground && !isFinishing(), surfaceReady)) return;
+        try {
+            if (!focusHeld) {
+                focusHeld = audio != null && audio.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            }
+            if (!focusHeld) {
+                policy.userPaused = true;
+                showToast("音频暂被占用，请稍后按确认键继续");
+                return;
+            }
+            applyVolume();
+            mediaPlayer.start();
+            applySpeed(false);
+            showOsd();
+        } catch (RuntimeException ex) {
+            failPlayback("无法开始播放，请按确认键重试");
+        }
+    }
+
+    private void pauseOutput() {
+        if (policy.state == PlayerLifecycleState.READY && mediaPlayer != null) {
+            try { mediaPlayer.pause(); } catch (RuntimeException ignored) {}
+            saveCurrent();
+        }
+        showOsd();
+    }
 
     // Live state
     private JSONArray liveGroups = new JSONArray();
@@ -152,7 +241,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         @Override
         public void run() {
             updatePlaybackTick();
-            ui.postDelayed(this, 1000);
+            if (foreground && !destroyed) ui.postDelayed(this, 250);
         }
     };
 
@@ -164,7 +253,11 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
         parseIntent(getIntent());
         buildUi();
-        ui.postDelayed(tickTask, 1000);
+        audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        try {
+            registerReceiver(noisy, new android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+            noisyRegistered = true;
+        } catch (RuntimeException ignored) {}
     }
 
     private void parseIntent(Intent in) {
@@ -180,6 +273,10 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         episodeName = safe(in.getStringExtra(EXTRA_EPISODE_NAME));
         resumeMs = in.getLongExtra(EXTRA_RESUME_MS, 0L);
 
+        policy.introMs = Math.max(0L, in.getLongExtra(EXTRA_INTRO_SKIP_MS, 0L));
+        policy.outroMs = Math.max(0L, in.getLongExtra(EXTRA_OUTRO_SKIP_MS, 0L));
+        try { subtitles = new JSONArray(safe(in.getStringExtra(EXTRA_SUBTITLES_JSON))); }
+        catch (org.json.JSONException ignored) {}
         String epsRaw = in.getStringExtra(EXTRA_EPISODES_JSON);
         if (epsRaw != null && epsRaw.length() > 0) {
             try { episodes = new JSONArray(epsRaw); } catch (Throwable ignored) {}
@@ -330,6 +427,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             @Override
             public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
                 menuOverlay.setVisibility(View.GONE);
+                showOsd();
                 if (pos >= 0 && pos < menuActions.size()) {
                     menuActions.get(pos).run();
                 }
@@ -460,140 +558,164 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         refreshOsdText();
     }
 
+    private boolean owns(MediaPlayer mp, int seq) {
+        return foreground && !destroyed && !isFinishing() && mp == mediaPlayer && seq == playReqSeq;
+    }
+
     private void startPlayback() {
+        if (!foreground || destroyed || isFinishing() || !surfaceReady) return;
         releasePlayer();
-        if (!surfaceReady || currentUrl.length() == 0) {
-            showToast("播放地址为空，无法起播");
+        if (currentUrl.isEmpty()) {
+            failPlayback("播放地址为空，请返回换源");
             return;
         }
-        final int seq = ++playReqSeq;
+        policy.state = PlayerLifecycleState.PREPARING;
+        final int seq = playReqSeq;
         final String rawUrl = currentUrl;
-        final boolean liveMode = isLive;
         final String headersJson = headersToJson(currentHeaders);
-        final boolean useDirect = forceDirectWithoutProxy;
-        userPaused = false;
-        resumePlaybackOnReturn = false;
-        playbackStarting = true;
-        // HIG-40: Concise user-facing buffering status without internal proxy jargon
+        final boolean direct = forceDirectWithoutProxy;
         showToast("正在缓冲：" + currentTitle);
-
         new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final String proxied = useDirect ? null : CoreBridge.proxyStreamSync(rawUrl, headersJson, liveMode);
-                final String targetUrl = (proxied != null && proxied.length() > 0) ? proxied : rawUrl;
+            @Override public void run() {
+                String proxied = direct ? null : CoreBridge.proxyStreamSync(rawUrl, headersJson, isLive);
+                String target = proxied == null || proxied.isEmpty() ? rawUrl : proxied;
                 ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (seq != playReqSeq || !surfaceReady || isFinishing()) {
-                            return;
+                    @Override public void run() {
+                        if (seq == playReqSeq && foreground && surfaceReady && !destroyed && !isFinishing()) {
+                            startMediaPlayerOnUi(target, seq);
                         }
-                        playbackStarting = false;
-                        startMediaPlayerOnUi(targetUrl, targetUrl.startsWith("http://127.0.0.1"));
                     }
                 });
             }
-        }).start();
+        }, "legacy-media-url").start();
     }
 
-    private void startMediaPlayerOnUi(String playUrl, boolean viaLocalProxy) {
-        releasePlayer();
-        if (!surfaceReady || playUrl == null || playUrl.length() == 0) {
-            return;
-        }
+    private void startMediaPlayerOnUi(String url, int seq) {
         try {
-            mediaPlayer = new MediaPlayer();
-            selectedTimedTextTrack = -1;
-            if (subtitleHud != null) subtitleHud.setVisibility(View.GONE);
-            mediaPlayer.setDisplay(surfaceHolder);
-            mediaPlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
-            mediaPlayer.setOnTimedTextListener(new MediaPlayer.OnTimedTextListener() {
-                @Override
-                public void onTimedText(MediaPlayer mp, final android.media.TimedText text) {
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (subtitleHud == null) return;
-                            String s = (text != null && text.getText() != null) ? text.getText().trim() : "";
-                            if (s.length() == 0) {
-                                subtitleHud.setVisibility(View.GONE);
-                            } else {
-                                subtitleHud.setText(s);
-                                subtitleHud.setVisibility(View.VISIBLE);
-                                updateSubtitleBottomMargin();
-                            }
-                        }
-                    });
+            MediaPlayer player = new MediaPlayer();
+            mediaPlayer = player;
+            player.setDisplay(surfaceHolder);
+            player.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            player.setOnTimedTextListener(new MediaPlayer.OnTimedTextListener() {
+                @Override public void onTimedText(MediaPlayer mp, android.media.TimedText text) {
+                    if (!owns(mp, seq) || selectedTimedTextTrack < 0 || policy.terminal()) return;
+                    renderSubtitle(text == null ? "" : safe(text.getText()).trim());
                 }
             });
-            if (!viaLocalProxy && !currentHeaders.isEmpty()) {
-                mediaPlayer.setDataSource(this, Uri.parse(playUrl), currentHeaders);
-            } else {
-                mediaPlayer.setDataSource(this, Uri.parse(playUrl));
-            }
-            mediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                @Override
-                public void onPrepared(MediaPlayer mp) {
-                    hasPreparedCurrent = true;
-                    liveFailedLines = 0;
-                    fitVideoAspect(mp.getVideoWidth(), mp.getVideoHeight());
-                    if (!isLive && resumeMs > 3000 && mp.getDuration() > 0 && resumeMs < mp.getDuration() - 5000) {
-                        mp.seekTo((int) resumeMs);
-                    }
-                    mp.start();
+            player.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
+                @Override public void onVideoSizeChanged(MediaPlayer mp, int w, int h) {
+                    if (owns(mp, seq)) fitVideoAspect(w, h);
+                }
+            });
+            player.setOnSeekCompleteListener(new MediaPlayer.OnSeekCompleteListener() {
+                @Override public void onSeekComplete(MediaPlayer mp) {
+                    if (owns(mp, seq)) seekTarget = -1;
+                }
+            });
+            player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    if (!owns(mp, seq) || policy.state != PlayerLifecycleState.PREPARING) return;
                     try {
-                        MediaPlayer.TrackInfo[] infos = mp.getTrackInfo();
-                        for (int i = 0; i < infos.length; i++) {
-                            if (infos[i].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) {
-                                mp.selectTrack(i);
-                                selectedTimedTextTrack = i;
-                                break;
-                            }
+                        policy.state = PlayerLifecycleState.READY;
+                        hasPreparedCurrent = true;
+                        liveFailedLines = 0;
+                        fitVideoAspect(mp.getVideoWidth(), mp.getVideoHeight());
+                        applyVolume();
+                        if (!isLive) {
+                            int duration = mp.getDuration();
+                            long start = policy.startPosition(resumeMs, duration);
+                            resumeMs = start;
+                            if (start > 0) seekPlayer((int) Math.min(Integer.MAX_VALUE, start));
+                            updateVodProgressUi((int) start, duration);
                         }
-                    } catch (Throwable ignored) {}
-                    showToast("正在播放：" + currentTitle);
-                    showOsd();
-                }
-            });
-            mediaPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-                @Override
-                public void onCompletion(MediaPlayer mp) {
-                    if (!isLive && episodeIndex + 1 < episodes.length()) {
-                        switchVodEpisode(episodeIndex + 1);
-                    } else if (isLive) {
-                        showToast("直播流中断，正在自动重连...");
-                        ui.postDelayed(new Runnable() {
-                            @Override
-                            public void run() { startPlayback(); }
-                        }, 1500);
+                        restoreTracks(mp);
+                        startOutput();
+                        showOsd();
+                    } catch (RuntimeException e) {
+                        failPlayback("视频准备失败，请按确认键重试");
                     }
                 }
             });
-            mediaPlayer.setOnErrorListener(new MediaPlayer.OnErrorListener() {
-                @Override
-                public boolean onError(MediaPlayer mp, int what, int extra) {
-                    if (isLive && liveTotalLines > 1 && liveFailedLines < liveTotalLines - 1) {
-                        liveFailedLines++;
+            player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(MediaPlayer mp) {
+                    if (!owns(mp, seq) || policy.state != PlayerLifecycleState.READY) return;
+                    if (!isLive) {
+                        finishEpisode(true);
+                        return;
+                    }
+                    releasePlayer();
+                    policy.state = PlayerLifecycleState.IDLE;
+                    int expected = playReqSeq;
+                    reconnect = new Runnable() {
+                        @Override public void run() {
+                            if (expected == playReqSeq && !isFinishing() && !destroyed
+                                    && policy.mayReconnect(foreground, surfaceReady)) startPlayback();
+                        }
+                    };
+                    showToast("直播流中断，正在自动重连…");
+                    ui.postDelayed(reconnect, 1500);
+                }
+            });
+            player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                    if (!owns(mp, seq)) return true;
+                    if (isLive && !policy.userPaused && ++liveFailedLines < liveTotalLines) {
                         selectLiveChannelState(liveGroupIndex, liveChannelIndex, liveLineIndex + 1);
-                        showToast("当前线路不可用，自动切换线路 #" + (liveLineIndex + 1));
                         startPlayback();
-                        return true;
+                    } else {
+                        failPlayback(extra == MediaPlayer.MEDIA_ERROR_IO || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT
+                                ? "网络中断，按确认键重试" : "播放失败，按确认键重试或菜单键切换播放方式");
                     }
-                    // HIG-40: Human-friendly playback error without raw engine codes
-                    String reason = (extra == MediaPlayer.MEDIA_ERROR_IO
-                            || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT)
-                            ? "网络连接中断或超时"
-                            : (extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED
-                            || extra == MediaPlayer.MEDIA_ERROR_MALFORMED
-                            ? "当前视频格式不受本机硬件解码支持"
-                            : "当前视频暂时无法播放");
-                    showToast(reason + "，请按菜单键切换播放方式或返回换源");
                     return true;
                 }
             });
-            mediaPlayer.prepareAsync();
-        } catch (Throwable t) {
-            showToast("播放启动失败：" + TvTheme.humanizeError(t.getMessage(), "请重试或返回换源"));
+            if (!url.startsWith("http://127.0.0.1") && !currentHeaders.isEmpty()) {
+                player.setDataSource(this, Uri.parse(url), new HashMap<String, String>(currentHeaders));
+            } else {
+                player.setDataSource(this, Uri.parse(url));
+            }
+            player.prepareAsync();
+        } catch (Exception e) {
+            failPlayback("启动失败，按确认键重试或返回换源");
+        }
+    }
+
+    private void failPlayback(String reason) {
+        // The player may already be in Error. Retain the last confirmed position or seek target.
+        if (!isLive && hasPreparedCurrent && seekTarget >= 0) resumeMs = seekTarget;
+        policy.state = PlayerLifecycleState.ERROR;
+        releasePlayer();
+        abandonFocus();
+        osdMeta.setText(reason);
+        showOsd();
+        showToast(reason);
+    }
+
+    private void finishEpisode(boolean natural) {
+        MediaPlayer mp = mediaPlayer;
+        if (mp == null || isLive || policy.state != PlayerLifecycleState.READY) return;
+        int duration = 0, pos = (int) resumeMs;
+        try {
+            duration = mp.getDuration();
+            pos = mp.getCurrentPosition();
+        } catch (RuntimeException ignored) {}
+        if (!policy.consumeEnd(pos, duration, natural)) return;
+        if (!natural) {
+            try { mp.pause(); } catch (RuntimeException ignored) {}
+        }
+        int end = duration > 0 ? duration : pos;
+        persistWatchHistory(end, duration);
+        resumeMs = 0;
+        releasePlayer();
+        // Keep focus during an automatic handoff so ducking and interruptions follow the session.
+        osdProgress.setProgress(osdProgress.getMax());
+        osdMeta.setText(episodeName + "   " + formatTime(end) + " / " + formatTime(end) + "   已播完 · 按确认键重播本集");
+        showOsd();
+        if (pendingEpisode >= 0) return;
+        if (episodeIndex + 1 < episodes.length() && !policy.userPaused) switchVodEpisode(episodeIndex + 1);
+        else {
+            abandonFocus();
+            showToast("已播完 · 按确认键重播本集");
         }
     }
 
@@ -636,6 +758,9 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         float screenRatio = (float) screenW / (float) screenH;
         int targetW = screenW;
         int targetH = screenH;
+        if (aspectMode == 1) videoRatio = screenRatio;
+        if (aspectMode == 2) videoRatio = 16f / 9f;
+        if (aspectMode == 3) videoRatio = 4f / 3f;
         if (videoRatio > screenRatio) {
             targetH = Math.round(screenW / videoRatio);
         } else {
@@ -647,69 +772,112 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         surfaceView.setLayoutParams(lp);
     }
 
+    private int selectedEpisode() {
+        return pendingEpisode >= 0 ? pendingEpisode : episodeIndex;
+    }
+
+    private void cancelEpisodeRequest() {
+        ++epResolveSeq;
+        pendingEpisode = -1;
+    }
+
     private void switchVodEpisode(final int nextIdx) {
-        if (nextIdx < 0 || nextIdx >= episodes.length()) {
+        final JSONObject ep = episodes.optJSONObject(nextIdx);
+        if (ep == null) {
             showToast("已经是首集或末集");
+            if (policy.terminal() && pendingEpisode < 0) abandonFocus();
             return;
         }
-        JSONObject ep = episodes.optJSONObject(nextIdx);
-        if (ep == null) return;
+        final int request = ++epResolveSeq;
+        pendingEpisode = nextIdx;
         final String epName = ep.optString("name", "第" + (nextIdx + 1) + "集");
         final String epUrl = ep.optString("url", "");
-        showToast("正在解析 " + epName + "...");
-        CoreBridge.resolvePlay(siteKey, playFlag, epUrl, new CoreBridge.JsonCallback() {
-            @Override
-            public void onResult(boolean ok, JSONObject env, String error) {
-                if (!ok || env == null) {
-                    showToast("选集解析失败：" + TvTheme.humanizeError(error, "请稍后重试或切换其他线路"));
+        showToast("正在解析 " + epName + "…");
+        LegacyPlayResolver.resolve(this, siteKey, playFlag, epUrl,
+                getIntent().getStringExtra(LegacyPlayResolver.SITE),
+                getIntent().getStringExtra(LegacyPlayResolver.REPO_JAR), new LegacyPlayResolver.Result() {
+            @Override public void accept(JSONObject data, String error) {
+                if (!LegacyPlaybackPolicy.current(request, epResolveSeq, foreground && !destroyed && !isFinishing())) return;
+                pendingEpisode = -1;
+                if (data == null) {
+                    if (policy.terminal()) abandonFocus();
+                    showToast(policy.state == PlayerLifecycleState.COMPLETED
+                            ? "下一集解析失败 · 确认重播本集，菜单重新选集" : "选集解析失败，请稍后重试");
                     return;
                 }
-                JSONObject data = env.optJSONObject("data");
-                if (data == null) return;
+                saveCurrent();
+                releasePlayer();
                 episodeIndex = nextIdx;
                 episodeName = epName;
-                resumeMs = 0;
-                lastSavedMs = 0;
-                hasPreparedCurrent = false;
-                currentUrl = data.optString("url", epUrl);
-                JSONObject hdr = data.optJSONObject("headers");
-                currentHeaders = hdr != null ? parseHeadersObj(hdr) : new HashMap<String, String>();
+                resumeMs = lastSavedMs = 0;
+                policy.resetEpisode();
+                skipOutroThisEpisode = false;
+                policy.state = PlayerLifecycleState.IDLE;
+                currentUrl = LegacyProxyServer.normalizeProxyScheme(data.optString("url"));
+                currentHeaders = parseHeaders(LegacyPlayResolver.headers(data));
+                subtitles = LegacyPlayResolver.subtitles(data);
+                selectedAudio = selectedExternal = -1;
+                subtitleOffsetMs = 0;
+                cues = null;
+                osdProgress.setProgress(0);
                 refreshOsdText();
                 startPlayback();
             }
         });
     }
 
+    private void saveCurrent() {
+        if (isLive || !hasPreparedCurrent || mediaPlayer == null || policy.state != PlayerLifecycleState.READY) return;
+        try {
+            int pos = seekTarget >= 0 ? seekTarget : mediaPlayer.getCurrentPosition();
+            int duration = mediaPlayer.getDuration();
+            if (!policy.maySave(false, true, pos, duration)) return;
+            lastSavedMs = resumeMs = pos;
+            updateVodProgressUi(pos, duration);
+            persistWatchHistory(pos, duration);
+        } catch (RuntimeException ignored) {}
+    }
+
     private void updateVodProgressUi(int posMs, int durMs) {
         if (isLive || durMs <= 0 || osdProgress == null || osdMeta == null) return;
         int clamped = Math.max(0, Math.min(durMs, posMs));
         osdProgress.setProgress((int) ((clamped * 1000L) / durMs));
-        String hint = userPaused
+        String hint = policy.userPaused
                 ? "   [已暂停 · ←/→ 快进退 · OK 继续]"
                 : "   [←/→ 快进退 · OK 暂停 · ↑/↓ 选集]";
         osdMeta.setText(episodeName + "   " + formatTime(clamped) + " / " + formatTime(durMs) + hint);
     }
 
     private void updatePlaybackTick() {
-        if (mediaPlayer == null) return;
+        if (isFinishing() || destroyed || mediaPlayer == null || policy.state != PlayerLifecycleState.READY || seekTarget >= 0) return;
         try {
-            if (!mediaPlayer.isPlaying()) return;
-            if (!isLive) {
-                int pos = mediaPlayer.getCurrentPosition();
-                int dur = mediaPlayer.getDuration();
-                if (dur > 0) {
-                    updateVodProgressUi(pos, dur);
-                }
-                if (Math.abs(pos - lastSavedMs) >= 5000) {
-                    lastSavedMs = pos;
-                    persistWatchHistory(pos, dur);
+            int pos = mediaPlayer.getCurrentPosition();
+            if (cues != null) renderSubtitle(cues.textAt(pos, subtitleOffsetMs));
+            if (isLive || !mediaPlayer.isPlaying()) return;
+            if (pos >= 0) resumeMs = pos;
+            int dur = mediaPlayer.getDuration();
+            if (!policy.introSkipApplied && dur > 0) {
+                long target = policy.startPosition(pos, dur);
+                if (target > pos) {
+                    seekPlayer((int) target);
+                    return;
                 }
             }
-        } catch (Throwable ignored) {}
+            if (!skipOutroThisEpisode && !policy.outroSkipApplied && policy.outroMs > 0 && policy.validMarkers(dur)
+                    && pos >= dur - policy.outroMs) {
+                finishEpisode(false);
+                return;
+            }
+            updateVodProgressUi(pos, dur);
+            if (Math.abs(pos - lastSavedMs) >= 5000) {
+                lastSavedMs = pos;
+                persistWatchHistory(pos, dur);
+            }
+        } catch (RuntimeException ignored) {}
     }
 
     private void persistWatchHistory(long posMs, long durMs) {
-        if (isLive || siteKey.length() == 0 || vodId.length() == 0) return;
+        if (!policy.maySave(isLive, hasPreparedCurrent, posMs, durMs) || siteKey.length() == 0 || vodId.length() == 0) return;
         try {
             JSONObject h = new JSONObject();
             h.put("id", siteKey + "::" + vodId);
@@ -722,8 +890,8 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
             h.put("episode_name", episodeName);
             h.put("position_ms", Math.max(0L, posMs));
             h.put("duration_ms", Math.max(0L, durMs));
-            h.put("intro_skip_ms", 0);
-            h.put("outro_skip_ms", 0);
+            h.put("intro_skip_ms", policy.introMs);
+            h.put("outro_skip_ms", policy.outroMs);
             h.put("updated_at", System.currentTimeMillis() / 1000L);
             CoreBridge.saveHistory(h.toString(), null);
         } catch (Throwable ignored) {}
@@ -734,6 +902,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         if (menuOverlay != null && menuOverlay.getVisibility() == View.VISIBLE) {
             if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
                 menuOverlay.setVisibility(View.GONE);
+                showOsd();
                 return true;
             }
             return super.onKeyDown(keyCode, event);
@@ -761,44 +930,22 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
+                if (event.getRepeatCount() != 0) return true;
                 if (isLive) {
                     openLiveDrawer();
                 } else {
-                    togglePause();
+                    handleKey(Key.TOGGLE);
                 }
                 return true;
             // HIG-83: Dedicated media keys control playback only (never open Live channel drawer)
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                togglePause();
+                if (event.getRepeatCount() == 0) handleKey(Key.TOGGLE);
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PLAY:
-                if (mediaPlayer == null) {
-                    if (surfaceReady && currentUrl.length() > 0) {
-                        userPaused = false;
-                        startPlayback();
-                    }
-                } else {
-                    try {
-                        if (!mediaPlayer.isPlaying()) {
-                            userPaused = false;
-                            mediaPlayer.start();
-                            showToast("继续播放");
-                        }
-                    } catch (Throwable ignored) {}
-                }
-                showOsd();
+                handleKey(Key.PLAY);
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                if (mediaPlayer != null) {
-                    try {
-                        if (mediaPlayer.isPlaying()) {
-                            userPaused = true;
-                            mediaPlayer.pause();
-                            showToast("已暂停");
-                        }
-                    } catch (Throwable ignored) {}
-                }
-                showOsd();
+                handleKey(Key.PAUSE);
                 return true;
             case KeyEvent.KEYCODE_MENU:
                 openTvQuickMenu();
@@ -825,7 +972,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     selectLiveChannelState(liveGroupIndex, liveChannelIndex - 1, 0);
                     startPlayback();
                 } else {
-                    switchVodEpisode(episodeIndex - 1);
+                    switchVodEpisode(selectedEpisode() - 1);
                 }
                 return true;
             case KeyEvent.KEYCODE_DPAD_DOWN:
@@ -834,7 +981,7 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
                     selectLiveChannelState(liveGroupIndex, liveChannelIndex + 1, 0);
                     startPlayback();
                 } else {
-                    switchVodEpisode(episodeIndex + 1);
+                    switchVodEpisode(selectedEpisode() + 1);
                 }
                 return true;
             case KeyEvent.KEYCODE_BACK:
@@ -845,90 +992,276 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private void openTvQuickMenu() {
-        List<String> labels = new ArrayList<String>();
-        menuActions.clear();
+    private void renderSubtitle(String text) {
+        if (text.contentEquals(subtitleHud.getText())) return;
+        subtitleHud.setText(text);
+        subtitleHud.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        updateSubtitleBottomMargin();
+    }
 
-        // 1. Embedded subtitle tracks
-        labels.add((selectedTimedTextTrack < 0 ? "● " : "   ") + "字幕：关闭内嵌字幕");
-        menuActions.add(new Runnable() {
-            @Override
-            public void run() {
-                if (mediaPlayer != null && selectedTimedTextTrack >= 0) {
-                    try { mediaPlayer.deselectTrack(selectedTimedTextTrack); } catch (Throwable ignored) {}
-                }
-                selectedTimedTextTrack = -1;
-                if (subtitleHud != null) subtitleHud.setVisibility(View.GONE);
-                showToast("已关闭字幕");
-            }
-        });
-        if (mediaPlayer != null && hasPreparedCurrent) {
-            try {
-                MediaPlayer.TrackInfo[] infos = mediaPlayer.getTrackInfo();
-                int subIdx = 0;
-                for (int i = 0; i < infos.length; i++) {
-                    if (infos[i].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) {
-                        final int trackId = i;
-                        subIdx++;
-                        String lang = infos[i].getLanguage();
-                        final String subName = "内嵌字幕 #" + subIdx
-                                + (lang != null && lang.length() > 0 && !"und".equals(lang) ? " (" + lang + ")" : "");
-                        labels.add((selectedTimedTextTrack == trackId ? "● " : "   ") + "字幕：" + subName);
-                        menuActions.add(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    if (subtitleHud != null) {
-                                        subtitleHud.setText("");
-                                        subtitleHud.setVisibility(View.GONE);
-                                    }
-                                    mediaPlayer.selectTrack(trackId);
-                                    selectedTimedTextTrack = trackId;
-                                    showToast("已切换：" + subName);
-                                } catch (Throwable t) {
-                                    showToast("切换字幕失败");
-                                }
-                            }
-                        });
-                    }
-                }
-            } catch (Throwable ignored) {}
+    private void clearSubtitle() {
+        ++subtitleReqSeq;
+        if (mediaPlayer != null && selectedTimedTextTrack >= 0) {
+            try { mediaPlayer.deselectTrack(selectedTimedTextTrack); } catch (RuntimeException ignored) {}
         }
+        selectedExternal = selectedTimedTextTrack = -1;
+        subtitlesOff = true;
+        cues = null;
+        renderSubtitle("");
+    }
 
-        // 2. Player engine & proxy options
-        labels.add((!forceDirectWithoutProxy ? "● " : "   ") + "内核：系统原生 + 本地代理（推荐）");
-        menuActions.add(new Runnable() {
-            @Override
-            public void run() {
-                forceDirectWithoutProxy = false;
-                if (mediaPlayer != null && hasPreparedCurrent && !isLive) {
-                    try { resumeMs = mediaPlayer.getCurrentPosition(); } catch (Throwable ignored) {}
-                }
-                startPlayback();
-            }
-        });
-        labels.add((forceDirectWithoutProxy ? "● " : "   ") + "内核：系统原生 + 直连播放");
-        menuActions.add(new Runnable() {
-            @Override
-            public void run() {
-                forceDirectWithoutProxy = true;
-                if (mediaPlayer != null && hasPreparedCurrent && !isLive) {
-                    try { resumeMs = mediaPlayer.getCurrentPosition(); } catch (Throwable ignored) {}
-                }
-                startPlayback();
-            }
-        });
-        labels.add("   内核：调用外部播放器（MX / VLC / Kodi）");
-        menuActions.add(new Runnable() {
-            @Override
-            public void run() {
-                openExternalPlayer();
-            }
-        });
+    private void selectEmbedded(int id) {
+        clearSubtitle();
+        try {
+            mediaPlayer.selectTrack(id);
+            selectedTimedTextTrack = id;
+            subtitlesOff = false;
+        } catch (RuntimeException e) { showToast("设备不支持该字幕轨"); }
+    }
 
+    private void restoreTracks(MediaPlayer mp) {
+        try {
+            MediaPlayer.TrackInfo[] tracks = mp.getTrackInfo();
+            int firstAudio = -1;
+            for (int i = 0; i < tracks.length; i++) {
+                int type = tracks[i].getTrackType();
+                if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO && firstAudio < 0) firstAudio = i;
+                if (!subtitlesOff && selectedExternal < 0 && selectedTimedTextTrack < 0
+                        && type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT) selectEmbedded(i);
+            }
+            if (selectedAudio >= 0 && selectedAudio < tracks.length &&
+                    tracks[selectedAudio].getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                mp.selectTrack(selectedAudio);
+            } else {
+                selectedAudio = firstAudio;
+                if (android.os.Build.VERSION.SDK_INT >= 21) {
+                    int current = (Integer) MediaPlayer.class.getMethod("getSelectedTrack", int.class)
+                            .invoke(mp, MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO);
+                    if (current >= 0) selectedAudio = current;
+                }
+            }
+        } catch (Exception ignored) {}
+        if (selectedExternal >= 0 && cues == null) loadSubtitle(selectedExternal);
+    }
+
+    private void loadSubtitle(int index) {
+        JSONObject sub = subtitles.optJSONObject(index);
+        if (sub == null || mediaPlayer == null || !hasPreparedCurrent) {
+            showToast("请等待影片准备完成");
+            return;
+        }
+        clearSubtitle();
+        selectedExternal = index;
+        subtitlesOff = false;
+        final String raw = sub.optString("url");
+        final int stream = playReqSeq, request = subtitleReqSeq;
+        final MediaPlayer owner = mediaPlayer;
+        showToast("正在载入外挂字幕…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String url = CoreBridge.proxyStreamSync(raw, "{}", false);
+                    LegacySubtitleParser parsed = new LegacySubtitleParser(downloadSubtitle(url));
+                    if (parsed.isEmpty()) throw new java.io.IOException("empty");
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!owns(owner, stream) || request != subtitleReqSeq) return;
+                            cues = parsed;
+                            showToast("外挂字幕已加载");
+                            updatePlaybackTick();
+                        }
+                    });
+                } catch (Exception e) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!owns(owner, stream) || request != subtitleReqSeq) return;
+                            clearSubtitle();
+                            showToast("字幕无法加载，请检查链接或选择 SRT / VTT 字幕");
+                        }
+                    });
+                }
+            }
+        }, "legacy-subtitles").start();
+    }
+
+    private static String downloadSubtitle(String url) throws java.io.IOException {
+        java.net.HttpURLConnection connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        connection.setConnectTimeout(8000);
+        connection.setReadTimeout(12000);
+        try {
+            java.io.InputStream input = connection.getInputStream();
+            try {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int count;
+                while ((count = input.read(buf)) != -1) {
+                    if (out.size() + count > 2 * 1024 * 1024) throw new java.io.IOException("too large");
+                    out.write(buf, 0, count);
+                }
+                return out.toString("UTF-8");
+            } finally { input.close(); }
+        } finally { connection.disconnect(); }
+    }
+
+    private void applySpeed(boolean notify) {
+        if (android.os.Build.VERSION.SDK_INT < 23) {
+            if (notify) showToast("当前老系统不支持倍速，建议升级或使用外部播放器");
+            return;
+        }
+        if (mediaPlayer == null || policy.state != PlayerLifecycleState.READY) return;
+        try {
+            // setPlaybackParams can start paused audio. Apply only after a focus-approved start.
+            if (!mediaPlayer.isPlaying()) return;
+            Object params = MediaPlayer.class.getMethod("getPlaybackParams").invoke(mediaPlayer);
+            Class<?> type = params.getClass();
+            type.getMethod("setSpeed", float.class).invoke(params, baseSpeed);
+            MediaPlayer.class.getMethod("setPlaybackParams", type).invoke(mediaPlayer, params);
+            if (notify) showToast("当前倍速 " + baseSpeed + "×");
+        } catch (Exception e) {
+            baseSpeed = 1f;
+            if (notify) showToast("当前设备不支持此倍速");
+        }
+    }
+
+    private void editMarker(boolean intro, boolean clear) {
+        if (mediaPlayer == null || policy.state != PlayerLifecycleState.READY) {
+            showToast("请先播放影片");
+            return;
+        }
+        try {
+            int duration = mediaPlayer.getDuration();
+            int pos = seekTarget >= 0 ? seekTarget : mediaPlayer.getCurrentPosition();
+            long value = clear ? 0 : (intro ? pos : duration - pos);
+            if (!clear && (value <= 0 || !LegacyPlaybackPolicy.validMarkers(duration,
+                    intro ? value : policy.introMs, intro ? policy.outroMs : value))) {
+                showToast("时长无效或片头与片尾重叠");
+                return;
+            }
+            if (intro) {
+                policy.introMs = value;
+                policy.introSkipApplied = true;
+            } else {
+                policy.outroMs = value;
+                // Suppress the threshold for this episode, but still allow natural completion.
+                skipOutroThisEpisode = !clear;
+            }
+            saveCurrent();
+            showToast((intro ? "片头 " : "片尾 ") + formatTime((int) value));
+        } catch (RuntimeException e) { showToast("暂时无法读取进度"); }
+    }
+
+    private void menuItem(List<String> labels, String title, boolean selected, Runnable action) {
+        labels.add((selected ? "● " : "   ") + title);
+        final int seq = playReqSeq;
+        menuActions.add(new Runnable() {
+            @Override public void run() {
+                if (seq == playReqSeq && foreground && !isFinishing()) action.run();
+            }
+        });
+    }
+
+    private void showMenu(List<String> labels, int selection) {
+        ui.removeCallbacks(hideOsdTask);
         menuListView.setAdapter(makeTvListAdapter(labels));
         menuOverlay.setVisibility(View.VISIBLE);
         menuListView.requestFocus();
+        menuListView.setSelection(selection);
+    }
+
+    private void showEpisodes() {
+        List<String> labels = new ArrayList<String>();
+        menuActions.clear();
+        for (int i = 0; i < episodes.length(); i++) {
+            final int index = i;
+            JSONObject ep = episodes.optJSONObject(i);
+            menuItem(labels, ep == null ? "不可用" : ep.optString("name", "第" + (i + 1) + "集"),
+                    i == episodeIndex, new Runnable() { @Override public void run() { switchVodEpisode(index); } });
+        }
+        showMenu(labels, episodeIndex);
+    }
+
+    private void openTvQuickMenu() {
+        List<String> labels = new ArrayList<String>();
+        menuActions.clear();
+        if (!isLive) {
+            if (episodes.length() > 1) menuItem(labels, "选集 · " + episodeName, false, new Runnable() { @Override public void run() { showEpisodes(); } });
+            menuItem(labels, "设当前位置为片头 · " + formatTime((int) policy.introMs), false, new Runnable() { @Override public void run() { editMarker(true, false); } });
+            menuItem(labels, "设剩余时间为片尾 · " + formatTime((int) policy.outroMs), false, new Runnable() { @Override public void run() { editMarker(false, false); } });
+            menuItem(labels, "清除片头", false, new Runnable() { @Override public void run() { editMarker(true, true); } });
+            menuItem(labels, "清除片尾", false, new Runnable() { @Override public void run() { editMarker(false, true); } });
+        }
+        menuItem(labels, "关闭字幕", selectedTimedTextTrack < 0 && selectedExternal < 0, new Runnable() { @Override public void run() { clearSubtitle(); } });
+        if (mediaPlayer != null && hasPreparedCurrent) {
+            try {
+                MediaPlayer.TrackInfo[] tracks = mediaPlayer.getTrackInfo();
+                for (int i = 0; i < tracks.length; i++) {
+                    final int id = i;
+                    int type = tracks[i].getTrackType();
+                    String label = " #" + (id + 1) + " · " + safe(tracks[i].getLanguage());
+                    if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                        menuItem(labels, "音轨" + label, selectedAudio == id, new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    mediaPlayer.selectTrack(id);
+                                    selectedAudio = id;
+                                    showToast("已切换音轨" + label);
+                                } catch (RuntimeException ex) { showToast("切换音轨失败"); }
+                            }
+                        });
+                    } else if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT || type == 4) {
+                        // MEDIA_TRACK_TYPE_SUBTITLE is public only from API 21.
+                        menuItem(labels, "内嵌字幕" + label, selectedTimedTextTrack == id, new Runnable() { @Override public void run() { selectEmbedded(id); } });
+                    }
+                }
+            } catch (RuntimeException ignored) {}
+        }
+        for (int i = 0; i < subtitles.length(); i++) {
+            final int id = i;
+            JSONObject sub = subtitles.optJSONObject(i);
+            if (sub != null) menuItem(labels, "外挂字幕 · " + sub.optString("name"), selectedExternal == id, new Runnable() { @Override public void run() { loadSubtitle(id); } });
+        }
+        for (int delta : new int[]{-500, 500, 0}) {
+            String text = delta == 0 ? "重置偏移" : (delta > 0 ? "+0.5s" : "-0.5s");
+            menuItem(labels, "外挂字幕 " + text + " · 当前 " + subtitleOffsetMs / 1000f + "s", false, new Runnable() {
+                @Override public void run() {
+                    subtitleOffsetMs = delta == 0 ? 0 : subtitleOffsetMs + delta;
+                    updatePlaybackTick();
+                    showToast("字幕偏移 " + subtitleOffsetMs / 1000f + "s");
+                }
+            });
+        }
+        String[] ratios = {"自适应", "铺满全屏", "16:9", "4:3"};
+        for (int i = 0; i < ratios.length; i++) {
+            final int mode = i;
+            menuItem(labels, "比例 · " + ratios[i], aspectMode == i, new Runnable() {
+                @Override public void run() {
+                    aspectMode = mode;
+                    if (mediaPlayer != null && hasPreparedCurrent) fitVideoAspect(mediaPlayer.getVideoWidth(), mediaPlayer.getVideoHeight());
+                }
+            });
+        }
+        for (float speed : new float[]{0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f}) {
+            menuItem(labels, "倍速 · " + speed + "×", speed == baseSpeed, new Runnable() {
+                @Override public void run() {
+                    if (android.os.Build.VERSION.SDK_INT >= 23) baseSpeed = speed;
+                    applySpeed(true);
+                }
+            });
+        }
+        for (boolean direct : new boolean[]{false, true}) {
+            menuItem(labels, direct ? "系统原生 + 直连播放" : "系统原生 + 本地代理（推荐）",
+                    forceDirectWithoutProxy == direct, new Runnable() {
+                @Override public void run() {
+                    forceDirectWithoutProxy = direct;
+                    if (!policy.terminal()) {
+                        saveCurrent();
+                        startPlayback();
+                    } else showToast("播放方式已切换，按确认键重试");
+                }
+            });
+        }
+        menuItem(labels, "调用外部播放器（MX / VLC / Kodi）", false, new Runnable() { @Override public void run() { openExternalPlayer(); } });
+        showMenu(labels, 0);
     }
 
     private void openLiveDrawer() {
@@ -962,41 +1295,63 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Throwable ignored) {}
     }
 
-    private void togglePause() {
-        // HIG-42: If MediaPlayer was released while Surface persisted, OK/Play idempotently restarts
-        if (mediaPlayer == null) {
-            if (surfaceReady && currentUrl.length() > 0) {
-                userPaused = false;
-                startPlayback();
-                showOsd();
-            }
+    private void handleKey(Key key) {
+        boolean playing = false;
+        try { playing = hasPreparedCurrent && mediaPlayer != null && mediaPlayer.isPlaying(); }
+        catch (RuntimeException ignored) {}
+        if (key == Key.PAUSE && policy.terminal() && pendingEpisode >= 0) {
+            policy.userPaused = true;
+            abandonFocus();
             return;
         }
-        try {
-            if (mediaPlayer.isPlaying()) {
-                userPaused = true;
-                mediaPlayer.pause();
-                showToast("已暂停");
-            } else {
-                userPaused = false;
-                mediaPlayer.start();
-                showToast("继续播放");
+        LegacyPlaybackPolicy.Action action = policy.key(key, playing, reconnect != null);
+        if (action == LegacyPlaybackPolicy.Action.NONE) return;
+        if (action == LegacyPlaybackPolicy.Action.PAUSE_PENDING_RECONNECT) {
+            cancelPendingReconnect();
+            abandonFocus();
+            showToast("已暂停，按播放/暂停键继续");
+            return;
+        }
+        if (action == LegacyPlaybackPolicy.Action.PAUSE) {
+            policy.userPaused = true;
+            pauseOutput();
+            abandonFocus();
+            showToast("已暂停");
+            return;
+        }
+        // A transient loss keeps the listener registered, not the right to start new output.
+        if (policy.interruptedByAudio) abandonFocus();
+        policy.userPaused = false;
+        policy.interruptedByAudio = false;
+        if (policy.terminal()) {
+            cancelEpisodeRequest();
+            if (isLive) liveFailedLines = 0;
+            if (action == LegacyPlaybackPolicy.Action.REPLAY) {
+                policy.resetEpisode();
+                skipOutroThisEpisode = false;
+                resumeMs = lastSavedMs = 0;
+                osdProgress.setProgress(0);
             }
-            if (!isLive && hasPreparedCurrent) {
-                int dur = mediaPlayer.getDuration();
-                if (dur > 0) updateVodProgressUi(mediaPlayer.getCurrentPosition(), dur);
-            }
-            showOsd();
-        } catch (Throwable ignored) {}
+            policy.state = PlayerLifecycleState.IDLE;
+        }
+        if (policy.state == PlayerLifecycleState.IDLE) startPlayback();
+        else startOutput();
+        showOsd();
+    }
+
+    private void seekPlayer(int position) {
+        mediaPlayer.seekTo(position);
+        seekTarget = position;
+        renderSubtitle("");
     }
 
     private void seekBy(int deltaMs) {
-        if (mediaPlayer == null) return;
+        if (policy.state != PlayerLifecycleState.READY || mediaPlayer == null) return;
         try {
             int dur = mediaPlayer.getDuration();
             if (dur <= 0) return;
-            int next = Math.max(0, Math.min(dur - 1000, mediaPlayer.getCurrentPosition() + deltaMs));
-            mediaPlayer.seekTo(next);
+            int next = Math.max(0, Math.min(dur - 1000, (seekTarget >= 0 ? seekTarget : mediaPlayer.getCurrentPosition()) + deltaMs));
+            seekPlayer(next);
             // HIG-84: Immediately refresh OSD timestamp, progress bar, and watch history even while paused
             resumeMs = next;
             lastSavedMs = next;
@@ -1061,67 +1416,79 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
         ui.postDelayed(hideToastTask, 2800);
     }
 
+    private void cancelPendingReconnect() {
+        if (reconnect != null) {
+            ui.removeCallbacks(reconnect);
+            reconnect = null;
+        }
+    }
+
     private void releasePlayer() {
-        playReqSeq++;
-        playbackStarting = false;
-        if (mediaPlayer != null) {
-            try {
-                if (!isLive && hasPreparedCurrent) {
-                    int pos = mediaPlayer.getCurrentPosition();
-                    if (pos > 0) {
-                        resumeMs = pos;
-                        persistWatchHistory(pos, mediaPlayer.getDuration());
-                    }
-                }
-                mediaPlayer.stop();
-            } catch (Throwable ignored) {}
-            try { mediaPlayer.release(); } catch (Throwable ignored) {}
-            mediaPlayer = null;
-            hasPreparedCurrent = false;
+        ++playReqSeq;
+        ++subtitleReqSeq;
+        cancelPendingReconnect();
+        if (menuOverlay != null) menuOverlay.setVisibility(View.GONE);
+        if (subtitleHud != null) renderSubtitle("");
+        selectedTimedTextTrack = seekTarget = -1;
+        hasPreparedCurrent = false;
+        MediaPlayer old = mediaPlayer;
+        mediaPlayer = null;
+        if (!policy.terminal()) policy.state = PlayerLifecycleState.IDLE;
+        if (old != null) {
+            try { old.release(); } catch (RuntimeException ignored) {}
         }
     }
 
-    @Override
-    public void surfaceCreated(SurfaceHolder holder) {
+    private void restoreVisiblePlayer() {
+        if (isLive && policy.userPaused) return;
+        if (foreground && surfaceReady && !policy.terminal() && policy.state == PlayerLifecycleState.IDLE
+                && mediaPlayer == null && !currentUrl.isEmpty()) startPlayback();
+    }
+
+    @Override public void surfaceCreated(SurfaceHolder holder) {
         surfaceReady = true;
-        // HIG-42: Idempotent playback restore when Surface is created or recreated
-        if (mediaPlayer == null && !playbackStarting && !userPaused && currentUrl.length() > 0) {
-            resumePlaybackOnReturn = false;
-            startPlayback();
-        }
+        restoreVisiblePlayer();
     }
 
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
 
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
+    @Override public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+        saveCurrent();
         releasePlayer();
+        abandonFocus();
     }
 
-    @Override
-    protected void onResume() {
+    @Override protected void onResume() {
         super.onResume();
-        // HIG-42: Restore prior playback state if Surface persisted across onPause/onResume
-        if (surfaceReady && mediaPlayer == null && !playbackStarting && resumePlaybackOnReturn
-                && !userPaused && currentUrl.length() > 0) {
-            resumePlaybackOnReturn = false;
-            startPlayback();
-        }
+        foreground = true;
+        ui.removeCallbacks(tickTask);
+        ui.post(tickTask);
+        restoreVisiblePlayer();
     }
 
-    @Override
-    protected void onPause() {
-        super.onPause();
-        resumePlaybackOnReturn = !userPaused && (mediaPlayer != null || playbackStarting || currentUrl.length() > 0);
+    @Override protected void onPause() {
+        foreground = false;
+        cancelEpisodeRequest();
+        ui.removeCallbacksAndMessages(null);
+        digitBuffer.setLength(0);
+        digitHud.setVisibility(View.GONE);
+        statusToast.setVisibility(View.GONE);
+        saveCurrent();
         releasePlayer();
+        abandonFocus();
+        super.onPause();
     }
 
-    @Override
-    protected void onDestroy() {
+    @Override protected void onDestroy() {
+        destroyed = true;
+        cancelEpisodeRequest();
         ui.removeCallbacksAndMessages(null);
         releasePlayer();
+        abandonFocus();
+        if (noisyRegistered) {
+            try { unregisterReceiver(noisy); } catch (RuntimeException ignored) {}
+        }
         super.onDestroy();
     }
 
@@ -1140,9 +1507,9 @@ public class PlayerActivity extends Activity implements SurfaceHolder.Callback {
 
     private static Map<String, String> parseHeadersObj(JSONObject obj) {
         Map<String, String> map = new HashMap<String, String>();
-        Iterator<String> keys = obj.keys();
+        Iterator<?> keys = obj.keys();
         while (keys.hasNext()) {
-            String k = keys.next();
+            String k = String.valueOf(keys.next());
             String v = obj.optString(k, "");
             if (v.length() > 0) map.put(k, v);
         }

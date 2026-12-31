@@ -12,6 +12,7 @@ use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
     episode_range_label, friendly_line_name, media_art_frame, safe_url_summary,
 };
+use crate::components::player_panels::{skip_marker_card, subtitle_url_row};
 use crate::components::{
     danmaku_panel_section, danmaku_stage_overlay, native_video_surface,
     online_subtitle_search_section, styled_subtitle_overlay_cues, subtitle_style_controls,
@@ -21,7 +22,7 @@ use crate::design::{
     segmented_control_full_width,
 };
 use crate::layouts::desktop::desktop_content_width;
-use crate::layouts::tv::focus::{episode_range_count, visible_detail_episodes};
+use crate::layouts::tv::focus::episode_range_count;
 use crate::router::Route;
 use crate::state::AppStore;
 
@@ -233,8 +234,8 @@ pub fn persistent_desktop_vod_host(
                     let stage_h = layout.stage_h;
                     let wrapped_hud = stage_w < 780.0;
                     let has_sources_row = store
-                        .current_detail
-                        .with(|d| d.as_ref().is_some_and(|x| x.play_sources.len() > 1))
+                        .active_vod_play_target
+                        .with(|d| d.as_ref().is_some_and(|x| x.detail_snapshot.play_sources.len() > 1))
                         && !store.player_is_live.get()
                         && (is_fullscreen || stage_h >= 240.0);
                     // HIG-25: Pass measured (stage_w, stage_h) into styled_subtitle_overlay so
@@ -766,9 +767,18 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
     dynamic(move || {
         let cfg = GlassConfig::from_store(store);
         let is_dark = cfg.is_dark;
-        let detail = store.current_detail.get();
-        let active_flag = store.selected_play_flag.get();
-        let active_ep = store.active_episode_index.get();
+        let (detail, active_flag, active_ep) = store.active_vod_play_target.with(|active| {
+            active
+                .as_ref()
+                .map(|a| {
+                    (
+                        Some(a.detail_snapshot.clone()),
+                        a.play_flag.clone(),
+                        a.episode_index,
+                    )
+                })
+                .unwrap_or_else(|| (None, String::new(), 0))
+        });
         let active_tab = store.desktop_inspector_tab.get().min(3);
         let sub_count = store.player_subtitles.with(Vec::len);
 
@@ -855,6 +865,7 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                     ),
                             ),
                     )
+                    .child(subtitle_url_row(store, "inspector", false))
                     .child(
                         scroll().flex_1().min_h(px(0.0)).child(
                             view()
@@ -1119,6 +1130,73 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                         .text_color(move || theme().muted_foreground),
                                     ),
                             )
+                            .child(skip_marker_card(store, "inspector", false))
+                            .child(dynamic(move || {
+                                let tracks = store.player_audio_tracks.get();
+                                let generation = store.audio_tracks_stream_gen.get();
+                                (tracks.len() > 1).then(|| {
+                                    view()
+                                        .test_id("inspector-audio-tracks")
+                                        .gap(px(5.0))
+                                        .child(
+                                            text("音轨切换")
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .children(tracks.into_iter().map(move |track| {
+                                            let id = track.id;
+                                            let mut label = [track.title.trim(), track.lang.trim()]
+                                                .into_iter()
+                                                .filter(|s| !s.is_empty())
+                                                .collect::<Vec<_>>()
+                                                .join(" · ");
+                                            if label.is_empty() {
+                                                label = format!("音轨 {id}");
+                                            }
+                                            button()
+                                                .test_id(&format!("inspector-audio-{id}"))
+                                                .selected(track.selected)
+                                                .h(px(36.0))
+                                                .px_3()
+                                                .rounded(px(Radius::BADGE))
+                                                .bg(move || {
+                                                    if track.selected {
+                                                        theme().accent
+                                                    } else {
+                                                        theme().card
+                                                    }
+                                                })
+                                                .flex_row()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .on_press({
+                                                    let rendered = track.clone();
+                                                    move || {
+                                                        store.select_audio_track(
+                                                            generation,
+                                                            rendered.clone(),
+                                                        )
+                                                    }
+                                                })
+                                                .child(
+                                                    text(label)
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .number_of_lines(1)
+                                                        .text_xs()
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(track.selected.then(|| {
+                                                    app_icon(
+                                                        AppIcon::Shared(TvIcon::Check),
+                                                        14.0,
+                                                        IconColors::primary(is_dark),
+                                                    )
+                                                }))
+                                        }))
+                                })
+                            }))
                             // HIG-59: Only display Auto-PiP preference when host actually supports system PiP
                             .child(store.supports_system_pip().then(|| {
                                 button()
@@ -1165,7 +1243,8 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                 // Tab 0: Play Sources + 20-ep Range Tabs + Reverse Sort + 2-col Episode Grid
                 let reverse = store.tv_episode_reverse.get();
                 let range_idx = store.tv_episode_range_idx.get();
-                let visible_eps = visible_detail_episodes(store);
+                let rendered_gen = store.player_ui_stream_gen.get();
+                let visible_eps = store.visible_player_episodes();
                 match detail {
                     Some(det) => {
                         let active_src = det
@@ -1340,8 +1419,12 @@ fn player_inspector(store: AppStore, fixed_height: Option<f32>) -> impl IntoElem
                                             real_idx == active_ep,
                                             Some(124.0),
                                             is_dark,
-                                            move |ep_idx, ep_obj| {
-                                                store.play_episode(f.clone(), ep_idx, ep_obj);
+                                            move |ep_idx, _| {
+                                                store.play_active_vod_episode(
+                                                    rendered_gen,
+                                                    f.clone(),
+                                                    ep_idx,
+                                                );
                                             },
                                         )
                                     }),

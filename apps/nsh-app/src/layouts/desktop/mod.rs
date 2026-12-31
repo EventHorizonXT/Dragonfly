@@ -14,8 +14,6 @@ pub mod settings;
 pub mod sidebar;
 pub mod topbar;
 
-use std::path::PathBuf;
-
 use nsh_base::{button, theme};
 use nsh_core::LiveRegion;
 use nsh_core::keymap::{OverFocused, When};
@@ -74,19 +72,7 @@ pub fn desktop_shell(store: AppStore) -> impl IntoElement {
         .on_file_drag_leave(move |_: &()| {
             store.desktop_file_dragging.set(false);
         })
-        .on_file_drop(move |ev: &FileDropEvent| {
-            store.desktop_file_dragging.set(false);
-            if store.repo_modal_open.get_untracked() {
-                return;
-            }
-            if let Some(uri) = ev.uris.first() {
-                let path = uri
-                    .strip_prefix("file://")
-                    .map(|p| p.replace("%20", " "))
-                    .unwrap_or_else(|| uri.clone());
-                store.open_local_file(PathBuf::from(path));
-            }
-        })
+        .on_file_drop(move |ev: &FileDropEvent| store.handle_desktop_file_drop(ev))
         // Ambient multi-stop glow so Liquid Glass refracts warm/cool theater depth
         .child(when(
             move || !store.reduce_transparency.get() && !is_fullscreen_player(),

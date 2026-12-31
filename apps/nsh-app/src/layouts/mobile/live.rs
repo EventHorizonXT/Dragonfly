@@ -9,6 +9,7 @@
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
+use super::player::{ios_options, return_to_custom_hud};
 use crate::components::icons::{AppIcon, IconColors, TvIcon, app_icon};
 use crate::components::media_art::{
     epg_progress_ratio, format_epg_time_range, icon_empty_box, resolve_live_probe_indices,
@@ -126,12 +127,16 @@ pub fn mobile_live_view(store: AppStore) -> impl IntoElement {
                 .child(native_video_surface_live(store))
                 // Portrait / iPad stage overlay
                 .child(when(
-                    move || !store.mobile_landscape.get(),
+                    move || !store.ios_native_pip_controls.get() && !store.mobile_landscape.get(),
                     move || live_stage_portrait_overlay(store),
                 ))
                 // Fullscreen landscape overlay & drawer
-                .child(when(store.mobile_landscape, move || {
-                    landscape_live_overlay(store, win_w)
+                .child(when(
+                    move || !store.ios_native_pip_controls.get() && store.mobile_landscape.get(),
+                    move || landscape_live_overlay(store, win_w),
+                ))
+                .child(when(store.ios_native_pip_controls, move || {
+                    return_to_custom_hud(store)
                 })),
         )
 }
@@ -545,6 +550,14 @@ fn live_epg_and_probes(store: AppStore) -> impl IntoElement {
 
         view()
             .gap(px(12.0))
+            .child(store.supports_ios_native_controls().then(|| {
+                ios_options(
+                    store,
+                    "mobile-live-ios-native-pip",
+                    "mobile-live-background-playback",
+                    false,
+                )
+            }))
             // EPG Card + backup stream line switchers
             .child(
                 view()
@@ -1136,6 +1149,14 @@ fn landscape_live_overlay(store: AppStore, win_w: Signal<f32>) -> impl IntoEleme
                                     ),
                             ),
                     )
+                    .child(store.supports_ios_native_controls().then(|| {
+                        ios_options(
+                            store,
+                            "mobile-live-ios-native-pip",
+                            "mobile-live-background-playback",
+                            true,
+                        )
+                    }))
                     // HIG-60: Landscape center overlay only for standby / paused, not short buffers
                     .child(when(
                         move || {

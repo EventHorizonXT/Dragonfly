@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.dragonfly.app",
     "vendor": "Dragonfly",
-    "versionCode": 2612291,
-    "versionName": "26.12.29",
+    "versionCode": 2612311,
+    "versionName": "26.12.31",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

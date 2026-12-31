@@ -893,6 +893,121 @@ pub fn subtitle_style_controls(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+pub fn subtitle_url_row(store: AppStore, prefix: &'static str, touch: bool) -> impl IntoElement {
+    let height = px(if touch { 44.0 } else { 34.0 });
+    view()
+        .flex_row()
+        .gap(px(6.0))
+        .items_center()
+        .child(
+            input()
+                .test_id(&format!("{prefix}-subtitle-url"))
+                .flex_1()
+                .min_w(px(0.0))
+                .h(height)
+                .px_2()
+                .rounded(px(Radius::BADGE))
+                .bg(move || theme().muted)
+                .value(store.subtitle_url_input)
+                .on_change(move |value: &str| store.subtitle_url_input.set(value.to_owned()))
+                .on_submit(move |value: &str| store.add_external_subtitle_url(value.to_owned()))
+                .placeholder("粘贴字幕链接 https://…")
+                .text_xs()
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            button()
+                .test_id(&format!("{prefix}-subtitle-url-import"))
+                .accessibility_label("导入字幕链接")
+                .h(height)
+                .px_3()
+                .rounded(px(Radius::BADGE))
+                .bg(move || theme().accent)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_press(move || {
+                    store.add_external_subtitle_url(store.subtitle_url_input.get_untracked())
+                })
+                .child(
+                    text("导入")
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().accent_foreground),
+                ),
+        )
+}
+
+pub fn skip_marker_card(store: AppStore, prefix: &'static str, touch: bool) -> impl IntoElement {
+    use crate::state::format_duration_ms;
+    view()
+        .test_id(&format!("{prefix}-skip-markers"))
+        .p(px(10.0))
+        .gap(px(6.0))
+        .rounded(px(Radius::CONTROL))
+        .bg(move || theme().muted)
+        .child(
+            text("跳过片头片尾")
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || {
+                format!(
+                    "片头 {} · 片尾 {}",
+                    format_duration_ms(store.player_intro_skip_ms.get()),
+                    format_duration_ms(store.player_outro_skip_ms.get())
+                )
+            })
+            .test_id(&format!("{prefix}-skip-times"))
+            .text_xs()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(dynamic(move || {
+            let generation = store.player_ui_stream_gen.get();
+            if store.player_stream_switching.get() {
+                return text("正在切换播放，稍后可编辑").text_xs().into_element();
+            }
+            view()
+                .flex_row()
+                .gap(px(5.0))
+                .children(
+                    [
+                        (
+                            "intro",
+                            "设为片头",
+                            AppStore::set_intro_skip_current as fn(&AppStore),
+                        ),
+                        ("outro", "设为片尾", AppStore::set_outro_skip_current),
+                        ("clear", "清除", AppStore::clear_intro_outro_skip),
+                    ]
+                    .into_iter()
+                    .map(move |(id, title, action)| {
+                        button()
+                            .test_id(&format!("{prefix}-skip-{id}"))
+                            .h(px(if touch { 44.0 } else { 34.0 }))
+                            .flex_1()
+                            .rounded(px(Radius::BADGE))
+                            .bg(move || theme().card)
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_press(move || {
+                                if !store.player_stream_switching.get_untracked()
+                                    && store.player_ui_stream_gen.get_untracked() == generation
+                                {
+                                    action(&store);
+                                }
+                            })
+                            .child(text(title).text_xs().text_color(move || theme().foreground))
+                    }),
+                )
+                .into_element()
+        }))
+}
+
 /// Reusable In-App Online Subtitle Search panel (OpenSubtitles REST + SubtitleCat).
 /// HIG-19: `touch_mode = true` enforces >=44pt hit heights on iOS/iPadOS touch layouts while
 /// preserving compact desktop sizing.

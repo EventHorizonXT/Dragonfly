@@ -1,5 +1,6 @@
 import { bundleManager, common, Want } from '@kit.AbilityKit';
 import router from '@ohos.router';
+import { PlayerRouteParams } from '../bridge/PlaybackPolicy';
 import {
   Episode,
   OmniBoxBridge,
@@ -23,6 +24,11 @@ import { NocturneColors, NocturneRadius, NocturneSpacing } from '../theme/Noctur
 // HIG-07: Hide unfinished Live tab until native HarmonyOS IPTV playback is wired
 type MobileTab = 'discover' | 'search' | 'mine';
 
+interface SearchEvent {
+  type?: string;
+  items?: VodSummary[];
+}
+
 interface UpdateRouteOption {
   route: UpdateDownloadRoute;
   title: string;
@@ -43,8 +49,8 @@ interface ResumeEpisodeTarget {
   exactMatch: boolean;
 }
 
-const FALLBACK_VERSION_NAME: string = '26.12.29';
-const FALLBACK_VERSION_CODE: number = 2612291;
+const FALLBACK_VERSION_NAME: string = '26.12.31';
+const FALLBACK_VERSION_CODE: number = 2612311;
 const HARMONY_UPDATE_PLATFORM: string = 'harmony_os';
 const AUTO_CHECK_INTERVAL_SEC: number = 6 * 60 * 60;
 const TOAST_AUTO_HIDE_MS: number = 2600;
@@ -145,6 +151,7 @@ struct Index {
   private lastPersistedUpdatePrefs: UpdatePreferences | null = null;
 
   // Monotonic async guards (HIG-50) & timers/scrollers (HIG-45 / HIG-49)
+  private repoImportSeq: number = 0;
   private siteReqSeq: number = 0;
   private searchReqSeq: number = 0;
   private detailReqSeq: number = 0;
@@ -160,6 +167,7 @@ struct Index {
   private savedScrollOffsetY: number = 0;
 
   async aboutToAppear(): Promise<void> {
+    if (this.disposed) this.repoImportLoading = false;
     this.disposed = false;
     this.loadBundleVersion();
     const initErr = AppStorage.get<string>('coreInitError') ?? '';
@@ -177,6 +185,7 @@ struct Index {
 
   aboutToDisappear(): void {
     this.disposed = true;
+    this.repoImportSeq += 1;
     this.updateCheckSeq += 1;
     this.updatePrefsSeq += 1;
     this.siteReqSeq += 1;
@@ -222,7 +231,7 @@ struct Index {
     if (this.toastTimer !== -1) {
       clearTimeout(this.toastTimer);
     }
-    this.toastTimer = setTimeout(() => {
+    this.toastTimer = setTimeout((): void => {
       this.toastTimer = -1;
       if (!this.disposed && nonce === this.toastNonce) {
         this.statusMessage = '';
@@ -271,7 +280,7 @@ struct Index {
       this.activeRepo = state.active_repo;
       this.sites = state.active_repo?.sites ?? [];
       if (this.sites.length > 0) {
-        const preferred = state.home_site_key && this.sites.some((s) => s.key === state.home_site_key)
+        const preferred = state.home_site_key && this.sites.some((s: SiteConfig): boolean => s.key === state.home_site_key)
           ? state.home_site_key
           : this.sites[0].key;
         this.coreRestoring = false;
@@ -283,7 +292,7 @@ struct Index {
     } catch (err) {
       if (!this.disposed) {
         this.coreStateStatus = 'error';
-        this.discoverError = humanizeHarmonyError(err, '读取本地订阅状态失败，请重试');
+        this.discoverError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '读取本地订阅状态失败，请重试');
       }
     } finally {
       if (!this.disposed) {
@@ -300,7 +309,7 @@ struct Index {
         AppStorage.setOrCreate<string>('coreInitError', '');
         this.coreInitError = '';
       } catch (err) {
-        this.coreInitError = humanizeHarmonyError(err, '本地核心启动失败，请重试');
+        this.coreInitError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '本地核心启动失败，请重试');
         return;
       }
     }
@@ -386,7 +395,7 @@ struct Index {
           return;
         }
         this.updatePrefs = this.lastPersistedUpdatePrefs ?? prevPrefs;
-        const friendly = humanizeHarmonyError(err, errorPrefix);
+        const friendly = humanizeHarmonyError(err instanceof Error ? err.message : String(err), errorPrefix);
         this.updateError = friendly;
         this.showToast(friendly);
       }
@@ -419,7 +428,7 @@ struct Index {
       nextPrefs,
       prevPrefs,
       seq,
-      () => {
+      (): void => {
         this.showToast(`已切换下载线路：${this.routeOptionTitle(route)}`);
       },
       '保存下载线路失败'
@@ -483,7 +492,7 @@ struct Index {
       const prefSeq = ++this.updatePrefsSeq;
       this.updatePrefs = updatedPrefs;
       // H04: Persist cooldown timestamp strictly AFTER UI accepts the check on the active route!
-      void this.enqueueUpdatePrefsSave(
+      this.enqueueUpdatePrefsSave(
         updatedPrefs,
         prevPrefs,
         prefSeq,
@@ -509,7 +518,7 @@ struct Index {
         return;
       }
       if (!silent) {
-        const friendly = humanizeHarmonyError(err, '检查更新失败，请检查网络或切换线路后重试');
+        const friendly = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '检查更新失败，请检查网络或切换线路后重试');
         this.updateResult = null;
         this.updateError = friendly;
         this.showToast(friendly);
@@ -563,7 +572,7 @@ struct Index {
       await context.startAbility(want);
     } catch (err) {
       if (!this.disposed) {
-        this.updateError = humanizeHarmonyError(err, '无法打开系统浏览器，请手动访问发布页');
+        this.updateError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '无法打开系统浏览器，请手动访问发布页');
       }
     }
   }
@@ -585,7 +594,7 @@ struct Index {
       nextPrefs,
       prevPrefs,
       seq,
-      () => {
+      (): void => {
         const currentRes = this.updateResult;
         if (currentRes !== null) {
           const nextRes: UpdateCheckResult = {
@@ -614,6 +623,10 @@ struct Index {
 
   // HIG-08: Support multi-repo selection with retryable sub-repo import
   private async importRepo(overrideUrl?: string, subRepoName?: string): Promise<void> {
+    if (this.disposed || this.repoImportLoading) {
+      return;
+    }
+    const seq = ++this.repoImportSeq;
     const trimmed = (overrideUrl ?? this.repoUrlInput).trim();
     if (!trimmed) {
       this.repoImportError = '请输入有效的订阅链接';
@@ -625,7 +638,7 @@ struct Index {
     this.lastFailedRepoName = subRepoName ?? '';
     try {
       const resp = await OmniBoxBridge.syncRepo(trimmed);
-      if (this.disposed) {
+      if (this.disposed || seq !== this.repoImportSeq) {
         return;
       }
       if (resp.kind === 'single_repo' && resp.repo) {
@@ -657,7 +670,7 @@ struct Index {
         this.activeRepo = resp.repo;
         this.sites = resp.repo.sites;
         this.showToast(`已导入「${resp.repo.name}」`);
-        if (this.sites.length > 0) {
+        if (!this.disposed && seq === this.repoImportSeq && this.sites.length > 0) {
           this.activeTab = 'discover';
           await this.selectSite(this.sites[0].key, true);
         }
@@ -675,14 +688,14 @@ struct Index {
         this.repoImportError = '配置内容未包含可用仓库信息，请检查链接后重试';
       }
     } catch (err) {
-      if (!this.disposed) {
+      if (!this.disposed && seq === this.repoImportSeq) {
         this.repoImportError = humanizeHarmonyError(
-          err,
+          err instanceof Error ? err.message : String(err),
           subRepoName ? `导入子仓「${subRepoName}」失败，请重试` : '导入订阅失败，请检查链接或网络后重试'
         );
       }
     } finally {
-      if (!this.disposed) {
+      if (!this.disposed && seq === this.repoImportSeq) {
         this.repoImportLoading = false;
       }
     }
@@ -708,7 +721,7 @@ struct Index {
       this.failedPosterUrls = [];
       this.discoverError = '';
       if (persistChoice && this.activeRepo !== null) {
-        void OmniBoxBridge.setHomeSite(this.activeRepo.id, siteKey).catch(() => {});
+        OmniBoxBridge.setHomeSite(this.activeRepo.id, siteKey).catch((): void => {});
       }
     } catch (err) {
       if (this.disposed || seq !== this.siteReqSeq || (this.activeRepo?.id ?? '') !== expectedRepoId) {
@@ -716,8 +729,8 @@ struct Index {
       }
       this.pendingSiteKey = '';
       this.failedSiteKey = siteKey;
-      const targetName = this.sites.find((s) => s.key === siteKey)?.name ?? '所选站点';
-      this.discoverError = `加载「${targetName}」失败：${humanizeHarmonyError(err, '请稍后重试或切换其他站点')}`;
+      const targetName = this.sites.find((s: SiteConfig): boolean => s.key === siteKey)?.name ?? '所选站点';
+      this.discoverError = `加载「${targetName}」失败：${humanizeHarmonyError(err instanceof Error ? err.message : String(err), '请稍后重试或切换其他站点')}`;
     } finally {
       if (!this.disposed && seq === this.siteReqSeq && (this.activeRepo?.id ?? '') === expectedRepoId) {
         this.discoverLoading = false;
@@ -749,14 +762,14 @@ struct Index {
     this.searchError = '';
     this.searchSummaryText = `正在多站点搜索「${kw}」...`;
     try {
-      const summary = await OmniBoxBridge.searchStream(kw, 1, (evJson: string) => {
+      const summary = await OmniBoxBridge.searchStream(kw, 1, (evJson: string): void => {
         if (this.disposed || seq !== this.searchReqSeq) {
           return;
         }
         try {
-          const ev = JSON.parse(evJson) as { type?: string; items?: VodSummary[] };
+          const ev = JSON.parse(evJson) as SearchEvent;
           if (ev.items && ev.items.length > 0) {
-            this.searchResults = [...this.searchResults, ...ev.items];
+            this.searchResults = this.searchResults.concat(ev.items);
           }
         } catch {
           // Ignore malformed incremental event frame
@@ -773,7 +786,7 @@ struct Index {
       }
       this.searchDone = true;
       this.searchSummaryText = '';
-      this.searchError = humanizeHarmonyError(err, '搜索失败，请检查网络或切换配置后重试');
+      this.searchError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '搜索失败，请检查网络或切换配置后重试');
     } finally {
       if (!this.disposed && seq === this.searchReqSeq) {
         this.searchLoading = false;
@@ -802,14 +815,14 @@ struct Index {
       this.selectedDetail = detail;
       const preferredFlag = resumeCtx?.playFlag ?? '';
       const hasPreferred = preferredFlag.length > 0
-        && detail.play_sources.some((s) => s.flag === preferredFlag);
+        && detail.play_sources.some((s: PlaySource): boolean => s.flag === preferredFlag);
       this.selectedPlayFlag = hasPreferred ? preferredFlag : (detail.play_sources[0]?.flag ?? '');
       this.detailError = '';
     } catch (err) {
       if (this.disposed || seq !== this.detailReqSeq) {
         return;
       }
-      this.detailError = humanizeHarmonyError(err, '加载影片详情失败，请重试或换源');
+      this.detailError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '加载影片详情失败，请重试或换源');
     } finally {
       if (!this.disposed && seq === this.detailReqSeq) {
         this.detailLoading = false;
@@ -830,7 +843,7 @@ struct Index {
     if (this.scrollRestoreTimer !== -1) {
       clearTimeout(this.scrollRestoreTimer);
     }
-    this.scrollRestoreTimer = setTimeout(() => {
+    this.scrollRestoreTimer = setTimeout((): void => {
       this.scrollRestoreTimer = -1;
       if (!this.disposed && this.selectedDetail === null) {
         this.getActiveScroller().scrollTo({ xOffset: 0, yOffset: targetY });
@@ -842,7 +855,7 @@ struct Index {
     detail: VodDetail,
     ctx: DetailResumeContext
   ): ResumeEpisodeTarget | null {
-    const exactSource = detail.play_sources.find((s) => s.flag === ctx.playFlag);
+    const exactSource = detail.play_sources.find((s: PlaySource): boolean => s.flag === ctx.playFlag);
     const fallbackSrc = exactSource ?? detail.play_sources[0];
     if (!fallbackSrc || fallbackSrc.episodes.length === 0) {
       return null;
@@ -886,13 +899,28 @@ struct Index {
     return target !== null && target.exactMatch && target.flag === this.selectedPlayFlag && target.index === idx;
   }
 
+  private async latestHistory(site: string, vod: string, seq: number): Promise<WatchHistory | undefined> {
+    let offset = 0;
+    try {
+      while (!this.disposed && seq === this.playLaunchSeq) {
+        const rows = await OmniBoxBridge.listHistory(100, offset);
+        const hit = rows.find((row: WatchHistory): boolean => row.site_key === site && row.vod_id === vod);
+        if (hit || rows.length < 100) return hit;
+        offset += rows.length;
+      }
+    } catch {
+      return this.historyItems.find((row: WatchHistory): boolean => row.site_key === site && row.vod_id === vod);
+    }
+    return undefined;
+  }
+
   private async launchPlayer(episodeIndex: number, resumeMs: number = 0, overrideFlag?: string): Promise<void> {
     const detail = this.selectedDetail;
     if (!detail) {
       return;
     }
     const flagToUse = overrideFlag ?? this.selectedPlayFlag;
-    const source = detail.play_sources.find((s) => s.flag === flagToUse)
+    const source = detail.play_sources.find((s: PlaySource): boolean => s.flag === flagToUse)
       ?? detail.play_sources[0];
     const episode = source?.episodes[episodeIndex];
     if (!source || !episode) {
@@ -907,6 +935,7 @@ struct Index {
     this.detailError = '';
     try {
       const stream = await OmniBoxBridge.resolvePlay(targetSiteKey, source.flag, episode.url);
+      const history = await this.latestHistory(targetSiteKey, targetVodId, launchSeq);
       if (
         this.disposed ||
         launchSeq !== this.playLaunchSeq ||
@@ -917,24 +946,26 @@ struct Index {
       ) {
         return;
       }
-      await router.pushUrl({
-        url: 'pages/PlayerPage',
-        params: {
-          siteKey: targetSiteKey,
-          vodId: targetVodId,
-          title: detail.summary.title,
-          playFlag: source.flag,
-          episodeIndex,
-          episodeName: episode.name,
-          streamUrl: stream.url,
-          resumeMs: Math.max(0, Math.floor(resumeMs)),
-          headersJson: JSON.stringify(stream.headers),
-          playSourcesJson: JSON.stringify(detail.play_sources),
-        },
-      });
+      const params: PlayerRouteParams = {
+        siteKey: targetSiteKey,
+        vodId: targetVodId,
+        title: detail.summary.title,
+        playFlag: source.flag,
+        episodeIndex: episodeIndex,
+        episodeName: episode.name,
+        streamUrl: stream.url,
+        resumeMs: resumeMs > 0 && history && history.play_flag === source.flag && history.episode_index === episodeIndex
+          ? history.position_ms : Math.max(0, Math.floor(resumeMs)),
+        introSkipMs: history?.intro_skip_ms ?? 0,
+        outroSkipMs: history?.outro_skip_ms ?? 0,
+        subtitlesJson: JSON.stringify(stream.subtitles ?? []),
+        headersJson: JSON.stringify(stream.headers),
+        playSourcesJson: JSON.stringify(detail.play_sources),
+      };
+      await router.pushUrl({ url: 'pages/PlayerPage', params: params });
     } catch (err) {
       if (!this.disposed && launchSeq === this.playLaunchSeq && ownerDetailSeq === this.detailReqSeq) {
-        this.detailError = humanizeHarmonyError(err, '解析播放地址失败，请重试或切换其他线路');
+        this.detailError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '解析播放地址失败，请重试或切换其他线路');
       }
     }
   }
@@ -957,7 +988,7 @@ struct Index {
       if (this.disposed || seq !== this.historyReqSeq) {
         return;
       }
-      this.historyError = humanizeHarmonyError(err, '读取观看历史失败，请点击重试');
+      this.historyError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), '读取观看历史失败，请点击重试');
     } finally {
       if (!this.disposed && seq === this.historyReqSeq) {
         this.historyLoading = false;
@@ -986,19 +1017,19 @@ struct Index {
       await this.refreshHistory();
     } catch (err) {
       if (!this.disposed) {
-        this.webdavError = humanizeHarmonyError(err, 'WebDAV 同步失败，请检查地址与账号凭据');
+        this.webdavError = humanizeHarmonyError(err instanceof Error ? err.message : String(err), 'WebDAV 同步失败，请检查地址与账号凭据');
       }
     }
   }
 
   private markPosterFailed(url: string): void {
     if (url.length > 0 && !this.failedPosterUrls.includes(url)) {
-      this.failedPosterUrls = [...this.failedPosterUrls, url];
+      this.failedPosterUrls = this.failedPosterUrls.concat([url]);
     }
   }
 
   private siteDisplayName(siteKey: string): string {
-    const found = this.sites.find((s) => s.key === siteKey);
+    const found = this.sites.find((s: SiteConfig): boolean => s.key === siteKey);
     return found && found.name.trim().length > 0 ? found.name : '站点来源';
   }
 
@@ -1037,7 +1068,7 @@ struct Index {
             .backgroundColor(Color.Transparent)
             .fontColor(NocturneColors.mutedForeground)
             .accessibilityText('关闭提示')
-            .onClick(() => { this.dismissToast(); })
+            .onClick((): void => { this.dismissToast(); })
         }
         .width('90%')
         .margin({ bottom: this.selectedDetail ? 20 : 78 })
@@ -1057,7 +1088,7 @@ struct Index {
   }
 
   @Builder
-  DiscoverView() {
+  DiscoverView(): void {
     Scroll(this.discoverScroller) {
       Column({ space: NocturneSpacing.lg }) {
         Row() {
@@ -1073,7 +1104,7 @@ struct Index {
             .fontColor(NocturneColors.primary)
             .borderRadius(NocturneRadius.pill)
             .accessibilityText(this.activeRepo ? `当前订阅 ${this.activeRepo.name}，点击前往管理` : '未配置订阅，点击前往导入')
-            .onClick(() => { this.activeTab = 'mine'; })
+            .onClick((): void => { this.activeTab = 'mine'; })
         }
         .width('100%')
 
@@ -1082,7 +1113,7 @@ struct Index {
             Row({ space: NocturneSpacing.sm }) {
               ForEach(
                 this.sites,
-                (site: SiteConfig) => {
+                (site: SiteConfig): void => {
                   Button(site.key === this.pendingSiteKey ? `${site.name}…` : site.name)
                     .fontSize(12)
                     .height(38)
@@ -1090,9 +1121,9 @@ struct Index {
                     .fontColor(site.key === this.activeSiteKey ? NocturneColors.primaryForeground : NocturneColors.foreground)
                     .borderRadius(NocturneRadius.pill)
                     .accessibilityText(`${site.name}${site.key === this.activeSiteKey ? '，已选中' : ''}`)
-                    .onClick(() => { this.selectSite(site.key, true); })
+                    .onClick((): void => { this.selectSite(site.key, true); })
                 },
-                (site: SiteConfig) => site.key
+                (site: SiteConfig): string => site.key
               )
             }
           }
@@ -1105,8 +1136,8 @@ struct Index {
         if (this.detailError.length > 0 && this.selectedDetail === null) {
           this.InlineErrorBanner(
             this.detailError,
-            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
-            () => { this.detailError = ''; }
+            (): void => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            (): void => { this.detailError = ''; }
           )
         }
 
@@ -1114,15 +1145,15 @@ struct Index {
         if (this.coreInitError.length > 0) {
           this.InlineErrorBanner(
             this.coreInitError,
-            () => { this.retryCoreInit(); },
-            () => { this.coreInitError = ''; }
+            (): void => { this.retryCoreInit(); },
+            (): void => { this.coreInitError = ''; }
           )
         }
 
         if (this.discoverError.length > 0) {
           this.InlineErrorBanner(
             this.discoverError,
-            () => {
+            (): void => {
               const targetKey = this.failedSiteKey || this.activeSiteKey;
               if (targetKey.length > 0) {
                 this.selectSite(targetKey, true);
@@ -1130,7 +1161,7 @@ struct Index {
                 this.restoreCoreState();
               }
             },
-            () => { this.discoverError = ''; }
+            (): void => { this.discoverError = ''; }
           )
         }
 
@@ -1163,7 +1194,7 @@ struct Index {
               .backgroundColor(NocturneColors.primary)
               .fontColor(NocturneColors.primaryForeground)
               .borderRadius(NocturneRadius.control)
-              .onClick(() => { this.retryCoreInit(); })
+              .onClick((): void => { this.retryCoreInit(); })
           }
           .width('100%')
           .padding(NocturneSpacing.xxl)
@@ -1183,7 +1214,7 @@ struct Index {
               .backgroundColor(NocturneColors.primary)
               .fontColor(NocturneColors.primaryForeground)
               .borderRadius(NocturneRadius.control)
-              .onClick(() => { this.activeTab = 'mine'; })
+              .onClick((): void => { this.activeTab = 'mine'; })
           }
           .width('100%')
           .padding(NocturneSpacing.xxl)
@@ -1204,7 +1235,7 @@ struct Index {
                 .backgroundColor(NocturneColors.secondary)
                 .fontColor(NocturneColors.foreground)
                 .borderRadius(NocturneRadius.control)
-                .onClick(() => { this.selectSite(this.activeSiteKey, false); })
+                .onClick((): void => { this.selectSite(this.activeSiteKey, false); })
             }
           }
           .width('100%')
@@ -1217,7 +1248,7 @@ struct Index {
           Grid() {
             ForEach(
               this.posters,
-              (vod: VodSummary) => {
+              (vod: VodSummary): void => {
                 GridItem() {
                   Column({ space: NocturneSpacing.xs }) {
                     Stack() {
@@ -1235,7 +1266,7 @@ struct Index {
                           .height('100%')
                           .objectFit(ImageFit.Cover)
                           .borderRadius(NocturneRadius.control)
-                          .onError(() => { this.markPosterFailed(vod.poster); })
+                          .onError((): void => { this.markPosterFailed(vod.poster); })
                       }
                     }
                     .width('100%')
@@ -1261,16 +1292,16 @@ struct Index {
                   .border({ width: 1, color: NocturneColors.border })
                   .borderRadius(NocturneRadius.card)
                   .accessibilityText(`${vod.title}，${vod.remarks}`)
-                  .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
+                  .onClick((): void => { this.openDetail(vod.site_key, vod.vod_id); })
                 }
               },
-              (vod: VodSummary) => `${vod.site_key}::${vod.vod_id}`
+              (vod: VodSummary): string => `${vod.site_key}::${vod.vod_id}`
             )
           }
           .columnsTemplate(this.gridColumnsTemplate)
           .columnsGap(NocturneSpacing.md)
           .rowsGap(NocturneSpacing.md)
-          .onAreaChange((_oldVal: Area, newVal: Area) => {
+          .onAreaChange((_oldVal: Area, newVal: Area): void => {
             const w = Number(newVal.width);
             if (Number.isFinite(w) && w > 0) {
               const cols = w >= 840 ? 4 : (w >= 540 ? 3 : 2);
@@ -1287,7 +1318,7 @@ struct Index {
   }
 
   @Builder
-  SearchView() {
+  SearchView(): void {
     Column({ space: NocturneSpacing.md }) {
       Text('聚合搜索')
         .fontSize(26)
@@ -1302,14 +1333,14 @@ struct Index {
           .backgroundColor(NocturneColors.muted)
           .fontColor(NocturneColors.foreground)
           .borderRadius(NocturneRadius.control)
-          .onChange((val: string) => { this.searchKeyword = val; })
+          .onChange((val: string): void => { this.searchKeyword = val; })
         if (this.searchKeyword.length > 0 || this.searchResults.length > 0) {
           Button('清除')
             .height(44)
             .backgroundColor(NocturneColors.secondary)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.control)
-            .onClick(() => { this.clearSearch(); })
+            .onClick((): void => { this.clearSearch(); })
         }
         Button(this.searchLoading ? '搜索中' : '搜索')
           .height(44)
@@ -1317,7 +1348,7 @@ struct Index {
           .backgroundColor(NocturneColors.primary)
           .fontColor(NocturneColors.primaryForeground)
           .borderRadius(NocturneRadius.control)
-          .onClick(() => { this.runSearch(); })
+          .onClick((): void => { this.runSearch(); })
       }
       .width('100%')
 
@@ -1331,16 +1362,16 @@ struct Index {
       if (this.searchError.length > 0) {
         this.InlineErrorBanner(
           this.searchError,
-          () => { this.runSearch(); },
-          () => { this.searchError = ''; }
+          (): void => { this.runSearch(); },
+          (): void => { this.searchError = ''; }
         )
       }
 
       if (this.detailError.length > 0 && this.selectedDetail === null) {
         this.InlineErrorBanner(
           this.detailError,
-          () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId); },
-          () => { this.detailError = ''; }
+          (): void => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId); },
+          (): void => { this.detailError = ''; }
         )
       }
 
@@ -1364,7 +1395,7 @@ struct Index {
       List({ space: NocturneSpacing.sm, scroller: this.searchScroller }) {
         ForEach(
           this.searchResults,
-          (vod: VodSummary) => {
+          (vod: VodSummary): void => {
             ListItem() {
               Row({ space: NocturneSpacing.md }) {
                 Text(this.siteDisplayName(vod.site_key))
@@ -1394,10 +1425,10 @@ struct Index {
               .backgroundColor(NocturneColors.card)
               .border({ width: 1, color: NocturneColors.border })
               .borderRadius(NocturneRadius.card)
-              .onClick(() => { this.openDetail(vod.site_key, vod.vod_id); })
+              .onClick((): void => { this.openDetail(vod.site_key, vod.vod_id); })
             }
           },
-          (vod: VodSummary, idx: number) => `${vod.site_key}::${vod.vod_id}::${idx}`
+          (vod: VodSummary, idx: number): string => `${vod.site_key}::${vod.vod_id}::${idx}`
         )
       }
       .layoutWeight(1)
@@ -1407,7 +1438,7 @@ struct Index {
   }
 
   @Builder
-  MineView() {
+  MineView(): void {
     Scroll(this.mineScroller) {
       Column({ space: NocturneSpacing.lg }) {
         Text('我的')
@@ -1433,7 +1464,7 @@ struct Index {
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
-            .onChange((val: string) => { this.repoUrlInput = val; })
+            .onChange((val: string): void => { this.repoUrlInput = val; })
           Button(this.repoImportLoading ? '正在导入订阅...' : '导入订阅')
             .width('100%')
             .height(44)
@@ -1441,19 +1472,20 @@ struct Index {
             .backgroundColor(this.repoImportLoading ? NocturneColors.secondary : NocturneColors.primary)
             .fontColor(this.repoImportLoading ? NocturneColors.mutedForeground : NocturneColors.primaryForeground)
             .borderRadius(NocturneRadius.control)
-            .onClick(() => { this.importRepo(); })
+            .onClick((): void => { this.importRepo(); })
 
           if (this.repoImportError.length > 0) {
             this.InlineErrorBanner(
               this.repoImportError,
-              () => {
+              (): void => {
                 if (this.lastFailedRepoUrl.length > 0) {
                   this.importRepo(this.lastFailedRepoUrl, this.lastFailedRepoName || undefined);
                 } else {
                   this.importRepo();
                 }
               },
-              () => { this.repoImportError = ''; }
+              (): void => { this.repoImportError = ''; },
+              this.repoImportLoading
             )
           }
 
@@ -1472,13 +1504,13 @@ struct Index {
                   .backgroundColor(NocturneColors.secondary)
                   .fontColor(NocturneColors.foreground)
                   .borderRadius(NocturneRadius.badge)
-                  .onClick(() => { this.pendingSubRepos = []; })
+                  .onClick((): void => { this.pendingSubRepos = []; })
               }
               .width('100%')
 
               ForEach(
                 this.pendingSubRepos,
-                (sub: SubRepoEntry) => {
+                (sub: SubRepoEntry): void => {
                   Row({ space: NocturneSpacing.sm }) {
                     Column({ space: 2 }) {
                       Text(sub.name || '未命名子仓')
@@ -1502,7 +1534,7 @@ struct Index {
                       .backgroundColor(NocturneColors.primary)
                       .fontColor(NocturneColors.primaryForeground)
                       .borderRadius(NocturneRadius.control)
-                      .onClick(() => { this.importRepo(sub.url, sub.name); })
+                      .onClick((): void => { this.importRepo(sub.url, sub.name); })
                   }
                   .width('100%')
                   .padding(NocturneSpacing.sm)
@@ -1510,7 +1542,7 @@ struct Index {
                   .border({ width: 1, color: NocturneColors.border })
                   .borderRadius(NocturneRadius.control)
                 },
-                (sub: SubRepoEntry) => `${sub.name}::${sub.url}`
+                (sub: SubRepoEntry): string => `${sub.name}::${sub.url}`
               )
             }
             .width('100%')
@@ -1537,32 +1569,32 @@ struct Index {
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
-            .onChange((val: string) => { this.webdavEndpoint = val; })
+            .onChange((val: string): void => { this.webdavEndpoint = val; })
           TextInput({ placeholder: '用户名', text: this.webdavUsername })
             .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
-            .onChange((val: string) => { this.webdavUsername = val; })
+            .onChange((val: string): void => { this.webdavUsername = val; })
           TextInput({ placeholder: '密码 / 应用令牌', text: this.webdavPassword })
             .type(InputType.Password)
             .height(44)
             .backgroundColor(NocturneColors.muted)
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.badge)
-            .onChange((val: string) => { this.webdavPassword = val; })
+            .onChange((val: string): void => { this.webdavPassword = val; })
           Button('立即同步')
             .width('100%')
             .height(44)
             .backgroundColor(NocturneColors.primary)
             .fontColor(NocturneColors.primaryForeground)
             .borderRadius(NocturneRadius.control)
-            .onClick(() => { this.syncWebDav(); })
+            .onClick((): void => { this.syncWebDav(); })
           if (this.webdavError.length > 0) {
             this.InlineErrorBanner(
               this.webdavError,
-              () => { this.syncWebDav(); },
-              () => { this.webdavError = ''; }
+              (): void => { this.syncWebDav(); },
+              (): void => { this.webdavError = ''; }
             )
           }
         }
@@ -1579,8 +1611,8 @@ struct Index {
         if (this.detailError.length > 0 && this.selectedDetail === null) {
           this.InlineErrorBanner(
             this.detailError,
-            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
-            () => { this.detailError = ''; }
+            (): void => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            (): void => { this.detailError = ''; }
           )
         }
 
@@ -1602,8 +1634,8 @@ struct Index {
           if (this.historyError.length > 0) {
             this.InlineErrorBanner(
               this.historyError,
-              () => { this.refreshHistory(); },
-              () => { this.historyError = ''; }
+              (): void => { this.refreshHistory(); },
+              (): void => { this.historyError = ''; }
             )
           }
 
@@ -1616,7 +1648,7 @@ struct Index {
 
           ForEach(
             this.historyItems,
-            (item: WatchHistory) => {
+            (item: WatchHistory): void => {
               Row() {
                 Column({ space: 2 }) {
                   Text(item.title)
@@ -1640,7 +1672,7 @@ struct Index {
               .padding(NocturneSpacing.sm)
               .backgroundColor(NocturneColors.muted)
               .borderRadius(NocturneRadius.badge)
-              .onClick(() => {
+              .onClick((): void => {
                 // HIG-48: Preserve play_flag, episode_index, and position_ms when resuming from history
                 this.openDetail(item.site_key, item.vod_id, {
                   playFlag: item.play_flag,
@@ -1651,7 +1683,7 @@ struct Index {
                 });
               })
             },
-            (item: WatchHistory) => `${item.id}::${item.updated_at}`
+            (item: WatchHistory): string => `${item.id}::${item.updated_at}`
           )
 
           if (this.historyHasMore) {
@@ -1662,7 +1694,7 @@ struct Index {
               .backgroundColor(NocturneColors.secondary)
               .fontColor(NocturneColors.foreground)
               .borderRadius(NocturneRadius.control)
-              .onClick(() => {
+              .onClick((): void => {
                 this.historyLimit += 50;
                 this.refreshHistory(this.historyLimit);
               })
@@ -1679,13 +1711,15 @@ struct Index {
   }
 
   @Builder
-  InlineErrorBanner(message: string, onRetry: () => void, onDismiss: () => void) {
+  InlineErrorBanner(message: string, onRetry: () => void, onDismiss: () => void,
+    retryDisabled: boolean = false): void {
     Row({ space: NocturneSpacing.sm }) {
       Text(message)
         .fontSize(12)
         .fontColor(NocturneColors.signalLive)
         .layoutWeight(1)
       Button('重试')
+        .enabled(!retryDisabled)
         .fontSize(11)
         .height(34)
         .backgroundColor(NocturneColors.secondary)
@@ -1709,7 +1743,7 @@ struct Index {
   }
 
   @Builder
-  AppUpdateCard() {
+  AppUpdateCard(): void {
     Column({ space: NocturneSpacing.md }) {
       Row({ space: NocturneSpacing.sm }) {
         Text('应用更新')
@@ -1776,10 +1810,10 @@ struct Index {
 
         ForEach(
           UPDATE_ROUTE_OPTIONS,
-          (option: UpdateRouteOption) => {
+          (option: UpdateRouteOption): void => {
             this.UpdateRouteOptionRow(option)
           },
-          (option: UpdateRouteOption) => option.route
+          (option: UpdateRouteOption): string => option.route
         )
       }
       .width('100%')
@@ -1801,7 +1835,7 @@ struct Index {
           .selectedColor(NocturneColors.primary)
           .switchPointColor(NocturneColors.foreground)
           .accessibilityText('启动时自动检查更新')
-          .onChange((isOn: boolean) => {
+          .onChange((isOn: boolean): void => {
             if (isOn !== this.updatePrefs.auto_check) {
               this.toggleAutoCheck(isOn);
             }
@@ -1821,15 +1855,15 @@ struct Index {
         .backgroundColor(this.updateChecking ? NocturneColors.secondary : NocturneColors.primary)
         .fontColor(this.updateChecking ? NocturneColors.mutedForeground : NocturneColors.primaryForeground)
         .borderRadius(NocturneRadius.control)
-        .onClick(() => {
+        .onClick((): void => {
           this.checkForUpdate(false);
         })
 
       if (this.updateError.length > 0) {
         this.InlineErrorBanner(
           this.updateError,
-          () => { this.checkForUpdate(false); },
-          () => { this.updateError = ''; }
+          (): void => { this.checkForUpdate(false); },
+          (): void => { this.updateError = ''; }
         )
       }
 
@@ -1899,7 +1933,7 @@ struct Index {
               .backgroundColor(NocturneColors.primary)
               .fontColor(NocturneColors.primaryForeground)
               .borderRadius(NocturneRadius.control)
-              .onClick(() => {
+              .onClick((): void => {
                 this.openReleaseInBrowser();
               })
 
@@ -1909,7 +1943,7 @@ struct Index {
               .fontColor(NocturneColors.foreground)
               .border({ width: 1, color: NocturneColors.border })
               .borderRadius(NocturneRadius.control)
-              .onClick(() => {
+              .onClick((): void => {
                 const res = this.updateResult;
                 if (res === null) {
                   return;
@@ -1935,7 +1969,7 @@ struct Index {
   }
 
   @Builder
-  UpdateRouteOptionRow(option: UpdateRouteOption) {
+  UpdateRouteOptionRow(option: UpdateRouteOption): void {
     Row({ space: NocturneSpacing.md }) {
       Stack({ alignContent: Alignment.Center }) {
         Circle()
@@ -1997,13 +2031,13 @@ struct Index {
     .alignItems(VerticalAlign.Center)
     .accessibilityGroup(true)
     .accessibilityText(`${option.title}，${this.updatePrefs.download_route === option.route ? '已选中' : '未选中'}`)
-    .onClick(() => {
+    .onClick((): void => {
       this.selectDownloadRoute(option.route);
     })
   }
 
   @Builder
-  DetailSheet() {
+  DetailSheet(): void {
     Scroll() {
       Column({ space: NocturneSpacing.lg }) {
         Row() {
@@ -2013,7 +2047,7 @@ struct Index {
             .fontColor(NocturneColors.foreground)
             .borderRadius(NocturneRadius.control)
             .accessibilityText('返回上一页')
-            .onClick(() => { this.closeDetail(); })
+            .onClick((): void => { this.closeDetail(); })
           Blank()
         }
         .width('100%')
@@ -2021,8 +2055,8 @@ struct Index {
         if (this.detailError.length > 0) {
           this.InlineErrorBanner(
             this.detailError,
-            () => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
-            () => { this.detailError = ''; }
+            (): void => { this.openDetail(this.lastDetailSiteKey, this.lastDetailVodId, this.detailResumeContext ?? undefined); },
+            (): void => { this.detailError = ''; }
           )
         }
 
@@ -2055,7 +2089,7 @@ struct Index {
                 .backgroundColor(NocturneColors.primary)
                 .fontColor(NocturneColors.primaryForeground)
                 .borderRadius(NocturneRadius.control)
-                .onClick(() => {
+                .onClick((): void => {
                   const detail = this.selectedDetail;
                   const ctx = this.detailResumeContext;
                   if (detail && ctx) {
@@ -2072,7 +2106,7 @@ struct Index {
                   .backgroundColor(NocturneColors.secondary)
                   .fontColor(NocturneColors.foreground)
                   .borderRadius(NocturneRadius.control)
-                  .onClick(() => {
+                  .onClick((): void => {
                     const detail = this.selectedDetail;
                     const ctx = this.detailResumeContext;
                     if (detail && ctx) {
@@ -2093,7 +2127,7 @@ struct Index {
             Row({ space: NocturneSpacing.sm }) {
               ForEach(
                 this.selectedDetail.play_sources,
-                (src: PlaySource) => {
+                (src: PlaySource): void => {
                   Button(src.flag)
                     .fontSize(12)
                     .height(38)
@@ -2101,9 +2135,9 @@ struct Index {
                     .fontColor(src.flag === this.selectedPlayFlag ? NocturneColors.primaryForeground : NocturneColors.foreground)
                     .borderRadius(NocturneRadius.pill)
                     .accessibilityText(`线路 ${src.flag}${src.flag === this.selectedPlayFlag ? '，已选中' : ''}`)
-                    .onClick(() => { this.selectedPlayFlag = src.flag; })
+                    .onClick((): void => { this.selectedPlayFlag = src.flag; })
                 },
-                (src: PlaySource) => src.flag
+                (src: PlaySource): string => src.flag
               )
             }
           }
@@ -2113,9 +2147,9 @@ struct Index {
 
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(
-              (this.selectedDetail.play_sources.find((s) => s.flag === this.selectedPlayFlag)
+              (this.selectedDetail.play_sources.find((s: PlaySource): boolean => s.flag === this.selectedPlayFlag)
                 ?? this.selectedDetail.play_sources[0])?.episodes ?? [],
-              (ep: Episode, idx: number) => {
+              (ep: Episode, idx: number): void => {
                 Button(ep.name)
                   .fontSize(13)
                   .height(40)
@@ -2131,7 +2165,7 @@ struct Index {
                       : NocturneColors.foreground
                   )
                   .borderRadius(NocturneRadius.control)
-                  .onClick(() => {
+                  .onClick((): void => {
                     const resumeHere =
                       this.detailResumeContext !== null && this.isEpisodeResumeHighlighted(idx)
                         ? this.detailResumeContext.positionMs
@@ -2139,7 +2173,7 @@ struct Index {
                     this.launchPlayer(idx, resumeHere);
                   })
               },
-              (ep: Episode, idx: number) => `${this.selectedPlayFlag}::${idx}::${ep.name}`
+              (ep: Episode, idx: number): string => `${this.selectedPlayFlag}::${idx}::${ep.name}`
             )
           }
         }
@@ -2149,7 +2183,7 @@ struct Index {
   }
 
   @Builder
-  FloatingDock() {
+  FloatingDock(): void {
     Row() {
       this.DockTab('discover', '发现')
       this.DockTab('search', '搜索')
@@ -2168,7 +2202,7 @@ struct Index {
   }
 
   @Builder
-  DockTab(tab: MobileTab, label: string) {
+  DockTab(tab: MobileTab, label: string): void {
     Button(label)
       .layoutWeight(1)
       .height(44)
@@ -2178,7 +2212,7 @@ struct Index {
       .fontColor(this.activeTab === tab ? NocturneColors.accentForeground : NocturneColors.mutedForeground)
       .borderRadius(NocturneRadius.pill)
       .accessibilityText(`${label}标签${this.activeTab === tab ? '，已选中' : ''}`)
-      .onClick(() => {
+      .onClick((): void => {
         // HIG-50: Leaving source tab cancels any pending detail fetch or player launch
         if (this.activeTab !== tab) {
           this.detailReqSeq += 1;

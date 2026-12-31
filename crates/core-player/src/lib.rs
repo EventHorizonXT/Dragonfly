@@ -19,7 +19,9 @@ pub use danmaku::{
     active_danmaku_window, decode_danmaku_bytes, fetch_danmaku, parse_danmaku_bytes,
     parse_danmaku_text, DanmakuComment, DanmakuMode,
 };
-pub use mpv::{DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend};
+pub use mpv::{
+    AudioTrackOption, DesktopPlayerBackend, HeadlessPlayerBackend, MpvConfig, MpvPlayerBackend,
+};
 pub use proxy::{
     is_http_or_https_url, is_loopback_http_url, is_loopback_url_host,
     maybe_strip_fake_image_ts_prefix, parse_http_or_https_url, rewrite_m3u8, LocalMediaProxy,
@@ -28,8 +30,8 @@ pub use subtitles::{
     active_subtitle_at, active_subtitle_at_with_offset, active_subtitle_cue_with_offset,
     active_subtitle_cues_with_offset, active_subtitle_cues_with_unblocked_window,
     clean_subtitle_search_query, decode_subtitle_bytes, fetch_subtitle_text,
-    fetch_subtitle_text_with_origin, parse_subtitle_cues, resolve_online_subtitle_url,
-    search_online_subtitles, ActiveSubtitleCue, SubtitleCue,
+    fetch_subtitle_text_strict_tls, fetch_subtitle_text_with_origin, parse_subtitle_cues,
+    resolve_online_subtitle_url, search_online_subtitles, ActiveSubtitleCue, SubtitleCue,
 };
 
 /// Normalized playback lifecycle state shared across all platform backends.
@@ -46,13 +48,26 @@ pub enum PlayerState {
 
 /// Platform-agnostic player backend contract matching SPEC Section 5.4.
 pub trait PlayerBackend: Send + Sync {
-    fn load(&mut self, stream: &PlayableStream, start_pos_ms: u64) -> Result<(), AppError>;
+    /// Apply the initial transport intent at admission, before output can start.
+    fn load(
+        &mut self,
+        stream: &PlayableStream,
+        start_pos_ms: u64,
+        start_paused: bool,
+    ) -> Result<(), AppError>;
+    /// A synchronous rejected load left the old item owned by this backend.
+    fn preserves_stream_on_rejection(&self) -> bool {
+        false
+    }
     fn play(&mut self) -> Result<(), AppError>;
     fn pause(&mut self) -> Result<(), AppError>;
     fn seek(&mut self, pos_ms: u64) -> Result<(), AppError>;
     fn set_rate(&mut self, rate: f32) -> Result<(), AppError>;
     fn set_audio_track(&mut self, track_id: i32) -> Result<(), AppError>;
     fn set_subtitle_track(&mut self, track_id: i32) -> Result<(), AppError>;
+    fn audio_tracks(&self) -> Vec<AudioTrackOption> {
+        Vec::new()
+    }
     fn set_volume(&mut self, _volume: u8) -> Result<(), AppError> {
         Ok(())
     }
@@ -68,6 +83,10 @@ pub trait PlayerBackend: Send + Sync {
         None
     }
     fn state(&self) -> PlayerState;
+    /// Transport pause is independent of resource loading and buffering.
+    fn is_paused(&self) -> bool {
+        self.state() == PlayerState::Paused
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +207,291 @@ mod tests {
                 .to_string();
         assert!(error.contains("blocked cross-origin") || error.contains("字幕下载请求失败"));
         redirect_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_load_with_pause_never_enters_playing_before_first_event() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut controller = PlayerController::new(
+            DesktopPlayerBackend::Headless(HeadlessPlayerBackend::new()),
+            Some(storage),
+        );
+        controller
+            .load_vod_with_pause(
+                sample_session(),
+                sample_stream("https://example.invalid/paused.mp4", false),
+                47_000,
+                120_000,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(controller.state(), PlayerState::Paused);
+        assert!(controller.is_paused());
+        assert_eq!(controller.position_ms(), 47_000);
+        controller.play().unwrap();
+        assert_eq!(controller.state(), PlayerState::Playing);
+    }
+
+    #[tokio::test]
+    async fn manual_signed_url_survives_cross_origin_redirect_without_referer() {
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/s?sign=ab%2Fcd&ts=42", a.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut first, _) = a.accept().await.unwrap();
+            let req = read_request_headers(&mut first).await;
+            assert!(req.contains("/s?sign=ab%2fcd&ts=42"));
+            first.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{}/ok.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b.local_addr().unwrap()).as_bytes()).await.unwrap();
+            let (mut next, _) = b.accept().await.unwrap();
+            let req = read_request_headers(&mut next).await;
+            assert!(!req.contains("referer:") && !req.contains("sign="));
+            next.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest",
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(fetch_subtitle_text_strict_tls(&url).await.unwrap(), "test");
+        server.await.unwrap();
+    }
+
+    // Use a loopback TLS fixture with a fresh key, never a checked-in secret.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_self_signed_tls_is_rejected_without_retry_or_query_leak() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let mut fixture = Command::new("python3").arg("-c").arg(r#"
+import socket, ssl, subprocess, tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    cert, key = tmp+'/crt', tmp+'/key'
+    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',key,'-out',cert],check=True,stderr=subprocess.DEVNULL)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert,key)
+    with socket.socket() as s:
+        s.bind(('127.0.0.1',0))
+        s.listen()
+        s.settimeout(6)
+        print(s.getsockname()[1],flush=True)
+        client,_ = s.accept()
+        try:
+            tls.wrap_socket(client, server_side=True)
+        except ssl.SSLError:
+            pass
+        else:
+            raise AssertionError('unexpected trusted connection')
+        s.settimeout(0.4)
+        try:
+            s.accept()
+            raise AssertionError('unexpected fallback retry')
+        except socket.timeout:
+            pass
+"#).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(fixture.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let url = format!("https://127.0.0.1:{}/a?sign=hidden", line.trim());
+        let err = fetch_subtitle_text_strict_tls(&url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(fixture.wait().unwrap().success());
+        assert!(err.contains("证书") && !err.contains("hidden"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unknown_duration_never_persists_virtual_intro_or_skips_short_episode() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), Some(storage.clone()));
+        for duration in [0, 20_000, 200_000] {
+            ctrl.load_vod(
+                sample_session(),
+                sample_stream("http://example.org/ep", false),
+                4000,
+                duration,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ctrl.position_ms(), 4000);
+            ctrl.flush_progress_to_storage().await.unwrap();
+            let h = storage
+                .get_history("cms_hd", "1002")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.position_ms, 4000);
+            assert_eq!(
+                ctrl.on_progress_tick(19_500, 20_000).await.unwrap().1,
+                ProgressAction::Continue
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mpv_buffering_loaded_short_outro_and_terminal_states_reach_poller() {
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), None);
+        ctrl.load_vod(
+            sample_session(),
+            sample_stream("http://example.org/ep", false),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+        ctrl.set_skip_markers(0, 300);
+        ctrl.backend_mut().state = PlayerState::Buffering;
+        assert_eq!(
+            ctrl.poll_live_backend_progress().await.2,
+            PlayerState::Buffering
+        );
+        ctrl.backend_mut().state = PlayerState::Playing;
+        ctrl.backend_mut().simulated_live_duration_ms = Some(10_000);
+        ctrl.backend_mut().simulated_live_position_ms = Some(9_750);
+        let (_, _, state, _, action) = ctrl.poll_live_backend_progress().await;
+        assert_eq!(state, PlayerState::Playing);
+        assert_eq!(action, ProgressAction::SkipToNextEpisode);
+        assert_eq!(
+            ctrl.poll_live_backend_progress().await.4,
+            ProgressAction::Continue
+        );
+        for state in [
+            PlayerState::Ended,
+            PlayerState::Error("decoder".to_string()),
+        ] {
+            ctrl.backend_mut().state = state.clone();
+            assert_eq!(ctrl.poll_live_backend_progress().await.2, state);
+        }
+    }
+
+    async fn finished_replay_fixture() -> PlayerController<HeadlessPlayerBackend> {
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), None);
+        ctrl.load_vod(
+            sample_session(),
+            sample_stream("file:///tmp/movie.mp4", false),
+            0,
+            120_000,
+        )
+        .await
+        .unwrap();
+        ctrl.seek(120_000).await.unwrap();
+        ctrl.backend_mut().state = PlayerState::Ended;
+        ctrl
+    }
+
+    #[tokio::test]
+    async fn replay_seek_failure_keeps_both_clocks_at_eof() {
+        let mut ctrl = finished_replay_fixture().await;
+        ctrl.backend_mut().fail_next_seek = true;
+        assert!(ctrl.replay_from_start_split().await.0.is_err());
+        assert_eq!(ctrl.state(), PlayerState::Ended);
+        assert_eq!(
+            (ctrl.position_ms(), ctrl.backend_mut().position_ms),
+            (120_000, 120_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_play_failure_reports_real_paused_clock_and_can_retry() {
+        let mut ctrl = finished_replay_fixture().await;
+        ctrl.backend_mut().fail_next_play = true;
+        assert!(ctrl.replay_from_start_split().await.0.is_err());
+        assert_eq!(ctrl.state(), PlayerState::Paused);
+        assert_eq!((ctrl.position_ms(), ctrl.backend_mut().position_ms), (0, 0));
+        assert_eq!(
+            ctrl.toggle_play_pause().await.unwrap(),
+            PlayerState::Playing
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_manual_split_seek_47s_preserves_backend_position_on_play() {
+        let mut ctrl = finished_replay_fixture().await;
+        assert_eq!(ctrl.seek_split(47_000).await.0.unwrap(), 47_000);
+        assert_eq!(
+            ctrl.toggle_play_pause().await.unwrap(),
+            PlayerState::Playing
+        );
+        assert_eq!(
+            (ctrl.position_ms(), ctrl.backend_mut().position_ms),
+            (47_000, 47_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn ended_manual_seek_leaves_eof_and_resumes_from_selected_position() {
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), None);
+        ctrl.load_vod(
+            sample_session(),
+            sample_stream("http://example.org/episode.mp4", false),
+            0,
+            120_000,
+        )
+        .await
+        .unwrap();
+        ctrl.backend_mut().state = PlayerState::Ended;
+
+        // A user drag away from the final frame leaves Ended in Paused rather
+        // than forcing the next play tap to jump back to zero.
+        ctrl.seek(47_000).await.unwrap();
+        assert_eq!(ctrl.state(), PlayerState::Paused);
+        assert_eq!(ctrl.position_ms(), 47_000);
+        assert_eq!(
+            ctrl.toggle_play_pause().await.unwrap(),
+            PlayerState::Playing
+        );
+        assert_eq!(ctrl.position_ms(), 47_000);
+    }
+
+    #[tokio::test]
+    async fn marker_edits_survive_renewal_history_and_source_switch_without_a_second_intro_seek() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), Some(storage.clone()));
+        let stream = sample_stream("https://cdn.example.com/santi/01.m3u8", false);
+        ctrl.load_vod(sample_session(), stream.clone(), 0, 180_000)
+            .await
+            .unwrap();
+        ctrl.set_skip_markers(20_000, 12_000);
+        ctrl.reload_vod(stream.clone(), 4_000, 180_000)
+            .await
+            .unwrap();
+        assert_eq!(ctrl.position_ms(), 4_000);
+        ctrl.switch_source("new".into(), 0, "EP1".into(), stream.clone())
+            .await
+            .unwrap();
+        let history = storage
+            .get_history("cms_hd", "1002")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (history.intro_skip_ms, history.outro_skip_ms),
+            (20_000, 12_000)
+        );
+        for (pos, expected) in [
+            (167_999, ProgressAction::Continue),
+            (168_000, ProgressAction::SkipToNextEpisode),
+            (168_001, ProgressAction::Continue),
+        ] {
+            assert_eq!(
+                ctrl.on_progress_tick(pos, 180_000).await.unwrap().1,
+                expected
+            );
+        }
+        ctrl.set_skip_markers(0, 0);
+        ctrl.flush_progress_to_storage().await.unwrap();
+        let cleared = storage
+            .get_history("cms_hd", "1002")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((cleared.intro_skip_ms, cleared.outro_skip_ms), (0, 0));
+        ctrl.load_live(stream).unwrap();
+        assert_eq!(
+            ctrl.on_progress_tick(170_000, 180_000).await.unwrap().1,
+            ProgressAction::Continue
+        );
     }
 
     #[tokio::test]
@@ -332,6 +636,85 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn live_clock_tracks_buffering_playing_error_without_vod_history() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut ctrl = PlayerController::new(HeadlessPlayerBackend::new(), Some(storage.clone()));
+        ctrl.load_live(sample_stream("https://example.org/live", true))
+            .unwrap();
+        for state in [
+            PlayerState::Buffering,
+            PlayerState::Playing,
+            PlayerState::Error("offline".into()),
+        ] {
+            ctrl.backend_mut().state = state.clone();
+            ctrl.backend_mut().simulated_live_position_ms = Some(59_990);
+            ctrl.backend_mut().simulated_live_duration_ms = Some(60_000);
+            let (_, _, actual, saved, action) = ctrl.poll_live_backend_progress().await;
+            assert_eq!(actual, state);
+            assert!(!saved);
+            assert_eq!(action, ProgressAction::Continue);
+        }
+        assert!(storage.list_history(10, 0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn real_keep_open_eof_and_toggle_replay_if_installed() {
+        let Ok(mpv) = MpvPlayerBackend::new(MpvConfig::headless()) else {
+            assert!(
+                std::env::var_os("OMNIBOX_LIBMPV_PATH").is_none(),
+                "explicit libmpv could not load"
+            );
+            return;
+        };
+        // A one-second mono PCM file exercises the actual event pump without a display/network.
+        let path = std::env::temp_dir().join(format!("dragonfly-eof-{}.wav", std::process::id()));
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(16_036_u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(8_000_u32.to_le_bytes());
+        wav.extend(16_000_u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(16_000_u32.to_le_bytes());
+        wav.resize(16_044, 0);
+        std::fs::write(&path, wav).unwrap();
+        let mut ctrl = PlayerController::new(mpv, None);
+        let mut session = sample_session();
+        session.intro_skip_ms = 0;
+        session.outro_skip_ms = 0;
+        ctrl.load_vod(session, sample_stream(path.to_str().unwrap(), false), 0, 0)
+            .await
+            .unwrap();
+        for pass in 0..2 {
+            if pass == 1 {
+                assert_eq!(
+                    ctrl.toggle_play_pause().await.unwrap(),
+                    PlayerState::Playing
+                );
+                assert_eq!(ctrl.position_ms(), 0);
+            }
+            let mut ended = false;
+            let mut advanced = false;
+            for _ in 0..120 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let (pos, _, state, _, _) = ctrl.poll_live_backend_progress().await;
+                advanced |= state == PlayerState::Playing && (1..950).contains(&pos);
+                if state == PlayerState::Ended {
+                    ended = true;
+                    break;
+                }
+                assert!(!matches!(state, PlayerState::Error(_)), "{state:?}");
+            }
+            assert!(advanced, "no real progress on pass {pass}");
+            assert!(ended, "EOF pass {pass}: {:?}", ctrl.state());
+        }
+        drop(ctrl);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn real_libmpv_lifecycle_if_installed() {
         match MpvPlayerBackend::new(MpvConfig::headless()) {
@@ -342,7 +725,7 @@ mod tests {
                 assert_eq!(mpv.state(), PlayerState::Paused);
                 mpv.play().unwrap();
                 assert_eq!(mpv.state(), PlayerState::Playing);
-                mpv.set_audio_track(1).unwrap();
+                assert!(mpv.set_audio_track(1).is_err(), "no loaded file");
                 mpv.set_subtitle_track(-1).unwrap();
                 mpv.set_volume(80).unwrap();
                 mpv.set_muted(true).unwrap();

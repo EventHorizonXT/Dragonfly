@@ -14,6 +14,7 @@ import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Icon;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -51,6 +52,7 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.PlayerView;
+import androidx.lifecycle.Lifecycle;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -64,6 +66,10 @@ import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
 import dev.dragonfly.android.player.ExoPlayerHolder;
+import dev.dragonfly.android.player.ActivePlaybackSession;
+import dev.dragonfly.android.player.PlaybackFocus;
+import dev.dragonfly.android.player.PlaybackBackgroundService;
+import dev.dragonfly.android.player.PlaybackUiPolicy;
 
 /**
  * Fullscreen OLED Cinema Live IPTV Player backed by Media3 ExoPlayer (Apple HIG audited):
@@ -92,6 +98,8 @@ public class LiveActivity extends AppCompatActivity {
     private PlayerView playerView;
     private ProgressBar loadingSpinner;
     private boolean autoPipEnabled = true;
+    private boolean backgroundPlaybackEnabled = false;
+    private int leaveBehavior = ExoPlayerHolder.LEAVE_AUTO_PIP;
     private boolean liveAutoPlay = true;
     private boolean hasStartedPlayback = false;
     private boolean reverseLandscape = false;
@@ -99,23 +107,39 @@ public class LiveActivity extends AppCompatActivity {
     private TextView standbyTitleTv;
     private ImageView flipRotBtn;
     private boolean wasInPipMode = false;
+    private boolean pipTransitionRequested = false;
     private int liveVideoW = 16;
     private int liveVideoH = 9;
     private boolean pipReceiverRegistered = false;
     private final BroadcastReceiver livePipReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent == null || !ACTION_LIVE_PIP_CONTROL.equals(intent.getAction())) return;
-            int cmd = intent.getIntExtra(EXTRA_LIVE_PIP_CMD, 0);
-            if (cmd == LIVE_PIP_CMD_TOGGLE && player != null) {
-                if (player.isPlaying()) player.pause();
-                else player.play();
+            if (intent == null) return;
+            boolean serviceAction = PlaybackBackgroundService.ACTION_CONTROL.equals(intent.getAction());
+            if (!serviceAction && !ACTION_LIVE_PIP_CONTROL.equals(intent.getAction())) return;
+            if (serviceAction && !intent.getBooleanExtra(PlaybackBackgroundService.EXTRA_IS_LIVE, false)) return;
+            if (serviceAction && !PlaybackBackgroundService.accepts(intent, true)) return;
+            if (serviceAction && intent.getIntExtra(PlaybackBackgroundService.EXTRA_COMMAND, 0)
+                    == PlaybackBackgroundService.COMMAND_FAILED) {
+                onServiceFailed();
+                return;
+            }
+            int cmd = serviceAction
+                    ? intent.getIntExtra(PlaybackBackgroundService.EXTRA_COMMAND, 0)
+                    : intent.getIntExtra(EXTRA_LIVE_PIP_CMD, 0);
+            if ((serviceAction && cmd == PlaybackBackgroundService.COMMAND_TOGGLE)
+                    || (player != null && !serviceAction && cmd == LIVE_PIP_CMD_TOGGLE)) {
+                toggleOutput();
                 syncHudPlayState();
                 updateLivePipParams();
-            } else if (cmd == LIVE_PIP_CMD_PREV) {
+            } else if ((!serviceAction && cmd == LIVE_PIP_CMD_PREV)) {
                 stepChannel(-1);
-            } else if (cmd == LIVE_PIP_CMD_NEXT) {
+            } else if (serviceAction && cmd == PlaybackBackgroundService.COMMAND_NEXT) {
                 stepChannel(1);
+            } else if (!serviceAction && cmd == LIVE_PIP_CMD_NEXT) {
+                stepChannel(1);
+            } else if (serviceAction && cmd == PlaybackBackgroundService.COMMAND_STOP) {
+                stopFromBackgroundNotification();
             }
         }
     };
@@ -160,6 +184,41 @@ public class LiveActivity extends AppCompatActivity {
     private long lastBackPressAt = 0L;
     private boolean pausedByLifecycle = false;
     private boolean livePrepared = false;
+    private AudioManager audioManager;
+    private boolean becomingNoisyRegistered;
+    private boolean backgroundAudioActive, userPaused, interruptedByAudio, pausedByAudioFocus;
+    private final androidx.activity.result.ActivityResultLauncher<String> notifications =
+            registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+                    granted -> {
+                        if (!granted) Toast.makeText(this, "可在系统设置开启通知以显示后台播放控制条", Toast.LENGTH_LONG).show();
+                    });
+    private final PlaybackFocus focus = new PlaybackFocus(new PlaybackFocus.Host() {
+        @Override public void pauseForLoss() {
+            pausedByAudioFocus = focus.waiting() && !userPaused;
+            interruptedByAudio = true;
+            pauseOutput();
+        }
+        @Override public void resumeAfterGain() {
+            if (!pausedByAudioFocus || userPaused || isFinishing()) return;
+            interruptedByAudio = pausedByAudioFocus = false;
+            startOutput();
+        }
+        @Override public void duck(boolean enabled) {
+            float volume = focus.effectiveVolume();
+            if (player != null) player.setVolume(volume);
+        }
+    });
+
+    private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                pausedByLifecycle = false;
+                pauseForAudioInterruption();
+                showInfo("耳机已拔出，直播已暂停");
+            }
+        }
+    };
     private final Runnable showLiveSpinnerTask = () -> {
         if (!isFinishing() && player != null) {
             playerBuffering = true;
@@ -174,10 +233,16 @@ public class LiveActivity extends AppCompatActivity {
         }
     }
     private boolean inForeground = false;
+    /** Locks Media3 terminal errors so STATE_IDLE cannot be mistaken for a playable stream. */
+    private boolean exoTerminalError = false;
     private View sideSheetReturnFocusView;
 
     private boolean canAutoStartPlayback() {
-        return inForeground || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        boolean visible = inForeground || pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode());
+        return !isFinishing() && !exoTerminalError
+                && PlaybackUiPolicy.canStart(visible, backgroundAudioActive,
+                userPaused, interruptedByAudio, true);
     }
 
     private final Runnable hideInfoTask = () -> infoBanner.animate()
@@ -206,11 +271,27 @@ public class LiveActivity extends AppCompatActivity {
         hideSystemBars();
         liveDecoderMode = ExoPlayerHolder.loadPreferredDecoder(this);
         autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
+        backgroundPlaybackEnabled = ExoPlayerHolder.loadBackgroundPlaybackEnabled(this);
+        leaveBehavior = ExoPlayerHolder.loadLeaveBehavior(this);
         liveAutoPlay = ExoPlayerHolder.loadLiveAutoPlay(this);
-        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audioManager != null) {
+            try {
+                ContextCompat.registerReceiver(this, becomingNoisyReceiver,
+                        new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
+                becomingNoisyRegistered = true;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 21) {
             ContextCompat.registerReceiver(
-                    this, livePipReceiver, new IntentFilter(ACTION_LIVE_PIP_CONTROL),
+                    this, livePipReceiver, PlaybackBackgroundService.controlFilter(),
                     ContextCompat.RECEIVER_NOT_EXPORTED);
+            if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= 26) {
+                ContextCompat.registerReceiver(this, livePipReceiver, new IntentFilter(ACTION_LIVE_PIP_CONTROL),
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
+            }
             pipReceiverRegistered = true;
         }
 
@@ -239,6 +320,20 @@ public class LiveActivity extends AppCompatActivity {
             setHudVisible(true);
         }
         loadLiveSources(0);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // Manifest singleTask guarantees one live surface. Re-show the HUD on a re-launch
+        // instead of creating a second ExoPlayer/Surface stack over the current stream.
+        boolean inPip = pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        if (!isFinishing() && !inPip) {
+            clearPipWindow();
+            setHudVisible(true);
+        }
     }
 
     private void hideSystemBars() {
@@ -282,10 +377,19 @@ public class LiveActivity extends AppCompatActivity {
     protected void onPause() {
         super.onPause();
         inForeground = false;
-        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
-        if (!inPip && player != null && (player.isPlaying() || player.getPlayWhenReady())) {
+        boolean inPip = pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        if (inPip || isFinishing()) return;
+        boolean wants = !exoTerminalError && !userPaused && !interruptedByAudio
+                && ((exoReadyForOutput() && player.getPlayWhenReady())
+                || (catalogLoading && liveAutoPlay && !exoTerminalError));
+        if (wants && backgroundPlaybackEnabled) {
+            backgroundAudioActive = true;
+            updateBackgroundNotification();
+        } else if (wants) {
             pausedByLifecycle = true;
-            player.pause();
+            pauseOutput();
+            focus.abandon();
         }
     }
 
@@ -293,11 +397,23 @@ public class LiveActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         inForeground = true;
+        pipTransitionRequested = false;
+        endBackgroundAudio();
         autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
+        backgroundPlaybackEnabled = ExoPlayerHolder.loadBackgroundPlaybackEnabled(this);
+        leaveBehavior = ExoPlayerHolder.loadLeaveBehavior(this);
+        boolean stillInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+        if (!stillInPip) {
+            wasInPipMode = false;
+            clearPipWindow();
+        }
         hideSystemBars();
-        if (pausedByLifecycle && player != null) {
-            pausedByLifecycle = false;
-            player.play();
+        if (pausedByLifecycle && player != null) startOutput();
+        // Preparation may complete before the initial RESUMED callback.  Re-run the
+        // foreground start gate so focus is reacquired without overriding user pauses.
+        if (!stillInPip && !pausedByLifecycle && !userPaused && !interruptedByAudio
+                && exoReadyForOutput() && !player.isPlaying()) {
+            startOutput();
         }
         syncHudPlayState();
         updateLivePipParams();
@@ -306,9 +422,12 @@ public class LiveActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         super.onStop();
-        if (wasInPipMode && (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode())) {
+        boolean inPip = pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        if (PlaybackUiPolicy.shouldReleasePipAfterStop(wasInPipMode, inPip)) {
             wasInPipMode = false;
-            releasePlayer();
+            releasePlayer(true);
+            clearPipWindow();
             if (!isFinishing()) finish();
         }
     }
@@ -336,9 +455,9 @@ public class LiveActivity extends AppCompatActivity {
     private Rational computeLivePipAspectRatio() {
         int w = liveVideoW > 0 ? liveVideoW : 16;
         int h = liveVideoH > 0 ? liveVideoH : 9;
-        float ratio = (float) w / (float) h;
-        if (ratio < 0.42f) return new Rational(100, 239);
-        if (ratio > 2.39f) return new Rational(239, 100);
+        float ratio = ExoPlayerHolder.clampPipAspectRatio((float) w / (float) h);
+        if (ratio <= ExoPlayerHolder.MIN_PIP_ASPECT_RATIO) return new Rational(100, 239);
+        if (ratio >= ExoPlayerHolder.MAX_PIP_ASPECT_RATIO) return new Rational(239, 100);
         return new Rational(w, h);
     }
 
@@ -396,28 +515,90 @@ public class LiveActivity extends AppCompatActivity {
         }
     }
 
+    private final String liveOwnerToken = "live@" + System.nanoTime();
+
+    private void publishLivePip() {
+        ActivePlaybackSession.get().setPipActive(liveOwnerToken, true, "", "", activeLineIdx,
+                playingChannelIdx, ExoPlayerHolder.ENGINE_EXO, true);
+    }
+
+    private void clearPipWindow() {
+        ActivePlaybackSession.get().setPipActive(liveOwnerToken, false);
+    }
+
+    public static void stopLivePipForVod() {
+        LiveActivity host = ACTIVE_LIVE_INSTANCE.get();
+        if (host != null && ActivePlaybackSession.get().isOwnedByActivePip(host.liveOwnerToken)) {
+            host.stopFromBackgroundNotification();
+        }
+    }
+
+    private void stopFromBackgroundNotification() {
+        liveActivityActive.set(false);
+        ++liveLoadSeq;
+        if (activeLiveLoadCancel != null) activeLiveLoadCancel.cancel();
+        handler.removeCallbacksAndMessages(null);
+        releasePlayer(true);
+        clearPipWindow();
+        finish();
+    }
+
     private void enterLivePip() {
         if (!isPipSupported()) return;
         try {
-            dismissSideSheet(false);
-            setDrawerVisible(false);
-            setHudVisible(false);
+            hidePipOverlaysImmediately();
             PictureInPictureParams params = buildLivePipParams();
-            if (params != null) enterPictureInPictureMode(params);
+            if (params != null) {
+                pipTransitionRequested = true;
+                publishLivePip();
+                boolean entered = enterPictureInPictureMode(params);
+                if (!entered) {
+                    clearPipWindow();
+                    pipTransitionRequested = false;
+                    Toast.makeText(this, "画中画不可用，请在系统设置中开启画中画权限", Toast.LENGTH_SHORT).show();
+                }
+            }
         } catch (Throwable ignored) {
+            clearPipWindow();
+            pipTransitionRequested = false;
         }
+    }
+
+    /** Removes app HUD, drawer and side sheet before the framework captures the PiP source. */
+    private void hidePipOverlaysImmediately() {
+        dismissSideSheet(false);
+        setDrawerVisible(false);
+        handler.removeCallbacks(hideHudTask);
+        if (liveHud != null) {
+            liveHud.animate().cancel();
+            liveHud.setAlpha(0f);
+            liveHud.setVisibility(View.GONE);
+        }
+        hudVisible = false;
+        if (infoBanner != null) infoBanner.setVisibility(View.GONE);
+        if (digitOverlay != null) digitOverlay.setVisibility(View.GONE);
     }
 
     @Override
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
-        wasInPipMode = isInPictureInPictureMode;
+        pipTransitionRequested = false;
         if (isInPictureInPictureMode) {
-            dismissSideSheet(false);
-            setDrawerVisible(false);
-            setHudVisible(false);
+            wasInPipMode = true;
+            publishLivePip();
+            if (pausedByLifecycle && player != null) startOutput();
+            hidePipOverlaysImmediately();
             if (infoBanner != null) infoBanner.setVisibility(View.GONE);
         } else {
+            if (PlaybackUiPolicy.shouldReleaseClosedPipImmediately(
+                    wasInPipMode, false,
+                    getLifecycle().getCurrentState() == Lifecycle.State.CREATED)) {
+                wasInPipMode = false;
+                releasePlayer(true);
+                clearPipWindow();
+                if (!isFinishing()) finish();
+                return;
+            }
             syncHudPlayState();
             updateLivePipParams();
         }
@@ -428,9 +609,12 @@ public class LiveActivity extends AppCompatActivity {
         root.setBackgroundColor(0xFF000000);
         rootContainer = root;
 
-        playerView = new PlayerView(this);
+        playerView = (PlayerView) getLayoutInflater().inflate(
+                dev.dragonfly.android.R.layout.dragonfly_player_view, root, false);
         playerView.setUseController(false);
-        playerView.setBackgroundColor(0xFF000000);
+        playerView.setBackgroundColor(Color.TRANSPARENT);
+        playerView.setKeepContentOnPlayerReset(true);
+        playerView.setShutterBackgroundColor(Color.TRANSPARENT);
         playerView.setOnClickListener(v -> {
             if (BuildConfig.IS_TV) {
                 toggleDrawer();
@@ -739,8 +923,7 @@ public class LiveActivity extends AppCompatActivity {
                     playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx);
                 }
             } else {
-                if (player.isPlaying()) player.pause();
-                else player.play();
+                toggleOutput();
                 syncHudPlayState();
             }
             scheduleHideHud();
@@ -926,6 +1109,7 @@ public class LiveActivity extends AppCompatActivity {
                 activeLiveLoadCancel = null;
                 catalogLoading = false;
                 groups = payload != null ? payload.groups : new ArrayList<>();
+                if (groups.isEmpty()) finishOutput();
                 displayedCatalogGen++;
                 displayedSourceIsCustom = payload != null && payload.isCustomSource;
                 playingGroupIdx = 0;
@@ -938,7 +1122,7 @@ public class LiveActivity extends AppCompatActivity {
                     playChannel(0, 0, 0);
                 } else {
                     // R4-01: Clear any retired stream URL & player when entering standby on a new source!
-                    releasePlayer();
+                    releasePlayer(true);
                     activeStreamUrl = "";
                     syncLoadingSpinnerVisibility();
                     Models.LiveChannelItem first = currentChannel();
@@ -969,6 +1153,7 @@ public class LiveActivity extends AppCompatActivity {
                 if (message != null && message.contains("未配置直播源")) {
                     clearRetiredLivePlaybackAndCatalog();
                 }
+                if (player == null) finishOutput();
                 showInfo(message);
                 setDrawerVisible(true);
             }
@@ -977,7 +1162,7 @@ public class LiveActivity extends AppCompatActivity {
 
     /** R4-01: Explicitly stops playback and clears live groups when the user clears the last available source. */
     private void clearRetiredLivePlaybackAndCatalog() {
-        releasePlayer();
+        releasePlayer(true);
         hasStartedPlayback = false;
         activeStreamUrl = "";
         displayedCatalogGen++;
@@ -1124,17 +1309,20 @@ public class LiveActivity extends AppCompatActivity {
         browsingGroupIdx = gIdx;
         activeLineIdx = Math.max(0, Math.min(lineIdx, ch.urls.size() - 1));
         activeStreamUrl = ch.urls.get(activeLineIdx);
+        if (ActivePlaybackSession.get().isOwnedByActivePip(liveOwnerToken)) publishLivePip();
         syncHudChannelInfo();
 
         String modeTag = decoderMode == ExoPlayerHolder.DECODER_FFMPEG_PREFER ? " · FFmpeg软解" : "";
         showInfo(ch.name + "  ·  线路 " + (activeLineIdx + 1) + "/" + ch.urls.size() + modeTag);
-        releasePlayer();
+        releasePlayer(false);
         livePrepared = false;
         playerBuffering = true;
         syncLoadingSpinnerVisibility();
 
+        exoTerminalError = false;
         final ExoPlayer boundPlayer = ExoPlayerHolder.create(this, ch.headers, decoderMode);
         player = boundPlayer;
+        player.setVolume(focus.effectiveVolume());
         playerView.setPlayer(boundPlayer);
         boundPlayer.addListener(new Player.Listener() {
             @Override
@@ -1154,6 +1342,7 @@ public class LiveActivity extends AppCompatActivity {
                         syncLoadingSpinnerVisibility();
                     }
                 } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                    if (state == Player.STATE_ENDED) finishOutput();
                     handler.removeCallbacks(showLiveSpinnerTask);
                     playerBuffering = false;
                     syncLoadingSpinnerVisibility();
@@ -1196,17 +1385,108 @@ public class LiveActivity extends AppCompatActivity {
                     showInfo(ch.name + " 切至备用线路 " + (activeLineIdx + 2) + "...");
                     playChannel(playingGroupIdx, playingChannelIdx, activeLineIdx + 1);
                 } else {
+                    exoTerminalError = true;
+                    try { boundPlayer.setPlayWhenReady(false); } catch (Throwable ignored) {}
+                    try { boundPlayer.pause(); } catch (Throwable ignored) {}
+                    finishOutput();
                     showInfo("「" + ch.name + "」暂不可播，可切换频道或外部播放");
                 }
             }
         });
         player.setMediaItem(ExoPlayerHolder.buildMediaItem(activeStreamUrl, ch.headers, false));
         player.prepare();
-        if (canAutoStartPlayback()) {
-            player.play();
+        startOutput();
+    }
+
+    private boolean requestAudioFocusForPlayback() {
+        if (focus.acquire(audioManager)) return true;
+        interruptedByAudio = true;
+        Toast.makeText(this, "暂时无法获得音频焦点，请稍后继续播放", Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
+    private boolean exoReadyForOutput() {
+        return player != null && PlaybackUiPolicy.canAutoStartExo(exoTerminalError,
+                player.getPlaybackState(), player.getPlayerError() == null);
+    }
+
+    private void startOutput() {
+        if (player != null && !exoReadyForOutput()) return;
+        if (exoTerminalError) {
+            updateBackgroundNotification();
+            return;
+        }
+        if (player == null) {
+            updateBackgroundNotification();
+            return;
+        }
+        if (!canAutoStartPlayback() || !requestAudioFocusForPlayback()) {
+            pausedByLifecycle = !userPaused && !interruptedByAudio;
+            pauseOutput();
+            return;
+        }
+        pausedByLifecycle = false;
+        player.setVolume(focus.effectiveVolume());
+        player.play();
+        syncHudPlayState();
+        updateLivePipParams();
+        updateBackgroundNotification();
+    }
+
+    private void pauseOutput() {
+        if (player != null) player.pause();
+        syncHudPlayState();
+        updateLivePipParams();
+        updateBackgroundNotification();
+    }
+
+    private void pauseForAudioInterruption() {
+        interruptedByAudio = true;
+        pausedByAudioFocus = pausedByLifecycle = false;
+        focus.abandon();
+        pauseOutput();
+    }
+
+    private void endBackgroundAudio() {
+        backgroundAudioActive = false;
+        PlaybackBackgroundService.stop(this, true);
+    }
+
+    private void updateBackgroundNotification() {
+        if (!backgroundAudioActive || isFinishing()) return;
+        boolean paused = userPaused || interruptedByAudio;
+        Models.LiveChannelItem channel = currentChannel();
+        String title = channel == null ? "电视直播" : channel.name;
+        String label = PlaybackUiPolicy.liveNotificationLabel(paused, player == null, activeLineIdx);
+        if (!PlaybackBackgroundService.start(this, title, label, true, paused)) {
+            onServiceFailed();
+        }
+    }
+
+    private void onServiceFailed() {
+        if (!backgroundAudioActive) return;
+        endBackgroundAudio();
+        pauseForAudioInterruption();
+        Toast.makeText(this, "后台播放服务不可用，已暂停播放", Toast.LENGTH_LONG).show();
+    }
+
+    private void finishOutput() {
+        endBackgroundAudio();
+        focus.abandon();
+        pausedByLifecycle = pausedByAudioFocus = false;
+        updateLivePipParams();
+    }
+
+    private void toggleOutput() {
+        if (userPaused || interruptedByAudio || pausedByLifecycle) {
+            if (focus.waiting()) focus.abandon();
+            userPaused = interruptedByAudio = pausedByAudioFocus = false;
+            startOutput();
         } else {
-            player.setPlayWhenReady(false);
-            pausedByLifecycle = true;
+            userPaused = true;
+            pausedByAudioFocus = pausedByLifecycle = false;
+            focus.abandon();
+            pauseOutput();
         }
     }
 
@@ -1378,26 +1658,57 @@ public class LiveActivity extends AppCompatActivity {
         lapLp.topMargin = Theme.dp(this, 10);
         body.addView(liveAutoPlayBtn, lapLp);
 
-        // 2. Auto-PiP Toggle (Mobile Android 8.0+)
-        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            Button autoPipBtn = Theme.makeChipButton(this,
-                    autoPipEnabled ? "返回桌面自动画中画：已开启" : "返回桌面自动画中画：已关闭",
-                    autoPipEnabled);
-            autoPipBtn.setOnClickListener(v -> {
-                autoPipEnabled = !autoPipEnabled;
-                ExoPlayerHolder.saveAutoPipEnabled(this, autoPipEnabled);
-                autoPipBtn.setText(autoPipEnabled ? "返回桌面自动画中画：已开启" : "返回桌面自动画中画：已关闭");
-                autoPipBtn.setBackground(Theme.focusableCardBg(this,
-                        autoPipEnabled ? 0x28F5B841 : 0x14FFFFFF, autoPipEnabled, 10f));
-                autoPipBtn.setTextColor(autoPipEnabled ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_PRIMARY);
+        // 2. Unified leave behavior. Manual PiP button remains independently available.
+        TextView leaveLabel = Theme.makeMuted(this, "离开页面行为", 11.5f);
+        leaveLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams leaveLabelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        leaveLabelLp.topMargin = Theme.dp(this, 10);
+        body.addView(leaveLabel, leaveLabelLp);
+        boolean livePipSupported = !BuildConfig.IS_TV && isPipSupported();
+        String[] leaveLabels = livePipSupported
+                ? new String[]{"自动画中画", "后台听剧", "暂停"}
+                : new String[]{"后台听剧", "暂停"};
+        LinearLayout leaveTrack = new LinearLayout(this);
+        leaveTrack.setOrientation(LinearLayout.HORIZONTAL);
+        leaveTrack.setPadding(Theme.dp(this, 3), Theme.dp(this, 3), Theme.dp(this, 3), Theme.dp(this, 3));
+        leaveTrack.setBackground(Theme.roundedRect(0x14FFFFFF, 0x1AFFFFFF, 0.6f, 10f, this));
+        List<TextView> leaveViews = new ArrayList<>();
+        Runnable refreshLeave = () -> {
+            int selected = livePipSupported ? leaveBehavior
+                    : (leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO ? 0 : 1);
+            for (int i = 0; i < leaveViews.size(); i++) {
+                TextView tv = leaveViews.get(i);
+                boolean active = i == selected;
+                tv.setBackground(Theme.focusableCardBg(this, Color.TRANSPARENT, active, 7.5f));
+                tv.setTextColor(active ? Theme.ACCENT_AMBER_SOFT : Theme.TEXT_SECONDARY);
+                tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+        };
+        for (int i = 0; i < leaveLabels.length; i++) {
+            final int idx = i;
+            TextView tv = new TextView(this);
+            tv.setText(leaveLabels[i]);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(12f);
+            tv.setFocusable(true);
+            tv.setClickable(true);
+            tv.setOnClickListener(v -> {
+                leaveBehavior = livePipSupported ? idx
+                        : (idx == 0 ? ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO : ExoPlayerHolder.LEAVE_PAUSE);
+                ExoPlayerHolder.saveLeaveBehavior(this, leaveBehavior);
+                if (leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO) PlaybackBackgroundService.requestNotifications(this, notifications);
+                autoPipEnabled = leaveBehavior == ExoPlayerHolder.LEAVE_AUTO_PIP;
+                backgroundPlaybackEnabled = leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO;
                 updateLivePipParams();
+                refreshLeave.run();
             });
-            LinearLayout.LayoutParams apLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            apLp.topMargin = Theme.dp(this, 10);
-            body.addView(autoPipBtn, apLp);
+            leaveViews.add(tv);
+            leaveTrack.addView(tv, new LinearLayout.LayoutParams(0, Theme.dp(this, 38), 1f));
         }
+        refreshLeave.run();
+        body.addView(leaveTrack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 44)));
 
         // 3. External Player Row (R4-01: derive URL from current channel selection; disable if unavailable!)
         Models.LiveChannelItem extPreviewCh = currentChannel();
@@ -1680,7 +1991,11 @@ public class LiveActivity extends AppCompatActivity {
         return super.onKeyDown(keyCode, event);
     }
 
-    private void releasePlayer() {
+    private void releasePlayer(boolean stopBackgroundService) {
+        if (stopBackgroundService) {
+            endBackgroundAudio();
+            focus.abandon();
+        }
         handler.removeCallbacks(showLiveSpinnerTask);
         livePrepared = false;
         playerBuffering = false;
@@ -1699,6 +2014,14 @@ public class LiveActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (becomingNoisyRegistered) {
+            try {
+                unregisterReceiver(becomingNoisyReceiver);
+            } catch (Throwable ignored) {
+            }
+            becomingNoisyRegistered = false;
+        }
+        focus.abandon();
         liveActivityActive.set(false);
         ACTIVE_LIVE_INSTANCE.compareAndSet(this, null);
         liveLoadSeq++;
@@ -1714,7 +2037,8 @@ public class LiveActivity extends AppCompatActivity {
             pipReceiverRegistered = false;
         }
         handler.removeCallbacksAndMessages(null);
-        releasePlayer();
+        releasePlayer(true);
+        clearPipWindow();
         super.onDestroy();
     }
 }

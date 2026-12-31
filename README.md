@@ -26,7 +26,7 @@
 
 Dragonfly 采用严格日历版本制，详见 [RELEASING.md](./RELEASING.md)：
 
-- **每日最多发布一个常规版本**：`vYY.MM.DD`（例如 `v26.12.29`）。
+- **每日最多发布一个常规版本**：`vYY.MM.DD`（例如 `v26.12.31`）。
 - **应急安全修复例外**：同一天如发生高危/应急安全修复，采用 `vYY.MM.DD_fix1`、`vYY.MM.DD_fix2` 递增编号。
 - **其余改动顺延**：当日版本发布后的所有常规提交保留在 `main` 分支，等待下一个发布日统一发版。
 
@@ -34,11 +34,11 @@ Dragonfly 采用严格日历版本制，详见 [RELEASING.md](./RELEASING.md)：
 
 前往 [GitHub Releases](https://github.com/EventHorizonXT/Dragonfly/releases) 下载对应平台安装包及 `SHA256SUMS.txt`：
 
-- **macOS (Apple Silicon)**：`Dragonfly-v26.12.29-macos-arm64.dmg`（用户自签候选包，内置精简 Zulu 21 jlink JRE + JavaHost JAR；可选安装 `brew install mpv` 自动启用硬解）
-- **iOS / iPadOS (通用包)**：`Dragonfly-v26.12.29-ios-universal.ipa`（用户自签候选包，静态链接 OpenJDK Zero + Unicorn TCI，需使用自己的 Apple 账号签名或通过 AltStore / SideStore / TrollStore 安装）
-- **Android 手机 / 平板版 (Android 5.0+ API 21)**：`Dragonfly-Mobile-v26.12.29-android.apk`（`arm64-v8a` + `armeabi-v7a` 双架构通用包）
-- **Android TV 通用版 (Android 4.4–15, API 19+)**：`Dragonfly-TV-v26.12.29-android-universal.apk`（`arm64-v8a` + `armeabi-v7a` 双架构通用包，兼容老款 32 位电视盒子与现代大屏设备）
-- **Windows (x86_64)**：`Dragonfly-Setup-v26.12.29-windows-x64.exe` / `Dragonfly-Portable-v26.12.29-windows-x64.zip`（内置 Adoptium Temurin 21 JRE + JavaHost JAR）
+- **macOS (Apple Silicon)**：`Dragonfly-v26.12.31-macos-arm64.dmg`（用户自签候选包，内置精简 Zulu 21 jlink JRE + JavaHost JAR；可选安装 `brew install mpv` 自动启用硬解）
+- **iOS / iPadOS (通用包)**：`Dragonfly-v26.12.31-ios-universal.ipa`（用户自签候选包，静态链接 OpenJDK Zero + Unicorn TCI，需使用自己的 Apple 账号签名或通过 AltStore / SideStore / TrollStore 安装）
+- **Android 手机 / 平板版 (Android 5.0+ API 21)**：`Dragonfly-Mobile-v26.12.31-android.apk`（`arm64-v8a` + `armeabi-v7a` 双架构通用包）
+- **Android TV 通用版 (Android 4.4–15, API 19+)**：`Dragonfly-TV-v26.12.31-android-universal.apk`（`arm64-v8a` + `armeabi-v7a` 双架构通用包，兼容老款 32 位电视盒子与现代大屏设备）
+- **Windows (x86_64)**：`Dragonfly-Setup-v26.12.31-windows-x64.exe` / `Dragonfly-Portable-v26.12.31-windows-x64.zip`（内置 Adoptium Temurin 21 JRE + JavaHost JAR）
 - **HarmonyOS Next**：源码位于 `apps/harmony-app/`，配合 `OHOS_NDK_HOME` 运行 `apps/harmony-app/scripts/build_ohos_core.sh` 后在 DevEco Studio 中构建 `.hap`
 
 ## 本地开发与验证
@@ -53,7 +53,7 @@ cargo test --workspace
 跨平台安装包打包后，可使用以下命令生成并核对确定性的校验清单与产物元数据。
 
 ```bash
-tag=v26.12.29
+tag=v26.12.31
 candidate="dist/native-jar/$tag"
 ./scripts/verify-release-artifacts.sh --write --require-complete "$candidate" "$tag"
 ./scripts/verify-release-artifacts.sh --require-complete "$candidate" "$tag"

@@ -10,8 +10,8 @@ set -euo pipefail
 #   6. Dragonfly-TV-${VER}-android-universal.apk (Android TV 4.4-15 API 19+, arm64-v8a + armeabi-v7a)
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VER="${1:-v26.12.29}"
-VER_CODE="${2:-2612291}"
+VER="${1:-v26.12.31}"
+VER_CODE="${2:-2612311}"
 TARGET="${3:-all}"
 APPLE_SELF_SIGN="${DRAGONFLY_APPLE_SELF_SIGN:-0}"
 if [[ "${DRAGONFLY_ALLOW_UNSIGNED:-0}" == 1 && ( "$TARGET" == all || "$TARGET" == android ) ]]; then
@@ -131,6 +131,10 @@ d["NSAppTransportSecurity"] = {
     "NSAllowsLocalNetworking": True,
 }
 d["UIDeviceFamily"] = [1, 2]
+bg_modes = list(d.get("UIBackgroundModes", []))
+if "audio" not in bg_modes:
+    bg_modes.append("audio")
+d["UIBackgroundModes"] = bg_modes
 with open(p, "wb") as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_BINARY)
 PY
@@ -146,13 +150,15 @@ PY
   unzip -tq "${ipa_out}"
   bsdtar -tf "${ipa_out}" >/dev/null
   python3 - "${ipa_out}" <<'PY'
-import zipfile, sys
+import plistlib, zipfile, sys
 p = sys.argv[1]
 with zipfile.ZipFile(p) as z:
     bad = [i.filename for i in z.infolist() if i.compress_size > i.file_size]
     assert not bad, f"Entries with csize > usize: {bad[:5]}"
     plist = z.read("Payload/Dragonfly.app/Info.plist")
     assert plist.startswith(b"bplist00"), "Info.plist is not binary plist"
+    plist_data = plistlib.loads(plist)
+    assert "audio" in plist_data.get("UIBackgroundModes", []), "UIBackgroundModes missing audio"
     assert "Payload/Dragonfly.app/nsh/runtime/dragonfly-javahost.jar" in z.namelist()
     assert "Payload/Dragonfly.app/nsh/runtime/jre/lib/modules" in z.namelist()
     print(f"IPA audit PASS: {len(z.infolist())} entries, binary Info.plist, 0 bad zip entries")

@@ -46,6 +46,7 @@ import dev.dragonfly.android.core.HybridSpiderService;
 import dev.dragonfly.android.core.Models;
 import dev.dragonfly.android.core.WebViewSniffer;
 import dev.dragonfly.android.player.ActivePlaybackSession;
+import dev.dragonfly.android.player.PlaybackUiPolicy.PreviewRequest;
 import dev.dragonfly.android.player.ExoPlayerHolder;
 import dev.dragonfly.android.player.ExternalSubtitleEngine;
 import dev.dragonfly.android.player.PlayerActivity;
@@ -138,6 +139,91 @@ public class DetailActivity extends AppCompatActivity {
     private boolean previewMuted = false;
     private boolean pausedByLifecycle = false;
     private boolean inForeground = false;
+    private boolean deferredByPip;
+    private long pendingPipWindowGen;
+    private long selectionVersion;
+    private String previewBoundSiteKey, previewBoundVodId, previewBoundFlag;
+    private int previewBoundLineIdx, previewBoundEpIdx;
+    private long previewBoundReqSeq = -1;
+    private final ActivePlaybackSession.PipStateListener pipListener = new ActivePlaybackSession.PipStateListener() {
+        @Override public void onPipOpened(long generation, String site, String vod) {
+            // Detail may be stopped the entire time the launched player is in PiP.
+            if (launchedFullscreen && site.equals(currentSiteKey) && vod.equals(currentVodId)) {
+                pendingPipWindowGen = generation;
+            }
+        }
+
+        @Override public void onPipClosed(long generation, ActivePlaybackSession.PipClosedSnapshot snapshot) {
+            uiHandler.post(() -> {
+                ActivePlaybackSession session = ActivePlaybackSession.get();
+                if (inForeground && deferredByPip && !isFinishing() && !launchingFullscreenGuard
+                        && !session.isPipActive() && session.getPipWindowGen() == generation) {
+                    resumeDeferredPreview();
+                }
+            });
+        }
+    };
+
+    private void resumeDeferredPreview() {
+        if (detail == null || detail.playLines.isEmpty() || !detail.siteKey.equals(currentSiteKey)
+                || !detail.vodId.equals(currentVodId)) return;
+        deferredByPip = launchedFullscreen = pausedByLifecycle = false;
+        if (previewPlayBtn != null) previewPlayBtn.setVisibility(View.VISIBLE);
+        if (previewMuteBtn != null) previewMuteBtn.setVisibility(View.VISIBLE);
+        previewHint.setText("正在恢复预览…");
+        ActivePlaybackSession.PipClosedSnapshot snapshot = ActivePlaybackSession.get()
+                .consumeClosedSnapshot(detail.siteKey, detail.vodId, pendingPipWindowGen);
+        pendingPipWindowGen = 0L;
+        if (snapshot == null) {
+            syncLatestHistoryAndResumePreview();
+            return;
+        }
+        // The async SQLite write may not have run yet. Invalidate any older history callback.
+        ++selectionVersion;
+        if (snapshot.lineIndex >= 0 && snapshot.lineIndex < detail.playLines.size()) {
+            selectedLineIdx = snapshot.lineIndex;
+        }
+        applyHistoryMatch(snapshot.playFlag, snapshot.episodeIndex, snapshot.positionMs);
+        renderPlayLines();
+        renderEpisodes();
+        resolveAndStartPreview();
+    }
+
+    private void invalidatePreview() {
+        ++playReqSeq;
+        cancelActivePreviewResolve();
+        cancelPreviewExternalSub();
+        previewBoundReqSeq = -1;
+        previewBoundSiteKey = previewBoundVodId = previewBoundFlag = null;
+        previewResolvedUrl = "";
+        previewHeaders = new HashMap<>();
+        previewVariants = new ArrayList<>();
+        previewSubtitles = new ArrayList<>();
+        previewDanmaku = new ArrayList<>();
+        previewUseProxy = false;
+        previewActiveExtSubIdx = ActivePlaybackSession.EXT_SUB_AUTO;
+        previewUserDisabledSub = false;
+        previewSubtitleOffsetMs = 0L;
+    }
+
+    private void bindPreview(PreviewRequest request) {
+        previewBoundReqSeq = request.request;
+        previewBoundFlag = request.flag;
+        previewBoundSiteKey = request.site;
+        previewBoundVodId = request.vod;
+        previewBoundLineIdx = request.line;
+        previewBoundEpIdx = request.episode;
+    }
+
+    private boolean previewMatches() {
+        return detail != null && previewBoundReqSeq == playReqSeq
+                && selectedLineIdx >= 0 && selectedLineIdx < detail.playLines.size()
+                && java.util.Objects.equals(previewBoundFlag, detail.playLines.get(selectedLineIdx).flag)
+                && dev.dragonfly.android.player.PlaybackUiPolicy.sameTarget(
+                detail.siteKey, detail.vodId, selectedLineIdx, selectedEpIdx,
+                previewBoundSiteKey, previewBoundVodId, previewBoundLineIdx, previewBoundEpIdx);
+    }
+
     private boolean detailLoadInFlight = false;
     private boolean isWideHeroLayout = false;
     private FrameLayout qrOverlayScrim;
@@ -225,6 +311,7 @@ public class DetailActivity extends AppCompatActivity {
         if (initialTitle == null) initialTitle = "影片详情";
         if (preferredPlayFlag == null) preferredPlayFlag = "";
         if (savedInstanceState != null) {
+            pendingPipWindowGen = savedInstanceState.getLong("pipWindowGen", 0L);
             launchedFullscreen = savedInstanceState.getBoolean(STATE_LAUNCHED_FULLSCREEN, false);
             String savedSite = savedInstanceState.getString(STATE_SITE_KEY, "");
             String savedVod = savedInstanceState.getString(STATE_VOD_ID, "");
@@ -244,12 +331,14 @@ public class DetailActivity extends AppCompatActivity {
         });
 
         buildUi();
+        ActivePlaybackSession.get().addPipListener(pipListener);
         loadDetailFor(currentSiteKey, currentVodId);
     }
 
     @Override
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
+        outState.putLong("pipWindowGen", pendingPipWindowGen);
         outState.putBoolean(STATE_LAUNCHED_FULLSCREEN, launchedFullscreen);
         outState.putString(STATE_SITE_KEY, currentSiteKey);
         outState.putString(STATE_VOD_ID, currentVodId);
@@ -260,12 +349,18 @@ public class DetailActivity extends AppCompatActivity {
         super.onResume();
         inForeground = true;
         launchingFullscreenGuard = false;
+        if (ActivePlaybackSession.shouldDeferDetailPreview(ActivePlaybackSession.get().isPipActive())) {
+            showPipPlaybackPlaceholder();
+            return;
+        }
         String targetSite = detail != null ? detail.siteKey : currentSiteKey;
         String targetVod = detail != null ? detail.vodId : currentVodId;
         boolean hasPendingDetailHandoff = ActivePlaybackSession.get()
                 .peekPendingDetailHandoffMatch(targetSite, targetVod);
 
         if (hasPendingDetailHandoff) {
+            pendingPipWindowGen = 0L;
+            deferredByPip = false;
             launchedFullscreen = false;
             pausedByLifecycle = false;
             // 0ms zero-reload reclaim of the live ExoPlayer returning from PlayerActivity
@@ -278,11 +373,13 @@ public class DetailActivity extends AppCompatActivity {
             }
         }
 
-        if (launchedFullscreen && detail != null && !detail.playLines.isEmpty()) {
-            launchedFullscreen = false;
-            pausedByLifecycle = false;
-            syncLatestHistoryAndResumePreview();
-        } else if (pausedByLifecycle) {
+        if (deferredByPip || launchedFullscreen) {
+            // Home can hide Detail for the entire PiP window lifetime.
+            deferredByPip = true;
+            resumeDeferredPreview();
+            return;
+        }
+        if (pausedByLifecycle) {
             pausedByLifecycle = false;
             if (previewPlayer != null) {
                 previewPlayer.play();
@@ -294,6 +391,36 @@ public class DetailActivity extends AppCompatActivity {
         }
     }
 
+    private void showPipPlaybackPlaceholder() {
+        deferredByPip = true;
+        ActivePlaybackSession pip = ActivePlaybackSession.get();
+        pendingPipWindowGen = !pip.isLivePip() && pip.getPipSiteKey().equals(currentSiteKey)
+                && pip.getPipVodId().equals(currentVodId) ? pip.getPipWindowGen() : 0L;
+        invalidatePreview();
+        releasePreviewPlayer();
+        hidePreviewLoadingNow();
+        if (previewPlayer != null && previewView != null) {
+            previewView.setPlayer(null);
+        }
+        if (previewBackdrop != null) {
+            previewBackdrop.setVisibility(View.VISIBLE);
+            previewBackdrop.setAlpha(0.55f);
+        }
+        if (previewHint != null) {
+            String targetSite = detail != null ? detail.siteKey : currentSiteKey;
+            String targetVod = detail != null ? detail.vodId : currentVodId;
+            boolean sameFilmInPip = ActivePlaybackSession.get().isPipActive()
+                    && targetSite.equals(ActivePlaybackSession.get().getPipSiteKey())
+                    && targetVod.equals(ActivePlaybackSession.get().getPipVodId());
+            previewHint.setText(ActivePlaybackSession.get().isLivePip() ? "直播画中画播放中 · 点击播放本片" : sameFilmInPip
+                    ? "画中画播放中 · 点击回到全屏"
+                    : "画中画正在播放其他影片 · 点击播放本片");
+            previewHint.setOnClickListener(v -> openFullscreenPlayer());
+        }
+        if (previewPlayBtn != null) previewPlayBtn.setVisibility(View.GONE);
+        if (previewMuteBtn != null) previewMuteBtn.setVisibility(View.GONE);
+    }
+
     private int computeRangeIndexForEpisode(int epIdx, int totalEpisodes) {
         if (totalEpisodes <= 0) return 0;
         int safeEp = Math.max(0, Math.min(epIdx, totalEpisodes - 1));
@@ -302,6 +429,7 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void reclaimPreviewFromSession(ActivePlaybackSession session) {
+        invalidatePreview();
         if (detail != null && !detail.playLines.isEmpty()) {
             int nextLine = Math.max(0, Math.min(session.getLineIndex(), detail.playLines.size() - 1));
             selectedLineIdx = nextLine;
@@ -313,6 +441,9 @@ public class DetailActivity extends AppCompatActivity {
             renderPlayLines();
             renderEpisodes();
         }
+        ++selectionVersion;
+        bindPreview(new PreviewRequest(currentSiteKey, currentVodId, session.getLineIndex(),
+                session.getEpisodeIndex(), session.getPlayFlag(), selectionVersion, playReqSeq));
         previewResolvedUrl = session.getResolvedUrl();
         previewHeaders = session.getHeadersCopy();
         previewVariants = session.getVariantsCopy();
@@ -327,8 +458,9 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void syncLatestHistoryAndResumePreview() {
+        final long target = ++playReqSeq;
         CoreBridge.listHistory(40, 0, (ok, env, err) -> {
-            if (isFinishing() || detail == null) return;
+            if (isFinishing() || detail == null || target != playReqSeq || launchedFullscreen) return;
             if (ok && env != null) {
                 JSONArray arr = env.optJSONArray("data");
                 if (arr != null) {
@@ -348,8 +480,10 @@ public class DetailActivity extends AppCompatActivity {
         });
     }
 
-    private void applyHistoryMatch(String flag, int epIdx, long posMs) {
-        if (detail == null || detail.playLines.isEmpty()) return;
+    private boolean applyHistoryMatch(String flag, int epIdx, long posMs) {
+        if (detail == null || detail.playLines.isEmpty()) return false;
+        int oldLine = selectedLineIdx, oldEp = selectedEpIdx;
+        long oldResume = resumeMs;
         if (flag != null && !flag.isEmpty()) {
             for (int i = 0; i < detail.playLines.size(); i++) {
                 if (flag.equals(detail.playLines.get(i).flag)) {
@@ -363,7 +497,12 @@ public class DetailActivity extends AppCompatActivity {
             selectedEpIdx = epIdx;
             rangeIdx = epIdx / 20;
         }
-        if (posMs > 2000L) resumeMs = posMs;
+        resumeMs = Math.max(0L, posMs);
+        if (oldLine == selectedLineIdx && oldEp == selectedEpIdx && oldResume == resumeMs) return false;
+        ++selectionVersion;
+        invalidatePreview();
+        releasePreviewPlayer();
+        return true;
     }
 
     private void buildUi() {
@@ -391,9 +530,12 @@ public class DetailActivity extends AppCompatActivity {
         previewFrame.addView(previewBackdrop, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        previewView = new PlayerView(this);
+        previewView = (PlayerView) getLayoutInflater().inflate(
+                dev.dragonfly.android.R.layout.dragonfly_player_view, previewFrame, false);
         previewView.setUseController(false);
-        previewView.setBackgroundColor(0x00000000);
+        previewView.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        previewView.setKeepContentOnPlayerReset(true);
+        previewView.setShutterBackgroundColor(android.graphics.Color.TRANSPARENT);
         ExoPlayerHolder.applySubtitleStyle(
                 previewView.getSubtitleView(),
                 ExoPlayerHolder.loadSubtitleStyle(this),
@@ -801,6 +943,13 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void loadDetailForInternal(String siteKey, String vodId, final boolean isAutoCandidate) {
+        ++selectionVersion;
+        invalidatePreview();
+        if (!siteKey.equals(currentSiteKey) || !vodId.equals(currentVodId)) {
+            pendingPipWindowGen = 0L;
+            releasePreviewPlayer();
+            resumeMs = 0;
+        }
         // HIG-38: Monotonic generation token ensures stale responses from rapid source switches are discarded!
         final long mySeq = ++detailReqSeq;
         if (isAutoCandidate) {
@@ -861,24 +1010,27 @@ public class DetailActivity extends AppCompatActivity {
                 selectedLineIdx = 0;
                 selectedEpIdx = 0;
                 rangeIdx = 0;
-                if (preferredEpIndex >= 0 || !preferredPlayFlag.isEmpty()) {
+                if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
+                    // A live handoff predates this detail response and takes priority over history.
+                    ++selectionVersion;
+                } else if (preferredEpIndex >= 0 || !preferredPlayFlag.isEmpty()) {
                     applyHistoryMatch(preferredPlayFlag, preferredEpIndex, resumeMs);
                     preferredPlayFlag = "";
                     preferredEpIndex = -1;
                 } else {
+                    final long historySelection = selectionVersion;
                     CoreBridge.listHistory(40, 0, (hOk, hEnv, hErr) -> {
                         if (!hOk || hEnv == null || isFinishing() || detail == null || mySeq != detailReqSeq) return;
-                        // Never overwrite active selection if live ExoPlayer was already reclaimed on recreate
-                        if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
-                            return;
-                        }
+                        if (historySelection != selectionVersion || launchedFullscreen || deferredByPip) return;
                         JSONArray arr = hEnv.optJSONArray("data");
                         if (arr == null) return;
                         for (int i = 0; i < arr.length(); i++) {
                             JSONObject h = arr.optJSONObject(i);
                             if (h != null && detail.siteKey.equals(h.optString("site_key", ""))
                                     && detail.vodId.equals(h.optString("vod_id", ""))) {
-                                applyHistoryMatch(h.optString("play_flag", ""), h.optInt("episode_index", 0), h.optLong("position_ms", 0L));
+                                if (!applyHistoryMatch(h.optString("play_flag", ""), h.optInt("episode_index", 0),
+                                        h.optLong("position_ms", 0L))) return;
+                                resolveAndStartPreview();
                                 updatePlayLineStylesInPlace();
                                 renderEpisodes();
                                 break;
@@ -916,6 +1068,7 @@ public class DetailActivity extends AppCompatActivity {
                     // Found playable lines: stop automatic takeover so later batches only enrich chips!
                     altAutoSearchActive = false;
                     if (previewPlayer != null && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken)) {
+                        ++selectionVersion;
                         ActivePlaybackSession live = ActivePlaybackSession.get();
                         selectedLineIdx = Math.max(0, Math.min(live.getLineIndex(), detail.playLines.size() - 1));
                         Models.PlayLine curLine = detail.playLines.get(selectedLineIdx);
@@ -926,7 +1079,11 @@ public class DetailActivity extends AppCompatActivity {
                         renderPlayLines();
                         renderEpisodes();
                     } else {
-                        resolveAndStartPreview();
+                        if (deferredByPip && !ActivePlaybackSession.get().isPipActive()) {
+                            if (inForeground) resumeDeferredPreview();
+                        } else {
+                            resolveAndStartPreview();
+                        }
                     }
                 } else if (altAutoSearchActive && tryNextUnattemptedAutoCandidate("当前候选无播放线路")) {
                     // R3-HIG-04: Dequeue next queued candidate ONLY now that the prior candidate finished empty!
@@ -1143,6 +1300,9 @@ public class DetailActivity extends AppCompatActivity {
             Button btn = Theme.makeChipButton(this, line.flag + " (" + line.episodes.size() + ")", i == selectedLineIdx);
             Theme.applyTabularNums(btn);
             btn.setOnClickListener(v -> {
+                ++selectionVersion;
+                invalidatePreview();
+                resumeMs = 0;
                 selectedLineIdx = idx;
                 if (selectedEpIdx >= line.episodes.size()) selectedEpIdx = 0;
                 rangeIdx = 0;
@@ -1216,7 +1376,9 @@ public class DetailActivity extends AppCompatActivity {
             epBtn.setPadding(Theme.dp(this, 6), Theme.dp(this, 8), Theme.dp(this, 6), Theme.dp(this, 8));
             Theme.applyTabularNums(epBtn);
             epBtn.setOnClickListener(v -> {
+                ++selectionVersion;
                 boolean sameActiveEpisode = (realIdx == selectedEpIdx);
+                if (!sameActiveEpisode) invalidatePreview();
                 selectedEpIdx = realIdx;
                 renderEpisodes();
                 if (sameActiveEpisode && canHandoffPreviewToFullscreen()) {
@@ -1246,26 +1408,41 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void resolveAndStartPreview() {
+        invalidatePreview();
+        if (ActivePlaybackSession.shouldDeferDetailPreview(ActivePlaybackSession.get().isPipActive())) {
+            showPipPlaybackPlaceholder();
+            return;
+        }
         if (detail == null || detail.playLines.isEmpty()) return;
+        if (selectedLineIdx < 0 || selectedLineIdx >= detail.playLines.size()) selectedLineIdx = 0;
         Models.PlayLine line = detail.playLines.get(selectedLineIdx);
+        if (line == null || line.episodes == null || line.episodes.isEmpty()) return;
         if (selectedEpIdx >= line.episodes.size()) selectedEpIdx = 0;
+        if (selectedEpIdx < 0) selectedEpIdx = 0;
         Models.EpisodeItem ep = line.episodes.get(selectedEpIdx);
+        if (ep == null) return;
 
-        cancelActivePreviewResolve();
-        final long mySeq = ++playReqSeq;
+        deferredByPip = false;
+        final PreviewRequest request = new PreviewRequest(detail.siteKey, detail.vodId, selectedLineIdx,
+                selectedEpIdx, line.flag, selectionVersion, playReqSeq);
         showPreviewLoadingImmediate();
         previewHint.setText("正在解析：" + line.flag + " · " + ep.name);
         previewResolvedUrl = "";
 
         Models.ActiveRepo repo = HybridSpiderService.get().getActiveRepo();
         Models.SiteItem site = repo != null ? repo.findSite(detail.siteKey) : null;
-        activePlayCancel = HybridSpiderService.get().resolvePlay(this, site, line.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
+        activePlayCancel = HybridSpiderService.get().resolvePlay(this, site, request.flag, ep.url, new HybridSpiderService.ResultCallback<Models.PlayResolved>() {
             @Override
             public void onSuccess(Models.PlayResolved data) {
-                if (isFinishing() || mySeq != playReqSeq) return;
+                if (isFinishing() || !request.current(selectionVersion, playReqSeq)) return;
+                if (ActivePlaybackSession.shouldDeferDetailPreview(ActivePlaybackSession.get().isPipActive())) {
+                    showPipPlaybackPlaceholder();
+                    return;
+                }
                 activePlayCancel = null;
+                bindPreview(request);
                 previewResolvedUrl = data.url;
-                previewHeaders = data.headers != null ? data.headers : new HashMap<>();
+                previewHeaders = dev.dragonfly.android.player.PlaybackUiPolicy.copyHeaders(data.headers);
                 previewVariants = data.variants != null ? new ArrayList<>(data.variants) : new ArrayList<>();
                 previewSubtitles = data.subtitles != null ? new ArrayList<>(data.subtitles) : new ArrayList<>();
                 previewDanmaku = data.danmakuTracks != null ? new ArrayList<>(data.danmakuTracks) : new ArrayList<>();
@@ -1285,7 +1462,7 @@ public class DetailActivity extends AppCompatActivity {
 
             @Override
             public void onError(String message) {
-                if (isFinishing() || mySeq != playReqSeq) return;
+                if (isFinishing() || !request.current(selectionVersion, playReqSeq)) return;
                 activePlayCancel = null;
                 hidePreviewLoadingNow();
                 previewHint.setText("解析失败，可切换线路或全站换源");
@@ -1558,6 +1735,11 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void startPreviewExo(String url, HashMap<String, String> headers, boolean useProxy) {
+        if (!previewMatches() || !url.equals(previewResolvedUrl)) return;
+        if (ActivePlaybackSession.shouldDeferDetailPreview(ActivePlaybackSession.get().isPipActive())) {
+            showPipPlaybackPlaceholder();
+            return;
+        }
         releasePreviewPlayer();
         previewPrepared = false;
         previewUseProxy = useProxy;
@@ -1575,7 +1757,7 @@ public class DetailActivity extends AppCompatActivity {
         }
         String playFlag = (detail != null && selectedLineIdx >= 0 && selectedLineIdx < detail.playLines.size())
                 ? detail.playLines.get(selectedLineIdx).flag : "";
-        ActivePlaybackSession.get().register(
+        if (!ActivePlaybackSession.get().register(
                 detailOwnerToken,
                 detailDetachCallback,
                 exo,
@@ -1591,7 +1773,11 @@ public class DetailActivity extends AppCompatActivity {
                 previewVariants,
                 previewSubtitles,
                 previewActiveExtSubIdx,
-                previewUserDisabledSub);
+                previewUserDisabledSub)) {
+            exo.release();
+            showPipPlaybackPlaceholder();
+            return;
+        }
 
         ActivePlaybackSession.get().syncDanmakuTracks(detailOwnerToken, previewDanmaku);
 
@@ -1626,6 +1812,11 @@ public class DetailActivity extends AppCompatActivity {
     private void attachPreviewPlayer(ExoPlayer exo, boolean useProxy, boolean alreadyPrepared) {
         previewPlayer = exo;
         previewUseProxy = useProxy;
+        if (previewHint != null) previewHint.setOnClickListener(null);
+        if (!BuildConfig.IS_TV) {
+            if (previewPlayBtn != null) previewPlayBtn.setVisibility(View.VISIBLE);
+            if (previewMuteBtn != null) previewMuteBtn.setVisibility(View.VISIBLE);
+        }
         int initialState = exo.getPlaybackState();
         previewPrepared = alreadyPrepared || initialState == Player.STATE_READY;
         previewPlayer.setVolume(previewMuted ? 0f : 1f);
@@ -1646,6 +1837,7 @@ public class DetailActivity extends AppCompatActivity {
             } catch (Throwable ignored) {
             }
         }
+        final long boundSeq = playReqSeq;
         final String boundUrl = previewResolvedUrl;
         final HashMap<String, String> boundHeaders = new HashMap<>(previewHeaders);
         previewPlayerListener = new Player.Listener() {
@@ -1683,6 +1875,7 @@ public class DetailActivity extends AppCompatActivity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                if (boundSeq != playReqSeq || !previewMatches()) return;
                 if (!useProxy && !WebViewSniffer.isLocalProxyUrl(boundUrl)) {
                     if (previewPlayer != null) {
                         long curPos = Math.max(0L, previewPlayer.getCurrentPosition());
@@ -1721,7 +1914,7 @@ public class DetailActivity extends AppCompatActivity {
                 && previewPlayer != null
                 && previewPlayer.getPlayerError() == null
                 && previewPlayer.getPlaybackState() != Player.STATE_IDLE
-                && !previewResolvedUrl.isEmpty()
+                && previewMatches() && !previewResolvedUrl.isEmpty()
                 && ActivePlaybackSession.get().isOwnedBy(detailOwnerToken);
     }
 
@@ -1731,10 +1924,32 @@ public class DetailActivity extends AppCompatActivity {
             Toast.makeText(this, "当前暂无可播线路，请稍候或选择匹配片源", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (!currentSiteKey.equals(detail.siteKey) || !currentVodId.equals(detail.vodId)) return;
         launchingFullscreenGuard = true;
-        long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
+        deferredByPip = false;
         launchedFullscreen = true;
-        playReqSeq++;
+        ActivePlaybackSession session = ActivePlaybackSession.get();
+        if (session.isPipActive() && !session.isLivePip()
+                && detail.siteKey.equals(session.getPipSiteKey())
+                && detail.vodId.equals(session.getPipVodId())) {
+            invalidatePreview();
+            pendingPipWindowGen = session.getPipWindowGen();
+            PlayerActivity.expandPip(this, detail, pendingPipWindowGen);
+            return;
+        }
+        // A fresh ordinary fullscreen launch must not consume a stale PiP-close snapshot
+        // from an earlier visit with a different selected episode.
+        pendingPipWindowGen = 0L;
+        session.discardClosedSnapshot();
+        if (session.isLivePip()) LiveActivity.stopLivePipForVod();
+        if (!previewMatches()) {
+            invalidatePreview();
+            releasePreviewPlayer();
+            PlayerActivity.launch(this, detail, selectedLineIdx, selectedEpIdx, resumeMs,
+                    null, null, null, null, true);
+            return;
+        }
+        long pos = previewPlayer != null ? Math.max(0L, previewPlayer.getCurrentPosition()) : resumeMs;
         cancelActivePreviewResolve();
 
         // 0ms seamless handoff to PlayerActivity: keep ExoPlayer alive and streaming!
@@ -1801,12 +2016,16 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void openFullscreenForEpisode(int epIdx) {
+        if (detail == null || !currentSiteKey.equals(detail.siteKey) || !currentVodId.equals(detail.vodId)) return;
         if (launchingFullscreenGuard) return;
         if (detail == null || detail.playLines.isEmpty()) return;
         launchingFullscreenGuard = true;
         launchedFullscreen = true;
-        playReqSeq++;
-        cancelActivePreviewResolve();
+        deferredByPip = false;
+        pendingPipWindowGen = 0L;
+        ActivePlaybackSession.get().discardClosedSnapshot();
+        invalidatePreview();
+        if (ActivePlaybackSession.get().isLivePip()) LiveActivity.stopLivePipForVod();
         releasePreviewPlayer();
         PlayerActivity.launch(this, detail, selectedLineIdx, epIdx, 0L, null, null, null, null, true);
     }
@@ -1920,7 +2139,9 @@ public class DetailActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
-        cancelActivePreviewResolve();
+        ActivePlaybackSession.get().removePipListener(pipListener);
+        ++selectionVersion;
+        invalidatePreview();
         cancelPreviewExternalSub();
         uiHandler.removeCallbacksAndMessages(null);
         releasePreviewPlayer();

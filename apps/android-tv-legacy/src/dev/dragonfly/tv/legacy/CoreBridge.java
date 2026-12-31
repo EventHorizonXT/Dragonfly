@@ -13,6 +13,7 @@ import java.util.concurrent.Executors;
  * 32-bit armeabi-v7a targeting Android 4.4 / API 19+).
  */
 public final class CoreBridge {
+    private static final ExecutorService HISTORY_POOL = Executors.newSingleThreadExecutor();
     private static final ExecutorService IO_POOL = Executors.newFixedThreadPool(3);
     private static final ExecutorService UPDATE_PREFS_POOL = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -226,7 +227,7 @@ public final class CoreBridge {
     }
 
     public static void saveHistory(final String historyJson, JsonCallback cb) {
-        dispatch(new NativeCall() {
+        dispatchOn(HISTORY_POOL, new NativeCall() {
             @Override
             public String run() {
                 return nativeSaveHistory(historyJson);
@@ -235,7 +236,7 @@ public final class CoreBridge {
     }
 
     public static void listHistory(final int limit, final int offset, JsonCallback cb) {
-        dispatch(new NativeCall() {
+        dispatchOn(HISTORY_POOL, new NativeCall() {
             @Override
             public String run() {
                 return nativeListHistory(limit, offset);

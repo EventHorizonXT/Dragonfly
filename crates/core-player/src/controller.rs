@@ -12,7 +12,7 @@ use core_storage::Storage;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::{PlayerBackend, PlayerState};
+use crate::{AudioTrackOption, PlayerBackend, PlayerState};
 
 /// Spec Section 5.4: throttle watch progress writes to every 5 seconds.
 pub const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -129,6 +129,10 @@ impl<B: PlayerBackend> PlayerController<B> {
         self.backend.state()
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.backend.is_paused()
+    }
+
     pub fn session(&self) -> Option<&PlaybackSession> {
         self.session.as_ref()
     }
@@ -158,16 +162,33 @@ impl<B: PlayerBackend> PlayerController<B> {
     /// R10-HIG-06: Polls live backend clock (`libmpv`) and triggers throttled watch-history flush
     /// when a VOD session is actively playing.
     pub async fn poll_live_backend_clock(&mut self) -> (u64, u64, PlayerState, bool) {
+        let (p, d, s, saved, _) = self.poll_live_backend_progress().await;
+        (p, d, s, saved)
+    }
+
+    pub async fn poll_live_backend_progress(
+        &mut self,
+    ) -> (u64, u64, PlayerState, bool, ProgressAction) {
         self.last_flush_outcome = None;
         let (pos, dur) = self.sync_live_clock();
         let st = self.backend.state();
+        if self.session.is_none() {
+            // IPTV reports decoder state only. Never evaluate VOD markers or save
+            // a channel clock in the last movie's history.
+            return (pos, dur, st, false, ProgressAction::Continue);
+        }
         let mut flushed = false;
-        if self.session.is_some() && matches!(st, PlayerState::Playing) {
-            if let Ok((saved, _)) = self.on_progress_tick(pos, dur).await {
+        let mut action = ProgressAction::Continue;
+        // Keep the clock and progress worker alive while the backend is buffering.  A
+        // rebuffer can still carry a useful position/duration snapshot and the progress
+        // controller is responsible for detecting EOF, short-tail markers, and AutoNext.
+        if matches!(st, PlayerState::Playing | PlayerState::Buffering) {
+            if let Ok((saved, next)) = self.on_progress_tick(pos, dur).await {
+                action = next;
                 flushed = saved;
             }
         }
-        (pos, dur, st, flushed)
+        (pos, dur, st, flushed, action)
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -180,6 +201,19 @@ impl<B: PlayerBackend> PlayerController<B> {
 
     pub fn volume(&self) -> u8 {
         self.volume
+    }
+
+    pub fn audio_tracks(&self) -> Vec<AudioTrackOption> {
+        self.backend.audio_tracks()
+    }
+
+    /// Keep all subsequent pause, seek and exit snapshots in sync with marker edits.
+    pub fn set_skip_markers(&mut self, intro_ms: u64, outro_ms: u64) {
+        if let Some(session) = &mut self.session {
+            session.intro_skip_ms = intro_ms;
+            session.outro_skip_ms = outro_ms;
+            self.outro_triggered = false;
+        }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -199,7 +233,79 @@ impl<B: PlayerBackend> PlayerController<B> {
         start_pos_ms: u64,
         duration_ms: u64,
     ) -> Result<(), AppError> {
-        let mut effective_start = if !stream.is_live && session.intro_skip_ms > 0 {
+        self.load_vod_with_pause(session, stream, start_pos_ms, duration_ms, false)
+            .await
+    }
+
+    /// Loads a VOD while fencing the backend's initial transport state. This prevents a known
+    /// paused renewal or cross-stream transition from briefly issuing `pause=no` before the
+    /// first START_FILE/FILE_LOADED event arrives.
+    pub async fn load_vod_with_pause(
+        &mut self,
+        session: PlaybackSession,
+        stream: PlayableStream,
+        start_pos_ms: u64,
+        duration_ms: u64,
+        start_paused: bool,
+    ) -> Result<(), AppError> {
+        self.load_vod_inner(
+            session,
+            stream,
+            start_pos_ms,
+            duration_ms,
+            true,
+            start_paused,
+        )
+        .await
+    }
+
+    /// Ticket renewal replaces a stream within the same episode. Respect a
+    /// user's seek back into the intro and retain edits made during resolution.
+    pub async fn reload_vod(
+        &mut self,
+        stream: PlayableStream,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<(), AppError> {
+        self.reload_vod_with_pause(stream, position_ms, duration_ms, self.backend.is_paused())
+            .await
+    }
+
+    pub async fn reload_vod_with_pause(
+        &mut self,
+        stream: PlayableStream,
+        position_ms: u64,
+        duration_ms: u64,
+        start_paused: bool,
+    ) -> Result<(), AppError> {
+        let session = self
+            .session
+            .clone()
+            .ok_or_else(|| AppError::Player("No active VOD session".into()))?;
+        self.load_vod_inner(
+            session,
+            stream,
+            position_ms,
+            duration_ms,
+            false,
+            start_paused,
+        )
+        .await
+    }
+
+    async fn load_vod_inner(
+        &mut self,
+        session: PlaybackSession,
+        stream: PlayableStream,
+        start_pos_ms: u64,
+        duration_ms: u64,
+        new_episode: bool,
+        start_paused: bool,
+    ) -> Result<(), AppError> {
+        let mut effective_start = if new_episode
+            && !stream.is_live
+            && session.intro_skip_ms < duration_ms.saturating_sub(session.outro_skip_ms)
+        {
             start_pos_ms.max(session.intro_skip_ms)
         } else {
             start_pos_ms
@@ -209,13 +315,18 @@ impl<B: PlayerBackend> PlayerController<B> {
         }
 
         self.last_flush_outcome = None;
-        self.backend.load(&stream, effective_start)?;
+        // Admit every VOD in a muted/paused transport state. The first history snapshot can be
+        // slow, and no decoder output may escape before that transaction has a chance to observe
+        // the latest pause/stop intent. We explicitly resume only after the flush below.
+        self.backend.load(&stream, effective_start, true)?;
         self.session = Some(session);
         self.current_stream = Some(stream);
         self.position_ms = effective_start;
         self.duration_ms = duration_ms;
         self.reconnect_attempts = 0;
-        self.outro_triggered = false;
+        if new_episode {
+            self.outro_triggered = false;
+        }
         // R6-01: Backend stream replacement has already committed; do not fail `load_vod` on a
         // transient initial watch-history write error (periodic ticks & pause flush retry it).
         if let Err(err) = self.flush_progress_to_storage().await {
@@ -225,19 +336,31 @@ impl<B: PlayerBackend> PlayerController<B> {
                 "Initial watch-history flush failed after VOD load committed"
             );
         }
+        if !start_paused {
+            self.backend.play()?;
+        }
         Ok(())
     }
 
-    /// Loads a live IPTV stream (clears VOD session so live channels don't overwrite VOD history).
-    pub fn load_live(&mut self, mut stream: PlayableStream) -> Result<(), AppError> {
+    /// Loads a live IPTV stream with an explicit initial pause intent.
+    pub fn load_live_with_pause(
+        &mut self,
+        mut stream: PlayableStream,
+        start_paused: bool,
+    ) -> Result<(), AppError> {
         stream.is_live = true;
-        self.backend.load(&stream, 0)?;
+        self.backend.load(&stream, 0, start_paused)?;
         self.session = None;
         self.current_stream = Some(stream);
         self.position_ms = 0;
         self.duration_ms = 0;
         self.reconnect_attempts = 0;
         Ok(())
+    }
+
+    /// Loads a live IPTV stream (clears VOD session so live channels don't overwrite VOD history).
+    pub fn load_live(&mut self, stream: PlayableStream) -> Result<(), AppError> {
+        self.load_live_with_pause(stream, false)
     }
 
     /// Switches playback source for the SAME title/episode while preserving `position_ms`,
@@ -249,20 +372,36 @@ impl<B: PlayerBackend> PlayerController<B> {
         new_episode_name: String,
         new_stream: PlayableStream,
     ) -> Result<u64, AppError> {
+        self.switch_source_with_pause(
+            new_play_flag,
+            new_episode_index,
+            new_episode_name,
+            new_stream,
+            self.backend.is_paused(),
+        )
+        .await
+    }
+
+    pub async fn switch_source_with_pause(
+        &mut self,
+        new_play_flag: String,
+        new_episode_index: i32,
+        new_episode_name: String,
+        new_stream: PlayableStream,
+        start_paused: bool,
+    ) -> Result<u64, AppError> {
         let (resume_pos, _) = self.sync_live_clock();
-        let was_paused = matches!(self.backend.state(), PlayerState::Paused);
+        let was_paused = self.backend.is_paused();
         let prev_rate = self.rate;
         let prev_stream = self.current_stream.clone();
 
         self.last_flush_outcome = None;
-        if let Err(err) = self.backend.load(&new_stream, resume_pos) {
-            if let Some(old) = prev_stream {
-                let _ = self.backend.load(&old, resume_pos);
+        if let Err(err) = self.backend.load(&new_stream, resume_pos, start_paused) {
+            if let Some(old) = prev_stream.filter(|_| !self.backend.preserves_stream_on_rejection())
+            {
+                let _ = self.backend.load(&old, resume_pos, was_paused);
                 if (prev_rate - 1.0).abs() > f32::EPSILON {
                     let _ = self.backend.set_rate(prev_rate);
-                }
-                if was_paused {
-                    let _ = self.backend.pause();
                 }
             }
             return Err(err);
@@ -270,9 +409,6 @@ impl<B: PlayerBackend> PlayerController<B> {
 
         if (prev_rate - 1.0).abs() > f32::EPSILON {
             let _ = self.backend.set_rate(prev_rate);
-        }
-        if was_paused {
-            let _ = self.backend.pause();
         }
         if let Some(session) = self.session.as_mut() {
             session.play_flag = new_play_flag;
@@ -341,10 +477,52 @@ impl<B: PlayerBackend> PlayerController<B> {
         (backend_res, flush_res)
     }
 
+    pub async fn replay_from_end(&mut self) -> Result<(), AppError> {
+        let (backend_res, _flush_res) = self.replay_from_start_split().await;
+        backend_res
+    }
+
+    /// Replays an ended item without coupling successful backend playback to a
+    /// watch-history write. The backend transition is authoritative. A storage
+    /// failure is retained in `last_flush_outcome` for the UI's unsaved-history
+    /// queue, while playback remains running.
+    pub async fn replay_from_start_split(
+        &mut self,
+    ) -> (Result<(), AppError>, Result<(), AppError>) {
+        self.last_flush_outcome = None;
+        let previous = (self.backend.state(), self.position_ms);
+        if let Err(err) = self.backend.seek(0) {
+            // No position was committed. Leave the EOF frame available for retry.
+            self.position_ms = previous.1;
+            return (Err(err), Ok(()));
+        }
+        if let Err(err) = self.backend.play() {
+            // seek succeeded, so the decoder has left EOF and is paused at zero.
+            // Mirror that actual location; rewinding to the final frame again
+            // would make the next plain Play ineffective with keep-open=yes.
+            self.position_ms =
+                if self.backend.state() == PlayerState::Ended && previous.0 == PlayerState::Ended {
+                    previous.1
+                } else {
+                    0
+                };
+            return (Err(err), Ok(()));
+        }
+        self.position_ms = 0;
+        let flush_res = self.flush_progress_to_storage().await;
+        (Ok(()), flush_res)
+    }
+
     pub async fn toggle_play_pause(&mut self) -> Result<PlayerState, AppError> {
         match self.backend.state() {
             PlayerState::Playing => {
                 self.pause().await?;
+            }
+            PlayerState::Ended if !self.current_stream.as_ref().is_some_and(|s| s.is_live) => {
+                // keep-open=yes leaves mpv on the final frame. A plain pause=no changes the
+                // UI state but does not leave EOF, so an explicit replay starts at the origin.
+                // The seek also re-arms the backend's one-shot EOF gate.
+                self.replay_from_end().await?;
             }
             _ => {
                 self.play()?;
@@ -458,7 +636,7 @@ impl<B: PlayerBackend> PlayerController<B> {
         let action = if let Some(session) = &self.session {
             if !self.outro_triggered
                 && session.outro_skip_ms > 0
-                && self.duration_ms > session.outro_skip_ms
+                && session.intro_skip_ms < self.duration_ms.saturating_sub(session.outro_skip_ms)
                 && self.position_ms >= self.duration_ms.saturating_sub(session.outro_skip_ms)
             {
                 self.outro_triggered = true;
@@ -557,7 +735,10 @@ impl<B: PlayerBackend> PlayerController<B> {
         }
 
         let resume_pos = if stream.is_live { 0 } else { self.position_ms };
-        match self.backend.load(&stream, resume_pos) {
+        match self
+            .backend
+            .load(&stream, resume_pos, self.backend.is_paused())
+        {
             Ok(()) => {
                 self.reconnect_attempts = 0;
                 ReconnectOutcome::Reconnected { attempt, backoff }

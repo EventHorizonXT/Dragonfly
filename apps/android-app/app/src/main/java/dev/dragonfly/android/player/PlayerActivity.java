@@ -1,5 +1,6 @@
 package dev.dragonfly.android.player;
 
+import android.animation.ValueAnimator;
 import android.app.PendingIntent;
 import android.app.PictureInPictureParams;
 import android.app.RemoteAction;
@@ -17,6 +18,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import dev.dragonfly.android.player.PlaybackUiPolicy.SystemState;
 import android.media.PlaybackParams;
 import android.media.TimedText;
 import android.net.Uri;
@@ -27,6 +29,7 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.Rational;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -56,6 +59,7 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.OptIn;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.lifecycle.Lifecycle;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -128,6 +132,7 @@ public class PlayerActivity extends AppCompatActivity {
     private Models.VodDetailItem detail;
     private int lineIndex = 0;
     private int episodeIndex = 0;
+    private long activeHistoryStream = -1;
     private int activeHistoryLineIdx = 0;
     private int activeHistoryEpIdx = 0;
     private long pendingResumeMs = 0L;
@@ -139,17 +144,84 @@ public class PlayerActivity extends AppCompatActivity {
     private ExoPlayerHolder.SubtitleStyle subtitleStyle = new ExoPlayerHolder.SubtitleStyle();
     private long subtitleOffsetMs = 0L;
     private boolean autoPipEnabled = true;
+    private boolean backgroundPlaybackEnabled = false;
+    private int leaveBehavior = ExoPlayerHolder.LEAVE_AUTO_PIP;
+    private long introSkipMs = 0L;
+    private long outroSkipMs = 0L;
+    private final PlaybackUiPolicy.EpisodeSkips skips = new PlaybackUiPolicy.EpisodeSkips();
+    private final PlaybackUiPolicy.SeekBanner seekBanner = new PlaybackUiPolicy.SeekBanner();
+    private Runnable pendingRetry;
+    private static final String EXTRA_EXPAND_ACTIVE_PIP = "expand_active_pip";
+    private static final String PRE_SITE = "pre_site", PRE_VOD = "pre_vod", PRE_LINE = "pre_line", PRE_EP = "pre_ep";
+
+    public static void expandPip(Context ctx, Models.VodDetailItem item, long generation) {
+        ctx.startActivity(new Intent(ctx, PlayerActivity.class).putExtra(EXTRA_EXPAND_ACTIVE_PIP, true)
+                .putExtra(EXTRA_DETAIL, item).putExtra("pip_generation", generation));
+    }
+
+    private void publishPipWindow() {
+        if (detail != null) ActivePlaybackSession.get().setPipActive(playerOwnerToken, true,
+                detail.siteKey, detail.vodId, lineIndex, episodeIndex, playerEngine, false);
+    }
+
+    private void clearPipWindow() {
+        ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
+    }
+
+    private boolean validPreview(Intent intent) {
+        return PlaybackUiPolicy.sameTarget(detail.siteKey, detail.vodId, lineIndex, episodeIndex,
+                intent.getStringExtra(PRE_SITE), intent.getStringExtra(PRE_VOD),
+                intent.getIntExtra(PRE_LINE, -1), intent.getIntExtra(PRE_EP, -1));
+    }
+
+    private void cancelPlaybackWork() {
+        ++playReqSeq;
+        cancelActivePlayResolve();
+        if (pendingRetry != null) handler.removeCallbacks(pendingRetry);
+        pendingRetry = null;
+    }
+
+    private void stopFromBackgroundNotification() {
+        returnToDetailAllowed = handedOffBackToDetail = false;
+        cancelPlaybackWork();
+        clearDanmaku(true);
+        releasePlayer(true);
+        clearPipWindow();
+        finish();
+    }
+
     private boolean reverseLandscape = false;
     private boolean wasInPipMode = false;
+    private boolean pipTransitionRequested = false;
     private int videoWidth = 16;
     private int videoHeight = 9;
     private boolean pipReceiverRegistered = false;
     private final BroadcastReceiver pipActionReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent == null || !ACTION_PIP_CONTROL.equals(intent.getAction())) return;
-            int cmd = intent.getIntExtra(EXTRA_PIP_CMD, 0);
-            if (cmd == PIP_CMD_TOGGLE) {
+            if (intent == null) return;
+            boolean serviceAction = PlaybackBackgroundService.ACTION_CONTROL.equals(intent.getAction());
+            if (!serviceAction && !ACTION_PIP_CONTROL.equals(intent.getAction())) return;
+            if (serviceAction && intent.getBooleanExtra(PlaybackBackgroundService.EXTRA_IS_LIVE, false)) return;
+            if (serviceAction && !PlaybackBackgroundService.accepts(intent, false)) return;
+            if (serviceAction && intent.getIntExtra(PlaybackBackgroundService.EXTRA_COMMAND, 0)
+                    == PlaybackBackgroundService.COMMAND_FAILED) {
+                onServiceFailed();
+                return;
+            }
+            int cmd = serviceAction
+                    ? intent.getIntExtra(PlaybackBackgroundService.EXTRA_COMMAND, 0)
+                    : intent.getIntExtra(EXTRA_PIP_CMD, 0);
+            if (serviceAction) {
+                if (cmd == PlaybackBackgroundService.COMMAND_TOGGLE) {
+                    togglePlayPause();
+                    updatePipParams();
+                } else if (cmd == PlaybackBackgroundService.COMMAND_NEXT) {
+                    stepEpisode(1);
+                } else if (cmd == PlaybackBackgroundService.COMMAND_STOP) {
+                    stopFromBackgroundNotification();
+                }
+            } else if (cmd == PIP_CMD_TOGGLE) {
                 togglePlayPause();
                 updatePipParams();
             } else if (cmd == PIP_CMD_PREV) {
@@ -170,7 +242,12 @@ public class PlayerActivity extends AppCompatActivity {
     private PlayerView playerView;
     private SurfaceView systemSurfaceView;
     private MediaPlayer systemPlayer;
+    private SystemState systemState = SystemState.SYS_IDLE;
+    private boolean startedCurrent, pendingForegroundHandoff;
+    /** Media3 can transition an unrecoverable error to IDLE while retaining playWhenReady. */
+    private boolean exoTerminalError = false;
     private boolean systemSurfaceReady = false;
+    private long terminalPositionMs = 0L, terminalDurationMs = 0L;
     private int systemSelectedSubTrackIdx = -1;
     private TextView systemSubtitleView;
     private TextView externalSubtitleView;
@@ -185,7 +262,38 @@ public class PlayerActivity extends AppCompatActivity {
     private static final int ROTATION_UNKNOWN = -1;
     private long streamSessionSeq = 0L;
     private long onlineSubSearchSeq = 0L;
-    private long onlineSubResolveSeq = 0L;
+    private long subtitleSelectionSeq = 0L;
+    private long pickerGeneration, pickerStream;
+
+    private long beginSubtitleSelection() {
+        ++subtitleSelectionSeq;
+        if (activeOnlineSubResolve != null) activeOnlineSubResolve.cancel();
+        activeOnlineSubResolve = null;
+        return subtitleSelectionSeq;
+    }
+
+    private boolean currentTrack(long stream, Object bound, Object actual) {
+        if (stream == streamSessionSeq && bound == actual) return true;
+        Toast.makeText(this, "轨道已变化，请重新选择", Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
+    private Object mediaTrack(int group, int index) {
+        if (player == null) return null;
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        if (group >= groups.size() || index >= groups.get(group).length) return null;
+        return groups.get(group).getTrackFormat(index);
+    }
+
+    private String timedTextId(int index) {
+        try {
+            MediaPlayer.TrackInfo item = systemPlayer.getTrackInfo()[index];
+            return item.getTrackType() + ":" + item.getLanguage();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     private FrameLayout onlineSubOverlayRef = null;
     private androidx.appcompat.app.AlertDialog activeOnlineSubDialog = null;
     private ArrayList<Models.DanmakuItem> currentDanmakuTracks = new ArrayList<>();
@@ -193,8 +301,6 @@ public class PlayerActivity extends AppCompatActivity {
     private DanmakuEngine.CancelToken danmakuCancel;
     private long danmakuReqSeq = 0L;
     private int loadedDanmakuCount = 0;
-    private String pendingSystemUrl = "";
-    private long pendingSystemResumeMs = 0L;
 
     private View osdRoot;
     private TextView titleView;
@@ -208,6 +314,7 @@ public class PlayerActivity extends AppCompatActivity {
     private Button prevEpBtn;
     private Button nextEpBtn;
     private Button epPickerBtn;
+    private Button lineBtn;
     private Button subtitleBtn;
     private Button danmakuBtn;
     private Button engineBtn;
@@ -230,10 +337,15 @@ public class PlayerActivity extends AppCompatActivity {
     };
     private LinearLayout actionRowRef;
     private boolean pausedByLifecycle = false;
+    private boolean pendingBaseSpeedReapply;
     private boolean inForeground = false;
 
     private boolean canAutoStartPlayback() {
-        return inForeground || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        boolean visible = inForeground || pendingForegroundHandoff || pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode());
+        return !isFinishing() && !PlaybackUiPolicy.exoBlocksOutput(player != null, exoTerminalError)
+                && PlaybackUiPolicy.canStart(visible, backgroundAudioActive,
+                userPaused, interruptedByAudio, true);
     }
 
     // Centered focus-trapped TV modal & QR overlays
@@ -256,12 +368,13 @@ public class PlayerActivity extends AppCompatActivity {
     private boolean hasPreparedCurrent = false;
     private long lastHistorySaveAt = 0L;
     private long lastBackPressAt = 0L;
-    private long lastTapUpAt = 0L;
+    private final PlaybackUiPolicy.TapSequence taps = new PlaybackUiPolicy.TapSequence();
     private long playReqSeq = 0L;
     private WebViewSniffer.CancelHandle activePlayCancel;
     private ArrayList<Models.QualityVariant> currentVariants = new ArrayList<>();
     private ArrayList<Models.SubtitleItem> currentSubtitles = new ArrayList<>();
-    private final Runnable hideCenterBannerTask = this::hideCenterBanner;
+    private final PlaybackUiPolicy.CenterBanner centerBanner = new PlaybackUiPolicy.CenterBanner();
+    private final Runnable hideCenterBannerTask = this::hideCenterBannerAfterDelay;
 
     // TV accumulative D-pad seek state (smooth rapid ←/→ without stuttering)
     private boolean tvSeekPending = false;
@@ -282,30 +395,77 @@ public class PlayerActivity extends AppCompatActivity {
     private int gestureStartVol = 0;
     private int maxAudioVol = 15;
     private AudioManager audioManager;
+    private boolean becomingNoisyRegistered;
+    private boolean backgroundAudioActive, userPaused, interruptedByAudio, pausedByAudioFocus;
+    private final androidx.activity.result.ActivityResultLauncher<String> notifications =
+            registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+                    granted -> {
+                        if (!granted) Toast.makeText(this, "可在系统设置开启通知以显示后台播放控制条", Toast.LENGTH_LONG).show();
+                    });
+    private final PlaybackFocus focus = new PlaybackFocus(new PlaybackFocus.Host() {
+        @Override public void pauseForLoss() {
+            if (!acceptsAudioInterruption()) return;
+            pausedByAudioFocus = focus.waiting() && !userPaused;
+            interruptedByAudio = true;
+            pauseOutput();
+        }
+        @Override public void resumeAfterGain() {
+            if (!acceptsAudioInterruption()) return;
+            if (!pausedByAudioFocus || userPaused || isFinishing()) return;
+            interruptedByAudio = pausedByAudioFocus = false;
+            startOutput();
+        }
+        @Override public void duck(boolean enabled) {
+            if (!acceptsAudioInterruption()) return;
+            float volume = focus.effectiveVolume();
+            if (player != null) player.setVolume(volume);
+            if (systemPlayer != null && hasPreparedCurrent) systemPlayer.setVolume(volume, volume);
+        }
+    });
+
+    private final BroadcastReceiver becomingNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (acceptsAudioInterruption() && intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                pausedByLifecycle = false;
+                pauseForAudioInterruption();
+                showCenterBanner("耳机已拔出，播放已暂停");
+                hideCenterBannerDelayed();
+            }
+        }
+    };
 
     private final Runnable hideOsdTask = () -> {
         if (activeModalOverlay == null) {
             setOsdVisible(false);
         }
     };
-    private final Runnable pendingSingleTapTask = () -> {
-        if (!screenLocked && activeModalOverlay == null) {
-            setOsdVisible(!osdVisible);
-        }
-    };
+    private Runnable pendingSingleTapTask;
+
+    private void cancelStageTaps() {
+        taps.cancel();
+        if (pendingSingleTapTask != null) handler.removeCallbacks(pendingSingleTapTask);
+        pendingSingleTapTask = null;
+    }
+
     private final Runnable hold2xTask = () -> {
+        cancelStageTaps();
         if (gestureMode == 0 && isActivePlaying()) {
             gestureMode = 4;
-            applyActiveSpeed(2.0f);
-            showCenterBanner("2.0x 倍速播放中");
+            float holdSpeed = PlaybackUiPolicy.holdSpeed(currentSpeed);
+            applyActiveSpeed(holdSpeed);
+            showCenterBanner(String.format(Locale.US, "%.1fx 倍速播放中", holdSpeed));
         }
     };
     private final Runnable tickTask = new Runnable() {
         @Override
         public void run() {
-            if (hasActivePlayer()) {
+            if (hasActivePlayer() && !systemState.terminal()) {
                 long pos = getActivePositionMs();
                 long dur = getActiveDurationMs();
+                long tickStream = streamSessionSeq;
+                applyIntroOutroSkip(pos, dur);
+                if (tickStream != streamSessionSeq) return;
                 renderExternalSubtitleAt(pos);
                 if (danmakuView != null) {
                     danmakuView.syncMediaTime(pos, isActivePlaying(), currentSpeed);
@@ -404,7 +564,9 @@ public class PlayerActivity extends AppCompatActivity {
         it.putExtra(EXTRA_EPISODE_INDEX, epIdx);
         it.putExtra(EXTRA_START_POS, startPosMs);
         it.putExtra(EXTRA_RETURN_TO_DETAIL, returnToDetailAllowed);
-        if (preUrl != null) it.putExtra(EXTRA_PRE_URL, preUrl);
+        if (preUrl != null && detail != null) it.putExtra(EXTRA_PRE_URL, preUrl)
+                .putExtra(PRE_SITE, detail.siteKey).putExtra(PRE_VOD, detail.vodId)
+                .putExtra(PRE_LINE, lineIdx).putExtra(PRE_EP, epIdx);
         if (preHeaders != null) it.putExtra(EXTRA_PRE_HEADERS, preHeaders);
         if (preVariants != null && !preVariants.isEmpty()) it.putExtra(EXTRA_PRE_VARIANTS, preVariants);
         if (preSubtitles != null && !preSubtitles.isEmpty()) it.putExtra(EXTRA_PRE_SUBTITLES, preSubtitles);
@@ -458,10 +620,15 @@ public class PlayerActivity extends AppCompatActivity {
         decoderMode = ExoPlayerHolder.loadPreferredDecoder(this);
         subtitleStyle = ExoPlayerHolder.loadSubtitleStyle(this);
         autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
+        backgroundPlaybackEnabled = ExoPlayerHolder.loadBackgroundPlaybackEnabled(this);
+        leaveBehavior = ExoPlayerHolder.loadLeaveBehavior(this);
 
-        if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.registerReceiver(
-                    this, pipActionReceiver, new IntentFilter(ACTION_PIP_CONTROL),
+        if (Build.VERSION.SDK_INT >= 21) {
+            if (!BuildConfig.IS_TV && Build.VERSION.SDK_INT >= 26) {
+                ContextCompat.registerReceiver(this, pipActionReceiver, new IntentFilter(ACTION_PIP_CONTROL),
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
+            }
+            ContextCompat.registerReceiver(this, pipActionReceiver, PlaybackBackgroundService.controlFilter(),
                     ContextCompat.RECEIVER_NOT_EXPORTED);
             pipReceiverRegistered = true;
         }
@@ -469,6 +636,13 @@ public class PlayerActivity extends AppCompatActivity {
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         if (audioManager != null) {
             maxAudioVol = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+            try {
+                ContextCompat.registerReceiver(this, becomingNoisyReceiver,
+                        new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                        ContextCompat.RECEIVER_NOT_EXPORTED);
+                becomingNoisyRegistered = true;
+            } catch (Throwable ignored) {
+            }
         }
 
         detail = (Models.VodDetailItem) getIntent().getSerializableExtra(EXTRA_DETAIL);
@@ -485,6 +659,10 @@ public class PlayerActivity extends AppCompatActivity {
         ArrayList<Models.DanmakuItem> preDanmaku =
                 (ArrayList<Models.DanmakuItem>) getIntent().getSerializableExtra(EXTRA_PRE_DANMAKU);
 
+        if (getIntent().getBooleanExtra(EXTRA_EXPAND_ACTIVE_PIP, false)) {
+            finish();
+            return;
+        }
         if (detail == null || detail.playLines.isEmpty()) {
             Toast.makeText(this, "当前影片暂无可播放剧集", Toast.LENGTH_SHORT).show();
             finish();
@@ -492,8 +670,14 @@ public class PlayerActivity extends AppCompatActivity {
         }
         if (lineIndex >= detail.playLines.size()) lineIndex = 0;
         if (episodeIndex >= detail.playLines.get(lineIndex).episodes.size()) episodeIndex = 0;
-        activeHistoryLineIdx = lineIndex;
-        activeHistoryEpIdx = episodeIndex;
+        resetEpisodeSkipState();
+        if (!validPreview(getIntent())) {
+            preUrl = null;
+            preHeaders = null;
+            preVariants = null;
+            preSubtitles = null;
+            preDanmaku = null;
+        }
         if (preVariants != null) currentVariants = new ArrayList<>(preVariants);
         if (preSubtitles != null) currentSubtitles = new ArrayList<>(preSubtitles);
         if (preDanmaku != null) currentDanmakuTracks = new ArrayList<>(preDanmaku);
@@ -508,22 +692,14 @@ public class PlayerActivity extends AppCompatActivity {
                 : null;
         if (claimed != null && claimed.getPlayer() != null) {
             attachClaimedExoSession(claimed);
+            ActivePlaybackSession.get().setBackgroundPlaybackAllowed(playerOwnerToken, backgroundAudioActive);
             return;
         }
 
         if (preUrl != null && !preUrl.trim().isEmpty()) {
             currentResolvedUrl = preUrl.trim();
-            currentHeaders = preHeaders != null ? preHeaders : new HashMap<>();
-            if (ImageHelper.looksLikeQrImageUrl(currentResolvedUrl)) {
-                hideLoadingSpinnerNow();
-                showCenteredQrOverlay(
-                        currentResolvedUrl,
-                        currentHeaders,
-                        "网盘扫码授权",
-                        "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载",
-                        pendingResumeMs);
-                return;
-            }
+            currentHeaders = PlaybackUiPolicy.copyHeaders(preHeaders);
+            if (showAuthorizationIfNeeded(pendingResumeMs)) return;
             if (qualityBtn != null && currentVariants.size() > 1) {
                 qualityBtn.setVisibility(View.VISIBLE);
                 qualityBtn.setText(currentVariants.get(0).label);
@@ -541,10 +717,16 @@ public class PlayerActivity extends AppCompatActivity {
         rootContainer = root;
 
         // 1. Media3 ExoPlayer stage (with Cinema SubtitleView)
-        playerView = new PlayerView(this);
+        playerView = (PlayerView) getLayoutInflater().inflate(
+                dev.dragonfly.android.R.layout.dragonfly_player_view, root, false);
         playerView.setUseController(false);
         playerView.setKeepScreenOn(true);
-        playerView.setBackgroundColor(0xFF000000);
+        // TextureView keeps the decoded frame attached while Android morphs the Activity
+        // into/out of PiP. The old default SurfaceView could be detached during the resize,
+        // leaving the system PiP container as a black rounded rectangle.
+        playerView.setBackgroundColor(Color.TRANSPARENT);
+        playerView.setKeepContentOnPlayerReset(true);
+        playerView.setShutterBackgroundColor(Color.TRANSPARENT);
         ExoPlayerHolder.applySubtitleStyle(playerView.getSubtitleView(), subtitleStyle, BuildConfig.IS_TV);
         playerView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
             if (l != ol || t != ot || r != or2 || b != ob) {
@@ -561,11 +743,20 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public void surfaceCreated(@NonNull SurfaceHolder holder) {
                 systemSurfaceReady = true;
-                if (playerEngine == ExoPlayerHolder.ENGINE_SYSTEM && !pendingSystemUrl.isEmpty()) {
-                    String u = pendingSystemUrl;
-                    long r = pendingSystemResumeMs;
-                    pendingSystemUrl = "";
-                    startSystemMediaPlayer(u, currentHeaders, r);
+                if (playerEngine == ExoPlayerHolder.ENGINE_SYSTEM && systemPlayer != null) {
+                    try {
+                        // PiP and rotation may recreate the SurfaceView. Keep the MediaPlayer
+                        // instance and only rebind its output surface to avoid a black reload.
+                        systemPlayer.setDisplay(holder);
+                        if (systemPlayer.isPlaying()) {
+                            // Rebinding a recreated Surface must also discard any temporary
+                            // long-press speed that was active before the interruption.
+                            applyActiveSpeed(currentSpeed);
+                            pendingBaseSpeedReapply = false;
+                        }
+                        updatePipParams();
+                    } catch (IllegalStateException ignored) {
+                    }
                 }
             }
 
@@ -577,16 +768,9 @@ public class PlayerActivity extends AppCompatActivity {
             public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
                 systemSurfaceReady = false;
                 if (systemPlayer != null) {
-                    long savedPos = getActivePositionMs();
-                    String savedUrl = currentResolvedUrl;
                     try {
                         systemPlayer.setDisplay(null);
                     } catch (Throwable ignored) {
-                    }
-                    releasePlayer();
-                    if (playerEngine == ExoPlayerHolder.ENGINE_SYSTEM && !savedUrl.isEmpty()) {
-                        pendingSystemUrl = savedUrl;
-                        pendingSystemResumeMs = savedPos;
                     }
                 }
             }
@@ -808,6 +992,7 @@ public class PlayerActivity extends AppCompatActivity {
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser && restoreTerminalSeek()) return;
                 if (fromUser && hasActivePlayer()) {
                     long dur = getActiveDurationMs();
                     if (dur > 0) {
@@ -817,7 +1002,7 @@ public class PlayerActivity extends AppCompatActivity {
                         if (!userSeeking) {
                             tvSeekAccumTargetMs = target;
                             tvSeekPending = true;
-                            showCenterBanner("跳转 · " + Models.formatDuration(target)
+                            showSeekBanner("跳转 · " + Models.formatDuration(target)
                                     + " / " + Models.formatDuration(dur));
                             handler.removeCallbacks(commitTvSeekTask);
                             handler.postDelayed(commitTvSeekTask, 320L);
@@ -829,12 +1014,14 @@ public class PlayerActivity extends AppCompatActivity {
 
             @Override
             public void onStartTrackingTouch(SeekBar sb) {
+                if (restoreTerminalSeek()) return;
                 userSeeking = true;
                 handler.removeCallbacks(hideOsdTask);
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar sb) {
+                if (restoreTerminalSeek()) return;
                 userSeeking = false;
                 long dur = getActiveDurationMs();
                 if (dur > 0) {
@@ -891,7 +1078,7 @@ public class PlayerActivity extends AppCompatActivity {
         epPickerBtn.setOnClickListener(v -> showEpisodePicker(epPickerBtn));
         addActionBtn(actions, epPickerBtn);
 
-        Button lineBtn = Theme.makeChipButton(this, "换线路", false);
+        lineBtn = Theme.makeChipButton(this, "换线路", false);
         lineBtn.setVisibility(detail != null && detail.playLines.size() > 1 ? View.VISIBLE : View.GONE);
         lineBtn.setOnClickListener(v -> showLinePicker(lineBtn));
         addActionBtn(actions, lineBtn);
@@ -1038,6 +1225,133 @@ public class PlayerActivity extends AppCompatActivity {
         updatePipParams();
     }
 
+    @SuppressWarnings("unchecked")
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent == null) return;
+        Models.VodDetailItem nextDetail =
+                (Models.VodDetailItem) intent.getSerializableExtra(EXTRA_DETAIL);
+        if (nextDetail == null || nextDetail.playLines.isEmpty()) return;
+        if (!pipTransitionRequested && !(Build.VERSION.SDK_INT >= 24 && isInPictureInPictureMode())) {
+            clearPipWindow();
+            wasInPipMode = false;
+        }
+        if (intent.getBooleanExtra(EXTRA_EXPAND_ACTIVE_PIP, false)) {
+            if (detail != null && TextUtils.equals(detail.siteKey, nextDetail.siteKey)
+                    && TextUtils.equals(detail.vodId, nextDetail.vodId)) {
+                returnToDetailAllowed = true;
+                updateEpisodeControlVisibility();
+            }
+            return;
+        }
+        int nextLine = Math.max(0, intent.getIntExtra(EXTRA_LINE_INDEX, 0));
+        int nextEpisode = Math.max(0, intent.getIntExtra(EXTRA_EPISODE_INDEX, 0));
+        if (nextLine >= nextDetail.playLines.size()) nextLine = 0;
+        if (nextEpisode >= nextDetail.playLines.get(nextLine).episodes.size()) nextEpisode = 0;
+        boolean same = detail != null
+                && TextUtils.equals(detail.siteKey, nextDetail.siteKey)
+                && TextUtils.equals(detail.vodId, nextDetail.vodId)
+                && lineIndex == nextLine
+                && episodeIndex == nextEpisode;
+        setIntent(intent);
+        if (same) {
+            returnToDetailAllowed = intent.getBooleanExtra(EXTRA_RETURN_TO_DETAIL, returnToDetailAllowed);
+            pipTransitionRequested = false;
+            boolean stillInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+            if (!stillInPip) {
+                wasInPipMode = false;
+                ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
+                setOsdVisible(true);
+            }
+            if (pausedByLifecycle && hasActivePlayer()) startOutput();
+            updateEpisodeControlVisibility();
+            updateSubtitleBtnVisual();
+            updateDanmakuBtnVisual();
+            return;
+        }
+
+        // singleTask prevents duplicate fullscreen/PiP Activities. A new launch replaces the
+        // current stream through the same state machine instead of leaving two surfaces alive.
+        cancelPlaybackWork();
+        releasePlayer(false);
+        resetPerStreamFallbackFlags();
+        userPaused = pausedByLifecycle = false;
+        detail = nextDetail;
+        lineIndex = nextLine;
+        episodeIndex = nextEpisode;
+        resetEpisodeSkipState();
+        pendingResumeMs = Math.max(0L, intent.getLongExtra(EXTRA_START_POS, 0L));
+        returnToDetailAllowed = intent.getBooleanExtra(EXTRA_RETURN_TO_DETAIL, false);
+        currentResolvedUrl = "";
+        currentHeaders = new HashMap<>();
+        currentVariants = new ArrayList<>();
+        currentSubtitles = new ArrayList<>();
+        currentDanmakuTracks = new ArrayList<>();
+        activeExternalSubIdx = ActivePlaybackSession.EXT_SUB_AUTO;
+        userDisabledSubtitles = false;
+        activeDanmakuIdx = -1;
+        subtitleOffsetMs = 0L;
+        String preUrl = intent.getStringExtra(EXTRA_PRE_URL);
+        HashMap<String, String> preHeaders =
+                (HashMap<String, String>) intent.getSerializableExtra(EXTRA_PRE_HEADERS);
+        ArrayList<Models.QualityVariant> preVariants =
+                (ArrayList<Models.QualityVariant>) intent.getSerializableExtra(EXTRA_PRE_VARIANTS);
+        ArrayList<Models.SubtitleItem> preSubs =
+                (ArrayList<Models.SubtitleItem>) intent.getSerializableExtra(EXTRA_PRE_SUBTITLES);
+        ArrayList<Models.DanmakuItem> preDm =
+                (ArrayList<Models.DanmakuItem>) intent.getSerializableExtra(EXTRA_PRE_DANMAKU);
+        if (preVariants != null) currentVariants = new ArrayList<>(preVariants);
+        if (!validPreview(intent)) {
+            preUrl = null;
+            preHeaders = null;
+            preVariants = null;
+            preSubs = null;
+            preDm = null;
+            currentVariants.clear();
+        }
+        if (preSubs != null) currentSubtitles = new ArrayList<>(preSubs);
+        if (preDm != null) currentDanmakuTracks = new ArrayList<>(preDm);
+        if (titleView != null) titleView.setText(detail.title);
+        if (subtitleView != null) subtitleView.setText(currentEpisodeLabel());
+        updateEpisodeControlVisibility();
+        updateSubtitleBtnVisual();
+        updateDanmakuBtnVisual();
+        ActivePlaybackSession claimed = playerEngine == ExoPlayerHolder.ENGINE_EXO
+                ? ActivePlaybackSession.get().claimForPlayer(
+                playerOwnerToken, playerDetachCallback, detail.siteKey, detail.vodId,
+                lineIndex, episodeIndex, decoderMode) : null;
+        if (claimed != null && claimed.getPlayer() != null) {
+            attachClaimedExoSession(claimed);
+            ActivePlaybackSession.get().setBackgroundPlaybackAllowed(playerOwnerToken, backgroundAudioActive);
+            return;
+        }
+        if (preUrl != null && !preUrl.trim().isEmpty()) {
+            currentResolvedUrl = preUrl.trim();
+            currentHeaders = PlaybackUiPolicy.copyHeaders(preHeaders);
+            if (showAuthorizationIfNeeded(pendingResumeMs)) return;
+            startPlaybackWithCurrentEngine(currentResolvedUrl, currentHeaders, pendingResumeMs);
+        } else {
+            resolveAndPlayCurrent(pendingResumeMs);
+        }
+    }
+
+    private void updateEpisodeControlVisibility() {
+        if (detail == null || detail.playLines.isEmpty() || lineIndex >= detail.playLines.size()) return;
+        Models.PlayLine line = detail.playLines.get(lineIndex);
+        boolean multiEp = line.episodes.size() > 1;
+        if (prevEpBtn != null) prevEpBtn.setVisibility(BuildConfig.IS_TV && multiEp ? View.VISIBLE : View.GONE);
+        if (nextEpBtn != null) nextEpBtn.setVisibility(multiEp ? View.VISIBLE : View.GONE);
+        if (epPickerBtn != null) epPickerBtn.setVisibility(multiEp ? View.VISIBLE : View.GONE);
+        if (lineBtn != null) lineBtn.setVisibility(detail.playLines.size() > 1 ? View.VISIBLE : View.GONE);
+        if (qualityBtn != null) {
+            qualityBtn.setVisibility(currentVariants.size() > 1 ? View.VISIBLE : View.GONE);
+            if (!currentVariants.isEmpty()) qualityBtn.setText(currentVariants.get(0).label);
+        }
+        updateActionRowFocusChain();
+        updatePipParams();
+    }
+
     private void addActionBtn(LinearLayout row, View btn) {
         if (btn.getId() == View.NO_ID) {
             btn.setId(View.generateViewId());
@@ -1142,7 +1456,7 @@ public class PlayerActivity extends AppCompatActivity {
     private void invalidateOnlineSubtitleWork() {
         streamSessionSeq++;
         onlineSubSearchSeq++;
-        onlineSubResolveSeq++;
+        subtitleSelectionSeq++;
         if (activeOnlineSubSearch != null) {
             activeOnlineSubSearch.cancel();
             activeOnlineSubSearch = null;
@@ -1160,12 +1474,10 @@ public class PlayerActivity extends AppCompatActivity {
             }
             activeOnlineSubDialog = null;
         }
-        if (onlineSubOverlayRef != null && activeModalOverlay == onlineSubOverlayRef) {
-            onlineSubOverlayRef = null;
+        if (activeModalOverlay != null && activeModalOverlay == onlineSubOverlayRef) {
             dismissTvModalPanel(false);
-        } else {
-            onlineSubOverlayRef = null;
         }
+        onlineSubOverlayRef = null;
     }
 
     private boolean isNaturalLandscapeDevice(int rotation) {
@@ -1200,7 +1512,9 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void resolveAndPlayCurrent(long resumePosMs) {
-        cancelActivePlayResolve();
+        cancelPlaybackWork();
+        updateEpisodeControlVisibility();
+        updateBackgroundNotification();
         invalidateOnlineSubtitleWork();
         final long mySeq = ++playReqSeq;
         Models.PlayLine line = detail.playLines.get(lineIndex);
@@ -1217,23 +1531,13 @@ public class PlayerActivity extends AppCompatActivity {
                 if (isFinishing() || mySeq != playReqSeq) return;
                 activePlayCancel = null;
                 currentResolvedUrl = data.url;
-                currentHeaders = data.headers != null ? data.headers : new HashMap<>();
+                currentHeaders = PlaybackUiPolicy.copyHeaders(data.headers);
                 currentVariants = data.variants != null ? new ArrayList<>(data.variants) : new ArrayList<>();
                 currentSubtitles = data.subtitles != null ? new ArrayList<>(data.subtitles) : new ArrayList<>();
                 currentDanmakuTracks = data.danmakuTracks != null ? new ArrayList<>(data.danmakuTracks) : new ArrayList<>();
                 clearExternalSubtitle(true);
                 clearDanmaku(true);
-                if (ImageHelper.looksLikeQrImageUrl(currentResolvedUrl)) {
-                    hideLoadingSpinnerNow();
-                    hideCenterBanner();
-                    showCenteredQrOverlay(
-                            currentResolvedUrl,
-                            currentHeaders,
-                            "网盘扫码授权",
-                            "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载",
-                            resumePosMs);
-                    return;
-                }
+                if (showAuthorizationIfNeeded(resumePosMs)) return;
                 dismissCenteredQrOverlay(false);
                 if (qualityBtn != null) {
                     qualityBtn.setVisibility(currentVariants.size() > 1 ? View.VISIBLE : View.GONE);
@@ -1248,11 +1552,22 @@ public class PlayerActivity extends AppCompatActivity {
                 if (isFinishing() || mySeq != playReqSeq) return;
                 activePlayCancel = null;
                 hideLoadingSpinnerNow();
+                finishOutput();
                 showCenterBanner("解析失败：" + message);
                 Toast.makeText(PlayerActivity.this, "解析失败，可点击「换线路」尝试其他源", Toast.LENGTH_LONG).show();
                 setOsdVisible(true);
             }
         });
+    }
+
+    private boolean showAuthorizationIfNeeded(long resumeMs) {
+        if (!ImageHelper.looksLikeQrImageUrl(currentResolvedUrl)) return false;
+        finishOutput();
+        hideLoadingSpinnerNow();
+        hideCenterBanner();
+        showCenteredQrOverlay(currentResolvedUrl, currentHeaders, "网盘扫码授权",
+                "请使用对应网盘 App 扫描二维码，授权完成后点击下方按钮重新加载", resumeMs);
+        return true;
     }
 
     private void startPlaybackWithCurrentEngine(String url, HashMap<String, String> headers, long resumeMs) {
@@ -1268,8 +1583,7 @@ public class PlayerActivity extends AppCompatActivity {
      * Rebinds only the rendering surface and listeners — zero network reconnect, zero audio drop!
      */
     private void attachClaimedExoSession(ActivePlaybackSession claimed) {
-        activeHistoryLineIdx = lineIndex;
-        activeHistoryEpIdx = episodeIndex;
+        bindHistoryToCurrentStream();
         currentResolvedUrl = claimed.getResolvedUrl();
         currentHeaders = claimed.getHeadersCopy();
         forceLocalProxy = claimed.isForceLocalProxy();
@@ -1305,15 +1619,18 @@ public class PlayerActivity extends AppCompatActivity {
         updateEngineBtnVisual();
 
         player = claimed.getPlayer();
+        exoTerminalError = false;
         int curState = player.getPlaybackState();
         boolean alreadyReady = claimed.isPrepared() || curState == Player.STATE_READY;
         hasPreparedCurrent = alreadyReady;
+        startedCurrent = alreadyReady && player.isPlaying();
+        pendingForegroundHandoff = !inForeground && player.getPlayWhenReady()
+                && (curState == Player.STATE_READY || curState == Player.STATE_BUFFERING);
         systemSurfaceView.setVisibility(View.GONE);
         systemSubtitleView.setVisibility(View.GONE);
         playerView.setVisibility(View.VISIBLE);
 
-        // Fullscreen always ensures audible output even if inline preview was muted
-        player.setVolume(1f);
+        // startOutput restores the effective volume only after obtaining audio focus.
         if (curState == Player.STATE_BUFFERING) {
             if (alreadyReady) {
                 scheduleLoadingSpinnerDebounced();
@@ -1328,15 +1645,9 @@ public class PlayerActivity extends AppCompatActivity {
         bindExoPlayerViewAndListener(player, currentResolvedUrl, currentHeaders, pendingResumeMs);
 
         // If preview ended at final frame, rewind smoothly to 0; otherwise continue seamlessly
-        if (curState == Player.STATE_ENDED) {
-            player.seekTo(0L);
-            player.play();
-        } else if (!player.getPlayWhenReady()) {
-            player.play();
-        }
-        if (playPauseBtn != null) {
-            playPauseBtn.setText((player.isPlaying() || player.getPlayWhenReady()) ? "暂停" : "播放");
-        }
+        if (curState == Player.STATE_ENDED) player.seekTo(0L);
+        startOutput();
+        syncPlayPauseLabel();
 
         applyInitialExternalSubtitleIfNeeded();
         loadInitialDanmakuIfNeeded();
@@ -1353,6 +1664,8 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void detachForcedFromSession() {
+        cancelPlaybackWork();
+        finishOutput();
         handler.removeCallbacks(tickTask);
         handler.removeCallbacks(showLoadingSpinnerTask);
         cancelExternalSubtitleLoad();
@@ -1368,14 +1681,27 @@ public class PlayerActivity extends AppCompatActivity {
                 playerView.setPlayer(null);
             }
             player = null;
+            exoTerminalError = false;
         }
-        hasPreparedCurrent = false;
+        pendingForegroundHandoff = hasPreparedCurrent = startedCurrent = false;
+    }
+
+    private void scheduleRetry(ExoPlayer bound, String url, HashMap<String, String> headers, long position) {
+        final long seq = playReqSeq;
+        if (pendingRetry != null) handler.removeCallbacks(pendingRetry);
+        pendingRetry = () -> {
+            if (!isFinishing() && PlaybackUiPolicy.currentRequest(seq, playReqSeq, bound, player)) {
+                startExoPlayback(url, headers, position);
+            }
+        };
+        handler.post(pendingRetry);
     }
 
     private void startExoPlayback(String url, HashMap<String, String> headers, long resumeMs) {
-        releasePlayer();
-        activeHistoryLineIdx = lineIndex;
-        activeHistoryEpIdx = episodeIndex;
+        exoTerminalError = false;
+        terminalPositionMs = terminalDurationMs = 0L;
+        releasePlayer(false);
+        bindHistoryToCurrentStream();
         hasPreparedCurrent = false;
         systemSurfaceView.setVisibility(View.GONE);
         systemSubtitleView.setVisibility(View.GONE);
@@ -1383,9 +1709,10 @@ public class PlayerActivity extends AppCompatActivity {
         showLoadingSpinnerImmediate();
 
         player = ExoPlayerHolder.create(this, headers, decoderMode);
+        player.setVolume(focus.effectiveVolume());
         String playFlag = (detail != null && lineIndex >= 0 && lineIndex < detail.playLines.size())
                 ? detail.playLines.get(lineIndex).flag : "";
-        ActivePlaybackSession.get().register(
+        if (!ActivePlaybackSession.get().register(
                 playerOwnerToken,
                 playerDetachCallback,
                 player,
@@ -1401,7 +1728,14 @@ public class PlayerActivity extends AppCompatActivity {
                 currentVariants,
                 currentSubtitles,
                 activeExternalSubIdx,
-                userDisabledSubtitles);
+                userDisabledSubtitles)) {
+            player.release();
+            player = null;
+            exoTerminalError = false;
+            finishOutput();
+            return;
+        }
+        ActivePlaybackSession.get().setBackgroundPlaybackAllowed(playerOwnerToken, backgroundAudioActive);
 
         ActivePlaybackSession.get().syncDanmakuTracks(playerOwnerToken, currentDanmakuTracks);
 
@@ -1418,13 +1752,7 @@ public class PlayerActivity extends AppCompatActivity {
             player.seekTo(resumeMs);
         }
         player.prepare();
-        if (canAutoStartPlayback()) {
-            player.play();
-        } else {
-            player.setPlayWhenReady(false);
-            pausedByLifecycle = true;
-            if (playPauseBtn != null) playPauseBtn.setText("播放");
-        }
+        startOutput();
 
         applyInitialExternalSubtitleIfNeeded();
         loadInitialDanmakuIfNeeded();
@@ -1455,12 +1783,13 @@ public class PlayerActivity extends AppCompatActivity {
         activePlayerListener = new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int playbackState) {
+                if (player != targetPlayer) return;
                 if (playbackState == Player.STATE_READY) {
                     hasPreparedCurrent = true;
                     ActivePlaybackSession.get().markPrepared(playerOwnerToken, true);
                     hideLoadingSpinnerNow();
                     hideCenterBanner();
-                    playPauseBtn.setText(targetPlayer.isPlaying() ? "暂停" : "播放");
+                    syncPlayPauseLabel();
                     updateSubtitleBtnVisual();
                     updatePipParams();
                     prefetchNextEpisodeIfAvailable();
@@ -1473,10 +1802,14 @@ public class PlayerActivity extends AppCompatActivity {
                 } else if (playbackState == Player.STATE_IDLE) {
                     hideLoadingSpinnerNow();
                 } else if (playbackState == Player.STATE_ENDED) {
+                    // Exo retains playWhenReady across EOF. Disarm it before abandoning focus.
+                    targetPlayer.setPlayWhenReady(false);
+                    flushOrCancelTvSeek(false);
+                    syncPlayPauseLabel();
                     hideLoadingSpinnerNow();
                     if (episodeIndex + 1 < detail.playLines.get(lineIndex).episodes.size()) {
                         stepEpisode(1);
-                    }
+                    } else finishOutput();
                 }
             }
 
@@ -1487,7 +1820,9 @@ public class PlayerActivity extends AppCompatActivity {
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
-                playPauseBtn.setText(isPlaying ? "暂停" : "播放");
+                if (player != targetPlayer) return;
+                if (isPlaying) startedCurrent = true;
+                syncPlayPauseLabel();
                 if (danmakuView != null) {
                     danmakuView.setPlaybackState(isPlaying, currentSpeed);
                 }
@@ -1505,6 +1840,7 @@ public class PlayerActivity extends AppCompatActivity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                if (player != targetPlayer) return;
                 hideLoadingSpinnerNow();
                 long retryPos = hasPreparedCurrent && player != null
                         ? Math.max(0L, player.getCurrentPosition())
@@ -1519,9 +1855,7 @@ public class PlayerActivity extends AppCompatActivity {
                     autoSwitchedFfmpeg = true;
                     updateEngineBtnVisual();
                     showCenterBanner("硬解异常，已自动切换 FFmpeg 软解重试...");
-                    handler.post(() -> {
-                        if (!isFinishing()) startExoPlayback(url, headers, retryPos);
-                    });
+                    scheduleRetry(targetPlayer, url, headers, retryPos);
                     return;
                 }
                 // Tier 2: Direct network/CDN issue -> automatic local media proxy retry!
@@ -1529,11 +1863,17 @@ public class PlayerActivity extends AppCompatActivity {
                     forceLocalProxy = true;
                     updateEngineBtnVisual();
                     showCenterBanner("直连异常，自动切换本地代理重试...");
-                    handler.post(() -> {
-                        if (!isFinishing()) startExoPlayback(url, headers, retryPos);
-                    });
+                    scheduleRetry(targetPlayer, url, headers, retryPos);
                     return;
                 }
+                // Media3 may report the terminal failure as STATE_IDLE while preserving
+                // playWhenReady. Lock the output before lifecycle callbacks can interpret it
+                // as a background playback request.
+                exoTerminalError = true;
+                syncPlayPauseLabel();
+                try { targetPlayer.setPlayWhenReady(false); } catch (Throwable ignored) {}
+                try { targetPlayer.pause(); } catch (Throwable ignored) {}
+                finishOutput();
                 // HIG-40: User-friendly playback failure copy (no raw error codes or proxy jargon)
                 showCenterBanner("视频加载或解码受阻，请点击「播放器·解码」切换线路、软解或外部播放器");
                 setOsdVisible(true);
@@ -1705,10 +2045,155 @@ public class PlayerActivity extends AppCompatActivity {
                 playerOwnerToken, currentSubtitles, activeExternalSubIdx, userDisabledSubtitles);
     }
 
+    private boolean requestAudioFocusForPlayback() {
+        if (focus.acquire(audioManager)) return true;
+        interruptedByAudio = true;
+        Toast.makeText(this, "暂时无法获得音频焦点，请稍后继续播放", Toast.LENGTH_SHORT).show();
+        return false;
+    }
+
+    private boolean exoReadyForOutput() {
+        return player != null && PlaybackUiPolicy.canAutoStartExo(exoTerminalError,
+                player.getPlaybackState(), player.getPlayerError() == null);
+    }
+
+    private void startOutput() {
+        if (PlaybackUiPolicy.exoBlocksOutput(player != null, exoTerminalError)) {
+            updateBackgroundNotification();
+            syncPlayPauseLabel();
+            return;
+        }
+        if (player != null && !exoReadyForOutput()) return;
+        if (player == null && !systemState.canStart()) {
+            updateBackgroundNotification();
+            return;
+        }
+        if (!canAutoStartPlayback() || !requestAudioFocusForPlayback()) {
+            pausedByLifecycle = !userPaused && !interruptedByAudio;
+            pauseOutput();
+            return;
+        }
+        pausedByLifecycle = false;
+        if (player != null) {
+            player.setVolume(focus.effectiveVolume());
+            if (!player.getPlayWhenReady()) player.play();
+            if (player.isPlaying()) startedCurrent = true;
+        } else if (systemPlayer != null && hasPreparedCurrent && systemState.canStart()) {
+            systemPlayer.setVolume(focus.effectiveVolume(), focus.effectiveVolume());
+            systemPlayer.start();
+            startedCurrent = true;
+            pendingBaseSpeedReapply = false;
+            applyActiveSpeed(currentSpeed);
+        }
+        syncPlayPauseLabel();
+        updatePipParams();
+        updateBackgroundNotification();
+    }
+
+    private void syncPlayPauseLabel() {
+        if (playPauseBtn == null) return;
+        boolean exoEnded = canReplayExo();
+        playPauseBtn.setText(PlaybackUiPolicy.playbackActionLabel(
+                systemState, exoTerminalError, exoEnded, isActivePlaying()));
+    }
+
+    private void pauseOutput() {
+        handler.removeCallbacks(hold2xTask);
+        boolean boosted = gestureMode == 4;
+        if (boosted) {
+            gestureMode = 0;
+            hideCenterBannerDelayed();
+        }
+        pendingBaseSpeedReapply = systemPlayer != null;
+        if (player != null) player.pause();
+        else if (systemPlayer != null && hasPreparedCurrent && systemPlayer.isPlaying()) systemPlayer.pause();
+        if (boosted && player != null) applyActiveSpeed(currentSpeed);
+        if (danmakuView != null) danmakuView.setPlaybackState(false, currentSpeed);
+        syncPlayPauseLabel();
+        updatePipParams();
+        updateBackgroundNotification();
+    }
+
+    private boolean acceptsAudioInterruption() {
+        return PlaybackUiPolicy.acceptsAudioInterruption(systemState, exoTerminalError, hasActivePlayer());
+    }
+
+    private void pauseForAudioInterruption() {
+        interruptedByAudio = true;
+        pausedByAudioFocus = pausedByLifecycle = false;
+        focus.abandon();
+        pauseOutput();
+    }
+
+    private void endBackgroundAudio() {
+        backgroundAudioActive = false;
+        PlaybackBackgroundService.stop(this, false);
+        ActivePlaybackSession.get().setBackgroundPlaybackAllowed(playerOwnerToken, false);
+    }
+
+    private void updateBackgroundNotification() {
+        if (!backgroundAudioActive || isFinishing()) return;
+        boolean paused = userPaused || interruptedByAudio;
+        String title = detail == null ? "点播" : detail.title;
+        String label = detail == null ? "" : currentEpisodeLabel();
+        if (!PlaybackBackgroundService.start(this, title,
+                label + (paused ? " · 已暂停 · 点击继续" : " · 后台播放中"), false, paused)) {
+            onServiceFailed();
+        }
+    }
+
+    private void onServiceFailed() {
+        if (!backgroundAudioActive) return;
+        endBackgroundAudio();
+        pauseForAudioInterruption();
+        Toast.makeText(this, "后台播放服务不可用，已暂停播放", Toast.LENGTH_LONG).show();
+    }
+
+    private void finishOutput() {
+        endBackgroundAudio();
+        focus.abandon();
+        pausedByLifecycle = pausedByAudioFocus = false;
+        updatePipParams();
+    }
+
+    private boolean canReplayExo() {
+        return playerEngine == ExoPlayerHolder.ENGINE_EXO && player != null
+                && PlaybackUiPolicy.canReplayExo(player.getPlaybackState(), exoTerminalError,
+                player.getPlayerError() == null);
+    }
+
+    private void toggleOutput() {
+        if (canReplayExo()) {
+            if (focus.waiting()) focus.abandon();
+            if (!requestAudioFocusForPlayback()) return;
+            userPaused = interruptedByAudio = pausedByLifecycle = false;
+            pausedByAudioFocus = false;
+            resetEpisodeSkipMarkersForReplay();
+            player.setVolume(focus.effectiveVolume());
+            player.seekTo(0L);
+            player.play();
+            startedCurrent = true;
+            syncPlayPauseLabel();
+            updatePipParams();
+            return;
+        }
+        if (userPaused || interruptedByAudio || pausedByLifecycle) {
+            if (focus.waiting()) focus.abandon();
+            userPaused = interruptedByAudio = pausedByAudioFocus = false;
+            startOutput();
+        } else {
+            userPaused = true;
+            pausedByAudioFocus = pausedByLifecycle = false;
+            focus.abandon();
+            pauseOutput();
+        }
+    }
+
     private void startSystemMediaPlayer(String url, HashMap<String, String> headers, long resumeMs) {
-        releasePlayer();
-        activeHistoryLineIdx = lineIndex;
-        activeHistoryEpIdx = episodeIndex;
+        exoTerminalError = false;
+        terminalPositionMs = terminalDurationMs = 0L;
+        releasePlayer(false);
+        bindHistoryToCurrentStream();
         hasPreparedCurrent = false;
         systemSelectedSubTrackIdx = -1;
         playerView.setVisibility(View.GONE);
@@ -1716,13 +2201,7 @@ public class PlayerActivity extends AppCompatActivity {
         systemSubtitleView.setVisibility(View.GONE);
         showLoadingSpinnerImmediate();
 
-        if (!systemSurfaceReady
-                || systemSurfaceView.getHolder().getSurface() == null
-                || !systemSurfaceView.getHolder().getSurface().isValid()) {
-            pendingSystemUrl = url;
-            pendingSystemResumeMs = resumeMs;
-            return;
-        }
+        if (ActivePlaybackSession.get().isOwnedByActivePip(playerOwnerToken)) publishPipWindow();
         try {
             String playUrl = (!WebViewSniffer.isLocalProxyUrl(url) && (forceLocalProxy || (headers != null && !headers.isEmpty())))
                     ? LocalProxyServer.registerMedia(url, headers)
@@ -1730,11 +2209,14 @@ public class PlayerActivity extends AppCompatActivity {
 
             MediaPlayer mp = new MediaPlayer();
             systemPlayer = mp;
-            mp.setDisplay(systemSurfaceView.getHolder());
+            systemState = SystemState.SYS_PREPARING;
+            if (systemSurfaceReady && systemSurfaceView.getHolder().getSurface().isValid()) {
+                mp.setDisplay(systemSurfaceView.getHolder());
+            }
             mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             mp.setDataSource(this, Uri.parse(playUrl));
             mp.setOnTimedTextListener((p, text) -> handler.post(() -> {
-                if (systemSubtitleView == null) return;
+                if (systemPlayer != p || systemSubtitleView == null) return;
                 String s = (text != null && text.getText() != null) ? text.getText().trim() : "";
                 if (s.isEmpty()) {
                     systemSubtitleView.setVisibility(View.GONE);
@@ -1744,6 +2226,7 @@ public class PlayerActivity extends AppCompatActivity {
                 }
             }));
             mp.setOnVideoSizeChangedListener((p, w, h) -> {
+                if (p != systemPlayer) return;
                 if (w > 0 && h > 0) {
                     videoWidth = w;
                     videoHeight = h;
@@ -1752,6 +2235,9 @@ public class PlayerActivity extends AppCompatActivity {
                 }
             });
             mp.setOnPreparedListener(p -> {
+                if (p != systemPlayer || isFinishing() || systemState != SystemState.SYS_PREPARING) return;
+                systemState = SystemState.SYS_READY;
+                p.setVolume(focus.effectiveVolume(), focus.effectiveVolume());
                 hasPreparedCurrent = true;
                 hideLoadingSpinnerNow();
                 hideCenterBanner();
@@ -1760,21 +2246,11 @@ public class PlayerActivity extends AppCompatActivity {
                     videoHeight = p.getVideoHeight();
                 }
                 fitSystemVideoScaling(p.getVideoWidth(), p.getVideoHeight());
-                updatePipParams();
                 prefetchNextEpisodeIfAvailable();
                 if (resumeMs > 2000L && p.getDuration() > 0 && resumeMs < p.getDuration() - 3000L) {
                     p.seekTo((int) resumeMs);
                 }
-                if (canAutoStartPlayback()) {
-                    p.start();
-                    if (Math.abs(currentSpeed - 1.0f) > 0.05f) {
-                        applyActiveSpeed(currentSpeed);
-                    }
-                    playPauseBtn.setText("暂停");
-                } else {
-                    pausedByLifecycle = true;
-                    playPauseBtn.setText("播放");
-                }
+                startOutput();
                 // Auto-select external subtitle first if available; else first timed text track
                 if (!userDisabledSubtitles && !currentSubtitles.isEmpty()) {
                     applyInitialExternalSubtitleIfNeeded();
@@ -1797,13 +2273,31 @@ public class PlayerActivity extends AppCompatActivity {
                 updateDanmakuBtnVisual();
             });
             mp.setOnCompletionListener(p -> {
+                if (p != systemPlayer) return;
+                updatePipParams();
                 if (episodeIndex + 1 < detail.playLines.get(lineIndex).episodes.size()) {
                     stepEpisode(1);
+                } else {
+                    terminalPositionMs = PlaybackUiPolicy.terminalPosition(
+                            SystemState.SYS_COMPLETED, p.getCurrentPosition(), p.getDuration());
+                    if (seekBar != null) seekBar.setProgress(seekBar.getMax());
+                    terminalDurationMs = Math.max(terminalPositionMs, p.getDuration());
+                    handler.removeCallbacks(tickTask);
+                    if (timePosView != null) timePosView.setText(Models.formatDuration(terminalPositionMs));
+                    if (timeDurView != null) timeDurView.setText(Models.formatDuration(terminalDurationMs));
+                    saveCurrentProgress();
+                    systemState = SystemState.SYS_COMPLETED;
+                    restoreTerminalSeek();
+                    hasPreparedCurrent = false;
+                    finishOutput();
+                    syncPlayPauseLabel();
                 }
             });
             mp.setOnErrorListener((p, what, extra) -> {
+                if (p != systemPlayer) return true;
+                failSystemPlayer();
                 hideLoadingSpinnerNow();
-                showCenterBanner("系统播放器无法解码此片源，建议切回推荐内核或使用外部播放器");
+                showPersistentErrorBanner("系统播放器无法解码此片源，建议切回推荐内核或使用外部播放器");
                 setOsdVisible(true);
                 return true;
             });
@@ -1813,9 +2307,29 @@ public class PlayerActivity extends AppCompatActivity {
             scheduleHideOsd();
         } catch (Throwable t) {
             hideLoadingSpinnerNow();
-            showCenterBanner("起播失败：" + Theme.humanizeError(t.getMessage(), "请切换线路或播放器内核重试"));
+            failSystemPlayer();
+            showPersistentErrorBanner("起播失败：" + Theme.humanizeError(t.getMessage(), "请切换线路或播放器内核重试"));
             setOsdVisible(true);
         }
+    }
+
+    private void failSystemPlayer() {
+        if (systemPlayer != null && hasPreparedCurrent) {
+            try {
+                terminalPositionMs = PlaybackUiPolicy.terminalPosition(
+                        SystemState.SYS_ERROR, systemPlayer.getCurrentPosition(), systemPlayer.getDuration());
+                terminalDurationMs = Math.max(terminalPositionMs, systemPlayer.getDuration());
+            } catch (Throwable ignored) {}
+        }
+        handler.removeCallbacks(tickTask);
+        systemState = SystemState.SYS_ERROR;
+        restoreTerminalSeek();
+        hasPreparedCurrent = startedCurrent = false;
+        MediaPlayer failed = systemPlayer;
+        systemPlayer = null;
+        if (failed != null) failed.release();
+        finishOutput();
+        syncPlayPauseLabel();
     }
 
     private void fitSystemVideoScaling(int videoW, int videoH) {
@@ -1858,34 +2372,56 @@ public class PlayerActivity extends AppCompatActivity {
         try {
             if (player != null) return Math.max(0L, player.getCurrentPosition());
             if (systemPlayer != null && hasPreparedCurrent) return Math.max(0L, systemPlayer.getCurrentPosition());
+            if (systemState.terminal()) return terminalPositionMs;
         } catch (Throwable ignored) {
         }
-        return 0L;
+        return systemState.terminal() ? terminalPositionMs : 0L;
     }
 
     private long getActiveDurationMs() {
         try {
             if (player != null) return ExoPlayerHolder.safeDuration(player);
             if (systemPlayer != null && hasPreparedCurrent) return Math.max(0L, systemPlayer.getDuration());
+            if (systemState.terminal()) return terminalDurationMs;
         } catch (Throwable ignored) {
         }
-        return 0L;
+        return systemState.terminal() ? terminalDurationMs : 0L;
     }
 
-    private void seekActiveTo(long targetMs) {
+    private boolean restoreTerminalSeek() {
+        if (!systemState.terminal()) return false;
+        userSeeking = false;
+        flushOrCancelTvSeek(false);
+        if (seekBar != null) seekBar.setProgress(PlaybackUiPolicy.terminalSeekProgress(
+                systemState, terminalPositionMs, terminalDurationMs, seekBar.getMax()));
+        return true;
+    }
+
+    private boolean seekActiveTo(long targetMs) {
+        if (restoreTerminalSeek()) return false;
         long safe = Math.max(0L, targetMs);
         try {
             if (player != null) {
+                if (PlaybackUiPolicy.seekAction(systemState, canReplayExo())
+                        == PlaybackUiPolicy.SeekAction.PAUSE_AT_TARGET) {
+                    userPaused = true;
+                    pausedByLifecycle = interruptedByAudio = pausedByAudioFocus = false;
+                    player.setPlayWhenReady(false);
+                }
                 player.seekTo(safe);
+                syncPlayPauseLabel();
+                updatePipParams();
             } else if (systemPlayer != null && hasPreparedCurrent) {
                 systemPlayer.seekTo((int) safe);
-            }
-        } catch (Throwable ignored) {
+            } else return false;
+        } catch (RuntimeException ignored) {
+            return false;
         }
         renderExternalSubtitleAt(safe);
         if (danmakuView != null) {
             danmakuView.syncMediaTime(safe, isActivePlaying(), currentSpeed);
         }
+        return true;
     }
 
     private void applyActiveSpeed(float speed) {
@@ -1901,6 +2437,7 @@ public class PlayerActivity extends AppCompatActivity {
                 PlaybackParams pp = systemPlayer.getPlaybackParams();
                 pp.setSpeed(speed);
                 systemPlayer.setPlaybackParams(pp);
+                pendingBaseSpeedReapply = false;
             }
         } catch (Throwable ignored) {
         }
@@ -1909,33 +2446,42 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    private void resetEpisodeSkipMarkersForReplay() {
+        skips.reset();
+    }
+
+    private void resumeOrReplayOutput() {
+        handleTransportKey(true);
+    }
+
     private void togglePlayPause() {
+        handleTransportKey(false);
+    }
+
+    private void handleTransportKey(boolean playOnly) {
+        PlaybackUiPolicy.TransportAction action = PlaybackUiPolicy.transportAction(playOnly,
+                systemState, exoTerminalError, canReplayExo(),
+                userPaused || interruptedByAudio || pausedByLifecycle);
+        if (action == PlaybackUiPolicy.TransportAction.KEEP) return;
         flushOrCancelTvSeek(true);
-        if (!hasActivePlayer()) return;
-        if (isActivePlaying()) {
-            try {
-                if (player != null) player.pause();
-                else if (systemPlayer != null) systemPlayer.pause();
-            } catch (Throwable ignored) {
-            }
-            playPauseBtn.setText("播放");
-            showCenterBanner("已暂停");
-            saveWatchHistory(getActivePositionMs(), getActiveDurationMs());
-        } else {
-            try {
-                if (player != null) {
-                    player.play();
-                } else if (systemPlayer != null) {
-                    systemPlayer.start();
-                    if (Math.abs(currentSpeed - 1.0f) > 0.05f) {
-                        applyActiveSpeed(currentSpeed);
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            playPauseBtn.setText("暂停");
-            hideCenterBanner();
+        if (exoTerminalError && !currentResolvedUrl.isEmpty()) {
+            exoTerminalError = false;
+            userPaused = interruptedByAudio = pausedByAudioFocus = false;
+            startPlaybackWithCurrentEngine(currentResolvedUrl, currentHeaders, getActivePositionMs());
+            return;
         }
+        if (systemState.terminal() && !currentResolvedUrl.isEmpty()) {
+            if (action == PlaybackUiPolicy.TransportAction.REPLAY) resetEpisodeSkipMarkersForReplay();
+            userPaused = interruptedByAudio = pausedByAudioFocus = false;
+            startPlaybackWithCurrentEngine(currentResolvedUrl, currentHeaders, 0L);
+            return;
+        }
+        if (!hasActivePlayer() && !backgroundAudioActive) return;
+        toggleOutput();
+        if (userPaused) {
+            showCenterBanner("已暂停");
+            saveCurrentProgress();
+        } else hideCenterBanner();
         scheduleHideOsd();
         updatePipParams();
     }
@@ -1949,6 +2495,12 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void resetPerStreamFallbackFlags() {
+        resetEpisodeSkipState();
+        currentResolvedUrl = "";
+        currentHeaders = new HashMap<>();
+        currentSubtitles.clear();
+        currentVariants.clear();
+        currentDanmakuTracks.clear();
         forceLocalProxy = false;
         autoSwitchedFfmpeg = false;
         subtitleOffsetMs = 0L;
@@ -2577,20 +3129,90 @@ public class PlayerActivity extends AppCompatActivity {
         refreshProxySeg[0] = proxySeg.refresh;
         content.addView(proxySeg.view);
 
-        // 4. Auto Picture-in-Picture Toggle
-        if (isPipSupported()) {
-            content.addView(makeSideSectionLabel("返回桌面自动画中画", true));
-            SegmentedRow autoPipSeg = buildSegmentedRow(
-                    new String[]{"开启", "关闭"},
-                    () -> autoPipEnabled ? 0 : 1,
-                    idx -> {
-                        autoPipEnabled = (idx == 0);
-                        ExoPlayerHolder.saveAutoPipEnabled(this, autoPipEnabled);
-                        updatePipParams();
-                        showCenterBanner(autoPipEnabled ? "已开启自动画中画" : "已关闭自动画中画");
-                        hideCenterBannerDelayed();
-                    });
-            content.addView(autoPipSeg.view);
+        // 4. Unified leave behavior. Manual PiP button remains available independently.
+        content.addView(makeSideSectionLabel("离开页面行为", true));
+        final String[] leaveLabels = isPipSupported()
+                ? new String[]{"自动画中画", "后台听剧", "暂停"}
+                : new String[]{"后台听剧", "暂停"};
+        SegmentedRow leaveSeg = buildSegmentedRow(
+                leaveLabels,
+                () -> {
+                    if (isPipSupported()) return leaveBehavior;
+                    return leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO ? 0 : 1;
+                },
+                idx -> {
+                    leaveBehavior = isPipSupported()
+                            ? idx
+                            : (idx == 0 ? ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO : ExoPlayerHolder.LEAVE_PAUSE);
+                    ExoPlayerHolder.saveLeaveBehavior(this, leaveBehavior);
+                if (leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO) PlaybackBackgroundService.requestNotifications(this, notifications);
+                    autoPipEnabled = leaveBehavior == ExoPlayerHolder.LEAVE_AUTO_PIP;
+                    backgroundPlaybackEnabled = leaveBehavior == ExoPlayerHolder.LEAVE_BACKGROUND_AUDIO;
+                    ActivePlaybackSession.get().setBackgroundPlaybackAllowed(
+                            playerOwnerToken, backgroundAudioActive);
+                    updatePipParams();
+                    showCenterBanner("离开页面：" + leaveLabels[idx]);
+                    hideCenterBannerDelayed();
+                });
+        content.addView(leaveSeg.view);
+
+        // Intro/outro markers are persisted for the whole siteKey::vodId series and
+        // intentionally remain available on mobile as well as in the TV quick menu.
+        content.addView(makeSideSectionLabel("跳过片头片尾", true));
+        TextView markerSummary = Theme.makeMuted(this,
+                "片头 " + Models.formatDuration(introSkipMs)
+                        + " · 片尾 " + Models.formatDuration(outroSkipMs), 11.5f);
+        content.addView(markerSummary);
+        LinearLayout markerRow = new LinearLayout(this);
+        markerRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button setIntro = Theme.makeChipButton(this, "设为片头", false);
+        Button setOutro = Theme.makeChipButton(this, "设为片尾", false);
+        Button clearMarkers = Theme.makeChipButton(this, "清除", false);
+        Runnable refreshMarkers = () -> markerSummary.setText(
+                "片头 " + Models.formatDuration(introSkipMs)
+                        + " · 片尾 " + Models.formatDuration(outroSkipMs));
+        setIntro.setOnClickListener(v -> {
+            if (!markBoundary(true)) return;
+            refreshMarkers.run();
+            showCenterBanner("片头已设为 " + Models.formatDuration(introSkipMs));
+            hideCenterBannerDelayed();
+        });
+        setOutro.setOnClickListener(v -> {
+            if (!markBoundary(false)) return;
+            refreshMarkers.run();
+            showCenterBanner("片尾已设为 " + Models.formatDuration(outroSkipMs));
+            hideCenterBannerDelayed();
+        });
+        clearMarkers.setOnClickListener(v -> {
+            introSkipMs = 0L;
+            outroSkipMs = 0L;
+            saveIntroOutroMarkers();
+            refreshMarkers.run();
+            showCenterBanner("已清除片头片尾标记");
+            hideCenterBannerDelayed();
+        });
+        markerRow.addView(setIntro, new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
+        LinearLayout.LayoutParams outroLp = new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f);
+        outroLp.leftMargin = Theme.dp(this, 6);
+        markerRow.addView(setOutro, outroLp);
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 0.72f);
+        clearLp.leftMargin = Theme.dp(this, 6);
+        markerRow.addView(clearMarkers, clearLp);
+        LinearLayout.LayoutParams markerRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        markerRowLp.topMargin = Theme.dp(this, 6);
+        content.addView(markerRow, markerRowLp);
+
+        if (playerEngine == ExoPlayerHolder.ENGINE_EXO && player != null
+                && ExoPlayerHolder.extractAudioTracks(player).size() > 1) {
+            content.addView(makeSideSectionLabel("音轨", true));
+            Button audioBtn = Theme.makeChipButton(this, "切换国语 / 粤语 / 英语音轨", false);
+            audioBtn.setOnClickListener(v -> {
+                dismissTvModalPanel(false);
+                showAudioTrackPanel(audioBtn);
+            });
+            content.addView(audioBtn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
         // Dynamic 1-line caption
@@ -2651,11 +3273,66 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void showSubtitlePicker(View returnFocus) {
-        if (BuildConfig.IS_TV) {
-            showTvSubtitleModal(returnFocus);
-        } else {
-            showMobileSubtitleSideSheet();
+        if (!PlaybackUiPolicy.canOpenSubtitlePanel(rootContainer != null, isFinishing())) return;
+        try {
+            if (BuildConfig.IS_TV) {
+                showTvSubtitleModal(returnFocus);
+            } else {
+                showMobileSubtitleSideSheet();
+            }
+        } catch (Throwable t) {
+            // Subtitle controls must remain reachable even when an optional provider or a
+            // malformed track crashes while building the rich inspector.
+            Log.e("PlayerActivity", "Failed to open subtitle picker", t);
+            showSubtitleFallbackSheet(returnFocus);
         }
+    }
+
+    private void showSubtitleFallbackSheet(View returnFocus) {
+        if (BuildConfig.IS_TV) {
+            List<ModalChoice> choices = new ArrayList<>();
+            choices.add(new ModalChoice("本地字幕导入", "选择 .srt / .ass / .vtt 文件", false, () -> {
+                try {
+                    launchLocalSubtitle();
+                } catch (Throwable t) {
+                    Log.e("PlayerActivity", "Failed to launch subtitle file picker", t);
+                }
+            }));
+            choices.add(new ModalChoice("字幕链接导入", "加载远程字幕 URL", false,
+                    () -> showExternalSubtitleUrlDialog(returnFocus)));
+            showChoicePanel("字幕", "可用", choices, returnFocus);
+            return;
+        }
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        TextView message = Theme.makeMuted(this,
+                "字幕面板加载受限，仍可导入本地文件或字幕链接。", 12.5f);
+        body.addView(message, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button local = Theme.makeChipButton(this, "本地字幕", true);
+        local.setOnClickListener(v -> {
+            dismissTvModalPanel(false);
+            try {
+                launchLocalSubtitle();
+            } catch (Throwable ignored) {
+            }
+        });
+        Button url = Theme.makeChipButton(this, "字幕链接", false);
+        url.setOnClickListener(v -> {
+            dismissTvModalPanel(false);
+            showExternalSubtitleUrlDialog(returnFocus);
+        });
+        actions.addView(local, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
+        urlLp.leftMargin = Theme.dp(this, 8);
+        actions.addView(url, urlLp);
+        LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionLp.topMargin = Theme.dp(this, 10);
+        body.addView(actions, actionLp);
+        showMobileSideSheet("字幕", "可用", null, body);
     }
 
     /**
@@ -2665,6 +3342,21 @@ public class PlayerActivity extends AppCompatActivity {
      * - Built-in Online Subtitle Search (OpenSubtitles + SubtitleCat) with 1-tap 0ms load!
      */
     private void showMobileSubtitleSideSheet() {
+        final long renderedStream = streamSessionSeq;
+        if (currentSubtitles == null) currentSubtitles = new ArrayList<>();
+        if (subtitleStyle == null) subtitleStyle = ExoPlayerHolder.loadSubtitleStyle(this);
+        subtitleStyle.sizePreset = Math.max(ExoPlayerHolder.SUB_SIZE_SMALL, Math.min(
+                ExoPlayerHolder.SUB_SIZE_XL, subtitleStyle.sizePreset));
+        subtitleStyle.fontFamily = Math.max(0, Math.min(
+                ExoPlayerHolder.SubtitleStyle.FONT_LABELS.length - 1, subtitleStyle.fontFamily));
+        subtitleStyle.colorPreset = Math.max(0, Math.min(
+                ExoPlayerHolder.SubtitleStyle.COLOR_PALETTE.length - 1, subtitleStyle.colorPreset));
+        subtitleStyle.edgeStyle = Math.max(0, Math.min(
+                ExoPlayerHolder.SubtitleStyle.EDGE_LABELS.length - 1, subtitleStyle.edgeStyle));
+        subtitleStyle.bgStyle = Math.max(0, Math.min(
+                ExoPlayerHolder.SubtitleStyle.BG_LABELS.length - 1, subtitleStyle.bgStyle));
+        subtitleStyle.positionPreset = Math.max(0, Math.min(
+                ExoPlayerHolder.SubtitleStyle.POS_LABELS.length - 1, subtitleStyle.positionPreset));
         List<ExoPlayerHolder.SubtitleTrackOption> embeddedTracks = new ArrayList<>();
         boolean isExo = (playerEngine == ExoPlayerHolder.ENGINE_EXO && player != null);
         boolean isSys = (playerEngine == ExoPlayerHolder.ENGINE_SYSTEM && systemPlayer != null);
@@ -2718,7 +3410,7 @@ public class PlayerActivity extends AppCompatActivity {
         LinearLayout localBtn = makeCompactSideActionPill(Icons.Name.PLUS, "本地字幕", () -> {
             dismissTvModalPanel(false);
             try {
-                subtitleFilePicker.launch(new String[]{"*/*"});
+                launchLocalSubtitle();
             } catch (Throwable t) {
                 Toast.makeText(this, "无法打开文件选择器：" + t.getMessage(), Toast.LENGTH_SHORT).show();
             }
@@ -2760,6 +3452,8 @@ public class PlayerActivity extends AppCompatActivity {
 
         List<View> offGroup = new ArrayList<>();
         TrackRowBinding offBinding = buildCompactTrackRow("off", "关闭字幕", "", () -> {
+            if (renderedStream != streamSessionSeq) return;
+            beginSubtitleSelection();
             userDisabledSubtitles = true;
             clearExternalSubtitle(true);
             if (isExo && player != null) {
@@ -2796,6 +3490,9 @@ public class PlayerActivity extends AppCompatActivity {
                 String detailStr = externalSubtitleDetail(sub);
                 String key = "ext:" + i;
                 TrackRowBinding b = buildCompactTrackRow(key, label, detailStr, () -> {
+                    if (sub == null || TextUtils.isEmpty(sub.url) || !currentTrack(renderedStream, sub,
+                            extIdx < currentSubtitles.size() ? currentSubtitles.get(extIdx) : null)) return;
+                    beginSubtitleSelection();
                     activateExternalSubtitleTrack(extIdx, true);
                     activeKey[0] = key;
                     refreshChecks.run();
@@ -2812,11 +3509,15 @@ public class PlayerActivity extends AppCompatActivity {
             List<View> embViews = new ArrayList<>();
             for (ExoPlayerHolder.SubtitleTrackOption t : embeddedTracks) {
                 String key = "exo:" + t.groupIndex + ":" + t.trackIndex;
+                final Object renderedFormat = mediaTrack(t.groupIndex, t.trackIndex);
                 TrackRowBinding b = buildCompactTrackRow(key, t.label, t.detail, () -> {
+                    if (renderedFormat == null || !currentTrack(renderedStream, renderedFormat,
+                            mediaTrack(t.groupIndex, t.trackIndex))) return;
+                    beginSubtitleSelection();
+                    if (!ExoPlayerHolder.selectSubtitleTrack(player, t.groupIndex, t.trackIndex)) return;
                     userDisabledSubtitles = false;
                     clearExternalSubtitle(false);
                     activeExternalSubIdx = ActivePlaybackSession.EXT_SUB_EMBEDDED;
-                    ExoPlayerHolder.selectSubtitleTrack(player, t.groupIndex, t.trackIndex);
                     syncSessionSubtitleState();
                     activeKey[0] = key;
                     refreshChecks.run();
@@ -2836,7 +3537,10 @@ public class PlayerActivity extends AppCompatActivity {
                 final int trackIdx = sysTrackIndices.get(i)[0];
                 final String label = sysTrackLabels.get(i);
                 String key = "sys:" + trackIdx;
+                final String renderedId = timedTextId(trackIdx);
                 TrackRowBinding b = buildCompactTrackRow(key, label, "系统原生", () -> {
+                    if (renderedStream != streamSessionSeq || renderedId == null || !renderedId.equals(timedTextId(trackIdx))) return;
+                    beginSubtitleSelection();
                     try {
                         userDisabledSubtitles = false;
                         clearExternalSubtitle(false);
@@ -3073,6 +3777,7 @@ public class PlayerActivity extends AppCompatActivity {
             }
             if (activeOnlineSubSearch != null) activeOnlineSubSearch.cancel();
             final long reqStreamSeq = streamSessionSeq;
+            beginSubtitleSelection();
             final long reqSearchSeq = ++onlineSubSearchSeq;
             onlineList.removeAllViews();
             searchStatusTv.setText("正在搜索「" + q + "」的在线字幕...");
@@ -3100,15 +3805,16 @@ public class PlayerActivity extends AppCompatActivity {
                                 return;
                             }
                             searchStatusTv.setText("正在获取并应用：" + item.title + "...");
-                            if (activeOnlineSubResolve != null) activeOnlineSubResolve.cancel();
-                            final long reqResolveSeq = ++onlineSubResolveSeq;
+                            final FrameLayout sourcePanel = activeModalOverlay;
+                            final long reqResolveSeq = beginSubtitleSelection();
                             activeOnlineSubResolve = OnlineSubtitleSearcher.resolveDownloadUrlAsync(
                                     item, new OnlineSubtitleSearcher.ResolveCallback() {
                                         @Override
                                         public void onResolved(String directUrl) {
                                             if (isFinishing()
-                                                    || capturedStreamSeq != streamSessionSeq
-                                                    || reqResolveSeq != onlineSubResolveSeq) {
+                                                    || sourcePanel != activeModalOverlay
+                                                    || !PlaybackUiPolicy.acceptsSelection(capturedStreamSeq, streamSessionSeq,
+                                                            reqResolveSeq, subtitleSelectionSeq, capturedSearchSeq, onlineSubSearchSeq)) {
                                                 return;
                                             }
                                             activeOnlineSubResolve = null;
@@ -3119,8 +3825,9 @@ public class PlayerActivity extends AppCompatActivity {
                                         @Override
                                         public void onError(String message) {
                                             if (isFinishing()
-                                                    || capturedStreamSeq != streamSessionSeq
-                                                    || reqResolveSeq != onlineSubResolveSeq) {
+                                                    || sourcePanel != activeModalOverlay
+                                                    || !PlaybackUiPolicy.acceptsSelection(capturedStreamSeq, streamSessionSeq,
+                                                            reqResolveSeq, subtitleSelectionSeq, capturedSearchSeq, onlineSubSearchSeq)) {
                                                 return;
                                             }
                                             activeOnlineSubResolve = null;
@@ -3210,6 +3917,7 @@ public class PlayerActivity extends AppCompatActivity {
      * with Chinese tracks prioritized at top and strict D-pad focus containment.
      */
     private void showTvSubtitleModal(View returnFocus) {
+        final long renderedStream = streamSessionSeq;
         flushOrCancelTvSeek(true);
         dismissTvModalPanel(false);
         modalReturnFocusView = returnFocus;
@@ -3228,6 +3936,7 @@ public class PlayerActivity extends AppCompatActivity {
         scrim.setBackgroundColor(0xCC12161F);
         scrim.setClickable(true);
         scrim.setOnClickListener(v -> dismissTvModalPanel(true));
+        ViewCompat.setElevation(scrim, Theme.dp(this, 24));
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -3263,6 +3972,8 @@ public class PlayerActivity extends AppCompatActivity {
         Button offBtn = Theme.makeChipButton(this, "关闭字幕", currentlyOff);
         offBtn.setId(View.generateViewId());
         offBtn.setOnClickListener(v -> {
+            if (renderedStream != streamSessionSeq) return;
+            beginSubtitleSelection();
             userDisabledSubtitles = true;
             clearExternalSubtitle(true);
             if (isExo && player != null) {
@@ -3340,6 +4051,9 @@ public class PlayerActivity extends AppCompatActivity {
             String tag = "外挂" + (detailStr.isEmpty() ? "" : (" · " + detailStr));
             boolean sel = !userDisabledSubtitles && activeExternalSubIdx == i;
             LinearLayout row = buildChoiceRow(new ModalChoice(label, tag, sel, null), () -> {
+                if (sub == null || TextUtils.isEmpty(sub.url) || !currentTrack(renderedStream, sub,
+                        extIdx < currentSubtitles.size() ? currentSubtitles.get(extIdx) : null)) return;
+                beginSubtitleSelection();
                 activateExternalSubtitleTrack(extIdx, true);
                 dismissTvModalPanel(true);
             });
@@ -3357,11 +4071,15 @@ public class PlayerActivity extends AppCompatActivity {
                 if (t.external) continue;
                 boolean sel = !userDisabledSubtitles && activeExternalSubIdx < 0 && !exoDisabled && t.selected;
                 String tag = "内嵌" + (t.detail.isEmpty() ? "" : (" · " + t.detail));
+                final Object renderedFormat = mediaTrack(t.groupIndex, t.trackIndex);
                 LinearLayout row = buildChoiceRow(new ModalChoice(t.label, tag, sel, null), () -> {
+                    if (renderedFormat == null || !currentTrack(renderedStream, renderedFormat,
+                            mediaTrack(t.groupIndex, t.trackIndex))) return;
+                    beginSubtitleSelection();
+                    if (!ExoPlayerHolder.selectSubtitleTrack(player, t.groupIndex, t.trackIndex)) return;
                     userDisabledSubtitles = false;
                     clearExternalSubtitle(false);
                     activeExternalSubIdx = ActivePlaybackSession.EXT_SUB_EMBEDDED;
-                    ExoPlayerHolder.selectSubtitleTrack(player, t.groupIndex, t.trackIndex);
                     syncSessionSubtitleState();
                     updateSubtitleBtnVisual();
                     showCenterBanner("字幕：" + t.label);
@@ -3387,7 +4105,10 @@ public class PlayerActivity extends AppCompatActivity {
                         String lang = ExoPlayerHolder.friendlyLanguage(infos[i].getLanguage());
                         String label = lang.isEmpty() ? ("内嵌字幕 #" + subNo) : (lang + " #" + subNo);
                         boolean sel = !userDisabledSubtitles && activeExternalSubIdx < 0 && systemSelectedSubTrackIdx == trackIdx;
+                        final String renderedId = timedTextId(trackIdx);
                         LinearLayout row = buildChoiceRow(new ModalChoice(label, "系统原生", sel, null), () -> {
+                            if (renderedStream != streamSessionSeq || renderedId == null || !renderedId.equals(timedTextId(trackIdx))) return;
+                            beginSubtitleSelection();
                             try {
                                 userDisabledSubtitles = false;
                                 clearExternalSubtitle(false);
@@ -3464,6 +4185,7 @@ public class PlayerActivity extends AppCompatActivity {
         scrim.addView(card, new FrameLayout.LayoutParams(
                 cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
+        onlineSubOverlayRef = scrim;
         activeModalOverlay = scrim;
         rootContainer.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -3602,6 +4324,7 @@ public class PlayerActivity extends AppCompatActivity {
                     showCenterBanner("正在搜索在线字幕：" + q);
                     if (activeOnlineSubSearch != null) activeOnlineSubSearch.cancel();
                     final long reqStreamSeq = openedStreamSeq;
+                    beginSubtitleSelection();
                     final long reqSearchSeq = ++onlineSubSearchSeq;
                     activeOnlineSubSearch = OnlineSubtitleSearcher.searchAsync(q, new OnlineSubtitleSearcher.SearchCallback() {
                         @Override
@@ -3628,15 +4351,16 @@ public class PlayerActivity extends AppCompatActivity {
                                         return;
                                     }
                                     showCenterBanner("正在下载字幕：" + item.title);
-                                    if (activeOnlineSubResolve != null) activeOnlineSubResolve.cancel();
-                                    final long reqResolveSeq = ++onlineSubResolveSeq;
+                                    final FrameLayout sourcePanel = activeModalOverlay;
+                                    final long reqResolveSeq = beginSubtitleSelection();
                                     activeOnlineSubResolve = OnlineSubtitleSearcher.resolveDownloadUrlAsync(
                                             item, new OnlineSubtitleSearcher.ResolveCallback() {
                                                 @Override
                                                 public void onResolved(String directUrl) {
                                                     if (isFinishing()
-                                                            || capturedStreamSeq != streamSessionSeq
-                                                            || reqResolveSeq != onlineSubResolveSeq) {
+                                                            || sourcePanel != activeModalOverlay
+                                                            || !PlaybackUiPolicy.acceptsSelection(capturedStreamSeq, streamSessionSeq,
+                                                                    reqResolveSeq, subtitleSelectionSeq, capturedSearchSeq, onlineSubSearchSeq)) {
                                                         return;
                                                     }
                                                     activeOnlineSubResolve = null;
@@ -3646,8 +4370,9 @@ public class PlayerActivity extends AppCompatActivity {
                                                 @Override
                                                 public void onError(String message) {
                                                     if (isFinishing()
-                                                            || capturedStreamSeq != streamSessionSeq
-                                                            || reqResolveSeq != onlineSubResolveSeq) {
+                                                            || sourcePanel != activeModalOverlay
+                                                            || !PlaybackUiPolicy.acceptsSelection(capturedStreamSeq, streamSessionSeq,
+                                                                    reqResolveSeq, subtitleSelectionSeq, capturedSearchSeq, onlineSubSearchSeq)) {
                                                         return;
                                                     }
                                                     activeOnlineSubResolve = null;
@@ -3706,7 +4431,14 @@ public class PlayerActivity extends AppCompatActivity {
         queryDialog.show();
     }
 
+    private void launchLocalSubtitle() {
+        pickerStream = streamSessionSeq;
+        pickerGeneration = beginSubtitleSelection();
+        subtitleFilePicker.launch(new String[]{"*/*"});
+    }
+
     private void onLocalSubtitlePicked(Uri uri) {
+        if (pickerGeneration != subtitleSelectionSeq || pickerStream != streamSessionSeq) return;
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Throwable ignored) {
@@ -3732,6 +4464,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void showExternalSubtitleUrlDialog(View returnFocus) {
+        final long renderedStream = streamSessionSeq;
         handler.removeCallbacks(hideOsdTask);
         if (!BuildConfig.IS_TV) {
             // In-window IME-safe Side Sheet (zero system-bar pop-in, never crushed by landscape keyboard!)
@@ -3747,7 +4480,7 @@ public class PlayerActivity extends AppCompatActivity {
 
             Button loadBtn = Theme.makePrimaryButton(this, "加载并启用字幕");
             loadBtn.setOnClickListener(v -> {
-                String url = urlEt.getText().toString().trim();
+                if (renderedStream != streamSessionSeq) return;                String url = urlEt.getText().toString().trim();
                 if (url.isEmpty()) return;
                 String label = "网络外挂字幕";
                 int slash = url.lastIndexOf('/');
@@ -3778,7 +4511,7 @@ public class PlayerActivity extends AppCompatActivity {
                 .setTitle("加载外挂字幕 URL")
                 .setView(box)
                 .setPositiveButton("加载并启用", (d, w) -> {
-                    String url = urlEt.getText().toString().trim();
+                    if (renderedStream != streamSessionSeq) return;                    String url = urlEt.getText().toString().trim();
                     if (url.isEmpty()) return;
                     String label = "网络外挂字幕";
                     int slash = url.lastIndexOf('/');
@@ -3799,6 +4532,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void attachAndActivateExternalSubtitle(String url, String name, String format) {
+        beginSubtitleSelection();
         Models.SubtitleItem item = new Models.SubtitleItem();
         item.url = url;
         item.name = name;
@@ -3807,6 +4541,34 @@ public class PlayerActivity extends AppCompatActivity {
         int newIdx = currentSubtitles.size() - 1;
         // 0ms decoupled external subtitle activation — ZERO ExoPlayer reload or buffering!
         activateExternalSubtitleTrack(newIdx, true);
+    }
+
+    private void showAudioTrackPanel(View returnFocus) {
+        final long renderedStream = streamSessionSeq;
+        if (playerEngine != ExoPlayerHolder.ENGINE_EXO || player == null) return;
+        List<ExoPlayerHolder.AudioTrackOption> tracks = ExoPlayerHolder.extractAudioTracks(player);
+        if (tracks.size() <= 1) {
+            Toast.makeText(this, "当前片源只有一条音轨", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<ModalChoice> items = new ArrayList<>();
+        for (ExoPlayerHolder.AudioTrackOption track : tracks) {
+            final Object renderedFormat = mediaTrack(track.groupIndex, track.trackIndex);
+            items.add(new ModalChoice(track.label, track.detail, track.selected, () -> {
+                if (renderedFormat == null || !currentTrack(renderedStream, renderedFormat,
+                        mediaTrack(track.groupIndex, track.trackIndex))) return;
+                if (ExoPlayerHolder.selectAudioTrack(player, track.groupIndex, track.trackIndex)) {
+                    showCenterBanner("音轨：" + track.label);
+                    hideCenterBannerDelayed();
+                }
+            }));
+        }
+        if (BuildConfig.IS_TV) {
+            showTvModalPanel("音轨切换", "选择后不中断视频播放", items, returnFocus);
+        } else {
+            showMobileListSideSheet("音轨切换", tracks.size() + " 条", items);
+        }
+        onlineSubOverlayRef = activeModalOverlay;
     }
 
     // ==================== TV QUICK MENU (MENU KEY) ====================
@@ -3835,12 +4597,36 @@ public class PlayerActivity extends AppCompatActivity {
                     currentVariants.size() + " 档画质",
                     false, () -> showQualityPicker(qualityBtn)));
         }
+        if (playerEngine == ExoPlayerHolder.ENGINE_EXO && player != null
+                && ExoPlayerHolder.extractAudioTracks(player).size() > 1) {
+            items.add(new ModalChoice("音轨切换", "国语 / 粤语 / 英语等多音轨",
+                    false, () -> showAudioTrackPanel(playPauseBtn)));
+        }
         items.add(new ModalChoice("切换倍速（当前 " + String.format(Locale.US, "%.2gx", currentSpeed) + "）",
                 "循环 0.75x / 1.0x / 1.25x / 1.5x / 2.0x / 3.0x",
                 false, this::cycleSpeed));
         items.add(new ModalChoice("画面比例（当前 " + ExoPlayerHolder.scalingLabel(scalingModeIdx) + "）",
                 "循环 适应 / 铺满 / 裁剪",
                 false, this::cycleScaling));
+        items.add(new ModalChoice("设为片头（当前 " + Models.formatDuration(introSkipMs) + "）",
+                "从当前位置自动跳过后续集片头", false, () -> {
+                    if (!markBoundary(true)) return;
+                    showCenterBanner("片头已设为 " + Models.formatDuration(introSkipMs));
+                    hideCenterBannerDelayed();
+                }));
+        items.add(new ModalChoice("设为片尾（当前 " + Models.formatDuration(outroSkipMs) + "）",
+                "到达片尾时提前切换下一集", false, () -> {
+                    if (!markBoundary(false)) return;
+                    showCenterBanner("片尾已设为 " + Models.formatDuration(outroSkipMs));
+                    hideCenterBannerDelayed();
+                }));
+        items.add(new ModalChoice("清除片头片尾", "恢复完整播放", false, () -> {
+            introSkipMs = 0L;
+            outroSkipMs = 0L;
+            saveIntroOutroMarkers();
+            showCenterBanner("已清除片头片尾标记");
+            hideCenterBannerDelayed();
+        }));
         showChoicePanel("快捷菜单", "方向键上下选择 · 确认键执行 · 返回键关闭", items, playPauseBtn);
     }
 
@@ -3914,7 +4700,7 @@ public class PlayerActivity extends AppCompatActivity {
                 pill.setOnClickListener(v -> {
                     dismissTvModalPanel(false);
                     flushOrCancelTvSeek(false);
-                    releasePlayer();
+                    releasePlayer(false);
                     lineIndex = targetLineIdx;
                     episodeIndex = idx;
                     pendingResumeMs = 0L;
@@ -4111,7 +4897,7 @@ public class PlayerActivity extends AppCompatActivity {
                 cell.setOnClickListener(v -> {
                     dismissTvModalPanel(true);
                     flushOrCancelTvSeek(false);
-                    releasePlayer();
+                    releasePlayer(false);
                     lineIndex = targetLineIdx;
                     episodeIndex = idx;
                     pendingResumeMs = 0L;
@@ -4341,7 +5127,7 @@ public class PlayerActivity extends AppCompatActivity {
                         int matchedIdx = findMatchingEpisodeIndex(nextLine, prevEpName, episodeIndex);
                         if (matchedIdx >= 0) {
                             flushOrCancelTvSeek(false);
-                            releasePlayer();
+                            releasePlayer(false);
                             lineIndex = idx;
                             episodeIndex = matchedIdx;
                             resetPerStreamFallbackFlags();
@@ -4696,6 +5482,7 @@ public class PlayerActivity extends AppCompatActivity {
         scrim.setBackgroundColor(0x66060910);
         scrim.setClickable(true);
         scrim.setOnClickListener(v -> dismissTvModalPanel(true));
+        ViewCompat.setElevation(scrim, Theme.dp(this, 24));
 
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int drawerW = Theme.isTablet(this)
@@ -4745,8 +5532,11 @@ public class PlayerActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 40)));
 
         if (pinnedTop != null) {
+            ViewGroup.LayoutParams oldLp = pinnedTop.getLayoutParams();
+            int pinnedHeight = oldLp != null && oldLp.height > 0
+                    ? oldLp.height : ViewGroup.LayoutParams.WRAP_CONTENT;
             LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    ViewGroup.LayoutParams.MATCH_PARENT, pinnedHeight);
             pLp.topMargin = Theme.dp(this, 8);
             drawer.addView(pinnedTop, pLp);
         }
@@ -4768,13 +5558,31 @@ public class PlayerActivity extends AppCompatActivity {
         activeModalOverlay = scrim;
         rootContainer.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.bringChildToFront(scrim);
         ViewCompat.requestApplyInsets(drawer);
+        hideSystemBars();
 
         // Smooth Apple ease-out slide-in from trailing edge
-        scrim.setAlpha(0f);
-        drawer.setTranslationX(drawerW);
-        scrim.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
-        drawer.animate().translationX(0f).setDuration(220).setInterpolator(Theme.easeOut()).start();
+        boolean animate = false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            float scale = 1f;
+            try {
+                scale = Settings.Global.getFloat(getContentResolver(),
+                        Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
+            } catch (Throwable ignored) {
+            }
+            animate = PlaybackUiPolicy.shouldAnimateSheet(
+                    true, ValueAnimator.areAnimatorsEnabled(), scale);
+        }
+        if (animate) {
+            scrim.setAlpha(0f);
+            drawer.setTranslationX(drawerW);
+            scrim.animate().alpha(1f).setDuration(180).setInterpolator(Theme.easeOut()).start();
+            drawer.animate().translationX(0f).setDuration(220).setInterpolator(Theme.easeOut()).start();
+        } else {
+            scrim.setAlpha(1f);
+            drawer.setTranslationX(0f);
+        }
     }
 
     /** Renders a generic list of ModalChoices inside the Apple HIG Side Inspector Sheet using Inset Grouped rows. */
@@ -4882,6 +5690,8 @@ public class PlayerActivity extends AppCompatActivity {
             seg.setEllipsize(TextUtils.TruncateAt.END);
             seg.setGravity(Gravity.CENTER);
             seg.setIncludeFontPadding(false);
+            seg.setMinHeight(Theme.dp(this, 32));
+            seg.setPadding(Theme.dp(this, 4), Theme.dp(this, 6), Theme.dp(this, 4), Theme.dp(this, 6));
             Theme.attachPressFeedback(seg, 0.96f);
             seg.setOnClickListener(v -> {
                 onPick.accept(idx);
@@ -5131,7 +5941,7 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
         flushOrCancelTvSeek(false);
-        releasePlayer();
+        releasePlayer(false);
         episodeIndex = next;
         resetPerStreamFallbackFlags();
         resolveAndPlayCurrent(0L);
@@ -5185,6 +5995,15 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private boolean handleStageTouch(View v, MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_CANCEL || activeModalOverlay != null || screenLocked) {
+            cancelStageTaps();
+            handler.removeCallbacks(hold2xTask);
+        }
+        if ((activeModalOverlay != null || screenLocked) && gestureMode != 0) {
+            if (gestureMode == 4 && hasActivePlayer()) applyActiveSpeed(currentSpeed);
+            gestureMode = 0;
+            hideCenterBannerDelayed();
+        }
         if (BuildConfig.IS_TV || activeModalOverlay != null) return false;
         if (screenLocked) {
             if (ev.getActionMasked() == MotionEvent.ACTION_UP && unlockFloatingBtn != null) {
@@ -5202,6 +6021,8 @@ public class PlayerActivity extends AppCompatActivity {
         int h = Math.max(1, v.getHeight());
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (pendingSingleTapTask != null) handler.removeCallbacks(pendingSingleTapTask);
+                taps.down(ev.getEventTime());
                 touchStartX = ev.getX();
                 touchStartY = ev.getY();
                 gestureMode = 0;
@@ -5219,7 +6040,12 @@ public class PlayerActivity extends AppCompatActivity {
                 if (gestureMode == 0) {
                     if (Math.abs(dx) < 24 && Math.abs(dy) < 24) return true;
                     handler.removeCallbacks(hold2xTask);
+                    cancelStageTaps();
                     if (Math.abs(dx) >= Math.abs(dy)) {
+                        if (PlaybackUiPolicy.seekAction(systemState, false) == PlaybackUiPolicy.SeekAction.BLOCK) {
+                            gestureMode = -1;
+                            return true;
+                        }
                         gestureMode = 1;
                     } else if (touchStartX < w * 0.5f) {
                         gestureMode = 2;
@@ -5227,11 +6053,11 @@ public class PlayerActivity extends AppCompatActivity {
                         gestureMode = 3;
                     }
                 }
-                if (gestureMode == 1 && hasActivePlayer()) {
+                if (gestureMode == 1 && !systemState.terminal() && hasActivePlayer()) {
                     long dur = getActiveDurationMs();
                     long deltaMs = (long) ((dx / w) * 120_000L);
                     gestureSeekTarget = Math.max(0L, dur > 0 ? Math.min(dur, gestureStartPos + deltaMs) : gestureStartPos + deltaMs);
-                    showCenterBanner(Models.formatDuration(gestureSeekTarget) + " / " + Models.formatDuration(dur));
+                    showSeekBanner(Models.formatDuration(gestureSeekTarget) + " / " + Models.formatDuration(dur));
                 } else if (gestureMode == 2) {
                     float next = Math.max(0.05f, Math.min(1.0f, gestureStartBright + (-dy / (h * 0.65f))));
                     WindowManager.LayoutParams wlp = getWindow().getAttributes();
@@ -5248,33 +6074,50 @@ public class PlayerActivity extends AppCompatActivity {
 
             case MotionEvent.ACTION_UP:
                 handler.removeCallbacks(hold2xTask);
-                if (gestureMode == 1 && hasActivePlayer()) {
+                if (gestureMode == 1 && !systemState.terminal() && hasActivePlayer()) {
                     seekActiveTo(gestureSeekTarget);
                 } else if (gestureMode == 4 && hasActivePlayer()) {
                     applyActiveSpeed(currentSpeed);
-                } else if (gestureMode == 0) {
-                    long now = System.currentTimeMillis();
-                    if (now - lastTapUpAt < 250L) {
-                        handler.removeCallbacks(pendingSingleTapTask);
-                        lastTapUpAt = 0L;
-                        togglePlayPause();
+                } else if (gestureMode == 0 && ev.getEventTime() - ev.getDownTime() <= PlaybackUiPolicy.TapSequence.WINDOW) {
+                    if (taps.finishDouble(ev.getEventTime())) {
+                        int action = PlaybackUiPolicy.doubleTapAction(ev.getX(), w);
+                        if (action != 0 && (PlaybackUiPolicy.seekAction(systemState, false)
+                                == PlaybackUiPolicy.SeekAction.BLOCK || !hasActivePlayer())) return true;
+                        if (action < 0 && hasActivePlayer()) {
+                            long target = Math.max(0L, getActivePositionMs() - 10_000L);
+                            if (!seekActiveTo(target)) return true;
+                            showCenterBanner("快退 10 秒 · " + Models.formatDuration(target));
+                            hideCenterBannerDelayed();
+                        } else if (action > 0 && hasActivePlayer()) {
+                            long duration = getActiveDurationMs();
+                            long target = getActivePositionMs() + 10_000L;
+                            if (duration > 0L) target = Math.min(duration, target);
+                            if (!seekActiveTo(target)) return true;
+                            showCenterBanner("快进 10 秒 · " + Models.formatDuration(target));
+                            hideCenterBannerDelayed();
+                        } else {
+                            togglePlayPause();
+                        }
                     } else {
-                        lastTapUpAt = now;
-                        handler.removeCallbacks(pendingSingleTapTask);
-                        handler.postDelayed(pendingSingleTapTask, 260L);
+                        final long tapSeq = taps.sequence();
+                        pendingSingleTapTask = () -> {
+                            if (!taps.canFire(tapSeq)) return;
+                            taps.cancel();
+                            if (!screenLocked && activeModalOverlay == null) setOsdVisible(!osdVisible);
+                        };
+                        handler.postDelayed(pendingSingleTapTask, PlaybackUiPolicy.TapSequence.WINDOW);
                     }
-                }
+                } else cancelStageTaps();
+                if (gestureMode != 0) hideCenterBannerDelayed();
                 gestureMode = 0;
-                hideCenterBannerDelayed();
                 return true;
 
             case MotionEvent.ACTION_CANCEL:
-                handler.removeCallbacks(hold2xTask);
                 if (gestureMode == 4 && hasActivePlayer()) {
                     applyActiveSpeed(currentSpeed);
                 }
+                if (gestureMode != 0) hideCenterBannerDelayed();
                 gestureMode = 0;
-                hideCenterBannerDelayed();
                 return true;
             default:
                 return false;
@@ -5321,6 +6164,10 @@ public class PlayerActivity extends AppCompatActivity {
             }
             return super.onKeyDown(keyCode, event);
         }
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY) {
+            resumeOrReplayOutput();
+            return true;
+        }
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || keyCode == KeyEvent.KEYCODE_SPACE) {
             togglePlayPause();
             return true;
@@ -5359,6 +6206,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void stepTvAccumulativeSeek(long deltaMs) {
+        if (restoreTerminalSeek()) return;
         long dur = getActiveDurationMs();
         long base = tvSeekPending ? tvSeekAccumTargetMs : getActivePositionMs();
         long target = Math.max(0L, base + deltaMs);
@@ -5370,7 +6218,7 @@ public class PlayerActivity extends AppCompatActivity {
             seekBar.setProgress((int) ((target * 1000L) / dur));
         }
         String arrow = deltaMs < 0 ? "快退" : "快进";
-        showCenterBanner(arrow + " · " + Models.formatDuration(target)
+        showSeekBanner(arrow + " · " + Models.formatDuration(target)
                 + (dur > 0 ? (" / " + Models.formatDuration(dur)) : ""));
         handler.removeCallbacks(commitTvSeekTask);
         handler.postDelayed(commitTvSeekTask, 420L);
@@ -5378,6 +6226,7 @@ public class PlayerActivity extends AppCompatActivity {
 
     private void flushOrCancelTvSeek(boolean commit) {
         handler.removeCallbacks(commitTvSeekTask);
+        if (!commit && seekBanner.cancel()) hideCenterBanner();
         if (tvSeekPending) {
             tvSeekPending = false;
             if (commit && hasActivePlayer()) {
@@ -5415,20 +6264,47 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    private void showSeekBanner(String text) {
+        showCenterBanner(text);
+        seekBanner.show(true);
+    }
+
     private void showCenterBanner(String text) {
+        centerBanner.showTemporary(text);
+        renderCenterBanner(text);
+    }
+
+    private void showPersistentErrorBanner(String text) {
+        centerBanner.showError(text);
+        renderCenterBanner(text);
+    }
+
+    private void renderCenterBanner(String text) {
+        seekBanner.show(false);
         handler.removeCallbacks(hideCenterBannerTask);
         statusCenterView.setText(text);
         statusCenterView.setVisibility(View.VISIBLE);
     }
 
     private void hideCenterBanner() {
+        seekBanner.show(false);
         handler.removeCallbacks(hideCenterBannerTask);
         statusCenterView.setVisibility(View.GONE);
     }
 
     private void hideCenterBannerDelayed() {
         handler.removeCallbacks(hideCenterBannerTask);
-        handler.postDelayed(hideCenterBannerTask, 1400L);
+        handler.postDelayed(hideCenterBannerTask, PlaybackUiPolicy.CenterBanner.DELAY_MS);
+    }
+
+    private void hideCenterBannerAfterDelay() {
+        seekBanner.show(false);
+        String message = centerBanner.onTimeout(systemState);
+        if (message != null) {
+            renderCenterBanner(message);
+        } else {
+            statusCenterView.setVisibility(View.GONE);
+        }
     }
 
     @Override
@@ -5459,19 +6335,29 @@ public class PlayerActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         inForeground = true;
+        pendingForegroundHandoff = false;
+        pipTransitionRequested = false;
+        endBackgroundAudio();
         autoPipEnabled = ExoPlayerHolder.loadAutoPipEnabled(this);
+        backgroundPlaybackEnabled = ExoPlayerHolder.loadBackgroundPlaybackEnabled(this);
+        leaveBehavior = ExoPlayerHolder.loadLeaveBehavior(this);
+        boolean stillInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+        if (!stillInPip) {
+            wasInPipMode = false;
+            ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
+        }
         hideSystemBars();
-        if (pausedByLifecycle && hasActivePlayer()) {
-            pausedByLifecycle = false;
-            try {
-                if (player != null) player.play();
-                else if (systemPlayer != null && hasPreparedCurrent) systemPlayer.start();
-            } catch (Throwable ignored) {
-            }
+        if (pausedByLifecycle && (exoReadyForOutput() || systemState.canStart())) startOutput();
+        // onCreate/onPrepared can run before the first RESUMED callback.  Give a prepared
+        // stream one consistent foreground opportunity to acquire focus and start, while
+        // respecting explicit user pauses and audio interruptions.
+        if (!stillInPip && !pausedByLifecycle && !userPaused && !interruptedByAudio
+                && !isActivePlaying()
+                && (exoReadyForOutput()
+                || (systemPlayer != null && hasPreparedCurrent && systemState.canStart()))) {
+            startOutput();
         }
-        if (playPauseBtn != null) {
-            playPauseBtn.setText(isActivePlaying() ? "暂停" : "播放");
-        }
+        syncPlayPauseLabel();
         updatePipParams();
     }
 
@@ -5484,9 +6370,9 @@ public class PlayerActivity extends AppCompatActivity {
     private Rational computePipAspectRatio() {
         int w = videoWidth > 0 ? videoWidth : 16;
         int h = videoHeight > 0 ? videoHeight : 9;
-        float ratio = (float) w / (float) h;
-        if (ratio < 0.42f) return new Rational(100, 239);
-        if (ratio > 2.39f) return new Rational(239, 100);
+        float ratio = ExoPlayerHolder.clampPipAspectRatio((float) w / (float) h);
+        if (ratio <= ExoPlayerHolder.MIN_PIP_ASPECT_RATIO) return new Rational(100, 239);
+        if (ratio >= ExoPlayerHolder.MAX_PIP_ASPECT_RATIO) return new Rational(239, 100);
         return new Rational(w, h);
     }
 
@@ -5559,13 +6445,39 @@ public class PlayerActivity extends AppCompatActivity {
     private void enterPipNow() {
         if (!isPipSupported()) return;
         try {
-            dismissTvModalPanel(false);
-            setOsdVisible(false);
-            if (unlockFloatingBtn != null) unlockFloatingBtn.setVisibility(View.GONE);
+            hidePipOverlaysImmediately();
             PictureInPictureParams params = buildPipParams();
-            if (params != null) enterPictureInPictureMode(params);
+            if (params != null) {
+                pipTransitionRequested = true;
+                publishPipWindow();
+                boolean entered = enterPictureInPictureMode(params);
+                if (!entered) {
+                    pipTransitionRequested = false;
+                    ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
+                    Toast.makeText(this, "画中画不可用，请在系统设置中开启画中画权限", Toast.LENGTH_SHORT).show();
+                }
+            }
         } catch (Throwable ignored) {
+            pipTransitionRequested = false;
+            ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
         }
+    }
+
+    /** Removes every app-owned overlay before the framework captures the PiP source rect. */
+    private void hidePipOverlaysImmediately() {
+        dismissTvModalPanel(false);
+        handler.removeCallbacks(hideOsdTask);
+        if (osdRoot != null) {
+            osdRoot.animate().cancel();
+            osdRoot.setAlpha(0f);
+            osdRoot.setVisibility(View.GONE);
+        }
+        osdVisible = false;
+        if (unlockFloatingBtn != null) {
+            unlockFloatingBtn.animate().cancel();
+            unlockFloatingBtn.setVisibility(View.GONE);
+        }
+        hideCenterBanner();
     }
 
     @Override
@@ -5586,19 +6498,30 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
-        wasInPipMode = isInPictureInPictureMode;
+        pipTransitionRequested = false;
         if (danmakuView != null) {
             danmakuView.setSuppressedByPip(isInPictureInPictureMode);
         }
         if (isInPictureInPictureMode) {
-            dismissTvModalPanel(false);
-            setOsdVisible(false);
+            wasInPipMode = true;
+            publishPipWindow();
+            if (pausedByLifecycle && hasActivePlayer()) startOutput();
+            hidePipOverlaysImmediately();
             handler.removeCallbacks(hideUnlockBtnTask);
             if (unlockFloatingBtn != null) unlockFloatingBtn.setVisibility(View.GONE);
             hideCenterBanner();
         } else {
+            if (PlaybackUiPolicy.shouldReleaseClosedPipImmediately(
+                    wasInPipMode, false,
+                    getLifecycle().getCurrentState() == Lifecycle.State.CREATED)) {
+                wasInPipMode = false;
+                releasePlayer(true);
+                clearPipWindow();
+                if (!isFinishing()) finish();
+                return;
+            }
             applyAllSubtitleStyles();
-            if (playPauseBtn != null) playPauseBtn.setText(isActivePlaying() ? "暂停" : "播放");
+            syncPlayPauseLabel();
             if (screenLocked && unlockFloatingBtn != null) {
                 unlockFloatingBtn.setAlpha(1f);
                 unlockFloatingBtn.setVisibility(View.VISIBLE);
@@ -5608,7 +6531,91 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    private String skipMarkerPrefsKey() {
+        return "skip_markers_" + PlaybackUiPolicy.seriesMarkerKey(
+                detail != null ? detail.siteKey : "", detail != null ? detail.vodId : "");
+    }
+
+    private void resetEpisodeSkipState() {
+        skips.reset();
+        if (ActivePlaybackSession.get().isOwnedByActivePip(playerOwnerToken)) publishPipWindow();
+        if (detail == null) {
+            introSkipMs = 0L;
+            outroSkipMs = 0L;
+            return;
+        }
+        android.content.SharedPreferences sp = getSharedPreferences("dragonfly_player_prefs", MODE_PRIVATE);
+        String key = skipMarkerPrefsKey();
+        String legacy = "skip_markers_" + (detail != null ? detail.siteKey : "") + "_"
+                + (detail != null ? detail.vodId : "") + "_" + lineIndex + "_" + episodeIndex;
+        introSkipMs = Math.max(0L, sp.contains(key + "_intro")
+                ? sp.getLong(key + "_intro", 0L) : sp.getLong(legacy + "_intro", 0L));
+        outroSkipMs = Math.max(0L, sp.contains(key + "_outro")
+                ? sp.getLong(key + "_outro", 0L) : sp.getLong(legacy + "_outro", 0L));
+    }
+
+    private void saveIntroOutroMarkers() {
+        getSharedPreferences("dragonfly_player_prefs", MODE_PRIVATE).edit()
+                .putLong(skipMarkerPrefsKey() + "_intro", Math.max(0L, introSkipMs))
+                .putLong(skipMarkerPrefsKey() + "_outro", Math.max(0L, outroSkipMs))
+                .apply();
+    }
+
+    private boolean markBoundary(boolean intro) {
+        long duration = getActiveDurationMs();
+        long pos = getActivePositionMs();
+        long nextIntro = intro ? pos : introSkipMs;
+        long nextOutro = intro ? outroSkipMs : duration - pos;
+        if (pos <= 0 || pos >= duration || !PlaybackUiPolicy.validMarkers(duration, nextIntro, nextOutro)) {
+            Toast.makeText(this, "请在正片范围内设置，片头片尾不可重叠", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        introSkipMs = nextIntro;
+        outroSkipMs = nextOutro;
+        if (intro) skips.introApplied = true;
+        else skips.outroApplied = true;
+        saveIntroOutroMarkers();
+        return true;
+    }
+
+    private void applyIntroOutroSkip(long posMs, long durationMs) {
+        if (!isActivePlaying() || PlaybackUiPolicy.skipBlocked(userSeeking, gestureMode, tvSeekPending)
+                || !PlaybackUiPolicy.validMarkers(durationMs, introSkipMs, outroSkipMs)) return;
+        if (skips.consumeIntro(posMs, introSkipMs) && seekActiveTo(introSkipMs)) {
+            showCenterBanner("已跳过片头");
+            hideCenterBannerDelayed();
+            return;
+        }
+        if (!skips.outroApplied && PlaybackUiPolicy.shouldAdvanceAtOutro(posMs, durationMs, outroSkipMs)) {
+            skips.outroApplied = true;
+            if (episodeIndex + 1 < detail.playLines.get(lineIndex).episodes.size()) {
+                showCenterBanner("已跳过片尾，播放下一集");
+                stepEpisode(1);
+            }
+        }
+    }
+
+    private void bindHistoryToCurrentStream() {
+        activeHistoryStream = streamSessionSeq;
+        activeHistoryLineIdx = lineIndex;
+        activeHistoryEpIdx = episodeIndex;
+    }
+
+    private boolean canSaveCurrentProgress() {
+        boolean validPlayer = player != null
+                ? player.getPlayerError() == null && player.getPlaybackState() != Player.STATE_IDLE
+                : systemPlayer != null && systemState.canStart();
+        return PlaybackUiPolicy.canSaveProgress(hasPreparedCurrent, startedCurrent,
+                activeHistoryStream == streamSessionSeq && validPlayer,
+                lineIndex, episodeIndex, activeHistoryLineIdx, activeHistoryEpIdx);
+    }
+
+    private void saveCurrentProgress() {
+        if (canSaveCurrentProgress()) saveWatchHistory(getActivePositionMs(), getActiveDurationMs());
+    }
+
     private void saveWatchHistory(long posMs, long durMs) {
+        if (!canSaveCurrentProgress()) return;
         if (detail == null || detail.playLines.isEmpty()) return;
         int safeLine = Math.max(0, Math.min(activeHistoryLineIdx, detail.playLines.size() - 1));
         Models.PlayLine line = detail.playLines.get(safeLine);
@@ -5627,8 +6634,8 @@ public class PlayerActivity extends AppCompatActivity {
             obj.put("episode_name", ep.name);
             obj.put("position_ms", posMs);
             obj.put("duration_ms", durMs);
-            obj.put("intro_skip_ms", 0);
-            obj.put("outro_skip_ms", 0);
+            obj.put("intro_skip_ms", introSkipMs);
+            obj.put("outro_skip_ms", outroSkipMs);
             obj.put("updated_at", System.currentTimeMillis() / 1000L);
             CoreBridge.saveHistory(obj.toString(), null);
         } catch (Throwable ignored) {
@@ -5654,7 +6661,7 @@ public class PlayerActivity extends AppCompatActivity {
                 && ActivePlaybackSession.get().isOwnedBy(playerOwnerToken)) {
             long pos = Math.max(0L, player.getCurrentPosition());
             long dur = ExoPlayerHolder.safeDuration(player);
-            if (hasPreparedCurrent && pos > 0L) {
+            if (canSaveCurrentProgress()) {
                 saveWatchHistory(pos, dur);
             }
             String playFlag = (detail != null && lineIndex >= 0 && lineIndex < detail.playLines.size())
@@ -5701,6 +6708,7 @@ public class PlayerActivity extends AppCompatActivity {
             if (ActivePlaybackSession.get().beginHandoff(playerOwnerToken, ActivePlaybackSession.HANDOFF_TO_DETAIL)) {
                 handedOffBackToDetail = true;
                 player = null;
+                exoTerminalError = false;
                 finish();
                 return;
             }
@@ -5708,20 +6716,34 @@ public class PlayerActivity extends AppCompatActivity {
         finish();
     }
 
-    private void releasePlayer() {
+    private void releasePlayer(boolean stopBackgroundService) {
+        ActivePlaybackSession session = ActivePlaybackSession.get();
+        ActivePlaybackSession.PipClosedSnapshot closed = null;
+        // Snapshot and persist the same sample before invalidating this stream's generation.
+        if (detail != null && canSaveCurrentProgress()) {
+            long pos = getActivePositionMs(), dur = getActiveDurationMs();
+            saveWatchHistory(pos, dur);
+            if (stopBackgroundService && session.isOwnedByActivePip(playerOwnerToken)) {
+                closed = new ActivePlaybackSession.PipClosedSnapshot(session.getPipWindowGen(),
+                        detail.siteKey, detail.vodId, detail.playLines.get(lineIndex).flag, lineIndex,
+                        episodeIndex, pos, dur, false);
+            }
+        }
+        if (stopBackgroundService) {
+            endBackgroundAudio();
+            focus.abandon();
+        }
         handler.removeCallbacks(tickTask);
         handler.removeCallbacks(showLoadingSpinnerTask);
         flushOrCancelTvSeek(false);
         invalidateOnlineSubtitleWork();
         clearExternalSubtitle(false);
-        pendingSystemUrl = "";
+        if (pendingRetry != null) handler.removeCallbacks(pendingRetry);
+        pendingRetry = null;
+        handler.removeCallbacks(hold2xTask);
+        gestureMode = 0;
         if (player != null) {
             try {
-                long pos = Math.max(0L, player.getCurrentPosition());
-                long dur = ExoPlayerHolder.safeDuration(player);
-                if (hasPreparedCurrent && pos > 0L) {
-                    saveWatchHistory(pos, dur);
-                }
                 if (activePlayerListener != null) {
                     player.removeListener(activePlayerListener);
                     activePlayerListener = null;
@@ -5740,65 +6762,84 @@ public class PlayerActivity extends AppCompatActivity {
                 }
             }
             player = null;
+            exoTerminalError = false;
         } else if (!handedOffBackToDetail) {
             ActivePlaybackSession.get().releaseIfOwned(playerOwnerToken);
         }
         if (systemPlayer != null) {
             try {
-                if (hasPreparedCurrent) {
-                    long pos = Math.max(0L, systemPlayer.getCurrentPosition());
-                    long dur = Math.max(0L, systemPlayer.getDuration());
-                    if (pos > 0L) saveWatchHistory(pos, dur);
-                }
                 systemPlayer.release();
             } catch (Throwable ignored) {
             }
             systemPlayer = null;
         }
-        hasPreparedCurrent = false;
+        centerBanner.clear();
+        systemState = SystemState.SYS_IDLE;
+        exoTerminalError = false;
+        pendingForegroundHandoff = hasPreparedCurrent = startedCurrent = false;
+        if (stopBackgroundService) session.clearPipActiveWithSnapshot(playerOwnerToken, closed);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        cancelStageTaps();
+        pendingForegroundHandoff = false;
         inForeground = false;
         if (handedOffBackToDetail || ActivePlaybackSession.get().isHandingOffFrom(playerOwnerToken)) {
             return;
         }
-        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
-        boolean wantsPlayback = isActivePlaying()
-                || (player != null && player.getPlayWhenReady())
-                || (systemPlayer != null && !hasPreparedCurrent);
-        if (!inPip && wantsPlayback) {
+        boolean inPip = pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        if (isFinishing() || inPip) return;
+        boolean wantsPlayback = !PlaybackUiPolicy.exoBlocksOutput(player != null, exoTerminalError) && !userPaused && !interruptedByAudio
+                && (activePlayCancel != null || pendingRetry != null
+                || (exoReadyForOutput() && player.getPlayWhenReady())
+                || (systemPlayer != null && systemState.canStart() && isActivePlaying())
+                || (systemPlayer != null && systemState == SystemState.SYS_PREPARING));
+        if (wantsPlayback && backgroundPlaybackEnabled) {
+            backgroundAudioActive = true;
+            ActivePlaybackSession.get().setBackgroundPlaybackAllowed(playerOwnerToken, true);
+            updateBackgroundNotification();
+        } else if (wantsPlayback) {
             pausedByLifecycle = true;
-            try {
-                if (player != null) player.pause();
-                else if (systemPlayer != null && hasPreparedCurrent) systemPlayer.pause();
-            } catch (Throwable ignored) {
-            }
-            if (playPauseBtn != null) playPauseBtn.setText("播放");
-            saveWatchHistory(getActivePositionMs(), getActiveDurationMs());
+            pauseOutput();
+            focus.abandon();
+            saveCurrentProgress();
         }
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        boolean inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
-        if (wasInPipMode && !inPip && !handedOffBackToDetail) {
+        pendingForegroundHandoff = false;
+        boolean inPip = pipTransitionRequested
+                || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode());
+        if (PlaybackUiPolicy.shouldReleasePipAfterStop(wasInPipMode, inPip)
+                && !handedOffBackToDetail) {
             // User dismissed the floating PiP window: pause, persist watch history, and finish cleanly
             wasInPipMode = false;
-            releasePlayer();
+            releasePlayer(true);
+            clearPipWindow();
             if (!isFinishing()) finish();
             return;
         }
-        if (!inPip && !handedOffBackToDetail) {
+        if (!inPip && !backgroundPlaybackEnabled && !handedOffBackToDetail) {
             ActivePlaybackSession.get().pauseIfStillOwnedOnStop(playerOwnerToken);
         }
     }
 
     @Override
     protected void onDestroy() {
+        cancelStageTaps();
+        if (becomingNoisyRegistered) {
+            try {
+                unregisterReceiver(becomingNoisyReceiver);
+            } catch (Throwable ignored) {
+            }
+            becomingNoisyRegistered = false;
+        }
+        focus.abandon();
         if (pipReceiverRegistered) {
             try {
                 unregisterReceiver(pipActionReceiver);
@@ -5818,9 +6859,11 @@ public class PlayerActivity extends AppCompatActivity {
         cancelExternalSubtitleLoad();
         cancelDanmakuLoad();
         handler.removeCallbacksAndMessages(null);
+        endBackgroundAudio();
         if (!handedOffBackToDetail) {
-            releasePlayer();
+            releasePlayer(true);
         }
+        ActivePlaybackSession.get().setPipActive(playerOwnerToken, false);
         super.onDestroy();
     }
 }

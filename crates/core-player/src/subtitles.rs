@@ -316,6 +316,30 @@ pub async fn fetch_subtitle_text_with_origin(
     headers: &HashMap<String, String>,
     stream_url: Option<&str>,
 ) -> Result<String, AppError> {
+    fetch_subtitle_impl(url_or_path, headers, stream_url, false).await
+}
+
+/// User-entered URLs never inherit provider credentials or opt into legacy TLS.
+pub async fn fetch_subtitle_text_strict_tls(raw: &str) -> Result<String, AppError> {
+    let url =
+        url::Url::parse(raw.trim()).map_err(|_| AppError::ConfigParse("字幕链接无效".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(AppError::ConfigParse(
+            "请输入不含账号密码的 HTTP 或 HTTPS 字幕链接".into(),
+        ));
+    }
+    fetch_subtitle_impl(url.as_str(), &HashMap::new(), None, true).await
+}
+
+async fn fetch_subtitle_impl(
+    url_or_path: &str,
+    headers: &HashMap<String, String>,
+    stream_url: Option<&str>,
+    strict_tls: bool,
+) -> Result<String, AppError> {
     let trimmed = url_or_path.trim();
     if trimmed.is_empty() {
         return Err(AppError::ConfigParse("字幕地址为空".to_string()));
@@ -350,7 +374,22 @@ pub async fn fetch_subtitle_text_with_origin(
             .keys()
             .any(|key| is_subtitle_credential_header(key));
         let allowed_origin = target.origin();
-        let redirect_policy = if has_credentials {
+        let redirect_policy = if strict_tls {
+            reqwest::redirect::Policy::custom(|attempt| {
+                let to = attempt.url();
+                if attempt.previous().len() >= 10
+                    || !matches!(to.scheme(), "http" | "https")
+                    || !to.username().is_empty()
+                    || to.password().is_some()
+                    || (to.scheme() == "http"
+                        && attempt.previous().iter().any(|u| u.scheme() == "https"))
+                {
+                    attempt.error("blocked unsafe subtitle redirect")
+                } else {
+                    attempt.follow()
+                }
+            })
+        } else if has_credentials {
             reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 10 {
                     attempt.error("too many subtitle redirects")
@@ -365,10 +404,11 @@ pub async fn fetch_subtitle_text_with_origin(
         };
         let secure_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .referer(!strict_tls)
             .redirect(redirect_policy)
             .build()
             .map_err(|e| AppError::Network(format!("字幕 HTTP 客户端初始化失败: {e}")))?;
-        let insecure_client = if has_credentials || !target.username().is_empty() {
+        let insecure_client = if strict_tls || has_credentials || !target.username().is_empty() {
             None
         } else {
             reqwest::Client::builder()
@@ -406,6 +446,11 @@ pub async fn fetch_subtitle_text_with_origin(
         };
         let resp = match request_with_ua(&secure_client).send().await {
             Ok(resp) => resp,
+            Err(err) if strict_tls && is_subtitle_tls_error(&err) => {
+                return Err(AppError::Network(
+                    "字幕服务器 TLS 证书验证失败，请检查链接或证书".into(),
+                ));
+            }
             Err(err) if insecure_client.is_some() && is_subtitle_tls_error(&err) => {
                 let insecure = insecure_client.as_ref().expect("checked above");
                 let request = request_with_ua(insecure)

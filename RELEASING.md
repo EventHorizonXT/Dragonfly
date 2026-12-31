@@ -4,8 +4,8 @@
 
 ## 1. 版本号格式
 
-- **常规日更版本**：`vYY.MM.DD`（以中国标准时间 UTC+8 发布日期为准，例如 `v26.12.29`）
-- **应急安全修复版本**：`vYY.MM.DD_fixN`（`N` 从 `1` 起依次递增，例如 `v26.12.29_fix1`）
+- **常规日更版本**：`vYY.MM.DD`（以中国标准时间 UTC+8 发布日期为准，例如 `v26.12.31`）
+- **应急安全修复版本**：`vYY.MM.DD_fixN`（`N` 从 `1` 起依次递增，例如 `v26.12.31_fix1`）
 
 正则约束：
 
@@ -32,7 +32,7 @@
 创建标签前，在已同步标签的仓库中检查拟发布版本。将示例日期替换成当天未使用的版本。普通版本已存在时，第一条检查应当失败。
 
 ```bash
-tag=v26.12.29
+tag=v26.12.31
 ./scripts/check-release-tag.sh "$tag"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

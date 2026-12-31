@@ -1,4 +1,4 @@
-//! Direct native desktop entry point (`cargo run -p omnibox-nsh`).
+//! Direct native entry points for desktop and UIKit.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
@@ -24,5 +24,34 @@ fn main() -> impl std::process::Termination {
     )
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-compile_error!("Run this binary on macOS, Windows or Linux; use nsh run for iOS and Android.");
+#[cfg(target_os = "ios")]
+fn main() {
+    use nsh_platform_ios as platform;
+
+    env_logger::init();
+    platform::set_ui_sets(vec![
+        nsh_base::registry(),
+        omnibox_nsh::__nsh_native_module(),
+    ]);
+    let root = platform::Root::of::<omnibox_nsh::App>()
+        .tokens(
+            nsh_base::Theme::from_json(include_str!("../theme.json"))
+                .expect("nsh.json: theme")
+                .into_tokens(),
+        )
+        .app_id("dev.dragonfly.app")
+        .app_info_json(include_str!("../nsh.json"))
+        .appearance(nsh_core::element::Appearance::Dark);
+    platform::run_app(
+        platform::AppSource::Rust(root),
+        platform::AppOptions::default(),
+    )
+}
+
+#[cfg(not(any(
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+)))]
+compile_error!("This target requires a platform host. Use nsh run for Android.");

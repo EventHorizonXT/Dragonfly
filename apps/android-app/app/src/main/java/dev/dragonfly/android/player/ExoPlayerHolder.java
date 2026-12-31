@@ -55,6 +55,8 @@ import dev.dragonfly.android.ui.Theme;
  *   / `file://` external subtitle files work seamlessly.
  */
 public final class ExoPlayerHolder {
+    public static final float MIN_PIP_ASPECT_RATIO = 100f / 239f;
+    public static final float MAX_PIP_ASPECT_RATIO = 239f / 100f;
     private static final String PREFS_NAME = "dragonfly_player_prefs";
     private static final String KEY_ENGINE = "player_engine";
     private static final String KEY_DECODER = "decoder_mode";
@@ -66,6 +68,8 @@ public final class ExoPlayerHolder {
     private static final String KEY_SUB_BG = "subtitle_bg_style";
     private static final String KEY_SUB_POS = "subtitle_pos_preset";
     private static final String KEY_AUTO_PIP = "auto_pip_enabled";
+    private static final String KEY_BACKGROUND_PLAYBACK = "background_playback_enabled";
+    private static final String KEY_LEAVE_BEHAVIOR = "leave_behavior";
     private static final String KEY_LIVE_AUTO_PLAY = "live_auto_play";
 
     /** Playback engine choices. */
@@ -77,6 +81,10 @@ public final class ExoPlayerHolder {
     public static final int DECODER_AUTO = 0;
     public static final int DECODER_HW_ONLY = 1;
     public static final int DECODER_FFMPEG_PREFER = 2;
+
+    public static final int LEAVE_AUTO_PIP = 0;
+    public static final int LEAVE_BACKGROUND_AUDIO = 1;
+    public static final int LEAVE_PAUSE = 2;
 
     /** Subtitle size presets: 0=Small, 1=Normal, 2=Large, 3=XL. */
     public static final int SUB_SIZE_SMALL = 0;
@@ -194,7 +202,39 @@ public final class ExoPlayerHolder {
         }
     }
 
+    public static final class AudioTrackOption {
+        public final int groupIndex;
+        public final int trackIndex;
+        public final String label;
+        public final String detail;
+        public final boolean selected;
+        public final boolean chinesePreferred;
+
+        AudioTrackOption(int groupIndex, int trackIndex, String label, String detail,
+                         boolean selected, boolean chinesePreferred) {
+            this.groupIndex = groupIndex;
+            this.trackIndex = trackIndex;
+            this.label = label;
+            this.detail = detail;
+            this.selected = selected;
+            this.chinesePreferred = chinesePreferred;
+        }
+    }
+
     private ExoPlayerHolder() {
+    }
+
+    /** Clamps a video aspect ratio to the Android PiP contract shared by VOD and Live. */
+    public static float clampPipAspectRatio(float ratio) {
+        if (Float.isNaN(ratio) || Float.isInfinite(ratio) || ratio <= 0f) {
+            return 16f / 9f;
+        }
+        return Math.max(MIN_PIP_ASPECT_RATIO, Math.min(MAX_PIP_ASPECT_RATIO, ratio));
+    }
+
+    public static boolean isValidPipAspectRatio(float ratio) {
+        return !Float.isNaN(ratio) && !Float.isInfinite(ratio)
+                && ratio >= MIN_PIP_ASPECT_RATIO && ratio <= MAX_PIP_ASPECT_RATIO;
     }
 
     public static int loadPreferredEngine(Context ctx) {
@@ -265,14 +305,52 @@ public final class ExoPlayerHolder {
 
     public static boolean loadAutoPipEnabled(Context ctx) {
         if (ctx == null) return true;
-        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(KEY_AUTO_PIP, true);
+        return loadLeaveBehavior(ctx) == LEAVE_AUTO_PIP;
     }
 
     public static void saveAutoPipEnabled(Context ctx, boolean enabled) {
         if (ctx == null) return;
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_AUTO_PIP, enabled).apply();
+        if (enabled) {
+            saveLeaveBehavior(ctx, LEAVE_AUTO_PIP);
+        } else {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            saveLeaveBehavior(ctx, sp.getBoolean(KEY_BACKGROUND_PLAYBACK, false)
+                    ? LEAVE_BACKGROUND_AUDIO : LEAVE_PAUSE);
+        }
+    }
+
+    public static boolean loadBackgroundPlaybackEnabled(Context ctx) {
+        if (ctx == null) return false;
+        return loadLeaveBehavior(ctx) == LEAVE_BACKGROUND_AUDIO;
+    }
+
+    public static void saveBackgroundPlaybackEnabled(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        saveLeaveBehavior(ctx, enabled ? LEAVE_BACKGROUND_AUDIO : LEAVE_PAUSE);
+    }
+
+    public static int loadLeaveBehavior(Context ctx) {
+        if (ctx == null) return LEAVE_AUTO_PIP;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        java.util.Map<String, ?> prefs = sp.getAll();
+        Object current = prefs.get(KEY_LEAVE_BEHAVIOR);
+        if (current instanceof Integer && (int) current == PlaybackUiPolicy.normalizeLeaveBehavior((int) current)) {
+            return (int) current;
+        }
+        int migrated = PlaybackUiPolicy.migrateLeave(prefs.get(KEY_AUTO_PIP), prefs.get(KEY_BACKGROUND_PLAYBACK));
+        saveLeaveBehavior(ctx, migrated);
+        return migrated;
+    }
+
+    public static void saveLeaveBehavior(Context ctx, int behavior) {
+        if (ctx == null) return;
+        int safe = behavior == LEAVE_BACKGROUND_AUDIO || behavior == LEAVE_PAUSE
+                ? behavior : LEAVE_AUTO_PIP;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_LEAVE_BEHAVIOR, safe)
+                .putBoolean(KEY_AUTO_PIP, safe == LEAVE_AUTO_PIP)
+                .putBoolean(KEY_BACKGROUND_PLAYBACK, safe == LEAVE_BACKGROUND_AUDIO)
+                .apply();
     }
 
     public static boolean loadLiveAutoPlay(Context ctx) {
@@ -499,6 +577,7 @@ public final class ExoPlayerHolder {
             for (int tIdx = 0; tIdx < group.length; tIdx++) {
                 if (!group.isTrackSupported(tIdx)) continue;
                 Format fmt = group.getTrackFormat(tIdx);
+                if (fmt == null) continue;
                 boolean isExt = fmt.id != null && fmt.id.startsWith("ext_sub_");
                 String langName = friendlyLanguage(fmt.language);
                 String codecMime = MimeTypes.APPLICATION_MEDIA3_CUES.equals(fmt.sampleMimeType)
@@ -546,6 +625,61 @@ public final class ExoPlayerHolder {
         out.addAll(zhEmbedded);
         out.addAll(otherEmbedded);
         return out;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static List<AudioTrackOption> extractAudioTracks(ExoPlayer player) {
+        List<AudioTrackOption> chinese = new ArrayList<>();
+        List<AudioTrackOption> other = new ArrayList<>();
+        if (player == null || player.getCurrentTracks() == null) return new ArrayList<>();
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        for (int gIdx = 0; gIdx < groups.size(); gIdx++) {
+            Tracks.Group group = groups.get(gIdx);
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int tIdx = 0; tIdx < group.length; tIdx++) {
+                if (!group.isTrackSupported(tIdx)) continue;
+                Format fmt = group.getTrackFormat(tIdx);
+                if (fmt == null) continue;
+                String lang = friendlyLanguage(fmt.language);
+                String label = fmt.label != null && !fmt.label.trim().isEmpty()
+                        ? fmt.label.trim() : (lang.isEmpty() ? "音轨 #" + (tIdx + 1) : lang);
+                StringBuilder detail = new StringBuilder();
+                if (!lang.isEmpty() && !label.contains(lang)) detail.append(lang);
+                if (fmt.channelCount > 0) {
+                    if (detail.length() > 0) detail.append(" · ");
+                    detail.append(fmt.channelCount).append(" 声道");
+                }
+                if (fmt.codecs != null && !fmt.codecs.isEmpty()) {
+                    if (detail.length() > 0) detail.append(" · ");
+                    detail.append(fmt.codecs);
+                }
+                boolean zh = isChineseSubtitle(fmt.language, label);
+                AudioTrackOption option = new AudioTrackOption(
+                        gIdx, tIdx, label, detail.toString(), group.isTrackSelected(tIdx), zh);
+                (zh ? chinese : other).add(option);
+            }
+        }
+        List<AudioTrackOption> result = new ArrayList<>(chinese.size() + other.size());
+        result.addAll(chinese);
+        result.addAll(other);
+        return result;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static boolean selectAudioTrack(ExoPlayer player, int groupIndex, int trackIndex) {
+        if (player == null || player.getCurrentTracks() == null) return false;
+        List<Tracks.Group> groups = player.getCurrentTracks().getGroups();
+        if (groupIndex < 0 || groupIndex >= groups.size()) return false;
+        Tracks.Group group = groups.get(groupIndex);
+        if (group.getType() != C.TRACK_TYPE_AUDIO
+                || trackIndex < 0 || trackIndex >= group.length) return false;
+        TrackSelectionParameters params = player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .addOverride(new TrackSelectionOverride(group.getMediaTrackGroup(), trackIndex))
+                .build();
+        player.setTrackSelectionParameters(params);
+        return true;
     }
 
     @OptIn(markerClass = UnstableApi.class)

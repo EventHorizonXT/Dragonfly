@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "chrono",
  "core-config",
@@ -809,7 +809,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-live"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "core-model"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "serde",
  "serde_json",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "core-network"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "core-model",
  "reqwest",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "core-player"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "core-spider"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "aes",
  "async-trait",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "core-update"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "chrono",
  "core-model",
@@ -3193,6 +3193,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-platform-ios"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "958df9015f84deeb1314cbff56ade4370bef54ff1cc7df86c6d52d16dbb90df6"
+dependencies = [
+ "block2",
+ "dispatch2",
+ "libc",
+ "log",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-platform-apple",
+ "objc2",
+ "objc2-authentication-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "objc2-foundation",
+ "objc2-image-io",
+ "objc2-io-surface",
+ "objc2-quartz-core",
+ "objc2-ui-kit",
+ "rustc-hash 2.1.5",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nsh-platform-linux"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3337,6 +3366,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-authentication-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee6d6f7dab884a28adaec1012eb3889257a49cc145724e35f93ece2d209f8b25"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3460,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "omnibox-nsh"
-version = "26.12.29"
+version = "26.12.31"
 dependencies = [
  "chrono",
  "core-config",
@@ -3470,17 +3511,23 @@ dependencies = [
  "core-spider",
  "core-storage",
  "core-update",
+ "dispatch2",
  "env_logger",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
+ "nsh-platform-ios",
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "objc2",
+ "objc2-foundation",
+ "objc2-ui-kit",
  "qrcode",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

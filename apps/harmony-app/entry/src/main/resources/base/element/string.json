@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "蜻蜓影音播放" },
+    { "name": "EntryAbility_desc", "value": "浏览影片与播放视频" },
+    { "name": "EntryAbility_label", "value": "蜻蜓" }
+  ]
+}
